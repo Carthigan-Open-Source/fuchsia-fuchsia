@@ -35,6 +35,5 @@ host_py_test(
     name = "generate_version_history_unittest",
     srcs = ["generate_version_history_unittest.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__pkg__"],
     deps = [":generate_version_history"],
 )

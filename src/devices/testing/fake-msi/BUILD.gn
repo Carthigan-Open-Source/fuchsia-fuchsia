@@ -41,9 +41,9 @@ if (is_fuchsia) {
     deps = [
       "//sdk/lib/fdio",
       "//sdk/lib/stdcompat",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zircon-internal",
-      "//zircon/system/ulib/zx",
     ]
     includes = [ "include" ]
     visibility = [
@@ -54,7 +54,11 @@ if (is_fuchsia) {
       "//src/devices/pci/lib/pci:*",
       "//src/devices/testing/fake-msi/test:*",
     ]
-    public_deps = [ "//src/devices/testing/fake-object" ]
+    public_deps = [
+      "//src/devices/testing/fake-object",
+      "//zircon/system/public",
+      "//zircon/system/ulib/zx",
+    ]
     sdk = "static"
   }
 }

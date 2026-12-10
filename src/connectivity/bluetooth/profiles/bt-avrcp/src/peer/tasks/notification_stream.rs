@@ -31,7 +31,6 @@ use crate::types::PeerError as Error;
 pub struct NotificationStream {
     peer: Arc<RwLock<RemotePeer>>,
     event_id: NotificationEventId,
-    playback_interval: u32,
     stream: Option<Pin<Box<dyn Stream<Item = Result<AvcCommandResponse, AvctpError>> + Send>>>,
     terminated: bool,
 }
@@ -39,25 +38,33 @@ pub struct NotificationStream {
 impl NotificationStream {
     // Only the task processing peer notifications should construct new notification streams to
     // avoid transaction id exhaustion.
-    pub(super) fn new(
-        peer: Arc<RwLock<RemotePeer>>,
-        event_id: NotificationEventId,
-        playback_interval: u32,
-    ) -> Self {
-        Self { peer, event_id, playback_interval, stream: None, terminated: false }
+    pub(super) fn new(peer: Arc<RwLock<RemotePeer>>, event_id: NotificationEventId) -> Self {
+        Self { peer, event_id, stream: None, terminated: false }
     }
 
     fn setup_stream(
         &self,
-    ) -> Result<impl Stream<Item = Result<AvcCommandResponse, AvctpError>> + Send + use<>, Error>
-    {
-        let command = if self.event_id == NotificationEventId::EventPlaybackPosChanged {
-            RegisterNotificationCommand::new_position_changed(self.playback_interval)
-        } else {
-            RegisterNotificationCommand::new(self.event_id)
+        cx: &mut Context<'_>,
+    ) -> Result<
+        Option<impl Stream<Item = Result<AvcCommandResponse, AvctpError>> + Send + use<>>,
+        Error,
+    > {
+        let (command, conn) = {
+            let mut peer_guard = self.peer.write();
+            let command = if self.event_id == NotificationEventId::EventPlaybackPosChanged {
+                let Some(playback_interval) = peer_guard.coalesced_position_change_interval()
+                else {
+                    peer_guard.clear_cached_playback_position();
+                    peer_guard.register_position_change_waker(cx.waker());
+                    return Ok(None);
+                };
+                RegisterNotificationCommand::new_position_changed(playback_interval)
+            } else {
+                RegisterNotificationCommand::new(self.event_id)
+            };
+            (command, peer_guard.control_connection()?)
         };
         let packet = command.encode_packet()?;
-        let conn = self.peer.write().control_connection()?;
         let stream = conn
             .send_vendor_dependent_command(AvcCommandType::Notify, &packet[..])
             .map_err(|e| Error::from(e))?;
@@ -65,7 +72,7 @@ impl NotificationStream {
             LoggedCommand::register_notification(self.event_id),
             fasync::BootInstant::now(),
         );
-        Ok(stream)
+        Ok(Some(stream))
     }
 
     fn handle_response(&mut self, response: AvcCommandResponse) -> Result<Vec<u8>, Error> {
@@ -108,6 +115,14 @@ impl NotificationStream {
             _ => Err(Error::UnexpectedResponse),
         }
     }
+    fn terminate(&mut self) {
+        self.terminated = true;
+        if self.event_id == NotificationEventId::EventPlaybackPosChanged {
+            let mut peer_guard = self.peer.write();
+            peer_guard.clear_cached_playback_position();
+            peer_guard.clear_position_change_waker();
+        }
+    }
 }
 
 impl FusedStream for NotificationStream {
@@ -126,10 +141,11 @@ impl Stream for NotificationStream {
 
         loop {
             if self.stream.is_none() {
-                match self.setup_stream() {
-                    Ok(stream) => self.stream = Some(stream.boxed()),
+                match self.setup_stream(cx) {
+                    Ok(Some(stream)) => self.stream = Some(stream.boxed()),
+                    Ok(None) => return Poll::Pending,
                     Err(e) => {
-                        self.terminated = true;
+                        self.terminate();
                         return Poll::Ready(Some(Err(e)));
                     }
                 }
@@ -158,11 +174,11 @@ impl Stream for NotificationStream {
             break match return_result {
                 Ok(Some(data)) => Poll::Ready(Some(Ok(data))),
                 Ok(None) => {
-                    self.terminated = true;
+                    self.terminate();
                     Poll::Ready(None)
                 }
                 Err(err) => {
-                    self.terminated = true;
+                    self.terminate();
                     Poll::Ready(Some(Err(err)))
                 }
             };

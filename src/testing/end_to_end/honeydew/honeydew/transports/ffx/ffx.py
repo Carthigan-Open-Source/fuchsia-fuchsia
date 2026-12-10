@@ -285,11 +285,11 @@ class FFX(transport.Transport):
         """
 
     @abc.abstractmethod
-    def popen(  # type: ignore[no-untyped-def]
+    def popen(
         self,
         cmd: list[str],
         config_overrides: dict[str, Any] | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> subprocess.Popen[custom_types.AnyString]:
         """Starts a new process to run the FFX cmd and returns the corresponding
         process.

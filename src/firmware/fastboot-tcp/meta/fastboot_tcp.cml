@@ -40,5 +40,12 @@
             protocol: [ "fuchsia.fshost.Recovery" ],
             availability: "optional",
         },
+        {
+            directory: "block_ota",
+            from: "parent",
+            rights: [ "r*" ],
+            path: "/block/ota",
+            availability: "optional",
+        },
     ],
 }

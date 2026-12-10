@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use fuchsia_rcu::{RcuDroppable, RcuReadScope};
-use fuchsia_rcu_collections::rcu_raw_hash_map::{InsertionResult, RcuRawHashMap};
+use fuchsia_rcu_collections::rcu_raw_hash_map::{
+    DefaultHashBuilder, InsertionResult, RcuRawHashMap,
+};
 use starnix_sync::{DynamicLockDepMutex, LockDepGuard, LockLevel, RcuHashMapLock};
 use std::borrow::Borrow;
 use std::hash::{BuildHasher, Hash};
@@ -12,8 +14,8 @@ use std::ops::Deref;
 
 /// A concurrent hash map that uses RCU for read synchronization and a mutex with a dynamically
 /// specified lock level for write synchronization.
-#[derive(RcuDroppable)]
-pub struct DynamicRcuHashMap<K, V, S = rapidhash::RapidBuildHasher>
+#[derive(Debug, RcuDroppable)]
+pub struct DynamicRcuHashMap<K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -23,7 +25,7 @@ where
     mutex: DynamicLockDepMutex<()>,
 }
 
-impl<K, V> Default for DynamicRcuHashMap<K, V, rapidhash::RapidBuildHasher>
+impl<K, V> Default for DynamicRcuHashMap<K, V, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -33,14 +35,22 @@ where
     }
 }
 
-impl<K, V> DynamicRcuHashMap<K, V, rapidhash::RapidBuildHasher>
+impl<K, V> DynamicRcuHashMap<K, V, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
 {
     /// Creates a new hash map with the given LockDep lock level.
     pub fn new<L: LockLevel>() -> Self {
-        Self { map: Default::default(), mutex: DynamicLockDepMutex::new::<L>(()) }
+        Self::with_capacity::<L>(0)
+    }
+
+    /// Creates a new hash map with the given capacity and LockDep lock level.
+    pub fn with_capacity<L: LockLevel>(capacity: usize) -> Self {
+        Self {
+            map: RcuRawHashMap::with_capacity(capacity),
+            mutex: DynamicLockDepMutex::new::<L>(()),
+        }
     }
 }
 
@@ -178,26 +188,14 @@ where
     }
 }
 
-// TODO(https://fxbug.dev/482462174): switch back to #[derive(Debug)]
-impl<K, V, S> std::fmt::Debug for DynamicRcuHashMap<K, V, S>
-where
-    K: Eq + Hash + std::fmt::Debug + Clone + RcuDroppable + Sync,
-    V: std::fmt::Debug + Clone + RcuDroppable + Sync,
-    S: BuildHasher + Send + Sync + 'static,
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DynamicRcuHashMap").field("map", &self.map).finish()
-    }
-}
-
 /// A concurrent hash map that uses RCU for read synchronization and a mutex with a statically
 /// typed LockDep level for write synchronization.
 ///
-/// By default, this map uses `rapidhash::RapidBuildHasher`, which provides high performance.
+/// By default, this map uses [`DefaultHashBuilder`], which provides high performance.
 /// However, if this map holds keys which may be attacker-controlled, consider using
 /// `std::collections::hash_map::RandomState` instead.
 #[derive(RcuDroppable)]
-pub struct RcuHashMap<K, V, L = RcuHashMapLock, S = rapidhash::RapidBuildHasher>
+pub struct RcuHashMap<K, V, L = RcuHashMapLock, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -208,7 +206,7 @@ where
     _level: PhantomData<L>,
 }
 
-impl<K, V> Default for RcuHashMap<K, V, RcuHashMapLock, rapidhash::RapidBuildHasher>
+impl<K, V> Default for RcuHashMap<K, V, RcuHashMapLock, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -218,7 +216,7 @@ where
     }
 }
 
-impl<K, V, L> RcuHashMap<K, V, L, rapidhash::RapidBuildHasher>
+impl<K, V, L> RcuHashMap<K, V, L, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -310,13 +308,13 @@ where
     }
 }
 
-// TODO(https://fxbug.dev/482462174): switch back to #[derive(Debug)]
+// Manual implementation because lock-level marker types (`L`) do not derive `Debug`.
 impl<K, V, L, S> std::fmt::Debug for RcuHashMap<K, V, L, S>
 where
     K: Eq + Hash + std::fmt::Debug + Clone + RcuDroppable + Sync,
     V: std::fmt::Debug + Clone + RcuDroppable + Sync,
     L: LockLevel,
-    S: BuildHasher + Send + Sync + 'static,
+    S: BuildHasher + std::fmt::Debug + Send + Sync + 'static,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RcuHashMap").field("map", &self.inner.map).finish()
@@ -324,7 +322,7 @@ where
 }
 
 /// A guard that provides exclusive access to the `RcuHashMap`.
-pub struct RcuHashMapGuard<'a, K, V, S = rapidhash::RapidBuildHasher>
+pub struct RcuHashMapGuard<'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -422,7 +420,7 @@ where
 }
 
 /// A view into a single entry in the map, which may either be vacant or occupied.
-pub enum Entry<'b, 'a, K, V, S = rapidhash::RapidBuildHasher>
+pub enum Entry<'b, 'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -451,7 +449,7 @@ where
 }
 
 /// A view into an occupied entry in a `RcuHashMap`.
-pub struct OccupiedEntry<'b, 'a, K, V, S = rapidhash::RapidBuildHasher>
+pub struct OccupiedEntry<'b, 'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -484,7 +482,7 @@ where
 }
 
 /// A view into a vacant entry in a `RcuHashMap`.
-pub struct VacantEntry<'b, 'a, K, V, S = rapidhash::RapidBuildHasher>
+pub struct VacantEntry<'b, 'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,

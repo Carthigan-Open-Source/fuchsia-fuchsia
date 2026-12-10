@@ -6,7 +6,7 @@
 from honeydew import errors
 
 
-class FfxTimeoutError(errors.HoneydewTimeoutError):
+class FfxTimeoutError(errors.TransportError, errors.HoneydewTimeoutError):
     """Exception for timeout based errors raised by ffx commands running on host machine."""
 
 

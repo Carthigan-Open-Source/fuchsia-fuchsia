@@ -171,5 +171,4 @@ fx_test(
     name = "security-policy-critical-integration-test",
     package = ":security-policy-critical-integration-test-package",
     test_type = "system",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

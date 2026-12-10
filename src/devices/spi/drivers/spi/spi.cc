@@ -11,6 +11,7 @@
 #include <lib/driver/component/cpp/node_add_args.h>
 #include <lib/driver/logging/cpp/logger.h>
 #include <lib/driver/metadata/cpp/metadata.h>
+#include <lib/fdf/dispatcher.h>
 #include <lib/fit/function.h>
 
 #include <bind/fuchsia/cpp/bind.h>
@@ -132,6 +133,13 @@ zx::result<> SpiDriver::Start(fdf::DriverContext context) {
     }
   } else {
     fdf::info("No channels supplied.");
+  }
+
+  zx_status_t status =
+      fdf_dispatcher_seal(driver_dispatcher()->get(), FDF_DISPATCHER_OPTION_ALLOW_SYNC_CALLS);
+  if (status != ZX_OK) {
+    fdf::error("Failed to sync seal dispatcher: {}", zx_status_get_string(status));
+    return zx::error(status);
   }
 
   return zx::ok();

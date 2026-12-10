@@ -13,7 +13,10 @@ load(
 )
 load("//build/bazel/platforms/transitions:transitions.bzl", "sdk_to_platform_transition")
 
-visibility(["//products/..."])
+visibility([
+    "//products/...",
+    "//tools/emulator/emulatortest",
+])
 
 def _package_from_fuchsia_platform_impl(ctx):
     # Product configurations are built in the `fuchsia_sdk` Bazel platform,

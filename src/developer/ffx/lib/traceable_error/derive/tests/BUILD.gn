@@ -33,11 +33,6 @@ if (is_host) {
     output_name = "traceable_error_derive_tests"
     edition = "2024"
     proc_macro_deps = [ "//src/developer/ffx/lib/traceable_error/derive:lib" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-      "//src/developer/ffx/lib/traceable_error/derive:*",
-    ]
     deps = [
       "//src/developer/ffx/lib/traceable_error:lib",
       "//third_party/rust_crates:thiserror",

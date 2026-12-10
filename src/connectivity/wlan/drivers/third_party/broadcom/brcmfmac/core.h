@@ -47,6 +47,7 @@
 #include "fwil_types.h"
 #include "linuxisms.h"
 #include "recovery/recovery_trigger.h"
+#include "wme_rx_err_backoff.h"
 #include "workqueue.h"
 
 #define TOE_TX_CSUM_OL 0x00000001
@@ -291,13 +292,15 @@ struct net_device {
   uint8_t dev_addr[ETH_ALEN];
   char name[NET_DEVICE_NAME_MAX_LEN];
   void* priv;
-  // The total number of times that brcmf_log_client_stats() has been called (only increases when
-  // device is connected).
+  // The total number of periodic calls to brcmf_log_client_stats() (only increases when device is
+  // connected).
   uint32_t client_stats_log_count;
-  // The most recent times we have triggered a deauthentication. We only track the most
+  // The most recent times we have triggered an rx freeze deauthentication. We only track the most
   // recent BRCMF_MAX_DEAUTHS_PER_HOUR times. The time point is represented by the count
   // of client_stats logs.
-  std::list<uint32_t> deauth_trigger_times;
+  std::list<uint32_t> rx_freeze_deauth_trigger_times;
+  // Limits repeated WME rx error deauthentications.
+  wlan::brcmfmac::WmeRxErrBackoff wme_rx_err_backoff;
   struct {
     int tx_dropped;
     int tx_packets;
@@ -325,6 +328,8 @@ struct net_device {
     // Number of log periods (invocation of brcmf_log_client_stats) during which the wme rx error
     // rate was high.
     int high_wme_rx_error_rate_count;
+    // The BSSID that high_wme_rx_error_rate_count was counted on.
+    uint8_t high_wme_rx_error_rate_bssid[ETH_ALEN];
 
     // The number of brcmf_log_client_stats() called in which data rate is low (gets reset any time
     // data rate goes higher and also when the client disconnects).

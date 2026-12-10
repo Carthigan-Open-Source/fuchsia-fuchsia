@@ -75,8 +75,4 @@ fuchsia_unittest_package("background-loop-tests") {
   package_name = "background-loop-tests-gn"
   component_name = "background-loop-tests"
   deps = [ ":background_loop_test" ]
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

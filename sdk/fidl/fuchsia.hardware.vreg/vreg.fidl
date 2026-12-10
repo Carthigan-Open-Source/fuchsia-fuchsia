@@ -32,6 +32,7 @@ closed protocol Vreg {
 
     // Sets the state of the regulator. Each field is optional but at least one field must be
     // present. Not all regulators may support all fields.
+    // The `enable` field sets the same per-connection vote as `Enable` and `Disable`.
     // Returns ZX_ERR_INVALID_ARGS if the combination of args provided cannot be realized.
     strict SetState(table {
         1: step uint32;
@@ -40,7 +41,11 @@ closed protocol Vreg {
         4: mode RegulatorMode;
     }) -> () error zx.Status;
 
-    // Enable this regulator.
+    // Votes for this resource to be enabled on behalf of this connection.
+    // Idempotent: repeated calls on one connection do not stack.
+    // If this connection closes, the vote is retained until the owning node's
+    // driver is rebound and has started, at which point any vote the new
+    // driver did not re-assert is released.
     // If Enable() is called before the regulator has been configured via a call to `SetVoltageStep`
     // then the behavior of this method call is left up to the implementation. The implementation
     // may choose to return an error or set the voltage to some nominal value.
@@ -50,7 +55,8 @@ closed protocol Vreg {
     // Returns `ZX_ERR_TIMED_OUT` if the voltage did not settle in an appropriate period of time.
     strict Enable() -> () error zx.Status;
 
-    // Disable this regulator.
+    // Withdraws this connection's vote. Succeeds (no-op) if no vote is held.
+    // The resource is disabled only when no connection or system hold votes for it.
     // Returns `ZX_ERR_NOT_SUPPORTED` if this regulator does not support being Disabled.
     strict Disable() -> () error zx.Status;
 

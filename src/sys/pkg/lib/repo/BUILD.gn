@@ -37,6 +37,7 @@ if (is_host) {
     sources = [
       "add.go",
       "config.go",
+      "tuf.go",
     ]
     visibility = [
       ":*",
@@ -46,8 +47,6 @@ if (is_host) {
     ]
     deps = [
       "//third_party/golibs:github.com/pkg/sftp",
-      "//third_party/golibs:github.com/theupdateframework/go-tuf",
-      "//third_party/golibs:github.com/theupdateframework/go-tuf/data",
       "//third_party/golibs:golang.org/x/crypto",
       "//tools/lib/logger",
       "//tools/lib/retry",
@@ -62,11 +61,5 @@ if (is_host) {
       "config_test.go",
     ]
     embed = [ ":repo" ]
-    visibility = [
-      ":*",
-      "//src/sys/pkg/lib:*",
-      "//src/testing/host-target-testing/packages:*",
-      "//tools/botanist:*",
-    ]
   }
 }

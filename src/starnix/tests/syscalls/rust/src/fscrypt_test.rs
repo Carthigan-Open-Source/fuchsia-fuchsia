@@ -8,18 +8,18 @@ mod fscrypt_test {
         FscryptOutput, fscrypt_add_key_arg, fscrypt_key_specifier, fscrypt_remove_key_arg,
     };
     use linux_uapi::{
-        __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_GET_ENCRYPTION_POLICY,
-        FS_IOC_GET_ENCRYPTION_POLICY_EX, FS_IOC_REMOVE_ENCRYPTION_KEY,
-        FS_IOC_SET_ENCRYPTION_POLICY, FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR,
-        FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE, FSCRYPT_MODE_AES_256_CTS,
-        FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS, FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64,
-        FSCRYPT_POLICY_FLAGS_PAD_16, fscrypt_get_policy_ex_arg, fscrypt_policy_v1,
-        fscrypt_policy_v2,
+        __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED, FS_IOC_ADD_ENCRYPTION_KEY, FS_IOC_ENABLE_VERITY,
+        FS_IOC_GET_ENCRYPTION_POLICY, FS_IOC_GET_ENCRYPTION_POLICY_EX, FS_IOC_MEASURE_VERITY,
+        FS_IOC_REMOVE_ENCRYPTION_KEY, FS_IOC_SET_ENCRYPTION_POLICY, FS_VERITY_HASH_ALG_SHA256,
+        FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER, FSCRYPT_MAX_KEY_SIZE,
+        FSCRYPT_MODE_AES_256_CTS, FSCRYPT_MODE_AES_256_HCTR2, FSCRYPT_MODE_AES_256_XTS,
+        FSCRYPT_POLICY_FLAG_IV_INO_LBLK_64, FSCRYPT_POLICY_FLAGS_PAD_16, fscrypt_get_policy_ex_arg,
+        fscrypt_policy_v1, fscrypt_policy_v2, fsverity_digest, fsverity_enable_arg,
     };
     use serial_test::serial;
     use std::env::VarError;
     use std::ffi::OsString;
-    use std::io::ErrorKind;
+    use std::io::{ErrorKind, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -2461,5 +2461,180 @@ mod fscrypt_test {
             .expect_err("expected repeat removal to fail with ENOKEY");
         assert_eq!(err.raw_os_error(), Some(libc::ENOKEY));
         assert_eq!(valid_arg.removal_status_flags, SENTINEL_FLAGS);
+    }
+
+    #[repr(C)]
+    struct FsverityDigestSha256 {
+        header: fsverity_digest,
+        digest: [u8; 32],
+    }
+
+    fn enable_verity(file: &std::fs::File) -> Result<(), std::io::Error> {
+        let arg = fsverity_enable_arg {
+            version: 1,
+            hash_algorithm: FS_VERITY_HASH_ALG_SHA256,
+            block_size: 4096,
+            ..Default::default()
+        };
+        // SAFETY: `file` is an open `File` and `&arg` points to a valid `fsverity_enable_arg`.
+        let ret = unsafe {
+            libc::ioctl(file.as_raw_fd(), FS_IOC_ENABLE_VERITY.try_into().unwrap(), &arg)
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn measure_verity(file: &std::fs::File) -> Result<[u8; 32], std::io::Error> {
+        assert_eq!(
+            std::mem::offset_of!(FsverityDigestSha256, digest),
+            std::mem::size_of::<fsverity_digest>()
+        );
+        let mut arg = FsverityDigestSha256 {
+            header: fsverity_digest { digest_size: 32, ..Default::default() },
+            digest: [0u8; 32],
+        };
+        // SAFETY: `file` is an open `File` and `&mut arg` points to a `fsverity_digest` header
+        // immediately followed by 32 bytes for the SHA-256 digest.
+        let ret = unsafe {
+            libc::ioctl(file.as_raw_fd(), FS_IOC_MEASURE_VERITY.try_into().unwrap(), &mut arg)
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        assert_eq!(arg.header.digest_algorithm, FS_VERITY_HASH_ALG_SHA256 as u16);
+        assert_eq!(arg.header.digest_size, 32);
+        Ok(arg.digest)
+    }
+
+    /// Regression test for b/594985851: an fs-verity file inside a software-fscrypt directory must
+    /// still be stat-able and unlink-able by its ciphertext no-key name after removing the
+    /// wrapping key and evicting caches, and readable with intact verity metadata after unlocking.
+    #[test]
+    #[serial]
+    fn locked_fsverity_file_stat_unlock_and_unlink() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open root failed");
+        let dir_path = PathBuf::from(&root_path).join("locked_fsverity_dir");
+        let _ = std::fs::remove_dir_all(&dir_path);
+        std::fs::create_dir_all(&dir_path).expect("create_dir_all failed");
+
+        struct Cleanup {
+            root_dir: std::fs::File,
+            key_identifier: Option<[u8; 16]>,
+            dir_path: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir_path);
+                if let Some(identifier) = self.key_identifier {
+                    let _ = remove_encryption_key(&self.root_dir, identifier);
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            root_dir: root_dir.try_clone().expect("clone root_dir failed"),
+            key_identifier: None,
+            dir_path: dir_path.clone(),
+        };
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct, raw_key) = fscrypt_add_key_arg::read_from_prefix(&arg_vec).unwrap();
+        // SAFETY: `add_encryption_key` sets `key_spec.type_` to `FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER`.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+        cleanup.key_identifier = Some(identifier);
+
+        let dir = std::fs::File::open(&dir_path).expect("open dir failed");
+        assert_eq!(
+            set_encryption_policy(&dir, identifier),
+            0,
+            "set encryption policy failed: {:?}",
+            std::io::Error::last_os_error()
+        );
+        drop(dir);
+
+        let plain_path = dir_path.join("verity_state.xml");
+        let payload: Vec<u8> = (0..(8192 + 123)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&plain_path, &payload).expect("write verity file failed");
+
+        let ro_file = std::fs::File::open(&plain_path).expect("open ro failed");
+        enable_verity(&ro_file).expect("enable_verity failed");
+        let expected_digest = measure_verity(&ro_file).expect("measure_verity failed");
+        drop(ro_file);
+
+        let orig_meta = std::fs::metadata(&plain_path).expect("stat plaintext failed");
+        let orig_ino = orig_meta.ino();
+        let orig_size = orig_meta.len();
+
+        // Lock the directory and evict Starnix + Fxfs caches so the next lookup reloads the
+        // locked fs-verity object without its fscrypt wrapping key.
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        cleanup.key_identifier = None;
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+
+        let single_entry_in = |dir: &PathBuf| {
+            let mut entries = std::fs::read_dir(dir).expect("readdir locked dir failed");
+            let entry =
+                entries.next().expect("missing locked file entry").expect("dir entry failed");
+            assert!(entries.next().is_none(), "expected single entry in locked dir");
+            entry
+        };
+
+        let entry = single_entry_in(&dir_path);
+        assert_ne!(entry.file_name(), "verity_state.xml");
+        let nokey_path = entry.path();
+
+        let lstat_meta =
+            std::fs::symlink_metadata(&nokey_path).expect("lstat on locked fsverity file failed");
+        assert!(lstat_meta.is_file());
+        assert_eq!(lstat_meta.ino(), orig_ino);
+        assert_eq!(lstat_meta.len(), orig_size);
+
+        let stat_meta =
+            std::fs::metadata(&nokey_path).expect("stat on locked fsverity file failed");
+        assert!(stat_meta.is_file());
+        assert_eq!(stat_meta.ino(), orig_ino);
+
+        let open_err = std::fs::File::open(&nokey_path)
+            .expect_err("opening locked fsverity file must fail with ENOKEY");
+        assert_eq!(open_err.raw_os_error(), Some(libc::ENOKEY));
+
+        // Unlock without dropping caches and verify file contents, verity measurement, and write
+        // protection still work.
+        assert_eq!(add_encryption_key_with_key_bytes(&root_dir, raw_key).0, 0);
+        cleanup.key_identifier = Some(identifier);
+
+        let mut unlocked_file =
+            std::fs::File::open(&plain_path).expect("open unlocked fsverity file failed");
+        let mut read_back = Vec::new();
+        unlocked_file.read_to_end(&mut read_back).expect("read unlocked fsverity file failed");
+        assert_eq!(read_back, payload);
+        assert_eq!(
+            measure_verity(&unlocked_file).expect("measure_verity after unlock failed"),
+            expected_digest
+        );
+        drop(unlocked_file);
+
+        let write_err = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&plain_path)
+            .expect_err("opening fsverity file for write must fail with EACCES");
+        assert_eq!(write_err.raw_os_error(), Some(libc::EACCES));
+
+        // Lock and evict caches again, then stat and unlink the locked fs-verity file and its
+        // parent directory (matching vold_prepare_subdirs destroy).
+        assert_eq!(remove_encryption_key(&root_dir, identifier), 0);
+        cleanup.key_identifier = None;
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches failed");
+
+        let nokey_path = single_entry_in(&dir_path).path();
+
+        std::fs::symlink_metadata(&nokey_path)
+            .expect("lstat before unlink on locked fsverity file failed");
+        std::fs::remove_file(&nokey_path).expect("unlink locked fsverity file failed");
+        std::fs::remove_dir(&dir_path).expect("rmdir locked dir failed");
+        assert!(!dir_path.exists());
     }
 }

@@ -589,6 +589,7 @@ where
     CC: IcmpEchoBoundStateContext<I, BC> + IcmpEchoContextMarker,
 {
     type IpSocketsCtx<'a> = CC::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = CC::IpSocketsCtx<'a>;
 
     // ICMP sockets doesn't support dual-stack operations.
     type DualStackContext = UninstantiableWrapper<CC>;
@@ -633,7 +634,7 @@ where
         MaybeDualStack::NotDualStack(core_ctx)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut CC,
         cb: F,
     ) -> O {

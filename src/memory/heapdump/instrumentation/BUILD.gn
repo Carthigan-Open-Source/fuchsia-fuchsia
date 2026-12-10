@@ -149,10 +149,6 @@ fuchsia_unittest_package("rust-tests") {
   package_name = "heapdump-instrumentation-rust-tests-gn"
   component_name = "heapdump-instrumentation-rust-tests"
   deps = [ ":core_test" ]
-  visibility = [
-    ":*",
-    "//src/memory:*",
-  ]
 }
 if (is_fuchsia) {
   sdk_shared_library("instrumentation") {
@@ -192,6 +188,8 @@ if (is_fuchsia) {
       "//src/memory/tools/dupefinder/tests/e2e:*",
     ]
     runtime_deps = [ "//sdk/lib/fdio" ]
+    bazel_target = ":instrumentation.gn_outputs"
+    data_deps = [ "//sdk/lib/fdio" ]
     deps += [ ":exported_symbols.ld" ]
     libs = get_target_outputs(":exported_symbols.ld")
   }

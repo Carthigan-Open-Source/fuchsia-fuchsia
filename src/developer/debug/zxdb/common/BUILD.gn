@@ -40,6 +40,8 @@ source_set("test_support") {
   public_deps = [
     ":common",
     "//src/developer/debug/shared:test_support",
+    "//src/lib/fxl",
+    "//third_party/googletest:gtest",
   ]
 }
 
@@ -62,7 +64,9 @@ source_set("tests") {
   deps = [
     ":common",
     ":test_support",
+    "//src/developer/debug/shared",
     "//src/lib/files",
+    "//src/lib/fxl",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/fbl",
   ]
@@ -120,5 +124,6 @@ source_set("common") {
     "//src/lib/fxl",
     "//src/lib/unwinder",
     "//third_party/curl:libcurl",
+    "//zircon/system/ulib/fbl",
   ]
 }

@@ -24,5 +24,4 @@ host_go_test(
     srcs = ["clock_test.go"],
     embed = [":clock"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

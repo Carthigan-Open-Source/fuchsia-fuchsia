@@ -5,8 +5,12 @@
 use anyhow::{Error, format_err};
 use assert_matches::assert_matches;
 use diagnostics_assertions::assert_data_tree;
+use fidl::endpoints::Proxy;
 use fidl_fuchsia_bluetooth::Appearance;
-use fidl_fuchsia_bluetooth_host::{BondingDelegateRequest, HostRequest};
+use fidl_fuchsia_bluetooth_gatt2::LocalServiceRequest;
+use fidl_fuchsia_bluetooth_host::{
+    BondingDelegateRequest, BondingDelegateRequestStream, HostRequest, HostRequestStream,
+};
 use fidl_fuchsia_bluetooth_sys::{self as sys, TechnologyType};
 use fuchsia_async::{self as fasync, TimeoutExt};
 use fuchsia_bluetooth::types::bonding_data::example;
@@ -18,6 +22,8 @@ use futures::stream::TryStreamExt;
 use futures::{FutureExt, StreamExt, TryFutureExt};
 use log::info;
 use std::collections::HashSet;
+use std::pin::pin;
+use std::task::Poll;
 
 use crate::build_config::{BrEdrConfig, Config};
 use crate::host_device::HostDevice;
@@ -166,6 +172,121 @@ fn set_pairing_delegate_inspect_state() {
             recently_removed: {},
         }
     });
+}
+
+struct PairingDelegateTestFixture {
+    // Fields drop in declaration order (reverse of setup order) so FIDL channels close before
+    // `HostDispatcher`, and `TestExecutor` in the caller outlives all receivers.
+    host_delegate: sys::PairingDelegateProxy,
+    delegate_server: sys::PairingDelegateRequestStream,
+    _bonding: BondingDelegateRequestStream,
+    _gatt_server: hd_test::GasEndpoints,
+    _host_device: HostDevice,
+    host_server: HostRequestStream,
+    dispatcher: HostDispatcher,
+    _generic_access_req_stream: mpsc::Receiver<LocalServiceRequest>,
+    inspector: inspect::Inspector,
+}
+
+fn setup_pairing_delegate_test(exec: &mut fasync::TestExecutor) -> PairingDelegateTestFixture {
+    let store = Store::in_memory_mock();
+    let inspector = inspect::Inspector::default();
+    let system_inspect = inspector.root().create_child("system");
+    let (gas_channel_sender, _generic_access_req_stream) = mpsc::channel(0);
+    let dispatcher = HostDispatcher::new(
+        Appearance::Display,
+        Default::default(),
+        store,
+        system_inspect,
+        gas_channel_sender,
+    );
+
+    let (mut host_server, _host_device, _gatt_server, _bonding) = {
+        let mut add_host_fut =
+            pin!(hd_test::create_and_add_test_host_to_dispatcher(HostId(1), &dispatcher));
+        match exec.run_until_stalled(&mut add_host_fut) {
+            Poll::Ready(Ok(res)) => res,
+            _ => panic!("expected host initialization to complete"),
+        }
+    };
+
+    let (delegate_proxy, delegate_server) =
+        fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+    dispatcher
+        .set_pairing_delegate(
+            delegate_proxy,
+            sys::InputCapability::Confirmation,
+            sys::OutputCapability::Display,
+        )
+        .expect("should set first pairing delegate");
+
+    let host_delegate = match exec.run_until_stalled(&mut host_server.next()) {
+        Poll::Ready(Some(Ok(HostRequest::SetPairingDelegate { delegate, .. }))) => {
+            delegate.into_proxy()
+        }
+        other => panic!("expected first SetPairingDelegate, got: {other:?}"),
+    };
+
+    PairingDelegateTestFixture {
+        host_delegate,
+        delegate_server,
+        _bonding,
+        _gatt_server,
+        _host_device,
+        host_server,
+        dispatcher,
+        _generic_access_req_stream,
+        inspector,
+    }
+}
+
+#[fuchsia::test]
+fn replace_pairing_delegate_cancels_previous_dispatcher() {
+    let mut exec = fasync::TestExecutor::new();
+    let mut fixture = setup_pairing_delegate_test(&mut exec);
+
+    // Close the first upstream delegate and replace it before the old dispatcher task polls again.
+    drop(fixture.delegate_server);
+    let (delegate_proxy_2, _delegate_server_2) =
+        fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+    fixture
+        .dispatcher
+        .set_pairing_delegate(
+            delegate_proxy_2,
+            sys::InputCapability::Keyboard,
+            sys::OutputCapability::None,
+        )
+        .expect("should replace closed pairing delegate");
+
+    let host_delegate_2 = match exec.run_until_stalled(&mut fixture.host_server.next()) {
+        Poll::Ready(Some(Ok(HostRequest::SetPairingDelegate { delegate, .. }))) => {
+            delegate.into_proxy()
+        }
+        other => panic!("expected second SetPairingDelegate, got: {other:?}"),
+    };
+    let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+    assert!(fixture.host_delegate.is_closed());
+    assert!(!host_delegate_2.is_closed());
+    assert_data_tree!(@executor exec, fixture.inspector, root: {
+        system: contains {
+            pairing_delegate: {
+                input_capability: "Keyboard",
+                output_capability: "None",
+            }
+        }
+    });
+}
+
+#[fuchsia::test]
+fn drop_host_dispatcher_cancels_pairing_dispatcher() {
+    let mut exec = fasync::TestExecutor::new();
+    let mut fixture = setup_pairing_delegate_test(&mut exec);
+
+    drop(fixture.dispatcher);
+    assert_matches!(exec.run_until_stalled(&mut fixture.delegate_server.next()), Poll::Ready(None));
+    assert!(fixture.host_delegate.is_closed());
+    assert_data_tree!(@executor exec, fixture.inspector, root: {});
 }
 
 #[fuchsia::test]
@@ -498,4 +619,23 @@ async fn test_set_active_host_already_active_is_noop() {
     // Verify that neither Shutdown nor a migrated StartDiscovery request was sent to the host.
     let next_request = host_server.next().now_or_never();
     assert!(next_request.is_none(), "Expected no request to host, but got: {:?}", next_request);
+}
+
+#[fuchsia::test]
+async fn rm_device_cancels_gas_proxy() {
+    let dispatcher = hd_test::make_simple_test_dispatcher();
+    let host_id = HostId(1);
+    let (_host_server, host_device, gas_endpoints, _bonding) =
+        hd_test::create_and_add_test_host_to_dispatcher(host_id, &dispatcher)
+            .await
+            .expect("add test host succeeds");
+    let gas_service = gas_endpoints.service.expect("GAS service published");
+    let mut gatt_server = gas_endpoints.gatt_server.expect("GATT server captured");
+
+    assert!(!gas_service.is_closed());
+
+    dispatcher.rm_device(host_device.path()).await;
+
+    assert_matches!(gas_service.on_closed().await, Ok(_));
+    assert_matches!(gatt_server.next().await, None);
 }

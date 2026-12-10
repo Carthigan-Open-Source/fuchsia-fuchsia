@@ -34,7 +34,6 @@ host_rustc_test(
     name = "fxfs_test",
     crate = ":fxfs",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/fuchsia-async",
         "//src/sys/pkg/lib/fuchsia-merkle",

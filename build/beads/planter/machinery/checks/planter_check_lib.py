@@ -27,6 +27,7 @@ EXCLUDED_GLOBAL_DIRS = {
 BAZEL_TEST_RULES = {
     "cc_test",
     "driver_bind_bytecode_test",
+    "fx_bootfs_test",
     "fx_cc_test_binary",
     "fx_test",
     "fx_test_component",
@@ -46,9 +47,12 @@ BAZEL_TEST_RULES = {
     "wrap_host_rust_test",
 }
 
-# Rules and macros that produce the `fx_test` and `host_test` rule kinds, which
-# `fx gen` discovers from `bazel_test_suite()` patterns.
-DEVICE_TEST_RULES = {"fx_test", "fx_unittest_package"}
+# Rules and macros that produce the `fx_test`, `fx_bootfs_test`, and
+# `host_test` rule kinds, which `fx gen` discovers from `bazel_test_suite()`
+# patterns.
+DEVICE_TEST_RULES = frozenset(
+    {"fx_bootfs_test", "fx_test", "fx_unittest_package"}
+)
 HOST_TEST_RULES = {
     "define_and_wrap_host_rust_test",
     "driver_bind_bytecode_test",
@@ -67,6 +71,7 @@ HOST_TEST_RULES = {
 # host_rustc_test, host_go_test, host_cc_test) need an `exclude_tests` entry instead.
 MANUAL_TAG_FORWARDING_TEST_RULES = {
     "driver_bind_bytecode_test",
+    "fx_bootfs_test",
     "fx_test",
     "fx_unittest_package",
     "host_py_test",
@@ -2707,7 +2712,7 @@ def expand_gn_foreach_or_var_dep_items(
 
 
 _SHAC_BAZEL_LINT_ALLOWLIST_RE = re.compile(
-    r"^scripts/shac/bazel_lint/allowlists/[^/]+\.json$"
+    r"^build/bazel/shac/allowlists/[^/]+\.json$"
 )
 
 

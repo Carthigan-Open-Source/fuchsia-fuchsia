@@ -270,7 +270,10 @@ class AmlogicVideo final : public VideoDecoder::Owner,
   // accesses after InitRegisters() via MmioRegisters::hiubus must also hold video_decoder_lock_.
   __TA_GUARDED(video_decoder_lock_)
   std::optional<registers::Registers> hiubus_;
-  std::optional<AoRegisterIo> aobus_;
+  // Guarded by video_decoder_lock_ to serialize AoRtiGenPwr{Sleep,Iso}0 RMWs across cores;
+  // accesses after InitRegisters() via MmioRegisters::aobus must also hold video_decoder_lock_.
+  __TA_GUARDED(video_decoder_lock_)
+  std::optional<registers::Registers> aobus_;
   std::optional<DmcRegisterIo> dmc_;
   // These are views and must destruct before the buffers:
   std::optional<ResetRegisterIo> reset_;

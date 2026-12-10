@@ -141,3 +141,54 @@ func TestClassifyCommand_WorkspaceEnforcement(t *testing.T) {
 		t.Errorf("Expected ExitFailure (1) for file outside workspace, got %v", status)
 	}
 }
+
+func TestClassifyCommand_VendorOverlayPatterns(t *testing.T) {
+	tempDir := t.TempDir()
+
+	pubPatternDir := filepath.Join(tempDir, "tools", "check-licenses", "assets", "patterns", "Permissive", "MIT")
+	if err := os.MkdirAll(pubPatternDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pubPatternDir, "mit.txt"), []byte("Permission is hereby granted"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	vendorPatternDir := filepath.Join(tempDir, "vendor", "google", "tools", "check-licenses", "assets", "patterns", "Proprietary", "ExampleVendor")
+	if err := os.MkdirAll(vendorPatternDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	vendorText := []byte("Example proprietary license text reserved exclusively for internal use")
+	if err := os.WriteFile(filepath.Join(vendorPatternDir, "example_vendor.txt"), vendorText, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	testFilePath := filepath.Join(tempDir, "vendor_license.txt")
+	if err := os.WriteFile(testFilePath, vendorText, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := &ClassifyCommand{}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	cmd.SetFlags(fs)
+	if err := fs.Parse([]string{"-fuchsia_dir", tempDir, testFilePath}); err != nil {
+		t.Fatal(err)
+	}
+
+	oldStdout := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	status := cmd.Execute(context.Background(), fs)
+	w.Close()
+	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	buf.ReadFrom(r)
+	output := buf.String()
+
+	if status != subcommands.ExitSuccess {
+		t.Fatalf("Expected ExitSuccess, got %v (output: %s)", status, output)
+	}
+	if !strings.Contains(output, "SPDX ID:      ExampleVendor") {
+		t.Errorf("Expected vendor overlay pattern match ExampleVendor, got: %s", output)
+	}
+}

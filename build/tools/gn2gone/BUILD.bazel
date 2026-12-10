@@ -63,9 +63,6 @@ host_go_test(
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_data = [":gn2gone_test_data"],
-    visibility = [
-        "//build/tools:__pkg__",
-    ],
     deps = [
         "//build/tools/bazel2gn:bazel2gn_lib",
         "//third_party/golibs:github.com/google/go-cmp/cmp",

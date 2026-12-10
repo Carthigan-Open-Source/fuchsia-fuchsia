@@ -6,24 +6,42 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
+#include <lib/async/cpp/task.h>
+#include <lib/fit/defer.h>
+#include <lib/zx/event.h>
 #include <lib/zx/job.h>
 #include <lib/zx/process.h>
+#include <lib/zx/result.h>
 #include <lib/zx/thread.h>
+#include <lib/zx/time.h>
+#include <zircon/errors.h>
+#include <zircon/rights.h>
+#include <zircon/status.h>
 #include <zircon/types.h>
 
+#include <atomic>
 #include <barrier>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
 #include "src/lib/fxl/memory/ref_ptr.h"
+#include "src/performance/cpu_profiler/stack_sampler.h"
 #include "src/performance/cpu_profiler/targets.h"
 
 namespace {
+
+constexpr zx_signals_t kReleaseThreadSignal = ZX_USER_SIGNAL_0;
+
+constexpr uint64_t kLongSamplePeriodNs = static_cast<uint64_t>(zx::sec(60).to_nsecs());
 
 zx_koid_t GetKoid(const zx::object_base& object) {
   zx_info_handle_basic_t info;
@@ -43,6 +61,15 @@ class TestSampler : public profiler::Sampler {
   using Sampler::ScheduleCacheModules;
   profiler::TargetTree& targets() { return targets_; }
   const auto& contexts() const { return contexts_; }
+  const auto& job_watchers() const { return job_watchers_; }
+  const auto& process_watchers() const { return process_watchers_; }
+};
+
+class TestStackSampler : public profiler::StackSampler {
+ public:
+  using StackSampler::StackSampler;
+  profiler::TargetTree& targets() { return targets_; }
+  const auto& job_watchers() const { return job_watchers_; }
   const auto& process_watchers() const { return process_watchers_; }
 };
 
@@ -338,6 +365,196 @@ TEST(SamplerTest, StartDoesNotAddOtherThreadsForThreadOnlyTarget) {
       sampler->targets().GetProcess(std::span<const zx_koid_t>{}, pid);
   ASSERT_TRUE(target.is_ok());
   EXPECT_TRUE((*target)->threads.empty());
+}
+
+// Verify AddTarget before Start() stages the job in `targets_` without attaching watchers or
+// caching modules, Start() then watches and caches it, and Stop() drops all watchers.
+TEST(SamplerTest, AddTargetBeforeStartStagesWithoutWatching) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  auto sampler =
+      fxl::MakeRefCounted<TestSampler>(loop.dispatcher(), profiler::TargetTree{},
+                                       std::vector<fuchsia_cpu_profiler::SamplingConfig>{});
+
+  zx::job job;
+  ASSERT_EQ(ZX_OK, zx::job::default_job()->duplicate(ZX_RIGHT_SAME_RIGHTS, &job));
+  const zx_koid_t job_koid = GetKoid(job);
+  const zx_koid_t self_pid = GetKoid(*zx::process::self());
+
+  ASSERT_TRUE(
+      sampler
+          ->AddTarget(profiler::JobTarget{std::move(job), job_koid, std::span<const zx_koid_t>{}})
+          .is_ok());
+  EXPECT_TRUE(sampler->targets().GetJob(job_koid).is_ok());
+  EXPECT_TRUE(sampler->job_watchers().empty());
+  EXPECT_TRUE(sampler->process_watchers().empty());
+  EXPECT_TRUE(sampler->contexts().empty());
+
+  ASSERT_TRUE(sampler->Start(0).is_ok());
+  EXPECT_TRUE(sampler->job_watchers().contains(job_koid));
+  EXPECT_TRUE(sampler->process_watchers().contains(self_pid));
+  sampler->RunUntilModuleCachesDoneForTesting(loop);
+  ASSERT_TRUE(sampler->contexts().contains(self_pid));
+  EXPECT_FALSE(sampler->contexts().at(self_pid).empty());
+
+  ASSERT_TRUE(sampler->Stop().is_ok());
+  EXPECT_TRUE(sampler->job_watchers().empty());
+  EXPECT_TRUE(sampler->process_watchers().empty());
+}
+
+// Verify AddTarget called after Start() watches the job subtree, discovers subjobs and processes
+// already in the job, attaches a working ProcessWatcher that observes newly spawned threads, and
+// caches modules.
+TEST(SamplerTest, AddTargetAfterStartWatchesDiscoversAndCaches) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::vector<fuchsia_cpu_profiler::SamplingConfig> configs{
+      fuchsia_cpu_profiler::SamplingConfig{{.period = kLongSamplePeriodNs}}};
+  auto sampler = fxl::MakeRefCounted<TestSampler>(loop.dispatcher(), profiler::TargetTree{},
+                                                  std::move(configs));
+  ASSERT_TRUE(sampler->Start(0).is_ok());
+
+  zx::job child_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
+  const zx_koid_t child_job_koid = GetKoid(child_job);
+
+  zx::job job;
+  ASSERT_EQ(ZX_OK, zx::job::default_job()->duplicate(ZX_RIGHT_SAME_RIGHTS, &job));
+  const zx_koid_t job_koid = GetKoid(job);
+  const std::vector<zx_koid_t> job_path{job_koid};
+  const zx_koid_t self_pid = GetKoid(*zx::process::self());
+
+  ASSERT_TRUE(
+      sampler
+          ->AddTarget(profiler::JobTarget{std::move(job), job_koid, std::span<const zx_koid_t>{}})
+          .is_ok());
+  EXPECT_TRUE(sampler->job_watchers().contains(job_koid));
+  EXPECT_TRUE(sampler->job_watchers().contains(child_job_koid));
+  EXPECT_TRUE(sampler->process_watchers().contains(self_pid));
+
+  zx::result<profiler::ProcessTarget*> self_target =
+      sampler->targets().GetProcess(job_path, self_pid);
+  ASSERT_TRUE(self_target.is_ok());
+
+  // Spawn a real thread to confirm the ProcessWatcher receives ZX_EXCP_THREAD_STARTING.
+  // Relaxed ordering suffices: child_tid carries only the koid and synchronizes no other memory.
+  zx::event release_thread;
+  ASSERT_EQ(ZX_OK, zx::event::create(0, &release_thread));
+  std::atomic<zx_koid_t> child_tid = ZX_KOID_INVALID;
+  std::thread child_thread([&] {
+    child_tid.store(GetKoid(*zx::thread::self()), std::memory_order_relaxed);
+    async::PostTask(loop.dispatcher(), [] {});
+    release_thread.wait_one(kReleaseThreadSignal, zx::time::infinite(), nullptr);
+  });
+  auto cleanup = fit::defer([&] {
+    std::ignore = sampler->Stop();
+    release_thread.signal(0, kReleaseThreadSignal);
+    if (child_thread.joinable()) {
+      child_thread.join();
+    }
+  });
+
+  const zx::time deadline = zx::deadline_after(zx::sec(10));
+  while (true) {
+    const zx_koid_t tid = child_tid.load(std::memory_order_relaxed);
+    if (tid != ZX_KOID_INVALID && (*self_target)->threads.contains(tid)) {
+      break;
+    }
+    zx_status_t status = loop.Run(deadline, /*once=*/true);
+    if (status != ZX_OK) {
+      ADD_FAILURE() << "Timed out waiting for ProcessWatcher to observe spawned thread: "
+                    << zx_status_get_string(status);
+      break;
+    }
+  }
+  const zx_koid_t observed_tid = child_tid.load(std::memory_order_relaxed);
+  ASSERT_NE(observed_tid, ZX_KOID_INVALID);
+  EXPECT_TRUE((*self_target)->threads.contains(observed_tid));
+
+  sampler->RunUntilModuleCachesDoneForTesting(loop);
+  ASSERT_TRUE(sampler->contexts().contains(self_pid));
+  EXPECT_FALSE(sampler->contexts().at(self_pid).empty());
+
+  ASSERT_TRUE(sampler->Stop().is_ok());
+  EXPECT_TRUE(sampler->job_watchers().empty());
+  EXPECT_TRUE(sampler->process_watchers().empty());
+}
+
+// Verify AddTarget skips adding a duplicate ProcessTarget when a process in the added job is
+// already being watched under another target path.
+TEST(SamplerTest, AddTargetDeduplicatesAlreadyWatchedProcess) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  zx::process self;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self));
+  const zx_koid_t self_pid = GetKoid(self);
+
+  zx::result<profiler::ProcessTarget> process_target =
+      profiler::MakeProcessTargetWithoutModules(std::move(self));
+  ASSERT_TRUE(process_target.is_ok());
+  profiler::TargetTree tree;
+  ASSERT_TRUE(tree.AddProcess(std::move(*process_target)).is_ok());
+
+  auto sampler = fxl::MakeRefCounted<TestSampler>(
+      loop.dispatcher(), std::move(tree), std::vector<fuchsia_cpu_profiler::SamplingConfig>{});
+  ASSERT_TRUE(sampler->Start(0).is_ok());
+  ASSERT_TRUE(sampler->process_watchers().contains(self_pid));
+
+  zx::job job;
+  ASSERT_EQ(ZX_OK, zx::job::default_job()->duplicate(ZX_RIGHT_SAME_RIGHTS, &job));
+  const zx_koid_t job_koid = GetKoid(job);
+  ASSERT_TRUE(
+      sampler
+          ->AddTarget(profiler::JobTarget{std::move(job), job_koid, std::span<const zx_koid_t>{}})
+          .is_ok());
+
+  EXPECT_TRUE(sampler->job_watchers().contains(job_koid));
+  EXPECT_TRUE(sampler->targets().GetProcess(std::span<const zx_koid_t>{}, self_pid).is_ok());
+  EXPECT_TRUE(sampler->targets().GetProcess(std::vector<zx_koid_t>{job_koid}, self_pid).is_error());
+
+  ASSERT_TRUE(sampler->Stop().is_ok());
+}
+
+// Verify StackSampler populates cached_mappings when a target is added after Start(), drops
+// watchers on Stop(), and preserves sample_task_.Cancel() status propagation.
+TEST(SamplerTest, StackSamplerAddTargetAfterStartRefreshesMappingsAndStopDropsWatchers) {
+  async::Loop loop(&kAsyncLoopConfigNeverAttachToThread);
+  std::vector<fuchsia_cpu_profiler::SamplingConfig> configs{
+      fuchsia_cpu_profiler::SamplingConfig{{.period = kLongSamplePeriodNs}}};
+  auto sampler = fxl::MakeRefCounted<TestStackSampler>(loop.dispatcher(), profiler::TargetTree{},
+                                                       std::move(configs));
+  ASSERT_TRUE(sampler->Start(0).is_ok());
+
+  zx::job job;
+  ASSERT_EQ(ZX_OK, zx::job::default_job()->duplicate(ZX_RIGHT_SAME_RIGHTS, &job));
+  const zx_koid_t job_koid = GetKoid(job);
+
+  zx::process self;
+  ASSERT_EQ(ZX_OK, zx::process::self()->duplicate(ZX_RIGHT_SAME_RIGHTS, &self));
+  const zx_koid_t self_pid = GetKoid(self);
+  zx::result<profiler::ProcessTarget> process_target =
+      profiler::MakeProcessTargetWithoutModules(std::move(self));
+  ASSERT_TRUE(process_target.is_ok());
+  ASSERT_TRUE(process_target->cached_mappings.empty());
+
+  std::unordered_map<zx_koid_t, profiler::ProcessTarget> processes;
+  processes.emplace(self_pid, std::move(*process_target));
+  profiler::JobTarget job_target{
+      std::move(job), job_koid, std::move(processes), {}, std::span<const zx_koid_t>{}};
+
+  ASSERT_TRUE(sampler->AddTarget(std::move(job_target)).is_ok());
+  zx::result<profiler::ProcessTarget*> added_process =
+      sampler->targets().GetProcess(std::vector<zx_koid_t>{job_koid}, self_pid);
+  ASSERT_TRUE(added_process.is_ok());
+  EXPECT_FALSE((*added_process)->cached_mappings.empty());
+  EXPECT_TRUE(sampler->job_watchers().contains(job_koid));
+  EXPECT_TRUE(sampler->process_watchers().contains(self_pid));
+
+  ASSERT_TRUE(sampler->Stop().is_ok());
+  EXPECT_TRUE(sampler->job_watchers().empty());
+  EXPECT_TRUE(sampler->process_watchers().empty());
+
+  // A second Stop() propagates ZX_ERR_NOT_FOUND from sample_task_.Cancel().
+  zx::result<> second_stop = sampler->Stop();
+  ASSERT_TRUE(second_stop.is_error());
+  EXPECT_EQ(second_stop.status_value(), ZX_ERR_NOT_FOUND);
 }
 
 }  // namespace

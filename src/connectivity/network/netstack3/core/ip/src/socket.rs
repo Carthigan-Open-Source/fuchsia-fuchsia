@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 use core::num::{NonZeroU8, NonZeroU16};
 
 use log::{debug, error};
-use net_types::ip::{Ip, IpVersion, IpVersionMarker, Ipv6Addr, Mtu};
+use net_types::ip::{Ip, IpVersion, IpVersionMarker, Ipv4, Ipv6, Ipv6Addr, Mtu};
 use net_types::{MulticastAddress, ScopeableAddress, SpecifiedAddr, Witness as _};
 use netstack3_base::socket::{SocketIpAddr, SocketIpAddrExt as _};
 use netstack3_base::{
@@ -19,8 +19,8 @@ use netstack3_base::{
 };
 use netstack3_filter::{
     self as filter, DynTransportSerializer, DynamicTransportSerializer, FilterBindingsContext,
-    FilterHandler as _, FilterIpExt, RawIpBody, SocketEgressFilterResult, SocketOpsFilter,
-    SocketOpsFilterBindingContext, TransportPacketSerializer,
+    FilterHandler as _, FilterIpExt, RawIpBody, SocketEgressFilterResult, SocketLookup,
+    SocketOpsFilter, SocketOpsFilterBindingContext, TransportPacketSerializer,
 };
 use netstack3_trace::trace_duration;
 use packet::{
@@ -104,10 +104,8 @@ impl TransportGsoInfo {
     }
 }
 
-/// An execution context defining a type of IP socket.
-pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
-    DeviceIdContext<AnyDevice>
-{
+/// An execution context capable of creating IP sockets.
+pub trait IpSocketCreator<I: IpExt, BC>: DeviceIdContext<AnyDevice> {
     /// Constructs a new [`IpSock`].
     ///
     /// `new_ip_socket` constructs a new `IpSock` to the given remote IP
@@ -127,7 +125,12 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
         bindings_ctx: &mut BC,
         args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
     ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError>;
+}
 
+/// An execution context defining a type of IP socket.
+pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
+    IpSocketCreator<I, BC>
+{
     /// Sends an IP packet on a socket.
     ///
     /// The generated packet has its metadata initialized from `socket`,
@@ -174,7 +177,7 @@ pub trait IpSocketHandler<I: IpExt + FilterIpExt, BC: TxMetadataBindingsTypes>:
     /// Creates a temporary IP socket and sends a single packet on it.
     ///
     /// `local_ip`, `remote_ip`, `proto`, and `options` are passed directly to
-    /// [`IpSocketHandler::new_ip_socket`]. `get_body_from_src_ip` is given the
+    /// [`IpSocketCreator::new_ip_socket`]. `get_body_from_src_ip` is given the
     /// source IP address for the packet - which may have been chosen
     /// automatically if `local_ip` is `None` - and returns the body to be
     /// encapsulated. This is provided in case the body's contents depend on the
@@ -445,17 +448,10 @@ impl<
 {
 }
 
-/// The context required in order to implement [`IpSocketHandler`].
-///
-/// Blanket impls of `IpSocketHandler` are provided in terms of
-/// `IpSocketContext`.
-pub trait IpSocketContext<I, BC>:
-    DeviceIdContext<AnyDevice, DeviceId: InterfaceProperties<BC::DeviceClass>>
-    + FilterHandlerProvider<I, BC>
-    + IcmpErrorHandler<I, BC>
+/// The context required in order to look up routes for IP sockets.
+pub trait IpSocketRouteContext<I, BC>: DeviceIdContext<AnyDevice>
 where
     I: IpLayerIpExt,
-    BC: IpSocketBindingsContext<Self::DeviceId>,
 {
     /// Returns a route for a socket.
     ///
@@ -470,7 +466,23 @@ where
         transparent: bool,
         marks: &Marks,
     ) -> Result<ResolvedRoute<I, Self::DeviceId>, ResolveRouteError>;
+}
 
+/// The context required in order to implement [`IpSocketHandler`].
+///
+/// Blanket impls of `IpSocketHandler` are provided in terms of
+/// `IpSocketContext`.
+pub trait IpSocketContext<I, BC>:
+    IpSocketRouteContext<I, BC>
+    + DeviceIdContext<AnyDevice, DeviceId: InterfaceProperties<BC::DeviceClass>>
+    + FilterHandlerProvider<I, BC>
+    + IcmpErrorHandler<I, BC>
+    + SocketLookup<Ipv4, Self::DeviceId>
+    + SocketLookup<Ipv6, Self::DeviceId>
+where
+    I: IpLayerIpExt,
+    BC: IpSocketBindingsContext<Self::DeviceId>,
+{
     /// Send an IP packet to the next-hop node.
     fn send_ip_packet<S>(
         &mut self,
@@ -499,18 +511,18 @@ where
     );
 }
 
-/// Enables a blanket implementation of [`IpSocketHandler`].
+/// Enables blanket implementations of [`IpSocketCreator`] and
+/// [`IpSocketHandler`].
 ///
-/// Implementing this marker trait for a type enables a blanket implementation
-/// of `IpSocketHandler` given the other requirements are met.
+/// Implementing this marker trait for a type enables blanket implementations
+/// of [`IpSocketCreator`] and [`IpSocketHandler`] given the other requirements
+/// are met.
 pub trait UseIpSocketHandlerBlanket {}
 
-impl<I, BC, CC> IpSocketHandler<I, BC> for CC
+impl<I, BC, CC> IpSocketCreator<I, BC> for CC
 where
     I: IpLayerIpExt + IpDeviceStateIpExt,
-    BC: IpSocketBindingsContext<Self::DeviceId>,
-    CC: IpSocketContext<I, BC> + CounterContext<IpCounters<I>> + UseIpSocketHandlerBlanket,
-    CC::DeviceId: netstack3_base::InterfaceProperties<BC::DeviceClass>,
+    CC: IpSocketRouteContext<I, BC> + UseIpSocketHandlerBlanket,
 {
     fn new_ip_socket(
         &mut self,
@@ -538,7 +550,15 @@ where
         )?;
         Ok(new_ip_socket(device, resolved_route, remote_ip, proto))
     }
+}
 
+impl<I, BC, CC> IpSocketHandler<I, BC> for CC
+where
+    I: IpLayerIpExt + IpDeviceStateIpExt,
+    BC: IpSocketBindingsContext<Self::DeviceId>,
+    CC: IpSocketContext<I, BC> + CounterContext<IpCounters<I>> + UseIpSocketHandlerBlanket,
+    CC::DeviceId: netstack3_base::InterfaceProperties<BC::DeviceClass>,
+{
     fn send_ip_packet<S>(
         &mut self,
         bindings_ctx: &mut BC,
@@ -580,7 +600,7 @@ where
 /// Provides hooks for altering route resolution behavior of [`IpSock`].
 ///
 /// Must be implemented by the socket option type of an `IpSock` when using it
-/// to call [`IpSocketHandler::new_ip_socket`] or
+/// to call [`IpSocketCreator::new_ip_socket`] or
 /// [`IpSocketHandler::send_ip_packet`]. This is implemented as a trait instead
 /// of an inherent impl on a type so that users of sockets that don't need
 /// certain option types can avoid allocating space for those options.
@@ -943,13 +963,8 @@ where
         &mut packet_metadata,
     );
     match filter_result {
-        filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-            packet_metadata.acknowledge_drop();
-            return Ok(());
-        }
+        filter::Verdict::Stop(filter::DropOrReject::Drop) => return Ok(()),
         filter::Verdict::Stop(filter::DropOrReject::Reject(reject_type)) => {
-            packet_metadata.acknowledge_drop();
-
             let Some(icmp_error): Option<I::IcmpError> = I::map_ip_out(
                 reject_type,
                 |reject_type| reject_type_to_icmpv4_error(reject_type),
@@ -1003,11 +1018,9 @@ where
     }
 
     let Some(mut local_ip) = IpDeviceAddr::new(packet.src_addr()) else {
-        packet_metadata.acknowledge_drop();
         return Err(IpSockSendError::Unroutable(ResolveRouteError::NoSrcAddr));
     };
     let Some(remote_ip) = RoutableIpAddr::new(packet.dst_addr()) else {
-        packet_metadata.acknowledge_drop();
         return Err(IpSockSendError::Unroutable(ResolveRouteError::Unreachable));
     };
 
@@ -1021,7 +1034,7 @@ where
             next_hop: new_next_hop,
             local_delivery_device: new_local_delivery_device,
             internal_forwarding: new_internal_forwarding,
-        } = match resolve(
+        } = resolve(
             core_ctx,
             bindings_ctx,
             socket_device,
@@ -1029,13 +1042,7 @@ where
             remote_ip,
             options.transparent(),
             packet_metadata.marks(),
-        ) {
-            Ok(r) => r,
-            Err(err) => {
-                packet_metadata.acknowledge_drop();
-                return Err(err);
-            }
-        };
+        )?;
         local_ip = new_local_ip;
         egress_device = new_device;
         next_hop = new_next_hop;
@@ -1052,13 +1059,9 @@ where
                 &egress_device,
                 &mut packet_metadata,
             ) {
-                filter::Verdict::Stop(filter::DropOrReject::Drop) => {
-                    packet_metadata.acknowledge_drop();
-                    return Ok(());
-                }
+                filter::Verdict::Stop(filter::DropOrReject::Drop) => return Ok(()),
                 filter::Verdict::Stop(filter::DropOrReject::Reject(_reject_type)) => {
                     // TODO(https://fxbug.dev/466098884): Send reject packet.
-                    packet_metadata.acknowledge_drop();
                     return Ok(());
                 }
                 filter::Verdict::Proceed(filter::Accept) => {}
@@ -1074,6 +1077,7 @@ where
             socket_info,
             packet_metadata.marks(),
             packet_metadata.gso_info(),
+            core_ctx,
         );
 
         // TODO(https://fxbug.dev/412426836): Implement congestion signal handling.
@@ -1081,7 +1085,6 @@ where
             SocketEgressFilterResult::Pass { congestion: _ } => (),
             SocketEgressFilterResult::Drop { congestion: _ } => {
                 core_ctx.counters().socket_egress_filter_dropped.increment();
-                packet_metadata.acknowledge_drop();
                 return Ok(());
             }
         }
@@ -1134,14 +1137,12 @@ where
         mtu: options.mtu(),
         dscp_and_ecn: options.dscp_and_ecn(),
     };
-    let result =
-        IpSocketContext::send_ip_packet(core_ctx, bindings_ctx, meta, body, packet_metadata)
-            .or_else(|IpSendFrameError { serializer: _, error }| {
-                IpSockSendError::from_ip_send_frame(error)
-            });
+    IpSocketContext::send_ip_packet(core_ctx, bindings_ctx, meta, body, packet_metadata).or_else(
+        |IpSendFrameError { serializer: _, error }| IpSockSendError::from_ip_send_frame(error),
+    )?;
 
-    match (result, loopback_packet_and_meta, core_ctx.get_loopback_device()) {
-        (Ok(()), Some((loopback_packet, packet_metadata)), Some(loopback_device)) => {
+    match (loopback_packet_and_meta, core_ctx.get_loopback_device()) {
+        (Some((loopback_packet, packet_metadata)), Some(loopback_device)) => {
             let meta = SendIpPacketMeta {
                 device: &loopback_device,
                 src_ip: local_ip.into(),
@@ -1167,18 +1168,13 @@ where
                 error!("failed to send loopback packet: {error:?}")
             });
         }
-        (Ok(()), Some((_loopback_packet, packet_metadata)), None) => {
+        (Some((_loopback_packet, _packet_metadata)), None) => {
             error!("can't send a loopback packet without the loopback device");
-            packet_metadata.acknowledge_drop();
         }
-        (Err(_), Some((_loopback_packet, packet_metadata)), _) => {
-            // Don't send the loopback packet in case the original one wasn't sent.
-            packet_metadata.acknowledge_drop();
-        }
-        (_, None, _) => (),
+        (None, _) => (),
     }
 
-    result
+    Ok(())
 }
 
 /// Enables a blanket implementation of [`DeviceIpSocketHandler`].
@@ -1191,7 +1187,7 @@ impl<I, BC, CC> DeviceIpSocketHandler<I, BC> for CC
 where
     I: IpLayerIpExt + IpDeviceStateIpExt,
     BC: IpSocketBindingsContext<CC::DeviceId>,
-    CC: IpDeviceMtuContext<I> + IpSocketContext<I, BC> + UseDeviceIpSocketHandlerBlanket,
+    CC: IpDeviceMtuContext<I> + IpSocketRouteContext<I, BC> + UseDeviceIpSocketHandlerBlanket,
 {
     fn get_mms(
         &mut self,
@@ -1695,6 +1691,21 @@ pub(crate) mod testutil {
         type WeakDeviceId = D::Weak;
     }
 
+    impl<I, State, D, Meta, BC> IpSocketCreator<I, BC> for FakeCoreCtx<State, Meta, D>
+    where
+        I: IpExt,
+        State: InnerFakeIpSocketCtx<I, D>,
+        D: FakeStrongDeviceId,
+    {
+        fn new_ip_socket(
+            &mut self,
+            _bindings_ctx: &mut BC,
+            args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
+        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
+            self.state.fake_ip_socket_ctx_mut().new_ip_socket(args)
+        }
+    }
+
     impl<I, State, D, Meta, BC> IpSocketHandler<I, BC> for FakeCoreCtx<State, Meta, D>
     where
         I: IpExt + FilterIpExt,
@@ -1704,14 +1715,6 @@ pub(crate) mod testutil {
         FakeCoreCtx<State, Meta, D>:
             SendFrameContext<BC, SendIpPacketMeta<I, Self::DeviceId, SpecifiedAddr<I::Addr>>>,
     {
-        fn new_ip_socket(
-            &mut self,
-            _bindings_ctx: &mut BC,
-            args: IpSocketArgs<'_, Self::DeviceId, I, dyn RouteResolutionOptions<I> + '_>,
-        ) -> Result<IpSock<I, Self::WeakDeviceId>, IpSockCreationError> {
-            self.state.fake_ip_socket_ctx_mut().new_ip_socket(args)
-        }
-
         fn send_ip_packet<S>(
             &mut self,
             bindings_ctx: &mut BC,

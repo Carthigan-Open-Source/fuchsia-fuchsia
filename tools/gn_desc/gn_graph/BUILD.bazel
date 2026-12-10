@@ -33,5 +33,4 @@ host_rustc_test(
     crate = ":gn_graph",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/gn_desc:__pkg__"],
 )

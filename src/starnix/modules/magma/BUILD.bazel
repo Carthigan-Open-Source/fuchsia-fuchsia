@@ -42,6 +42,7 @@ rustc_library(
         "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
         "//sdk/rust/zx",
         "//src/lib/fdio/rust:fdio",
+        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-component",
         "//src/starnix/kernel/core",
@@ -66,17 +67,16 @@ rustc_test(
     crate = ":magma",
     # Matches program.binary in meta/starnix_magma_tests.cml for the generated GN test.
     crate_name = "starnix_modules_magma_lib_test",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     # TODO(https://fxbug.dev/297311726): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
-        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-        "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/storage/lib/vfs/rust:vfs",
     ],
 )
 

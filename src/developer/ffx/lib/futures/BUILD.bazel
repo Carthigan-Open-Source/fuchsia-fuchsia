@@ -23,7 +23,6 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "ffx_futures_lib_test",
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
     ],

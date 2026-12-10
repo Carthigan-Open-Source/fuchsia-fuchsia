@@ -26,5 +26,4 @@ host_go_test(
     srcs = ["zbi_test.go"],
     embed = [":zbi"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/testing/host-target-testing:__pkg__"],
 )

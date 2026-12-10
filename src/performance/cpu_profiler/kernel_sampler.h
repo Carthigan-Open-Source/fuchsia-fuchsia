@@ -41,7 +41,6 @@ class KernelSampler : public Sampler {
                          SampleCallback sample_cb = nullptr)
       : Sampler(dispatcher, std::move(targets), std::move(sampling_specs), std::move(sample_cb)) {}
 
-  zx::result<> AddTarget(JobTarget&& target) override;
   zx::result<> Start(size_t buffer_size_mb) override;
   zx::result<> Stop() override;
   ~KernelSampler() override;

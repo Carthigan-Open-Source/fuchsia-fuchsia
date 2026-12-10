@@ -2,6 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/sync/cpp/completion.h>
+
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -334,8 +337,16 @@ TEST_F(RequestProcessorTest, SendRequestUsingSlotStallIsNotAbortedAndCompletesLa
   std::atomic<uint32_t> utrlclr_writes{0};
   sync_completion_t complete;
   zx_status_t completion_status = ZX_OK;
+  InterruptEnableReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_utp_transfer_request_completion_enable(false)
+      .WriteTo(mock_device_.GetRegisters());
   dut_->GetTransferRequestProcessor().SetTimeout(zx::msec(10));
-  auto cleanup = fit::defer([this]() {
+  auto cleanup = fit::defer([this] {
+    InterruptEnableReg::Get()
+        .ReadFrom(mock_device_.GetRegisters())
+        .set_utp_transfer_request_completion_enable(true)
+        .WriteTo(mock_device_.GetRegisters());
     if (!driver_stopped_) {
       driver_stopped_ = true;
       EXPECT_OK(driver_test().StopDriver());
@@ -385,9 +396,23 @@ TEST_F(RequestProcessorTest, SendRequestUsingSlotStallIsNotAbortedAndCompletesLa
     const RequestSlot &req_slot =
         dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
     EXPECT_EQ(req_slot.state, SlotState::kScheduled);
+    EXPECT_TRUE(req_slot.stalled);
   }
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetStalledSlotCount(), 1u);
   EXPECT_NE(UtrListDoorBellReg::Get().ReadFrom(&dut_->GetMmio()).door_bell() & (1u << slot.value()),
             0u);
+
+  // Verify the stall latched UFS_IO_SLOT_TIMEOUT (DEGRADED) exactly once across repeated stall
+  // log intervals.
+  driver_test().runtime().RunUntilIdle();
+  auto health_result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(health_result.is_ok());
+  auto cond = FindHealthCondition(health_result.value(), kReasonIoSlotTimeout);
+  ASSERT_NE(cond, nullptr);
+  EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kDegraded);
+  EXPECT_EQ(cond->occurrence_count(), 1u);
+  EXPECT_EQ(GetHealthDiagUint(health_result.value(), kDiagStalledIoSlotCount), 1u);
+  EXPECT_EQ(GetHealthDiagUint(health_result.value(), kDiagIoTimeoutCount), 1u);
 
   // Simulate late hardware completion clearing UTRLDBR and setting OCS = kSuccess.
   mock_device_.GetScsiCommandProcessor().Reset();
@@ -412,7 +437,139 @@ TEST_F(RequestProcessorTest, SendRequestUsingSlotStallIsNotAbortedAndCompletesLa
     const RequestSlot &req_slot =
         dut_->GetTransferRequestProcessor().GetRequestListLocked().GetSlot(slot.value());
     EXPECT_EQ(req_slot.state, SlotState::kFree);
+    EXPECT_FALSE(req_slot.stalled);
   }
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetStalledSlotCount(), 0u);
+
+  driver_test().runtime().RunUntilIdle();
+  auto health_result_2 = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(health_result_2.is_ok());
+  EXPECT_TRUE(!health_result_2.value().conditions().has_value() ||
+              health_result_2.value().conditions()->empty());
+  EXPECT_EQ(GetHealthDiagUint(health_result_2.value(), kDiagStalledIoSlotCount), 0u);
+}
+
+TEST_F(RequestProcessorTest, SiblingCompletionDoesNotReclaimTimedOutSlotOrClearFault) {
+  constexpr uint8_t kTestLun = 0;
+
+  // Mask UTR completion interrupts so the sibling slot's immediate mock completion does not wake
+  // the background I/O worker before the timed-out slot's deadline expires.
+  InterruptEnableReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_utp_transfer_request_completion_enable(false)
+      .WriteTo(mock_device_.GetRegisters());
+  dut_->GetTransferRequestProcessor().SetTimeout(zx::msec(10));
+  auto cleanup = fit::defer([this] {
+    dut_->GetTransferRequestProcessor().SetTimeout(kCommandTimeout);
+    mock_device_.GetScsiCommandProcessor().Reset();
+    InterruptEnableReg::Get()
+        .ReadFrom(mock_device_.GetRegisters())
+        .set_utp_transfer_request_completion_enable(true)
+        .WriteTo(mock_device_.GetRegisters());
+  });
+
+  auto timed_out_slot = ReserveSlot<ufs::TransferRequestProcessor>();
+  ASSERT_OK(timed_out_slot);
+  auto sibling_slot = ReserveSlot<ufs::TransferRequestProcessor>();
+  ASSERT_OK(sibling_slot);
+
+  mock_device_.GetScsiCommandProcessor().SetHook(
+      scsi::Opcode::TEST_UNIT_READY,
+      [target_tag = timed_out_slot.value()](
+          UfsMockDevice &mock_device, CommandUpiuData &command_upiu,
+          ResponseUpiuData &response_upiu,
+          cpp20::span<PhysicalRegionDescriptionTableEntry> &prdt_upius)
+          -> zx::result<std::vector<uint8_t>> {
+        if (command_upiu.header.task_tag == target_tag) {
+          return zx::error(ZX_ERR_TIMED_OUT);
+        }
+        return ufs_mock_device::ScsiCommandProcessor::DefaultTestUnitReadyHandler(
+            mock_device, command_upiu, response_upiu, prdt_upius);
+      });
+
+  uint8_t cdb_buffer[6] = {};
+  auto cdb = reinterpret_cast<scsi::TestUnitReadyCDB *>(cdb_buffer);
+  cdb->opcode = scsi::Opcode::TEST_UNIT_READY;
+  ScsiCommandUpiu upiu(cdb_buffer, sizeof(*cdb), DataDirection::kNone);
+
+  sync_completion_t timed_out_done;
+  zx_status_t timed_out_status = ZX_ERR_INTERNAL;
+  dut_->GetTransferRequestProcessor().SendIoScsiCmd(
+      upiu, kTestLun, timed_out_slot.value(), zx::unowned_vmo(), 0, 0,
+      [&timed_out_done, &timed_out_status](zx_status_t status) {
+        timed_out_status = status;
+        sync_completion_signal(&timed_out_done);
+      });
+
+  sync_completion_t sibling_done;
+  zx_status_t sibling_status = ZX_ERR_INTERNAL;
+  dut_->GetTransferRequestProcessor().SendIoScsiCmd(
+      upiu, kTestLun, sibling_slot.value(), zx::unowned_vmo(), 0, 0,
+      [&sibling_done, &sibling_status](zx_status_t status) {
+        sibling_status = status;
+        sync_completion_signal(&sibling_done);
+      });
+
+  zx::nanosleep(zx::deadline_after(zx::msec(20)));
+  // Extend the re-armed stall-log deadline so a subsequent sibling completion runs while
+  // |timed_out_slot| is stalled with a future deadline.
+  dut_->GetTransferRequestProcessor().SetTimeout(zx::sec(10));
+  ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+
+  EXPECT_FALSE(sync_completion_signaled(&timed_out_done));
+  ASSERT_OK(sync_completion_wait(&sibling_done, ZX_TIME_INFINITE));
+  EXPECT_OK(sibling_status);
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetStalledSlotCount(), 1u);
+
+  // Even when another sibling completes during |timed_out_slot|'s re-armed deadline window,
+  // ProcessCompletionOfIoRequests() must not clear UFS_IO_SLOT_TIMEOUT while |timed_out_slot|
+  // remains stalled.
+  auto sibling_slot_2 = ReserveSlot<ufs::TransferRequestProcessor>();
+  ASSERT_OK(sibling_slot_2);
+  sync_completion_t sibling_2_done;
+  zx_status_t sibling_2_status = ZX_ERR_INTERNAL;
+  dut_->GetTransferRequestProcessor().SendIoScsiCmd(
+      upiu, kTestLun, sibling_slot_2.value(), zx::unowned_vmo(), 0, 0,
+      [&sibling_2_done, &sibling_2_status](zx_status_t status) {
+        sibling_2_status = status;
+        sync_completion_signal(&sibling_2_done);
+      });
+  ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+  ASSERT_OK(sync_completion_wait(&sibling_2_done, ZX_TIME_INFINITE));
+  EXPECT_OK(sibling_2_status);
+
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetStalledSlotCount(), 1u);
+  driver_test().runtime().RunUntilIdle();
+  auto health_result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(health_result.is_ok());
+  auto cond = FindHealthCondition(health_result.value(), kReasonIoSlotTimeout);
+  ASSERT_NE(cond, nullptr);
+  EXPECT_EQ(GetHealthDiagUint(health_result.value(), kDiagStalledIoSlotCount), 1u);
+
+  // Complete |timed_out_slot| late and verify the fault clears once all stalled slots finish.
+  mock_device_.GetScsiCommandProcessor().Reset();
+  {
+    std::lock_guard<std::mutex> lock(dut_->GetTransferRequestProcessor().GetSlotLock());
+    auto *desc = dut_->GetTransferRequestProcessor()
+                     .GetRequestListLocked()
+                     .GetRequestDescriptor<TransferRequestDescriptor>(timed_out_slot.value());
+    desc->set_interrupt(false);
+    ASSERT_OK(mock_device_.GetTransferRequestProcessor().HandleTransferRequest(*desc));
+  }
+  const uint32_t doorbell =
+      UtrListDoorBellReg::Get().ReadFrom(mock_device_.GetRegisters()).door_bell() &
+      ~(1u << timed_out_slot.value());
+  UtrListDoorBellReg::Get().FromValue(doorbell).WriteTo(mock_device_.GetRegisters());
+  ASSERT_EQ(dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests(), 1u);
+  ASSERT_OK(sync_completion_wait(&timed_out_done, ZX_TIME_INFINITE));
+  EXPECT_OK(timed_out_status);
+  EXPECT_EQ(dut_->GetTransferRequestProcessor().GetStalledSlotCount(), 0u);
+
+  driver_test().runtime().RunUntilIdle();
+  auto health_result_2 = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(health_result_2.is_ok());
+  EXPECT_TRUE(!health_result_2.value().conditions().has_value() ||
+              health_result_2.value().conditions()->empty());
 }
 
 TEST_F(RequestProcessorTest, SendScsiUpiu) {
@@ -648,18 +805,15 @@ TEST_F(RequestProcessorTest, ZeroLengthWithValidVmo) {
   zx::vmo vmo;
   ASSERT_OK(zx::vmo::create(zx_system_get_page_size(), 0, &vmo));
 
-  bool callback_called = false;
+  libsync::Completion done;
   zx_status_t callback_status = ZX_ERR_INTERNAL;
   dut_->GetTransferRequestProcessor().SendIoScsiCmd(upiu, kTestLun, slot.value(), vmo.borrow(), 0,
                                                     0, [&](zx_status_t status) {
-                                                      callback_called = true;
                                                       callback_status = status;
+                                                      done.Signal();
                                                     });
 
-  // Hardware completion
-  dut_->GetTransferRequestProcessor().ProcessCompletionOfIoRequests();
-
-  EXPECT_TRUE(callback_called);
+  done.Wait();
   EXPECT_OK(callback_status);
 }
 
@@ -697,6 +851,33 @@ TEST_F(RequestProcessorTest, SyncRequestPanicsOnIoWorkerDispatcher) {
         done.Wait();
       },
       "Synchronous UFS request cannot be issued from inside IO or Admin worker dispatcher thread!");
+}
+
+TEST_F(RequestProcessorTest, PreparePrdtPanicsOnInsufficientPhysicalAddresses) {
+  constexpr uint8_t kTestLun = 0;
+  zx::result<uint8_t> slot = ReserveSlot<ufs::TransferRequestProcessor>();
+  ASSERT_OK(slot);
+
+  uint8_t cdb_buffer[6] = {};
+  auto *cdb = reinterpret_cast<scsi::TestUnitReadyCDB *>(cdb_buffer);
+  cdb->opcode = scsi::Opcode::TEST_UNIT_READY;
+
+  // A transfer spanning two pages requires 2 PRDT entries, while only 1 physical address is
+  // supplied.
+  const uint32_t transfer_bytes = zx_system_get_page_size() + 512;
+  ScsiCommandUpiu upiu(cdb_buffer, sizeof(*cdb), DataDirection::kDeviceToHost, transfer_bytes);
+  const std::array<zx_paddr_t, 1> buffer_phys = {0x1000};
+
+  ASSERT_DEATH(
+      {
+        ufs::TransferRequestProcessor &processor = dut_->GetTransferRequestProcessor();
+        std::scoped_lock lock(processor.GetSlotLock());
+        processor.PreparePrdt<ScsiCommandUpiu>(upiu, kTestLun, slot.value(), buffer_phys,
+                                               upiu.GetResponseOffset(), upiu.GetResponseLength());
+      },
+      "Insufficient physical addresses");
+
+  ASSERT_OK(ClearSlot(slot.value()));
 }
 
 }  // namespace ufs

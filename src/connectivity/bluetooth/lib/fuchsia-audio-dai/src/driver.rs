@@ -256,9 +256,9 @@ mod tests {
     use super::*;
 
     use async_utils::PollExt;
+    use core::task::Poll;
     use fuchsia_async as fasync;
     use futures::StreamExt;
-    use futures::task::Poll;
     use std::pin::pin;
 
     fn connected_dai() -> (DigitalAudioInterface, DaiRequestStream) {

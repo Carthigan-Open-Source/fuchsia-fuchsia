@@ -73,6 +73,8 @@ zx::result<> UsbXhci::Init(std::unique_ptr<dma_buffer::BufferFactory> buffer_fac
 void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
                                  const usb_request_complete_callback_t* complete_cb) {}
 
+uint64_t UsbXhci::UsbHciGetCurrentFrame() { return 0; }
+
 zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
   return ZX_ERR_NOT_SUPPORTED;
 }
@@ -117,7 +119,9 @@ TEST_F(TransferRingHarness, MultiPageShortTransferTest) {
     last = ptr;
   }
 
-  ASSERT_OK(ring->AssignContext(last, ring->AllocateContext(), first));
+  auto ctx = ring->AllocateContext();
+  ASSERT_OK(ring->AssignContext(last, ctx, first));
+  EXPECT_EQ(ctx, nullptr);
 
   TRB* last_trb;
   ASSERT_OK(ring->HandleShortPacket(last - 1, kShortLength, &last_trb));
@@ -296,13 +300,13 @@ TEST_F(TransferRingHarness, CompleteCommandTRBDoesNotPopPendingContextOnMismatch
   ASSERT_OK(ring->AllocateTRB(&cmd1_trb, nullptr));
   auto context1 = ring->AllocateContext();
   const TRBContext* expected_ctx1 = context1.get();
-  ASSERT_OK(ring->AssignContext(cmd1_trb, std::move(context1), cmd1_trb));
+  ASSERT_OK(ring->AssignContext(cmd1_trb, context1, cmd1_trb));
 
   TRB* cmd2_trb = nullptr;
   ASSERT_OK(ring->AllocateTRB(&cmd2_trb, nullptr));
   auto context2 = ring->AllocateContext();
   const TRBContext* expected_ctx2 = context2.get();
-  ASSERT_OK(ring->AssignContext(cmd2_trb, std::move(context2), cmd2_trb));
+  ASSERT_OK(ring->AssignContext(cmd2_trb, context2, cmd2_trb));
 
   TRB bogus_trb{};
   EXPECT_EQ(ring->CompleteCommandTRB(nullptr, &completed_context), ZX_ERR_IO);
@@ -336,7 +340,7 @@ TEST_F(TransferRingHarness, CompleteCommandTRBDoesNotPopPendingContextOnMismatch
     }
     auto ctx = ring->AllocateContext();
     ASSERT_NE(ctx, nullptr);
-    ASSERT_OK(ring->AssignContext(trb, std::move(ctx), trb));
+    ASSERT_OK(ring->AssignContext(trb, ctx, trb));
     ASSERT_OK(ring->CompleteCommandTRB(trb, &completed_context));
     completed_context.reset();
   }
@@ -462,11 +466,31 @@ TEST_F(TransferRingHarness, NonCoherentSegmentGrowthMaintainsValidLinkChain) {
     current->status = 0;
     last = current;
   }
-  ASSERT_OK(ring->AssignContext(last, ring->AllocateContext(), first));
+  auto ctx = ring->AllocateContext();
+  ASSERT_OK(ring->AssignContext(last, ctx, first));
+  EXPECT_EQ(ctx, nullptr);
   ring->CommitTransaction(start_state);
 
   std::unique_ptr<TRBContext> completed;
   ASSERT_OK(ring->CompleteTRB(last, &completed));
+}
+
+TEST_F(TransferRingHarness, AssignContextPreservesContextOnTokenMismatch) {
+  auto ring = this->ring();
+  TRB* trb = nullptr;
+  ASSERT_OK(ring->AllocateTRB(&trb, nullptr));
+  auto ctx = ring->AllocateContext();
+  ASSERT_NE(ctx, nullptr);
+  const TRBContext* raw_ctx = ctx.get();
+  const uint64_t initial_token = ring->token();
+  ctx->token = initial_token + 1;
+
+  EXPECT_STATUS(ring->AssignContext(trb, ctx, trb), ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(ctx.get(), raw_ctx);
+
+  std::unique_ptr<TRBContext> null_ctx;
+  EXPECT_STATUS(ring->AssignContext(trb, null_ctx, trb), ZX_ERR_INVALID_ARGS);
+  EXPECT_TRUE(ring->TakePendingTRBs().is_empty());
 }
 
 }  // namespace

@@ -54,12 +54,10 @@ host_test(
     name = "libinet_host_test",
     binary = ":libinet_test",
     target_compatible_with = ["@platforms//os:linux"],
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # @bazel2gn:skip
 fx_unittest_package(
     name = "libinet_tests",
     unit_tests = [":libinet_test"],
-    visibility = ["//src/lib:__pkg__"],
 )

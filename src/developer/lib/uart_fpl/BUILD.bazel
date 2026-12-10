@@ -46,7 +46,6 @@ rustc_test(
 wrap_host_rust_test(
     name = "uart_fpl_host_test",
     binary_name = "uart_fpl_test",
-    visibility = ["//src/developer:__pkg__"],
 )
 
 fx_unittest_package(

@@ -22,7 +22,7 @@ namespace amlogic_decoder {
 
 struct MmioRegisters {
   DosRegisterIo* dosbus;
-  AoRegisterIo* aobus;
+  const registers::Registers* aobus;
   DmcRegisterIo* dmc;
   const registers::Registers* hiubus;
   ResetRegisterIo* reset;

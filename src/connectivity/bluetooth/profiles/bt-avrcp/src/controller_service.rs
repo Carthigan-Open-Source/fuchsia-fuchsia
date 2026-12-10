@@ -14,7 +14,7 @@ use log::{debug, error, warn};
 use std::collections::VecDeque;
 
 use crate::packets::PlaybackStatus as PacketPlaybackStatus;
-use crate::peer::{Controller, ControllerEvent as PeerControllerEvent};
+use crate::peer::{Controller, ControllerEvent as PeerControllerEvent, PositionChangeSubscription};
 use crate::types::PeerError;
 
 impl From<PeerError> for ControllerError {
@@ -60,6 +60,10 @@ pub struct ControllerService {
 
     /// Notification state last update timestamp.
     notification_state_timestamp: i64,
+
+    /// Active peer subscription for `TRACK_POS` notifications while `TRACK_POS` is enabled in
+    /// `notification_filter`. Dropping this automatically unsubscribes from the peer.
+    position_subscription: Option<PositionChangeSubscription>,
 }
 
 impl ControllerService {
@@ -74,6 +78,7 @@ impl ControllerService {
             notification_queue: VecDeque::new(),
             notification_state: Notification::default(),
             notification_state_timestamp: 0,
+            position_subscription: None,
         }
     }
 
@@ -148,11 +153,25 @@ impl ControllerService {
             }
             ControllerRequest::SetNotificationFilter {
                 notifications,
-                // TODO(https://fxbug.dev/42120735): coalesce position change intervals and notify on schedule
-                position_change_interval: _,
+                // TODO(https://fxbug.dev/42120735): throttle per-client position change notifications to the requested interval
+                position_change_interval,
                 control_handle: _,
             } => {
                 self.notification_filter = notifications;
+                if notifications.contains(Notifications::TRACK_POS) {
+                    match &mut self.position_subscription {
+                        Some(subscription) => subscription.set_interval(position_change_interval),
+                        None => {
+                            self.position_subscription = Some(
+                                self.controller.subscribe_position_change(position_change_interval),
+                            );
+                        }
+                    }
+                    self.notification_state.pos = self.controller.cached_playback_position();
+                } else {
+                    self.position_subscription = None;
+                    self.notification_state.pos = None;
+                }
                 self.send_notification_cache()?;
             }
             ControllerRequest::NotifyNotificationHandled { control_handle: _ } => {
@@ -313,23 +332,42 @@ impl ControllerService {
         }
     }
 
+    async fn process_controller_event(&mut self, event: PeerControllerEvent) -> Result<(), Error> {
+        self.cache_controller_notification_state(&event);
+        if self.filter_controller_event(&event) {
+            let timestamp = fuchsia_runtime::utc_time().into_nanos();
+            if self.notification_window_counter > Self::EVENT_WINDOW_LIMIT {
+                self.notification_queue.push_back((timestamp, event));
+            } else {
+                self.handle_controller_event(timestamp, event).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run(&mut self) -> Result<(), Error> {
         let mut controller_events = self.controller.add_event_listener();
         loop {
             futures::select! {
-                req = self.fidl_stream.select_next_some() => {
-                    self.handle_fidl_request(req?).await?;
+                req = self.fidl_stream.next() => {
+                    match req {
+                        Some(req) => {
+                            let req = req?;
+                            if matches!(req, ControllerRequest::SetNotificationFilter { .. }) {
+                                // Process any peer events queued before the filter changes so a
+                                // stale buffered PlaybackPosChanged is not delivered after
+                                // TRACK_POS is enabled.
+                                while let Some(event) = controller_events.try_recv() {
+                                    self.process_controller_event(event).await?;
+                                }
+                            }
+                            self.handle_fidl_request(req).await?;
+                        }
+                        None => return Ok(()),
+                    }
                 }
                 event = controller_events.select_next_some() => {
-                    self.cache_controller_notification_state(&event);
-                    if self.filter_controller_event(&event) {
-                        let timestamp = fuchsia_runtime::utc_time().into_nanos();
-                        if self.notification_window_counter > Self::EVENT_WINDOW_LIMIT {
-                            self.notification_queue.push_back((timestamp, event));
-                        } else {
-                            self.handle_controller_event(timestamp, event).await?;
-                        }
-                    }
+                    self.process_controller_event(event).await?;
                 }
                 complete => { return Ok(()); }
             }
@@ -426,7 +464,7 @@ mod tests {
     use assert_matches::assert_matches;
     use async_test_helpers::run_while;
     use async_utils::PollExt;
-    use bt_avctp::{AvcPeer, AvctpPeer};
+    use bt_avctp::{AvcPeer, AvcResponseType, AvctpPeer};
     use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
@@ -804,5 +842,133 @@ mod tests {
             status.playback_status,
             Some(fidl_fuchsia_bluetooth_avrcp::PlaybackStatus::Playing)
         );
+    }
+
+    #[fuchsia::test]
+    fn disconnecting_fidl_client_drops_position_subscription() {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+            &mut exec,
+            PeerId(0x2),
+            &[NotificationEventId::EventPlaybackPosChanged],
+        );
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+
+        let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+        let mut service_task = spawn_service(peer.get_controller(), server);
+        exec.run_until_stalled(&mut service_task).expect_pending("service running");
+
+        proxy
+            .set_notification_filter(Notifications::TRACK_POS, 5)
+            .expect("set_notification_filter");
+        let (pos_cmd, register) = expect_register_notification(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(register.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+        assert_eq!(register.playback_interval(), 5);
+
+        send_pos_notification(&pos_cmd, AvcResponseType::Interim, 1_000);
+        exec.run_until_stalled(&mut service_task).expect_pending("service running");
+        assert_eq!(peer.get_controller().cached_playback_position(), Some(1_000));
+
+        // Dropping the FIDL proxy while no further peer events arrive must terminate the service
+        // task immediately so the peer's TRACK_POS subscription is dropped.
+        drop(proxy);
+        exec.run_until_stalled(&mut service_task)
+            .expect("service should exit on client disconnect");
+
+        // When the in-flight registration completes with CHANGED, the peer parks instead of
+        // re-registering and clears the cached playback position.
+        send_pos_notification(&pos_cmd, AvcResponseType::Changed, 6_000);
+        expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+        assert_eq!(peer.get_controller().cached_playback_position(), None);
+    }
+
+    #[fuchsia::test]
+    fn set_notification_filter_drains_stale_buffered_playback_pos() {
+        let mut exec = fasync::TestExecutor::new();
+
+        // Repeat so futures::select! exercises the fidl_stream-before-controller_events branch
+        // with overwhelming probability.
+        for iteration in 0..16u64 {
+            let (peer, _remote_avc, mut avc_cmd_stream) = setup_connected_target_with_events(
+                &mut exec,
+                PeerId(0x20 + iteration),
+                &[NotificationEventId::EventPlaybackPosChanged],
+            );
+
+            // Another subscriber starts EventPlaybackPosChanged on the peer.
+            let peer_controller = peer.get_controller();
+            let sub1 = peer_controller.subscribe_position_change(5);
+            let (pos_cmd1, register1) =
+                expect_register_notification(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(register1.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+
+            let (proxy, server) = create_proxy_and_stream::<ControllerMarker>();
+            let mut fidl_events = proxy.take_event_stream();
+            let _service_task = spawn_service(peer.get_controller(), server);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+
+            // Suspend ControllerService::run inside handle_fidl_request on an in-flight RPC.
+            let mut play_status_fut = proxy.get_play_status();
+            let _ = exec.run_until_stalled(&mut play_status_fut);
+            let play_status_cmd = get_next_avc_command(&mut exec, &mut avc_cmd_stream);
+            let (pdu_id, _) = decode_avc_vendor_command(&play_status_cmd).expect("valid vendor");
+            assert_eq!(pdu_id, PduId::GetPlayStatus);
+
+            // While ControllerService is awaiting GetPlayStatus, broadcast a PlaybackPosChanged
+            // (buffering it in controller_events), then drop the only subscriber and complete
+            // CHANGED so EventPlaybackPosChanged parks and clears the peer cache.
+            send_pos_notification(&pos_cmd1, AvcResponseType::Interim, 4_500);
+            let _ = exec.run_until_stalled(&mut futures::future::pending::<()>());
+            assert_eq!(peer_controller.cached_playback_position(), Some(4_500));
+
+            drop(sub1);
+            send_pos_notification(&pos_cmd1, AvcResponseType::Changed, 9_500);
+            expect_no_avc_command(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(peer_controller.cached_playback_position(), None);
+
+            // Queue SetNotificationFilter(TRACK_POS) and complete GetPlayStatus so both
+            // fidl_stream and controller_events are ready when run() returns to select!.
+            proxy
+                .set_notification_filter(Notifications::TRACK_POS, 5)
+                .expect("set_notification_filter");
+            play_status_cmd
+                .send_response(AvcResponseType::NotImplemented, &[])
+                .expect("send play status response");
+            let _ = exec.run_until_stalled(&mut play_status_fut).expect("play status complete");
+
+            // Enabling TRACK_POS registers a fresh EventPlaybackPosChanged.
+            let (pos_cmd2, register2) =
+                expect_register_notification(&mut exec, &mut avc_cmd_stream);
+            assert_eq!(register2.event_id(), &NotificationEventId::EventPlaybackPosChanged);
+            assert_eq!(register2.playback_interval(), 5);
+
+            // The initial cache notification sent by SetNotificationFilter must have pos == None,
+            // and no stale buffered pos (4_500) may be emitted before the fresh INTERIM arrives.
+            let event = exec
+                .run_until_stalled(&mut fidl_events.next())
+                .expect("expected cache OnNotification")
+                .expect("event stream open")
+                .expect("valid FIDL event");
+            assert_matches!(
+                event,
+                ControllerEvent::OnNotification { notification, .. } if notification.pos.is_none()
+            );
+            proxy.notify_notification_handled().expect("ack cache notification");
+            exec.run_until_stalled(&mut fidl_events.next())
+                .expect_pending("stale buffered PlaybackPosChanged must not be delivered");
+
+            // Once the fresh INTERIM arrives, the new position is delivered.
+            send_pos_notification(&pos_cmd2, AvcResponseType::Interim, 12_000);
+            let event = exec
+                .run_until_stalled(&mut fidl_events.next())
+                .expect("expected fresh INTERIM OnNotification")
+                .expect("event stream open")
+                .expect("valid FIDL event");
+            assert_matches!(
+                event,
+                ControllerEvent::OnNotification { notification, .. } if notification.pos == Some(12_000)
+            );
+        }
     }
 }

@@ -1006,11 +1006,6 @@ platform_bus_nodes {
         name = "nna"
       }
       mmio {
-        base = 0xff800000
-        length = 0x1000
-        name = "power"
-      }
-      mmio {
         base = 0xff000000
         length = 0x100000
         name = "sram"
@@ -1303,6 +1298,41 @@ platform_bus_nodes {
     property { fuchsia.COMPATIBLE = "fuchsia,registers" }
   }
 
+  "register-controller-ff800000" {
+    mmios {
+      mmio {
+        base = 0xff800000
+        length = 0x1000
+        name = "registers"
+      }
+    }
+    metadata {
+      id = "fuchsia.hardware.registers.Metadata"
+      data {
+        provider = 0
+        registers[].mmio_id = 0
+        registers[].masks[].offset = 232
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 196608
+        registers[].masks[].offset = 236
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 196608
+        registers[].id = 2164587889
+        registers[].name = "nna-ff100000"
+        registers[].mmio_id = 0
+        registers[].masks[].offset = 232
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 204
+        registers[].masks[].offset = 236
+        registers[].masks[].size = 4
+        registers[].masks[].mask = 3264
+        registers[].id = 2595584042
+        registers[].name = "video-decoder-ffd00000"
+      }
+    }
+    property { fuchsia.COMPATIBLE = "fuchsia,registers" }
+  }
+
   "rtc-51" {
     property { fuchsia.COMPATIBLE = "nxp,pcf8563" }
   }
@@ -1507,11 +1537,6 @@ platform_bus_nodes {
         base = 0xff620000
         length = 0x10000
         name = "dos"
-      }
-      mmio {
-        base = 0xff800000
-        length = 0x1000
-        name = "aobus"
       }
       mmio {
         base = 0xff638000
@@ -2373,6 +2398,16 @@ composite_node_specs {
         property { fuchsia.NAME = "register-memory-pd" }
       }
     }
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.registers.Service"])
+        Accept(fuchsia.ID, [2164587889])
+      }
+      properties {
+        property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
+        property { fuchsia.NAME = "register-ao-rti" }
+      }
+    }
   }
 
   "parent" {
@@ -2556,6 +2591,20 @@ composite_node_specs {
       bind_rules {
         Accept(fuchsia.Service, ["fuchsia.hardware.platform.device.Service"])
         Accept(fuchsia.NAME, ["register-controller-ff63c000"])
+        Accept(fuchsia.COMPATIBLE, ["fuchsia,registers"])
+      }
+      properties {
+        property { fuchsia.COMPATIBLE = "fuchsia,registers" }
+        property { fuchsia.Service = "fuchsia.hardware.platform.device.Service" }
+      }
+    }
+  }
+
+  "register-controller-ff800000" {
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.platform.device.Service"])
+        Accept(fuchsia.NAME, ["register-controller-ff800000"])
         Accept(fuchsia.COMPATIBLE, ["fuchsia,registers"])
       }
       properties {
@@ -2790,6 +2839,16 @@ composite_node_specs {
       properties {
         property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
         property { fuchsia.NAME = "vdec-hiu" }
+      }
+    }
+    parent {
+      bind_rules {
+        Accept(fuchsia.Service, ["fuchsia.hardware.registers.Service"])
+        Accept(fuchsia.ID, [2595584042])
+      }
+      properties {
+        property { fuchsia.Service = "fuchsia.hardware.registers.Service" }
+        property { fuchsia.NAME = "vdec-ao-rti" }
       }
     }
   }

@@ -56,8 +56,9 @@ use crate::object_store::graveyard::Graveyard;
 use crate::object_store::journal::{JournalCheckpoint, JournalCheckpointV32, JournaledTransaction};
 use crate::object_store::transaction::{
     AssocObj, AssociatedObject, LockKey, LockKeys, MutationV57, MutationV59, MutationV61,
-    MutationV62, MutationV63, MutationV65, ObjectMutationIterator, ObjectStoreMutation, Operation,
-    Options, ReservationOptions, Transaction, WriteGuard, lock_keys,
+    MutationV62, MutationV63, MutationV65, MutationV66, ObjectMutationIterator,
+    ObjectStoreMutation, Operation, Options, ReservationOptions, Transaction, WriteGuard,
+    lock_keys,
 };
 use crate::serialized_types::{
     AES_JOURNAL_ENCRYPTION_VERSION, DEFAULT_MAX_SERIALIZED_RECORD_SIZE, Version, Versioned,
@@ -76,7 +77,7 @@ use fxfs_crypto::{
 };
 use scopeguard::ScopeGuard;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZero;
 use std::ops::Bound;
@@ -245,9 +246,6 @@ pub struct HandleOptions {
     /// stored in the extent records.  Checksums are still recorded in the journal when barriers
     /// are disabled, since they are required to detect torn writes during replay.
     pub skip_checksums: bool,
-    /// If true, any files using fsverity will not attempt to perform any verification. This is
-    /// useful to open an object without the correct encryption keys to look at the metadata.
-    pub skip_fsverity: bool,
 }
 
 /// Parameters for encrypting a newly created object.
@@ -436,6 +434,12 @@ impl fmt::Debug for LockState {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum ReservedState {
+    Reserved,
+    Unreserved,
+}
+
 enum LastObjectId {
     // This is used when the store is encrypted, but the key and ID isn't yet available.
     Pending,
@@ -453,8 +457,7 @@ enum LastObjectId {
     },
 
     Low32Bit {
-        reserved: HashSet<u32>,
-        unreserved: Vec<u32>,
+        reserved: HashMap<u32, ReservedState>,
     },
 }
 
@@ -524,12 +527,8 @@ impl LastObjectId {
     /// Returns true if `id` is reserved (it must be 32 bits).
     fn is_reserved(&self, id: u64) -> bool {
         match self {
-            LastObjectId::Low32Bit { reserved, .. } => {
-                if let Ok(id) = id.try_into() {
-                    reserved.contains(&id)
-                } else {
-                    false
-                }
+            LastObjectId::Low32Bit { reserved } => {
+                u32::try_from(id).is_ok_and(|id| reserved.contains_key(&id))
             }
             _ => false,
         }
@@ -538,8 +537,8 @@ impl LastObjectId {
     /// Reserves `id`.
     fn reserve(&mut self, id: u64) {
         match self {
-            LastObjectId::Low32Bit { reserved, .. } => {
-                assert!(reserved.insert(id.try_into().unwrap()))
+            LastObjectId::Low32Bit { reserved } => {
+                assert!(reserved.insert(id.try_into().unwrap(), ReservedState::Reserved).is_none())
             }
             _ => unreachable!(),
         }
@@ -548,10 +547,10 @@ impl LastObjectId {
     /// Unreserves `id`.
     fn unreserve(&mut self, id: u64) {
         match self {
-            LastObjectId::Low32Bit { unreserved, .. } => {
+            LastObjectId::Low32Bit { reserved } => {
                 // To avoid races, where a reserved ID transitions from being reserved to being
-                // actually used in a committed transaction, we delay updating `reserved` until a
-                // suitable point.
+                // actually used in a committed transaction, we delay removing entries from
+                // `reserved` until a suitable point.
                 //
                 // On thread A, we might have:
                 //
@@ -560,26 +559,33 @@ impl LastObjectId {
                 //
                 // And on another thread B, we might have:
                 //
-                //   B1. Drain `unreserved`.
+                //   B1. Drain `Unreserved` entries.
                 //   B2. Check tree and `reserved` to see if ID is used.
                 //
                 // B2 will involve calling `LsmTree::layer_set` which should be thought of as a
                 // snapshot, so the change A1 might not be visible to thread B, but it won't matter
                 // because `reserved` will still include the ID.  So long as each thread does the
                 // operations in this order, it should be safe.
-                unreserved.push(id.try_into().unwrap())
+                //
+                // Objects created with an explicit ID (e.g. when importing another filesystem)
+                // were never reserved, so there is nothing to unreserve for them.  Callers
+                // inserting explicit IDs must ensure they do not collide with concurrent
+                // reservations.
+                if let Ok(id) = u32::try_from(id)
+                    && let Some(state) = reserved.get_mut(&id)
+                {
+                    *state = ReservedState::Unreserved;
+                }
             }
             _ => {}
         }
     }
 
-    /// Removes `unreserved` IDs from the `reserved` list.
+    /// Removes `Unreserved` IDs from the `reserved` map.
     fn drain_unreserved(&mut self) {
         match self {
-            LastObjectId::Low32Bit { reserved, unreserved } => {
-                for u in unreserved.drain(..) {
-                    assert!(reserved.remove(&u));
-                }
+            LastObjectId::Low32Bit { reserved } => {
+                reserved.retain(|_, state| *state == ReservedState::Reserved);
             }
             _ => {}
         }
@@ -926,10 +932,7 @@ impl ObjectStore {
         let filesystem = self.filesystem();
         let id = if options.reserve_32bit_object_ids { 0x1_0000_0000 } else { 0 };
         let (last_object_id, last_object_id_in_memory) = if options.low_32_bit_object_ids {
-            (
-                LastObjectIdInfo::Low32Bit,
-                LastObjectId::Low32Bit { reserved: HashSet::new(), unreserved: Vec::new() },
-            )
+            (LastObjectIdInfo::Low32Bit, LastObjectId::Low32Bit { reserved: HashMap::new() })
         } else if let Some(crypt) = &options.options.crypt {
             let (object_id_wrapped, object_id_unwrapped) =
                 crypt.create_key(handle.object_id(), KeyPurpose::Metadata).await?;
@@ -1270,9 +1273,7 @@ impl ObjectStore {
         let (size, track_overwrite_extents) = match value {
             ObjectValue::Attribute { size, has_overwrite_extents } => (size, has_overwrite_extents),
             ObjectValue::VerifiedAttribute { size, fsverity_metadata } => {
-                if !options.skip_fsverity {
-                    fsverity_descriptor = Some(fsverity_metadata);
-                }
+                fsverity_descriptor = Some(fsverity_metadata);
                 // We only track the overwrite extents in memory for writes, reads handle them
                 // implicitly, which means verified files (where the data won't change anymore)
                 // don't need to track them.
@@ -1353,10 +1354,7 @@ impl ObjectStore {
             &overwrite_ranges,
         );
         if let Some(descriptor) = fsverity_descriptor {
-            data_object_handle
-                .set_fsverity_state_some(descriptor)
-                .await
-                .context("Invalid or mismatched merkle tree")?;
+            data_object_handle.set_fsverity_state_some(descriptor);
         }
         Ok(data_object_handle)
     }
@@ -1405,7 +1403,7 @@ impl ObjectStore {
             }
             transaction.add(
                 store.store_object_id(),
-                Mutation::insert_object(
+                Mutation::replace_or_insert_object(
                     ObjectKey::keys(object_id),
                     ObjectValue::keys(vec![(key_id, key)].into()),
                 ),
@@ -1413,7 +1411,7 @@ impl ObjectStore {
         }
         transaction.add(
             store.store_object_id(),
-            Mutation::insert_object(
+            Mutation::replace_or_insert_object(
                 ObjectKey::attribute(object_id, AttributeId::DATA, AttributeKey::Attribute),
                 // This is a new object so nothing has pre-allocated overwrite extents yet.
                 ObjectValue::attribute(0, false),
@@ -1654,38 +1652,41 @@ impl ObjectStore {
                 .await?
             {
                 TrimResult::Incomplete => next_attribute = Some(attribute_id),
-                TrimResult::Done(None) => {
-                    if for_tombstone {
-                        self.remove_from_graveyard(&mut transaction, object_id);
-                    } else {
-                        self.remove_trim_from_graveyard_if_done(
-                            &mut transaction,
-                            object_id,
-                            attribute_id,
-                        )
-                        .await?;
+                TrimResult::Done(next) => {
+                    if next.is_none() {
+                        if for_tombstone {
+                            self.remove_from_graveyard(&mut transaction, object_id);
+                        } else {
+                            self.remove_trim_from_graveyard_if_done(
+                                &mut transaction,
+                                object_id,
+                                attribute_id,
+                            )
+                            .await?;
+                        }
                     }
-                    // The last attribute was not the default attribute, it may have been added to
-                    // the graveyard alongside the object.
-                    if for_tombstone && attribute_id != AttributeId::DATA {
+                    // If this attribute was not the default attribute, it may have been added to
+                    // the graveyard alongside the object. Only remove its graveyard entry if one
+                    // actually exists so we do not emit a spurious tombstone or underflow
+                    // `graveyard_entries`.
+                    if for_tombstone
+                        && attribute_id != AttributeId::DATA
+                        && self
+                            .tree
+                            .exists(&ObjectKey::graveyard_attribute_entry(
+                                self.graveyard_directory_object_id(),
+                                object_id,
+                                attribute_id,
+                            ))
+                            .await?
+                    {
                         self.remove_attribute_from_graveyard(
                             &mut transaction,
                             object_id,
                             attribute_id,
                         );
                     }
-                }
-                TrimResult::Done(id) => {
-                    // Moved to the next attribute. This one is finished and it may have been
-                    // added to the graveyard alongside the object.
-                    if for_tombstone && attribute_id != AttributeId::DATA {
-                        self.remove_attribute_from_graveyard(
-                            &mut transaction,
-                            object_id,
-                            attribute_id,
-                        );
-                    }
-                    next_attribute = id;
+                    next_attribute = next;
                 }
             }
 
@@ -1756,8 +1757,9 @@ impl ObjectStore {
     }
 
     /// Returns `(found_id, size)` for the first `ObjectKeyData::Attribute` key of `object_id` with
-    /// id `>= min_attr_id`, where `size` is `Some` for a live `Attribute`/`VerifiedAttribute` and
-    /// `None` otherwise (e.g. a tombstoned attribute). Returns `None` once past `Attribute` keys.
+    /// id `>= min_attr_id`, where `size` is `Some` for a live
+    /// `Attribute`/`VerifiedAttribute`/`BlobMetadataAttribute` and `None` otherwise (e.g. a
+    /// tombstoned attribute). Returns `None` once past `Attribute` keys.
     async fn next_attribute_size(
         merger: &mut Merger<'_, ObjectKey, ObjectValue>,
         object_id: u64,
@@ -1788,7 +1790,9 @@ impl ObjectStore {
         let size = match (found_attr_key, value) {
             (
                 AttributeKey::Attribute,
-                ObjectValue::Attribute { size, .. } | ObjectValue::VerifiedAttribute { size, .. },
+                ObjectValue::Attribute { size, .. }
+                | ObjectValue::VerifiedAttribute { size, .. }
+                | ObjectValue::BlobMetadataAttribute { size, .. },
             ) => Some(*size),
             _ => None,
         };
@@ -2187,9 +2191,7 @@ impl ObjectStore {
         } else {
             last_object_id = match info.last_object_id {
                 LastObjectIdInfo::Unencrypted { id } => LastObjectId::Unencrypted { id },
-                LastObjectIdInfo::Low32Bit => {
-                    LastObjectId::Low32Bit { reserved: HashSet::new(), unreserved: Vec::new() }
-                }
+                LastObjectIdInfo::Low32Bit => LastObjectId::Low32Bit { reserved: HashMap::new() },
                 _ => bail!(FxfsError::Inconsistent),
             };
         }
@@ -2230,7 +2232,16 @@ impl ObjectStore {
     /// Unlocks a store so that it is ready to be used.
     /// This is not thread-safe.
     pub async fn unlock(self: &Arc<Self>, crypt: Arc<dyn Crypt>) -> Result<(), Error> {
-        self.unlock_inner(crypt, /*read_only=*/ false).await
+        self.unlock_inner(crypt, /*read_only=*/ false, /*reap_graveyard=*/ true).await
+    }
+
+    /// Unlocks a store for writing without queueing an asynchronous graveyard reap. Must only be
+    /// used when opening with exclusive access until closed.
+    pub(crate) async fn unlock_without_reap(
+        self: &Arc<Self>,
+        crypt: Arc<dyn Crypt>,
+    ) -> Result<(), Error> {
+        self.unlock_inner(crypt, /*read_only=*/ false, /*reap_graveyard=*/ false).await
     }
 
     /// Unlocks a store so that it is ready to be read from.
@@ -2241,7 +2252,7 @@ impl ObjectStore {
     /// flush, although the store might still be flushed during other operations.
     /// This is not thread-safe.
     pub async fn unlock_read_only(self: &Arc<Self>, crypt: Arc<dyn Crypt>) -> Result<(), Error> {
-        self.unlock_inner(crypt, /*read_only=*/ true).await
+        self.unlock_inner(crypt, /*read_only=*/ true, /*reap_graveyard=*/ false).await
     }
 
     // This function is *not* thread-safe.  Callers must ensure mutual exclusion when unlocking.
@@ -2249,6 +2260,7 @@ impl ObjectStore {
         self: &Arc<Self>,
         crypt: Arc<dyn Crypt>,
         read_only: bool,
+        reap_graveyard: bool,
     ) -> Result<(), Error> {
         // To avoid blocking compactions while waiting for a stalled crypt service during store
         // unlock, we perform all crypt operations outside of the flush lock. `CryptFields` tracks
@@ -2513,10 +2525,8 @@ impl ObjectStore {
                     LastObjectId::Encrypted { id: *id, cipher: last_object_id_cipher.unwrap() };
             }
             LastObjectIdInfo::Low32Bit => {
-                *self.last_object_id.lock() = LastObjectId::Low32Bit {
-                    reserved: Default::default(),
-                    unreserved: Default::default(),
-                }
+                *self.last_object_id.lock() =
+                    LastObjectId::Low32Bit { reserved: Default::default() }
             }
             _ => unreachable!(),
         }
@@ -2551,7 +2561,9 @@ impl ObjectStore {
             self.flush_with_reason(FlushReason::EncryptedMutations).await?;
 
             // Reap purged files within this store.
-            let _ = self.filesystem().ensure_local().graveyard().initial_reap(&self).await?;
+            if reap_graveyard {
+                let _ = self.filesystem().ensure_local().graveyard().initial_reap(&self).await?;
+            }
         }
 
         // Return and cancel the clean up.
@@ -3335,13 +3347,11 @@ impl ObjectStore {
     // Updates and commits the changes to access time in ObjectProperties. The update matches
     // Linux's RELATIME. That is, access time is updated to the current time if access time is less
     // than or equal to the last modification or status change, or if it has been more than a day
-    // since the last access.  `precondition` is a condition to be checked *after* taking the lock
-    // on the object.  If `precondition` returns false, no update will be performed.
+    // since the last access.
     pub async fn update_access_time(
         &self,
         object_id: u64,
         props: &mut ObjectProperties,
-        precondition: impl FnOnce() -> bool,
     ) -> Result<(), Error> {
         let access_time = props.access_time.as_nanos();
         let modification_time = props.modification_time.as_nanos();
@@ -3359,20 +3369,18 @@ impl ObjectStore {
                     Options { reservation: ReservationOptions::Borrowed, ..Default::default() },
                 )
                 .await?;
-            if precondition() {
-                self.update_attributes(
-                    &mut transaction,
-                    object_id,
-                    Some(&fio::MutableNodeAttributes {
-                        access_time: Some(now.as_nanos()),
-                        ..Default::default()
-                    }),
-                    None,
-                )
-                .await?;
-                transaction.commit().await?;
-                props.access_time = now;
-            }
+            self.update_attributes(
+                &mut transaction,
+                object_id,
+                Some(&fio::MutableNodeAttributes {
+                    access_time: Some(now.as_nanos()),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .await?;
+            transaction.commit().await?;
+            props.access_time = now;
         }
         Ok(())
     }
@@ -3414,7 +3422,8 @@ impl ObjectStore {
                 &ObjectKey::attribute(object_id, attribute_id, AttributeKey::Attribute),
                 |item| match item.value {
                     ObjectValue::Attribute { size, .. }
-                    | ObjectValue::VerifiedAttribute { size, .. } => Ok(*size),
+                    | ObjectValue::VerifiedAttribute { size, .. }
+                    | ObjectValue::BlobMetadataAttribute { size, .. } => Ok(*size),
                     _ => Err(anyhow!(FxfsError::Inconsistent)),
                 },
             )
@@ -3740,7 +3749,7 @@ impl JournalingObject for ObjectStore {
 
 /// The plaintext serialization of the mutations for a transaction that are encrypted then wrapped
 /// in `Mutation::EncryptedObjectStore`.
-pub type EncryptedTransaction = EncryptedTransactionV65;
+pub type EncryptedTransaction = EncryptedTransactionV66;
 
 static_assertions::const_assert!(EncryptedTransaction::MAX_CHUNK_SIZE % 16 == 0);
 impl EncryptedTransaction {
@@ -3790,24 +3799,49 @@ impl EncryptedTransaction {
 // wrapped in Mutation and the version associated with it will come from some parent type above
 // Mutation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct EncryptedTransactionV66(pub Vec<MutationV66>);
+
+impl TypeFingerprint for EncryptedTransactionV66 {
+    fn fingerprint() -> String {
+        format!(
+            "struct{{MAX_CHUNK_SIZE: {}, {}}}",
+            // The MAX_CHUNK_SIZE is an important part of the format.
+            Self::MAX_CHUNK_SIZE,
+            Vec::<MutationV66>::fingerprint()
+        )
+    }
+}
+
+impl Versioned for EncryptedTransactionV66 {
+    // This can serialize much larger sizes. They will be broken up before being wrapped in
+    // EncryptedObjectStore.
+    fn max_serialized_size() -> Option<u64> {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EncryptedTransactionV65(pub Vec<MutationV65>);
 
 impl TypeFingerprint for EncryptedTransactionV65 {
     fn fingerprint() -> String {
         format!(
             "struct{{MAX_CHUNK_SIZE: {}, {}}}",
-            // The MAX_CHUNK_SIZE is an important part of the format.
-            Self::MAX_CHUNK_SIZE,
+            EncryptedTransaction::MAX_CHUNK_SIZE,
             Vec::<MutationV65>::fingerprint()
         )
     }
 }
 
 impl Versioned for EncryptedTransactionV65 {
-    // This can serialize much larger sizes. They will be broken up before being wrapped in
-    // EncryptedObjectStore.
     fn max_serialized_size() -> Option<u64> {
         None
+    }
+}
+
+impl From<EncryptedTransactionV65> for EncryptedTransactionV66 {
+    fn from(old: EncryptedTransactionV65) -> Self {
+        Self(old.0.into_iter().map(Into::into).collect())
     }
 }
 
@@ -6033,6 +6067,99 @@ mod tests {
         transaction.commit().await.expect("commit failed");
 
         assert_matches!(store.store_info().unwrap().last_object_id, LastObjectIdInfo::Low32Bit);
+    }
+
+    #[fuchsia::test]
+    async fn test_low_32_bit_object_ids_with_explicit_ids() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_vol
+            .new_volume(
+                "test",
+                NewChildStoreOptions { low_32_bit_object_ids: true, ..Default::default() },
+            )
+            .await
+            .expect("new_volume failed");
+
+        // Insert objects with explicit IDs (both within and above u32::MAX), as filesystem
+        // migration does with the source filesystem's inode numbers.  Neither ID was reserved.
+        const EXPLICIT_ID: u64 = 1234;
+        const HIGH_EXPLICIT_ID: u64 = (1u64 << 32) + 1;
+        let now = Timestamp::now();
+        for explicit_id in [EXPLICIT_ID, HIGH_EXPLICIT_ID] {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), explicit_id)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store.store_object_id(),
+                Mutation::insert_object(
+                    ObjectKey::object(explicit_id),
+                    ObjectValue::file(1, 0, now, now, now, now, None, None),
+                ),
+            );
+            transaction.commit().await.expect("commit failed");
+        }
+
+        // Reserve an ID via normal creation, then drop the uncommitted transaction so the ID is
+        // unreserved but still waiting to be drained.  Explicitly inserting that same ID before
+        // the next drain must not cause drain_unreserved to panic on a duplicate unreserve.
+        let root_dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open failed");
+        let dropped_id = {
+            let mut transaction = fs
+                .root_store()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let object = root_dir
+                .create_child_file(&mut transaction, "dropped")
+                .await
+                .expect("create failed");
+            object.object_id()
+        };
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), dropped_id)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store.store_object_id(),
+            Mutation::insert_object(
+                ObjectKey::object(dropped_id),
+                ObjectValue::file(1, 0, now, now, now, now, None, None),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        // Allocating the next ID drains the unreserved IDs, which must succeed without reusing any
+        // of the explicitly inserted IDs.
+        let mut transaction = fs
+            .root_store()
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let object =
+            root_dir.create_child_file(&mut transaction, "file").await.expect("create failed");
+        assert_ne!(object.object_id(), EXPLICIT_ID);
+        assert_ne!(object.object_id(), dropped_id);
+        transaction.commit().await.expect("commit failed");
+
+        fs.close().await.expect("close failed");
     }
 
     struct StallingCrypt {

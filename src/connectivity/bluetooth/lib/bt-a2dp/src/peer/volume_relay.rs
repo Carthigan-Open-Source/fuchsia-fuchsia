@@ -40,11 +40,11 @@ mod tests {
     use async_utils::PollExt;
     use bt_avdtp as avdtp;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use core::task::Poll;
     use fidl::endpoints;
     use fidl_fuchsia_bluetooth_bredr as bredr;
     use fuchsia_async as fasync;
     use fuchsia_bluetooth::types::PeerId;
-    use futures::task::Poll;
     use std::sync::Arc;
     use test_case::test_case;
 

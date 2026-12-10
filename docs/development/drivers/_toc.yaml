@@ -39,8 +39,9 @@ toc:
     section:
     - title: "Troubleshoot common issues in DFv2 driver development"
       path: /docs/development/drivers/developer_guide/troubleshoot-common-issues.md
-    - title: "Driver utilities"
-      path: /docs/development/drivers/diagnostics/driver-utils.md
+    - title: "Diagnostics"
+      section:
+        - include: /docs/development/drivers/diagnostics/_toc.yaml
   - title: "Best practices"
     section:
     - title: "VMO registration pattern"
@@ -49,6 +50,8 @@ toc:
       path: /docs/development/drivers/best_practices/driver_stack_performance.md
     - title: "Device firmware"
       path: /docs/development/drivers/best_practices/firmware.md
+    - title: "Building a Driver"
+      path: /docs/development/drivers/best_practices/build.md
   - title: "Guidelines"
     section:
     - title: "Driver runtime API guidelines"
@@ -61,12 +64,9 @@ toc:
     section:
     - title: "DMA (Direct Memory Access)"
       path: /docs/development/drivers/concepts/driver_development/dma.md
-- title: "DFv1 driver development"
+- title: "Device driver model"
   section:
-  - include: /docs/development/drivers/developer_guide/_toc.yaml
-- title: "DFv1 concepts"
-  section:
-  - include: /docs/development/drivers/concepts/_toc.yaml
+  - include: /docs/development/drivers/concepts/device_driver_model/_toc.yaml
 - title: "Driver-specific guides"
   section:
   - include: /docs/development/drivers/driver_guides/_toc.yaml

@@ -35,7 +35,10 @@ int main(int argc, const char* argv[]) {
     auto zircon_system_interface = std::make_unique<debug_agent::ZirconSystemInterface>();
     debug_agent::DebugAgent debug_agent(
         std::move(zircon_system_interface),
-        debug_agent::DebugAgentOptions{.monitor_root_job = config.monitor_root_job()});
+        debug_agent::DebugAgentOptions{
+            .monitor_root_job = config.monitor_root_job(),
+            .catch_root_job_exceptions = config.catch_root_job_exceptions(),
+        });
 
     auto res = outgoing.AddUnmanagedProtocol<fuchsia_debugger::DebugAgent>(
         [&](fidl::ServerEnd<fuchsia_debugger::DebugAgent> server_end) {

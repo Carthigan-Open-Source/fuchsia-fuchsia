@@ -6,49 +6,49 @@
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-using DirEntryCacheTest = F2fsFakeDevTestFixture;
+using DirEntryCacheTest = F2fsTest;
 
 TEST_F(DirEntryCacheTest, Basic) {
   std::unordered_set<std::string> child_set = {"alpha", "bravo", "charlie", "delta", "echo"};
 
   // Create children
   for (auto &child : child_set) {
-    FileTester::CreateChild(root_dir_.get(), S_IFDIR, child.c_str());
+    FileTester::CreateChild(&root(), S_IFDIR, child.c_str());
   }
 
   // Check if all children exist on the cache
   for (auto &child : child_set) {
-    ASSERT_TRUE(root_dir_->GetDirEntryCache().IsElementInCache(child));
+    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
   }
 
   // Remove "bravo"
-  FileTester::DeleteChild(root_dir_.get(), "bravo");
+  FileTester::DeleteChild(&root(), "bravo");
   child_set.erase("bravo");
 
   // Check if "bravo" is not exist on the cache
-  ASSERT_FALSE(root_dir_->GetDirEntryCache().IsElementInCache("bravo"));
+  ASSERT_FALSE(root().GetDirEntryCache().IsElementInCache("bravo"));
 
   // Check if all other children still exist on the cache
   for (auto &child : child_set) {
-    ASSERT_TRUE(root_dir_->GetDirEntryCache().IsElementInCache(child));
+    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
   }
 }
 
 TEST_F(DirEntryCacheTest, SubDirectory) {
   // Create "alpha"
-  FileTester::CreateChild(root_dir_.get(), S_IFDIR, "alpha");
-  fbl::RefPtr<fs::Vnode> child_dir_vn;
-  FileTester::Lookup(root_dir_.get(), "alpha", &child_dir_vn);
-  ASSERT_TRUE(root_dir_->GetDirEntryCache().IsElementInCache("alpha"));
+  FileTester::CreateChild(&root(), S_IFDIR, "alpha");
+  OpenVnode<Dir> child_dir = env_.OpenDir(root(), "alpha");
+  ASSERT_TRUE(child_dir);
+  ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha/bravo"
-  fbl::RefPtr<Dir> child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
   FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
   ASSERT_TRUE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
@@ -57,25 +57,24 @@ TEST_F(DirEntryCacheTest, SubDirectory) {
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Delete "alpha"
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  FileTester::DeleteChild(root_dir_.get(), "alpha");
-  ASSERT_FALSE(root_dir_->GetDirEntryCache().IsElementInCache("alpha"));
+  child_dir.Close();
+  FileTester::DeleteChild(&root(), "alpha");
+  ASSERT_FALSE(root().GetDirEntryCache().IsElementInCache("alpha"));
 
   // Create "alpha", and check if "alpha/bravo" is not exist
-  FileTester::CreateChild(root_dir_.get(), S_IFDIR, "alpha");
-  ASSERT_TRUE(root_dir_->GetDirEntryCache().IsElementInCache("alpha"));
-  FileTester::Lookup(root_dir_.get(), "alpha", &child_dir_vn);
-  child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
+  FileTester::CreateChild(&root(), S_IFDIR, "alpha");
+  ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache("alpha"));
+  child_dir = env_.OpenDir(root(), "alpha");
+  ASSERT_TRUE(child_dir);
   ASSERT_FALSE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
 
   // Create "alpha/bravo", move "alpha" to "charlie", and check if "charlie/bravo" is exist
   FileTester::CreateChild(child_dir.get(), S_IFDIR, "bravo");
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  ASSERT_EQ(root_dir_->Rename(root_dir_, "alpha", "charlie", true, true), ZX_OK);
-  FileTester::Lookup(root_dir_.get(), "charlie", &child_dir_vn);
-  child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
+  child_dir.Close();
+  ASSERT_EQ(root().Rename(fbl::RefPtr<Dir>(&root()), "alpha", "charlie", true, true), ZX_OK);
+  child_dir = env_.OpenDir(root(), "charlie");
+  ASSERT_TRUE(child_dir);
   ASSERT_TRUE(child_dir->GetDirEntryCache().IsElementInCache("bravo"));
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
 }
 
 TEST_F(DirEntryCacheTest, CacheDataValidation) {
@@ -84,12 +83,12 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
   // Create children
   for (uint32_t i = 0; i < nr_child; ++i) {
     std::string child = std::to_string(i);
-    FileTester::CreateChild(root_dir_.get(), S_IFDIR, child);
-    ASSERT_TRUE(root_dir_->GetDirEntryCache().IsElementInCache(child));
+    FileTester::CreateChild(&root(), S_IFDIR, child);
+    ASSERT_TRUE(root().GetDirEntryCache().IsElementInCache(child));
   }
 
   // Check whether cached data is valid
-  auto &map = root_dir_->GetDirEntryCache().GetMap();
+  auto &map = root().GetDirEntryCache().GetMap();
   for (auto &cached : map) {
     std::string child_name_from_key = cached.first;
     auto element = cached.second;
@@ -97,7 +96,7 @@ TEST_F(DirEntryCacheTest, CacheDataValidation) {
     ASSERT_EQ(element->GetName(), child_name_from_key);
 
     // To validate cached parent ino, read a page for cached index
-    auto page_or = root_dir_->FindDataPage(element->GetInfo().page_index);
+    auto page_or = root().FindDataPage(element->GetInfo().page_index);
     ASSERT_TRUE(page_or.is_ok());
     DentryBlock *dentry_block = page_or->GetAddress<DentryBlock>();
     PageBitmap dentry_bitmap(dentry_block->dentry_bitmap, kNrDentryInBlock);

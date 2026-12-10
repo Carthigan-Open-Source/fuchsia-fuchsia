@@ -294,6 +294,7 @@ const _: () = assert!(core::mem::size_of::<ZxPacketUser>() == 32);
 const _: () = assert!(core::mem::align_of::<ZxPacketUser>() == 8);
 
 /// 32-byte union payload of `zx_port_packet_t` (`zircon/syscalls/port.h`).
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union ZxPortPacketUnion {
@@ -317,6 +318,7 @@ const _: () = assert!(core::mem::align_of::<ZxPortPacketUnion>() == 8);
 /// callers. Use [`Self::from_user_u64`], [`Self::from_user_bytes`],
 /// [`Self::user_u64`], [`Self::user_bytes`], [`Self::signal_payload`], or
 /// [`Self::as_union`] to work with `ZX_PKT_TYPE_USER` and union views safely.
+#[curry::stable]
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct ZxPortPacket {

@@ -48,7 +48,6 @@ source_set("fidl-metadata") {
     "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
     "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
     "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
-    "//zircon/system/ulib/zx",
   ]
   visibility = [
     ":*",
@@ -58,6 +57,10 @@ source_set("fidl-metadata") {
     "//src/devices/lib/fidl-metadata/test:*",
     "//src/devices/registers/drivers/registers:*",
   ]
-  public_deps =
-      [ "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+    "//sdk/lib/stdcompat",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/zx",
+  ]
 }

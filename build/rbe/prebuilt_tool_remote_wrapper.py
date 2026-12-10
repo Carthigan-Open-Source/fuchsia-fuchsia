@@ -18,9 +18,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import cl_utils
-import fuchsia
-import remote_action
+from build.rbe import cl_utils, fuchsia, remote_action
 
 _SCRIPT_BASENAME = Path(__file__).name
 _SCRIPT_DIR = Path(__file__).parent

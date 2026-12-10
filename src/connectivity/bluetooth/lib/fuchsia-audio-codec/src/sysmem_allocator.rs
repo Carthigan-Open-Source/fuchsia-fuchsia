@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::{Context as _, Error, format_err};
+use core::task::{Context, Poll};
 use fidl::client::QueryResponseFut;
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_sysmem2::{
@@ -14,7 +15,6 @@ use fidl_fuchsia_sysmem2::{
     BufferCollectionWaitForAllBuffersAllocatedResult, BufferMemorySettings, NodeSetNameRequest,
 };
 use futures::future::{FusedFuture, Future};
-use futures::task::{Context, Poll};
 use futures::{FutureExt, ready};
 use log::error;
 use std::pin::Pin;

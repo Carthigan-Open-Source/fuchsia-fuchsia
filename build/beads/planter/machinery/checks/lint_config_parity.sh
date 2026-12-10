@@ -1045,6 +1045,7 @@ def check_raw_attribute_exclude_toolchain_tags(rel, tree, bzl_lines, base_bzl):
             )
         )
         if supports_exclude_tag and not has_non_literal_tags_attr(call_node):
+            exclude_items = ", ".join(f'"{t}"' for t in parsed_tags)
             tag_items = ", ".join(f'"exclude_toolchain_tags={t}"' for t in parsed_tags)
             _emit(
                 findings,
@@ -1055,12 +1056,17 @@ def check_raw_attribute_exclude_toolchain_tags(rel, tree, bzl_lines, base_bzl):
                 (
                     f"Line {idx} in {rel} uses `# @bazel2gn:raw_attribute:` to emit "
                     f"`exclude_toolchain_tags` on `{rule_name}`, which `bazel2gn` "
-                    "supports natively via `tags`."
+                    "supports natively."
                 ),
                 (
                     f"Replace the `# @bazel2gn:raw_attribute:` comment with "
-                    f"`tags = [{tag_items}]` (merging into any existing `tags` list) "
-                    "and re-run `fx bazel2gn`."
+                    + (
+                        f"`tags = [{tag_items}]` (merging into any existing `tags` list) "
+                        if rule_name in ("rust_binary", "rust_library")
+                        else f"`exclude_toolchain_tags = [{exclude_items}]` (or "
+                        f"`tags = [{tag_items}]`, merging into any existing `tags` list) "
+                    )
+                    + "and re-run `fx bazel2gn`."
                 ),
             )
             continue

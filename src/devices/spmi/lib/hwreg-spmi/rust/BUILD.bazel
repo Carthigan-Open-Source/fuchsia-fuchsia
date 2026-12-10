@@ -67,11 +67,9 @@ rustc_test(
 fx_unittest_package(
     name = "spmi-hwreg-rust-test",
     unit_tests = [":spmi-hwreg_test"],
-    visibility = ["//src/devices:__pkg__"],
 )
 
 fx_unittest_package(
     name = "spmi-hwreg-next-rust-test",
     unit_tests = [":spmi-hwreg-next_test"],
-    visibility = ["//src/devices:__pkg__"],
 )

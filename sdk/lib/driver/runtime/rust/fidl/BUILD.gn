@@ -103,7 +103,7 @@ rustc_library("fidl") {
   ]
   crate_name = "fdf_fidl"
   edition = "2024"
-  link_deps = [ "//src/devices/bin/driver_runtime" ]
+  link_deps = [ "//src/devices/lib/driver:driver_runtime" ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   version = "0.1.0"
   visibility = [ "//*" ]

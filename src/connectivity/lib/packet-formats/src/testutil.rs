@@ -17,7 +17,6 @@ use net_types::ethernet::Mac;
 use net_types::ip::{Ipv4Addr, Ipv6Addr};
 use packet::{ParsablePacket, ParseBuffer, SerializationContext, SliceBufViewMut};
 
-use crate::TransportChecksumAction;
 use crate::arp::{ArpOp, ArpPacket};
 use crate::error::{IpParseResult, ParseError, ParseResult};
 use crate::ethernet::{EtherType, EthernetFrame, EthernetFrameLengthCheck};
@@ -27,6 +26,7 @@ use crate::ipv4::{Ipv4FragmentType, Ipv4Header, Ipv4Packet};
 use crate::ipv6::{Ipv6Header, Ipv6Packet};
 use crate::tcp::options::{TcpOptions, TcpOptionsBuilder};
 use crate::tcp::{TcpEnvelope, TcpParseContext, TcpSegment, TcpSerializationContext};
+use crate::transport::TransportChecksumAction;
 use crate::udp::{UdpEnvelope, UdpPacket, UdpParseContext, UdpSerializationContext};
 
 #[cfg(test)]
@@ -384,6 +384,34 @@ impl TcpSerializationContext for ForceChecksumAction {
 #[cfg(test)]
 mod crateonly {
     use std::sync::Once;
+
+    use internet_checksum::Checksum;
+    use net_types::ip::IpAddress;
+
+    use crate::transport::add_transport_pseudo_header_checksum;
+
+    /// Compute the checksum used by TCP and UDP.
+    ///
+    /// Same as [`crate::transport::compute_transport_checksum_parts`] but with
+    /// a single part.
+    pub(crate) fn compute_transport_checksum<A: IpAddress>(
+        src_ip: A,
+        dst_ip: A,
+        proto: u8,
+        packet: &[u8],
+    ) -> Option<[u8; 2]> {
+        let mut checksum = Checksum::new();
+        add_transport_pseudo_header_checksum::<A::Version>(
+            &mut checksum,
+            src_ip,
+            dst_ip,
+            proto,
+            packet.len(),
+        )
+        .ok()?;
+        checksum.add_bytes(packet);
+        Some(checksum.checksum())
+    }
 
     /// Install a logger for tests.
     ///

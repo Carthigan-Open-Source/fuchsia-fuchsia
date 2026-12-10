@@ -4,8 +4,7 @@
 
 #![recursion_limit = "256"]
 
-use anyhow::Error;
-use argh::FromArgs;
+use anyhow::{Context, Error, ensure, format_err};
 use fidl::Error as FidlError;
 use fidl_fuchsia_bluetooth_snoop::{
     CaptureError, DevicePackets, SnoopPacket as FidlSnoopPacket, SnoopRequest, SnoopRequestStream,
@@ -21,7 +20,7 @@ use fuchsia_trace as trace;
 use futures::future::{Join, Ready, join, ready};
 use futures::select;
 use futures::stream::{FusedStream, FuturesUnordered, Stream, StreamExt, StreamFuture};
-use log::{debug, error, info, trace, warn};
+use log::{debug, info, trace, warn};
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
@@ -428,6 +427,16 @@ pub(crate) fn handle_packet(
     }
 }
 
+const BYTES_PER_KIB: usize = 1024;
+
+fn kib_to_bytes(kib: u32, name: &str) -> Result<usize, Error> {
+    usize::try_from(kib)
+        .ok()
+        .and_then(|value| value.checked_mul(BYTES_PER_KIB))
+        .ok_or_else(|| format_err!("{name} value {kib} KiB overflows byte size"))
+}
+
+#[cfg_attr(test, derive(Debug))]
 struct SnoopConfig {
     log_size_soft_max_bytes: usize,
     log_size_hard_max_bytes: usize,
@@ -445,11 +454,37 @@ struct SnoopConfig {
 }
 
 impl SnoopConfig {
-    /// Creates a strongly typed `SnoopConfig` out of primitives parsed from the command line
-    fn from_args(args: Args, config_inspect: inspect::Node) -> SnoopConfig {
-        let log_size_soft_max_bytes = args.log_size_soft_kib * 1024;
-        let log_size_hard_max_bytes = args.log_size_hard_kib * 1024;
-        let log_time = Duration::from_secs(args.log_time_seconds);
+    /// Creates a validated `SnoopConfig` from structured configuration values and records them
+    /// under `config_inspect`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `max_device_count` is `0`, `log_size_hard_kib` is non-zero and
+    /// `log_size_soft_kib` exceeds `log_size_hard_kib`, a KiB limit overflows `usize` bytes, or a
+    /// non-negative `truncate_payload` value does not fit in `usize`.
+    fn try_from_config(
+        config: bt_snoop_config::Config,
+        config_inspect: inspect::Node,
+    ) -> Result<SnoopConfig, Error> {
+        let log_size_soft_max_bytes = kib_to_bytes(config.log_size_soft_kib, "log_size_soft_kib")?;
+        let log_size_hard_max_bytes = kib_to_bytes(config.log_size_hard_kib, "log_size_hard_kib")?;
+        ensure!(
+            log_size_hard_max_bytes == 0 || log_size_soft_max_bytes <= log_size_hard_max_bytes,
+            "log_size_soft_kib ({}) must not exceed non-zero log_size_hard_kib ({})",
+            config.log_size_soft_kib,
+            config.log_size_hard_kib
+        );
+        let log_time = Duration::from_secs(config.log_time_seconds);
+        let max_device_count = usize::try_from(config.max_device_count)
+            .map_err(|_| format_err!("max_device_count overflows usize"))?;
+        ensure!(max_device_count != 0, "max_device_count must be greater than 0");
+        let truncate_payload = (config.truncate_payload >= 0)
+            .then(|| {
+                usize::try_from(config.truncate_payload)
+                    .map_err(|_| format_err!("truncate_payload overflows usize"))
+            })
+            .transpose()?;
+
         let _log_size_soft_max_bytes_property =
             config_inspect.create_uint("log_size_soft_max_bytes", log_size_soft_max_bytes as u64);
         let hard_max = if log_size_hard_max_bytes == 0 {
@@ -461,50 +496,27 @@ impl SnoopConfig {
             config_inspect.create_string("log_size_hard_max_bytes", &hard_max);
         let _log_time_property = config_inspect.create_uint("log_time", log_time.as_secs());
         let _max_device_count_property =
-            config_inspect.create_uint("max_device_count", args.max_device_count as u64);
-        let truncate = args
-            .truncate_payload
-            .as_ref()
-            .map(|n| format!("{} bytes", n))
+            config_inspect.create_uint("max_device_count", max_device_count as u64);
+        let truncate = truncate_payload
+            .map(|n| format!("{n} bytes"))
             .unwrap_or_else(|| "No Truncation".to_string());
         let _truncate_payload_property =
             config_inspect.create_string("truncate_payload", &truncate);
 
-        SnoopConfig {
+        Ok(SnoopConfig {
             log_size_soft_max_bytes,
             log_size_hard_max_bytes,
             log_time,
-            max_device_count: args.max_device_count,
-            truncate_payload: args.truncate_payload,
+            max_device_count,
+            truncate_payload,
             _config_inspect: config_inspect,
             _log_size_soft_max_bytes_property,
             _log_size_hard_max_bytes_property,
             _log_time_property,
             _max_device_count_property,
             _truncate_payload_property,
-        }
+        })
     }
-}
-
-#[derive(FromArgs)]
-/// Log bluetooth snoop packets and provide them to clients.
-struct Args {
-    #[argh(option, default = "32")]
-    /// packet storage buffer size after which packets will start aging off.
-    log_size_soft_kib: usize,
-    #[argh(option, default = "256")]
-    /// hard maximum size in KiB of the buffer to store packets in.
-    /// a value of "0" indicates no limit. Defaults to 0.
-    log_size_hard_kib: usize,
-    #[argh(option, default = "60")]
-    /// minimum time to store packets in a snoop log in seconds.
-    log_time_seconds: u64,
-    #[argh(option, default = "8")]
-    /// maximum number of devices for which to store logs.
-    max_device_count: usize,
-    #[argh(option)]
-    /// maximum number of bytes to keep in the payload of incoming packets. Defaults to no limit.
-    truncate_payload: Option<usize>,
 }
 
 /// Setup the main loop of execution in a Task and run it.
@@ -634,13 +646,10 @@ async fn run(
     }
 }
 
-/// Parse program arguments, call the main loop, and log any unrecoverable errors.
-/// TODO(https://fxbug.dev/42076557): migrate runtime config to structured config.
+/// Read structured configuration and run the main loop.
 #[fuchsia::main(logging_tags=["bt-snoop"])]
-async fn main() {
-    let args: Args = argh::from_env();
-
-    let mut fs = ServiceFs::new();
+async fn main() -> Result<(), Error> {
+    let raw_config = bt_snoop_config::Config::take_from_startup_handle();
 
     let inspector = inspect::Inspector::default();
     let _inspect_server_task =
@@ -649,14 +658,13 @@ async fn main() {
     let config_inspect = inspector.root().create_child("configuration");
     let runtime_inspect = inspector.root().create_child("runtime_metrics");
 
-    let config = SnoopConfig::from_args(args, config_inspect);
+    let config = SnoopConfig::try_from_config(raw_config, config_inspect)
+        .context("Invalid bt-snoop configuration")?;
 
+    let mut fs = ServiceFs::new();
     let _ = fs.dir("svc").add_fidl_service(|stream: SnoopRequestStream| stream);
 
     let _ = fs.take_and_serve_directory_handle().expect("serve ServiceFS directory");
 
-    match run(config, fs.fuse(), runtime_inspect).await {
-        Err(err) => error!("Failed with critical error: {:?}", err),
-        _ => {}
-    };
+    run(config, fs.fuse(), runtime_inspect).await.context("Failed with critical error")
 }

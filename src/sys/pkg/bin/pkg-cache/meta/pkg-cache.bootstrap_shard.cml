@@ -198,6 +198,7 @@
                 "fuchsia.pkg.PackageResolver-ota",
                 "fuchsia.pkg.RetainedBlobs",
                 "fuchsia.pkg.RetainedPackages",
+                "fuchsia.storage.cache.CacheControl",
                 "fuchsia.storage.mapping.FileMapper",
             ],
             from: "#pkg-cache",

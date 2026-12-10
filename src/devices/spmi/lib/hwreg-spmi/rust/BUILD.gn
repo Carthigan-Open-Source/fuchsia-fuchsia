@@ -115,18 +115,10 @@ fuchsia_unittest_package("spmi-hwreg-rust-test") {
   package_name = "spmi-hwreg-rust-test-gn"
   component_name = "spmi-hwreg-rust-test"
   deps = [ ":spmi-hwreg_test" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }
 
 fuchsia_unittest_package("spmi-hwreg-next-rust-test") {
   package_name = "spmi-hwreg-next-rust-test-gn"
   component_name = "spmi-hwreg-next-rust-test"
   deps = [ ":spmi-hwreg-next_test" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

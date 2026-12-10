@@ -37,7 +37,6 @@ host_rustc_test(
     name = "ffx_debug_symbol_index_test",
     crate = ":ffx_debug_symbol_index",
     test_data = ["//src/developer/ffx/lib/symbol-index:test_data"],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",

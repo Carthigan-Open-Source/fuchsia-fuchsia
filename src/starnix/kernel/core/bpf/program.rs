@@ -30,7 +30,11 @@ use starnix_types::ownership::{Releasable, ReleaseGuard};
 use starnix_uapi::auth::{CAP_BPF, CAP_NET_ADMIN, CAP_PERFMON};
 use starnix_uapi::errors::{Errno, ErrnoCode};
 use starnix_uapi::user_address::UserAddress;
-use starnix_uapi::{__sk_buff, bpf_attr__bindgen_ty_4, bpf_attr__bindgen_ty_7, errno, error};
+use starnix_uapi::{
+    __sk_buff, BPF_MAXINSNS, bpf_attr__bindgen_ty_4, bpf_attr__bindgen_ty_7,
+    bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB, bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER, errno,
+    error,
+};
 use std::sync::{Arc, Weak};
 use zerocopy::IntoBytes;
 
@@ -348,23 +352,37 @@ impl Program {
         current_task: &CurrentTask,
         prog_attr: &bpf_attr__bindgen_ty_4,
     ) -> Result<ProgramInfo, Errno> {
-        // Sample `allow_unprivileged_bpf()` once and record whether `CAP_BPF` was already checked,
-        // avoiding both inconsistent sysctl reads and a duplicate `CAP_BPF` SELinux audit denial
-        // when only `CAP_SYS_ADMIN` is held.
-        let cap_bpf_checked = !current_task.kernel().allow_unprivileged_bpf();
-        if cap_bpf_checked {
+        // Sample `allow_unprivileged_bpf()` once to keep the sysctl check consistent and avoid a
+        // duplicate `CAP_BPF` SELinux audit denial when only `CAP_SYS_ADMIN` is held.
+        let allow_unprivileged = current_task.kernel().allow_unprivileged_bpf();
+        if !allow_unprivileged {
             check_cap_or_sys_admin(current_task, CAP_BPF)?;
         }
         if prog_attr.insn_cnt == 0 || (prog_attr.insn_cnt as usize) > BPF_MAX_INSTS {
             return error!(E2BIG);
         }
-        let info = ProgramInfo::try_from(prog_attr)?;
-        if !cap_bpf_checked {
-            if matches!(info.program_type, ProgramType::CgroupSkb | ProgramType::SocketFilter) {
-                return Ok(info);
+        let info = if allow_unprivileged {
+            if prog_attr.insn_cnt > BPF_MAXINSNS {
+                // Unprivileged callers are capped at `BPF_MAXINSNS` (4,096) instructions before
+                // per-type capability checks or copying instructions from user memory.
+                if check_cap_or_sys_admin(current_task, CAP_BPF).is_err() {
+                    return error!(E2BIG);
+                }
+                ProgramInfo::try_from(prog_attr)?
+            } else if prog_attr.prog_type != bpf_prog_type_BPF_PROG_TYPE_CGROUP_SKB
+                && prog_attr.prog_type != bpf_prog_type_BPF_PROG_TYPE_SOCKET_FILTER
+            {
+                // Check unprivileged program-type eligibility before parsing `prog_type` so an
+                // unprivileged caller passing an invalid `prog_type` fails with `EPERM` rather
+                // than `EINVAL`.
+                check_cap_or_sys_admin(current_task, CAP_BPF)?;
+                ProgramInfo::try_from(prog_attr)?
+            } else {
+                return ProgramInfo::try_from(prog_attr);
             }
-            check_cap_or_sys_admin(current_task, CAP_BPF)?;
-        }
+        } else {
+            ProgramInfo::try_from(prog_attr)?
+        };
 
         match info.program_type {
             // Loading tracing program types additionally require the CAP_PERFMON capability.

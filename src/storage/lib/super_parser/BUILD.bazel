@@ -67,5 +67,4 @@ resource(
 fx_unittest_package(
     name = "super_parser_tests",
     unit_tests = [":super_parser_test"],
-    visibility = ["//src/storage:__pkg__"],
 )

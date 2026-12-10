@@ -3,9 +3,11 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+# GN bootfs_test("time-bootfs-test") expects distribution_entries metadata to install to /boot/test/time.
 # @bazel2gn:raw_attribute:output_dir = "$root_out_dir/zircon-migrated"
 # @bazel2gn:raw_attribute:metadata = { distribution_entries = [ { source = rebase_path("$root_out_dir/zircon-migrated/time", root_build_dir) destination = "test/time" label = get_label_info(":time", "label_with_toolchain") } ] }
 fx_cc_binary(
@@ -16,4 +18,10 @@ fx_cc_binary(
         "//sdk/lib/fdio",
         "//zircon/system/ulib/zxtest",
     ],
+)
+
+fx_bootfs_test(
+    name = "time-bootfs-test",
+    binary = ":time",
+    test_name = "time",
 )

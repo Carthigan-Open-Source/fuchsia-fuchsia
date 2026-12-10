@@ -82,13 +82,15 @@ def create_device_from_config(
             "'module' and 'class' must be non-empty strings."
         )
 
-    hardware = aux_config.get("hardware")
-    if hardware is None:
-        hardware = {}
-    elif not isinstance(hardware, Mapping):
+    raw_hardware = aux_config.get("hardware")
+    if raw_hardware is None:
+        hardware: Mapping[str, typing.Any] = {}
+    elif isinstance(raw_hardware, Mapping):
+        hardware = raw_hardware
+    else:
         raise error_cls(
             f"Invalid 'auxiliary_devices.{device_key}.hardware' config: "
-            f"expected a mapping, got {type(hardware).__name__}."
+            f"expected a mapping, got {type(raw_hardware).__name__}."
         )
 
     try:
@@ -112,7 +114,7 @@ def create_device_from_config(
         )
 
     try:
-        return resolved(**typing.cast(Mapping[str, typing.Any], hardware))
+        return resolved(**hardware)
     except TypeError as err:
         raise error_cls(
             f"Failed to instantiate {expected_type.__name__} implementation "

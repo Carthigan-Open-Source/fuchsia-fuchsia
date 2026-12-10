@@ -33,6 +33,9 @@ _REFERENCE_URL = "https://fuchsia.dev/fuchsia-src/development/languages/bazel/st
 def _same_package_label(build_file: str, label: str) -> str:
     """Returns `label` in a form that compares equal however it's written.
 
+    `build_file` is the Fuchsia workspace-root-relative path to the BUILD file
+    (e.g. `src/foo/BUILD.bazel` or `vendor/acme/foo/BUILD.bazel`).
+
     Strips `@` and `@@` main repository prefixes, expands `//dir` to
     `//dir:dir`, and shortens labels in the package of `build_file` to
     `:target`. For example, `@//src/foo:bar_package` in `src/foo/BUILD.bazel`
@@ -69,7 +72,7 @@ class FxTestUniquePackageCheck(BazelCheck):
                 and isinstance(package.value.value, str)
             ):
                 continue
-            key = _same_package_label(fc.path, package.value.value)
+            key = _same_package_label(fc.workspace_path, package.value.value)
             target = f":{call.target_name}" if call.target_name else "fx_test()"
             if key not in wrapper_by_package:
                 wrapper_by_package[key] = target

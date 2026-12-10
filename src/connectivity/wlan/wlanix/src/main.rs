@@ -15,6 +15,7 @@
 #![cfg_attr(test, allow(clippy::unreachable))]
 #![warn(clippy::unimplemented)]
 #![cfg_attr(test, allow(clippy::unimplemented))]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use crate::nl80211::{Nl80211RateInfoAttr, Nl80211StaInfoAttr};
 use crate::security::Credential;
@@ -77,11 +78,18 @@ const IFACE_NAME: &str = "wlan";
 /// Time between potentially frequent error logs to prevent cluttering up the syslog.
 const MIN_MINUTES_BETWEEN_FREQUENT_ERRORS: i64 = 60;
 const INVALID_RSSI: i8 = -127;
+const MAX_SCAN_SSIDS: usize = 32;
 
 // The WW country code is used in Fuchsia for worldwide mode.
 const COUNTRY_CODE_WORLDWIDE_FUCHSIA: [u8; 2] = *b"WW";
 // The 00 country code is commonly used for worldwide mode, so this is the one wlanix sends up.
 const COUNTRY_CODE_WORLDWIDE_COMMON: [u8; 2] = *b"00";
+
+const PROCESS_CONNECT_RESULT_WAKE_LEASE: &str = "wlanix-process-connect-result";
+const PROCESS_ROAM_RESULT_WAKE_LEASE: &str = "wlanix-process-roam-result";
+const PROCESS_DISCONNECT_WAKE_LEASE: &str = "wlanix-process-disconnect";
+const PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE: &str = "wlanix-process-rssi-threshold-breached";
+const SELECT_CONNECT_WAKE_LEASE: &str = "wlanix-select-connect";
 
 async fn handle_wifi_sta_iface_request<I: IfaceManager, P: PowerManager>(
     req: fidl_wlanix::WifiStaIfaceRequest,
@@ -730,7 +738,7 @@ fn wifi_chip_tx_power_scenario_to_internal(
 
 fn maybe_run_callback<T: fidl::endpoints::Proxy>(
     event_name: &'static str,
-    callback_fn: impl Fn(&T) -> Result<(), fidl::Error>,
+    callback_fn: impl FnOnce(&T) -> Result<(), fidl::Error>,
     callback: &mut Option<T>,
 ) {
     let dropped = callback.take_if(|c| c.is_closed());
@@ -1216,11 +1224,12 @@ fn send_disconnect_event<C: ClientIface>(
         bssid: Some(ctx.original_bss_desc.bssid.to_array()),
         locally_generated: Some(locally_generated),
         reason_code: Some(reason_code),
+        wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
         ..Default::default()
     };
     maybe_run_callback(
         "SupplicantStaIfaceCallbackProxy::onDisconnected",
-        |callback_proxy| callback_proxy.on_disconnected(&disconnected_event),
+        |callback_proxy| callback_proxy.on_disconnected(disconnected_event),
         &mut sta_iface_state.callback,
     );
     let state_changed_event = fidl_wlanix::SupplicantStaIfaceCallbackOnStateChangedRequest {
@@ -1229,11 +1238,12 @@ fn send_disconnect_event<C: ClientIface>(
         // TODO(b/316034688): do we need to keep track of actual id?
         id: Some(1),
         ssid: Some(ctx.original_bss_desc.ssid.to_vec()),
+        wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
         ..Default::default()
     };
     maybe_run_callback(
         "SupplicantStaIfaceCallbackProxy::onStateChanged",
-        |callback_proxy| callback_proxy.on_state_changed(&state_changed_event),
+        |callback_proxy| callback_proxy.on_state_changed(state_changed_event),
         &mut sta_iface_state.callback,
     );
     // Also communicate the state change via nl80211.
@@ -1247,7 +1257,7 @@ fn send_disconnect_event<C: ClientIface>(
     wifi_state.rssi_monitor_cmd_id = None;
 
     // Let iface know about disconnect so it clears any intermediate state
-    iface.on_disconnect(source);
+    iface.on_disconnect(ctx.original_bss_desc.bssid, source);
 }
 
 fn send_state_changed_event(
@@ -1255,6 +1265,7 @@ fn send_state_changed_event(
     bssid: Bssid,
     ssid: &Ssid,
     sta_iface_state: &mut SupplicantStaIfaceState,
+    wake_lease: Option<&WakeLease>,
 ) {
     let event = fidl_wlanix::SupplicantStaIfaceCallbackOnStateChangedRequest {
         new_state: Some(new_state),
@@ -1262,11 +1273,12 @@ fn send_state_changed_event(
         // TODO(b/316034688): do we need to keep track of actual id?
         id: Some(1),
         ssid: Some(ssid.to_vec()),
+        wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
         ..Default::default()
     };
     maybe_run_callback(
         "SupplicantStaIfaceCallbackProxy::onStateChanged",
-        |callback_proxy| callback_proxy.on_state_changed(&event),
+        |callback_proxy| callback_proxy.on_state_changed(event),
         &mut sta_iface_state.callback,
     );
 }
@@ -1279,22 +1291,25 @@ fn send_wpa_psk_bad_credential_events(
     bssid: Bssid,
     ssid: &Ssid,
     sta_iface_state: &mut SupplicantStaIfaceState,
+    wake_lease: Option<&WakeLease>,
 ) {
     send_state_changed_event(
         fidl_wlanix::StaIfaceCallbackState::FourwayHandshake,
         bssid,
         ssid,
         sta_iface_state,
+        wake_lease,
     );
     let disconnected_event = fidl_wlanix::SupplicantStaIfaceCallbackOnDisconnectedRequest {
         bssid: Some(bssid.to_array()),
         locally_generated: Some(true),
         reason_code: Some(fidl_ieee80211::ReasonCode::FourwayHandshakeTimeout),
+        wake_lease: wake_lease.and_then(WakeLease::duplicate_token),
         ..Default::default()
     };
     maybe_run_callback(
         "SupplicantStaIfaceCallbackProxy::onDisconnected",
-        |callback_proxy| callback_proxy.on_disconnected(&disconnected_event),
+        |callback_proxy| callback_proxy.on_disconnected(disconnected_event),
         &mut sta_iface_state.callback,
     );
     send_state_changed_event(
@@ -1302,6 +1317,7 @@ fn send_wpa_psk_bad_credential_events(
         bssid,
         ssid,
         sta_iface_state,
+        wake_lease,
     );
 }
 
@@ -1326,9 +1342,13 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
             None => return,
         };
         match req {
-            Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
+            Ok(fidl_sme::ConnectTransactionEvent::OnConnectResult {
+                result,
+                wake_lease: sme_wake_lease,
+            }) => {
                 let wake_lease =
-                    power_manager.take_wake_lease("wlanix-process-connect-result").await;
+                    power_manager.take_wake_lease(PROCESS_CONNECT_RESULT_WAKE_LEASE).await;
+                drop(sme_wake_lease);
                 match (disconnect_with_ongoing_reconnect.as_ref(), result.is_reconnect) {
                     (Some(info), true) => {
                         if result.code == fidl_fuchsia_wlan_ieee80211::StatusCode::Success {
@@ -1357,8 +1377,13 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                     ),
                 }
             }
-            Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult { result, .. }) => {
-                let wake_lease = power_manager.take_wake_lease("wlanix-process-roam-result").await;
+            Ok(fidl_sme::ConnectTransactionEvent::OnRoamResult {
+                result,
+                wake_lease: sme_wake_lease,
+            }) => {
+                let wake_lease =
+                    power_manager.take_wake_lease(PROCESS_ROAM_RESULT_WAKE_LEASE).await;
+                drop(sme_wake_lease);
                 match result.status_code {
                     fidl_fuchsia_wlan_ieee80211::StatusCode::Success => {
                         info!("Connection roamed successfully");
@@ -1380,6 +1405,13 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                                 })
                             }
                         };
+                        let connected_duration =
+                            fasync::BootInstant::now() - ctx.most_recent_connect_time;
+                        iface.report_disconnect(
+                            ctx.original_bss_desc.bssid,
+                            &source,
+                            connected_duration,
+                        );
                         send_disconnect_event(
                             &source,
                             &ctx,
@@ -1392,8 +1424,12 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                     }
                 }
             }
-            Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect { info, .. }) => {
-                let wake_lease = power_manager.take_wake_lease("wlanix-process-disconnect").await;
+            Ok(fidl_sme::ConnectTransactionEvent::OnDisconnect {
+                info,
+                wake_lease: sme_wake_lease,
+            }) => {
+                let wake_lease = power_manager.take_wake_lease(PROCESS_DISCONNECT_WAKE_LEASE).await;
+                drop(sme_wake_lease);
                 let connected_duration = fasync::BootInstant::now() - ctx.most_recent_connect_time;
                 let (current_rssi_dbm, current_snr_db) =
                     iface.get_connected_network().map(|n| (n.rssi, n.snr)).unwrap_or((
@@ -1412,6 +1448,11 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                         current_channel: ctx.current_channel,
                     },
                 });
+                iface.report_disconnect(
+                    ctx.original_bss_desc.bssid,
+                    &info.disconnect_source,
+                    connected_duration,
+                );
                 if info.is_sme_reconnecting {
                     info!("Connection interrupted, awaiting reconnect: {:?}", info);
                     disconnect_with_ongoing_reconnect = Some(info.disconnect_source);
@@ -1434,10 +1475,12 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
             }
             Ok(fidl_sme::ConnectTransactionEvent::OnSignalReport { .. }) => {}
             Ok(fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached {
-                cur_rssi_dbm, ..
+                cur_rssi_dbm,
+                wake_lease: sme_wake_lease,
             }) => {
-                let _wake_lease =
-                    power_manager.take_wake_lease("wlanix-process-rssi-threshold-breached").await;
+                let wake_lease =
+                    power_manager.take_wake_lease(PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE).await;
+                drop(sme_wake_lease);
                 iface.on_rssi_threshold_breached(cur_rssi_dbm);
                 let mut wifi_state = wifi_state.lock();
                 if let Some(cmd_id) = wifi_state.rssi_monitor_cmd_id {
@@ -1446,11 +1489,12 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                             cmd_id: Some(cmd_id),
                             curr_bssid: Some(ctx.original_bss_desc.bssid.to_array()),
                             curr_rssi_dbm: Some(cur_rssi_dbm),
+                            wake_lease: wake_lease.as_ref().and_then(WakeLease::duplicate_token),
                             ..Default::default()
                         };
                     maybe_run_callback(
                         "WifiStaIfaceEventCallbackProxy::OnRssiThresholdBreached",
-                        |callback_proxy| callback_proxy.on_rssi_threshold_breached(&event),
+                        |callback_proxy| callback_proxy.on_rssi_threshold_breached(event),
                         &mut wifi_state.sta_iface_callback,
                     );
                 } else {
@@ -1645,7 +1689,7 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             }
         }
         fidl_wlanix::SupplicantStaNetworkRequest::Select { responder } => {
-            let wake_lease = power_manager.take_wake_lease("wlanix-select-connect").await;
+            let wake_lease = power_manager.take_wake_lease(SELECT_CONNECT_WAKE_LEASE).await;
             let (iface, iface_id) = get_iface_and_log(
                 "fidl_wlanix::SupplicantStaNetworkRequest::Select",
                 iface_manager,
@@ -1674,12 +1718,15 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             };
 
             let sta_iface_state_on_start = Arc::clone(&sta_iface_state);
+            let associating_wake_lease =
+                wake_lease.as_ref().and_then(WakeLease::duplicate_token).map(WakeLease::from_token);
             let on_connect_started = Box::new(move |bssid: Bssid, ssid: Ssid| {
                 send_state_changed_event(
                     fidl_wlanix::StaIfaceCallbackState::Associating,
                     bssid,
                     &ssid,
                     &mut sta_iface_state_on_start.lock(),
+                    associating_wake_lease.as_ref(),
                 );
             });
             let (status_code, connected_bssid, connection_ctx) = match iface
@@ -1688,76 +1735,95 @@ async fn handle_supplicant_sta_network_request<I: IfaceManager, P: PowerManager>
             {
                 Ok(ConnectResult::Success(connected)) => {
                     info!("Connected to requested network");
+                    let ifaces::ConnectSuccess {
+                        bss,
+                        transaction_stream,
+                        ssid_if_owe_transition,
+                        wake_lease: sme_wake_lease,
+                    } = connected;
+                    drop(sme_wake_lease);
                     // Report the requested SSID for OWE transition networks.
-                    let is_owe_transition = connected.ssid_if_owe_transition.is_some();
-                    let ssid = connected
-                        .ssid_if_owe_transition
-                        .unwrap_or_else(|| connected.bss.ssid.clone());
+                    let is_owe_transition = ssid_if_owe_transition.is_some();
+                    let ssid = ssid_if_owe_transition.unwrap_or_else(|| bss.ssid.clone());
 
                     telemetry_sender.send(TelemetryEvent::ConnectResult {
                         result: fidl_ieee80211::StatusCode::Success,
-                        bss: connected.bss.clone(),
+                        bss: bss.clone(),
                         is_credential_rejected: false,
                         is_owe_transition,
                     });
                     send_state_changed_event(
                         fidl_wlanix::StaIfaceCallbackState::Completed,
-                        connected.bss.bssid,
+                        bss.bssid,
                         &ssid,
                         &mut sta_iface_state.lock(),
+                        wake_lease.as_ref(),
                     );
                     (
                         fidl_ieee80211::StatusCode::Success,
-                        Some(connected.bss.bssid),
+                        Some(bss.bssid),
                         Some(ConnectionContext {
-                            stream: connected.transaction_stream,
-                            original_bss_desc: connected.bss.clone(),
+                            stream: transaction_stream,
+                            original_bss_desc: bss.clone(),
                             most_recent_connect_time: fasync::BootInstant::now(),
-                            current_channel: connected.bss.channel,
+                            current_channel: bss.channel,
                         }),
                     )
                 }
                 Ok(ConnectResult::Fail(fail)) => {
                     warn!("Connection failed with status code: {:?}", fail.status_code);
+                    let ifaces::ConnectFail {
+                        bss,
+                        status_code,
+                        is_credential_rejected,
+                        timed_out,
+                        is_owe_transition,
+                        wake_lease: sme_wake_lease,
+                    } = fail;
+                    drop(sme_wake_lease);
                     telemetry_sender.send(TelemetryEvent::ConnectResult {
-                        result: fail.status_code,
-                        bss: fail.bss.clone(),
-                        is_credential_rejected: fail.is_credential_rejected,
-                        is_owe_transition: fail.is_owe_transition,
+                        result: status_code,
+                        bss: bss.clone(),
+                        is_credential_rejected,
+                        is_owe_transition,
                     });
-                    let is_wpa_psk = match fail.bss.protection() {
+                    let is_wpa_psk = match bss.protection() {
                         wlan_common::bss::Protection::Wpa1
                         | wlan_common::bss::Protection::Wpa1Wpa2PersonalTkipOnly
                         | wlan_common::bss::Protection::Wpa2PersonalTkipOnly
                         | wlan_common::bss::Protection::Wpa1Wpa2Personal
                         | wlan_common::bss::Protection::Wpa2Personal => true,
                         wlan_common::bss::Protection::Wpa2Wpa3Personal => {
-                            fail.status_code == fidl_ieee80211::StatusCode::EstablishRsnaFailure
+                            status_code == fidl_ieee80211::StatusCode::EstablishRsnaFailure
                         }
                         _ => false,
                     };
-                    if fail.is_credential_rejected && is_wpa_psk {
+                    if is_credential_rejected && is_wpa_psk {
                         send_wpa_psk_bad_credential_events(
-                            fail.bss.bssid,
-                            &fail.bss.ssid,
+                            bss.bssid,
+                            &bss.ssid,
                             &mut sta_iface_state.lock(),
+                            wake_lease.as_ref(),
                         );
                     } else {
                         let event =
                             fidl_wlanix::SupplicantStaIfaceCallbackOnAssociationRejectedRequest {
-                                ssid: Some(fail.bss.ssid.to_vec()),
-                                bssid: Some(fail.bss.bssid.to_array()),
-                                status_code: Some(fail.status_code),
-                                timed_out: Some(fail.timed_out),
+                                ssid: Some(bss.ssid.to_vec()),
+                                bssid: Some(bss.bssid.to_array()),
+                                status_code: Some(status_code),
+                                timed_out: Some(timed_out),
+                                wake_lease: wake_lease
+                                    .as_ref()
+                                    .and_then(WakeLease::duplicate_token),
                                 ..Default::default()
                             };
                         maybe_run_callback(
                             "SupplicantStaIfaceCallbackProxy::onAssociationRejected",
-                            |callback_proxy| callback_proxy.on_association_rejected(&event),
+                            |callback_proxy| callback_proxy.on_association_rejected(event),
                             &mut sta_iface_state.lock().callback,
                         );
                     }
-                    (fail.status_code, None, None)
+                    (status_code, None, None)
                 }
                 Err(e) => {
                     error!("Error while connecting to network: {}", e);
@@ -2042,8 +2108,7 @@ async fn handle_supplicant_sta_iface_request<I: IfaceManager, P: PowerManager>(
                             .connection_signal_report
                             .map(|conn| {
                                 let tx_bitrate_mbps = conn.tx_rate_500kbps.unwrap_or(0) / 2;
-                                // TODO(496331508): Rx rate is not sent up in get_signal_report yet.
-                                let rx_bitrate_mbps = 0;
+                                let rx_bitrate_mbps = conn.rx_rate_500kbps.unwrap_or(0) / 2;
                                 let current_rssi_dbm = conn.rssi_dbm.unwrap_or(0) as i32;
 
                                 let frequency_mhz = match (conn.primary, conn.bandwidth) {
@@ -2366,7 +2431,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                             get_supported_frequencies(),
                         )]]),
                         // Scan capabilities
-                        Nl80211Attr::MaxScanSsids(32),
+                        Nl80211Attr::MaxScanSsids(MAX_SCAN_SSIDS as u8),
                         Nl80211Attr::MaxScheduledScanSsids(32),
                         Nl80211Attr::MaxMatchSets(32),
                         // Feature flags
@@ -2410,13 +2475,19 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         .map(|conn| (conn.tx_total, conn.rx_unicast_total, conn.tx_drop))
                         .unwrap_or((None, None, None));
 
-                    let (rssi, tx_rate) = client_iface
+                    let (rssi, tx_rate_100kbps, rx_rate_100kbps) = client_iface
                         .get_signal_report()
                         .await
                         .ok()
                         .and_then(|report| report.connection_signal_report)
-                        .map(|report| (report.rssi_dbm, report.tx_rate_500kbps.map(|r| r * 5)))
-                        .unwrap_or((None, None));
+                        .map(|report| {
+                            (
+                                report.rssi_dbm,
+                                report.tx_rate_500kbps.map(|r| r * 5),
+                                report.rx_rate_500kbps.map(|r| r * 5),
+                            )
+                        })
+                        .unwrap_or((None, None, None));
 
                     // Signal, tx packets, and rx packets are expected to be present, so if they
                     // are missing use a default value. If the others are not available, do not
@@ -2454,7 +2525,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         );
                     }
 
-                    if let Some(rate) = tx_rate {
+                    if let Some(rate) = tx_rate_100kbps {
                         attrs.push(Nl80211StaInfoAttr::TxBitrate(vec![
                             Nl80211RateInfoAttr::Bitrate32(rate),
                         ]));
@@ -2463,6 +2534,12 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                             "Tx rate missing in signal report for GetStation".to_string(),
                             log::Level::Warn,
                         );
+                    }
+
+                    if let Some(rate) = rx_rate_100kbps {
+                        attrs.push(Nl80211StaInfoAttr::RxBitrate(vec![
+                            Nl80211RateInfoAttr::Bitrate32(rate),
+                        ]));
                     }
 
                     responder
@@ -2523,15 +2600,44 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                         channels.dedup();
                     }
 
+                    let raw_ssids = message.payload.attrs.iter().find_map(|attr| match attr {
+                        Nl80211Attr::ScanSsids(ssids) => Some(ssids),
+                        _ => None,
+                    });
+                    let ssids: Vec<Ssid> = match raw_ssids {
+                        Some(raw_ssids) => {
+                            if raw_ssids.len() > MAX_SCAN_SSIDS {
+                                responder.take().send(Err(zx::sys::ZX_ERR_INVALID_ARGS)).context(
+                                    "sending error status for TriggerScan with too many SSIDs",
+                                )?;
+                                bail!(
+                                    "TriggerScan requested too many scan SSIDs: {}",
+                                    raw_ssids.len()
+                                );
+                            }
+                            match raw_ssids.iter().map(|s| Ssid::try_from(&s[..])).collect() {
+                                Ok(ssids) => ssids,
+                                Err(e) => {
+                                    responder.take().send(Err(zx::sys::ZX_ERR_INVALID_ARGS)).context(
+                                        "sending error status for TriggerScan with invalid SSIDs",
+                                    )?;
+                                    bail!("TriggerScan requested invalid scan SSIDs: {e}");
+                                }
+                            }
+                        }
+                        None => vec![],
+                    };
+                    let scan_type_str = if ssids.is_empty() { "Passive" } else { "Active" };
+
                     let wake_lease = power_manager.take_wake_lease("wlanix-trigger-scan").await;
                     responder
                         .take()
                         .send(Ok(vec![build_nl80211_ack()]))
                         .context("Failed to ack TriggerScan")?;
                     telemetry_sender.send(TelemetryEvent::ScanStart);
-                    match client_iface.trigger_scan(None, channels).await {
+                    match client_iface.trigger_scan(ssids, channels).await {
                         Ok(ScanEnd::Complete) => {
-                            info!("Passive scan completed successfully");
+                            info!("{scan_type_str} scan completed successfully");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Complete {
                                     num_results: client_iface.get_last_scan_results().len(),
@@ -2543,7 +2649,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                                 .send_new_scan_results(iface_id, wake_lease.as_ref());
                         }
                         Ok(ScanEnd::Cancelled) => {
-                            info!("Passive scan terminated");
+                            info!("{scan_type_str} scan terminated");
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Cancelled,
                             });
@@ -2553,7 +2659,7 @@ async fn handle_nl80211_message<I: IfaceManager, P: PowerManager>(
                                 .send_scan_aborted(iface_id, wake_lease.as_ref());
                         }
                         Err(e) => {
-                            error!("Failed to run passive scan: {:?}", e);
+                            error!("Failed to run {scan_type_str} scan: {:?}", e);
                             telemetry_sender.send(TelemetryEvent::ScanResult {
                                 result: wlan_telemetry::ScanResult::Failed,
                             });
@@ -5225,10 +5331,10 @@ mod tests {
         network.clear_bssid().expect("ClearBssid failed");
 
         assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
-        assert!(test.power_manager.calls.lock().contains(&"wlanix-select-connect".to_string()));
-        // The duplicated wake lease baton remains active while `Nl80211Multicast`
-        // notifications are still unread in their channels.
-        assert!(!test.power_manager.is_lease_dropped("wlanix-select-connect"));
+        assert!(test.power_manager.calls.lock().contains(&SELECT_CONNECT_WAKE_LEASE.to_string()));
+        // The duplicated wake lease baton remains active while `OnStateChanged` and
+        // `Nl80211Multicast` notifications are still unread in their channels.
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
 
         let iface_calls = test.iface_manager.get_iface_call_history();
         let (ssid, credential, bssid) = assert_matches!(
@@ -5250,6 +5356,9 @@ mod tests {
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+        assert!(on_state_changed.wake_lease.is_some());
+        drop(on_state_changed);
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5259,11 +5368,14 @@ mod tests {
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+        assert!(on_state_changed.wake_lease.is_some());
+        drop(on_state_changed);
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
 
         let mcast_msg = test.run(&mut exec, next_mcast);
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
         assert!(mcast_msg.payload.attrs.contains(&Nl80211Attr::Mac([42, 42, 42, 42, 42, 42])));
-        assert!(test.power_manager.is_lease_dropped("wlanix-select-connect"));
+        assert!(test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
         assert_matches!(
             test.telemetry_receiver.try_recv(),
             Ok(TelemetryEvent::ConnectResult { result, bss, .. }) => {
@@ -5812,6 +5924,7 @@ mod tests {
             is_credential_rejected: true,
             timed_out: false,
             is_owe_transition: false,
+            wake_lease: None,
         });
 
         let supplicant = test.get_supplicant();
@@ -5844,6 +5957,7 @@ mod tests {
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+        assert!(on_state_changed.wake_lease.is_some());
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5856,6 +5970,7 @@ mod tests {
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+        assert!(on_state_changed.wake_lease.is_some());
 
         let on_disconnected = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5867,6 +5982,7 @@ mod tests {
             on_disconnected.reason_code,
             Some(fidl_ieee80211::ReasonCode::FourwayHandshakeTimeout)
         );
+        assert!(on_disconnected.wake_lease.is_some());
 
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
@@ -5879,6 +5995,7 @@ mod tests {
         assert_eq!(on_state_changed.bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(on_state_changed.id, Some(1));
         assert_eq!(on_state_changed.ssid, Some(vec![b'f', b'o', b'o']));
+        assert!(on_state_changed.wake_lease.is_some());
     }
 
     #[test_case(
@@ -5920,6 +6037,7 @@ mod tests {
             is_credential_rejected,
             timed_out: false,
             is_owe_transition: false,
+            wake_lease: None,
         });
 
         let supplicant = test.get_supplicant();
@@ -5986,6 +6104,10 @@ mod tests {
             reason_code: fidl_fuchsia_wlan_ieee80211::ReasonCode::ReasonInactivity,
         });
         let mocked_is_sme_reconnecting = false;
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        test.power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
         {
             let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
@@ -5997,17 +6119,29 @@ mod tests {
                         is_sme_reconnecting: mocked_is_sme_reconnecting,
                         disconnect_source: mocked_disconnect_source,
                     },
-                    None,
+                    Some(sme_wake_lease),
                 )
                 .expect("Failed to send OnDisconnect");
         }
         test.run_daemon_until_stalled(&mut exec);
 
-        assert!(test.power_manager.calls.lock().contains(&"wlanix-process-disconnect".to_string()));
+        assert!(test.power_manager.was_driver_lease_alive_at_take(PROCESS_DISCONNECT_WAKE_LEASE));
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(
+            test.power_manager.calls.lock().contains(&PROCESS_DISCONNECT_WAKE_LEASE.to_string())
+        );
         assert_matches!(
             test.run(&mut exec, cb_stream.next()),
-            Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { .. }))
+            Some(Ok(
+                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnDisconnected { payload, .. }
+            )) if payload.wake_lease.is_some()
         );
+        assert!(!test.power_manager.is_lease_dropped(PROCESS_DISCONNECT_WAKE_LEASE));
+
         let on_state_changed = assert_matches!(
             test.run(&mut exec, cb_stream.next()),
             Some(Ok(fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. })) => payload
@@ -6016,18 +6150,34 @@ mod tests {
             on_state_changed.new_state,
             Some(fidl_wlanix::StaIfaceCallbackState::Disconnected)
         );
-        assert!(!test.power_manager.is_lease_dropped("wlanix-process-disconnect"));
+        assert!(on_state_changed.wake_lease.is_some());
+        drop(on_state_changed);
+        assert!(!test.power_manager.is_lease_dropped(PROCESS_DISCONNECT_WAKE_LEASE));
 
         let mcast_msg = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
         assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
-        assert!(test.power_manager.is_lease_dropped("wlanix-process-disconnect"));
+        assert!(test.power_manager.is_lease_dropped(PROCESS_DISCONNECT_WAKE_LEASE));
 
         let iface_calls = test.iface_manager.get_iface_call_history();
-        let disconnect_info = assert_matches!(
-            iface_calls.lock().pop().expect("iface call history should not be empty"),
-            ClientIfaceCall::OnDisconnect { info } => info
+        let mut iface_calls = iface_calls.lock();
+        let (disconnect_bssid, disconnect_info) = assert_matches!(
+            iface_calls.pop().expect("iface call history should not be empty"),
+            ClientIfaceCall::OnDisconnect { bssid, info } => (bssid, info)
         );
+        assert_eq!(disconnect_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
         assert_eq!(disconnect_info, mocked_disconnect_source);
+        let (reported_bssid, reported_source, connected_duration) = assert_matches!(
+            iface_calls.pop().expect("iface call history should include ReportDisconnect"),
+            ClientIfaceCall::ReportDisconnect { bssid, source, connected_duration } => {
+                (bssid, source, connected_duration)
+            }
+        );
+        assert_eq!(reported_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
+        assert_eq!(reported_source, mocked_disconnect_source);
+        assert_eq!(
+            connected_duration,
+            zx::BootDuration::from_nanos(connection_length_nanos.into())
+        );
 
         assert_matches!(
             test.telemetry_receiver.try_recv(),
@@ -6116,6 +6266,23 @@ mod tests {
             }
         );
 
+        // We should also report the disconnect to the scorer immediately, even while reconnecting.
+        {
+            let iface_calls = test.iface_manager.get_iface_call_history();
+            let (reported_bssid, reported_source, connected_duration) = assert_matches!(
+                iface_calls.lock().pop().expect("iface call history should include ReportDisconnect"),
+                ClientIfaceCall::ReportDisconnect { bssid, source, connected_duration } => {
+                    (bssid, source, connected_duration)
+                }
+            );
+            assert_eq!(reported_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
+            assert_eq!(reported_source, mocked_disconnect_source);
+            assert_eq!(
+                connected_duration,
+                zx::BootDuration::from_nanos(connection_length_nanos.into())
+            );
+        }
+
         // Send and process the reconnect result.
         {
             let client_iface = test.iface_manager.get_client_iface();
@@ -6153,11 +6320,19 @@ mod tests {
             assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
 
             let iface_calls = test.iface_manager.get_iface_call_history();
-            let disconnect_info = assert_matches!(
-                iface_calls.lock().pop().expect("iface call history should not be empty"),
-                ClientIfaceCall::OnDisconnect { info } => info
+            let mut iface_calls = iface_calls.lock();
+            let (disconnect_bssid, disconnect_info) = assert_matches!(
+                iface_calls.pop().expect("iface call history should not be empty"),
+                ClientIfaceCall::OnDisconnect { bssid, info } => (bssid, info)
             );
+            assert_eq!(disconnect_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
             assert_eq!(disconnect_info, mocked_disconnect_source);
+            assert!(
+                !iface_calls
+                    .iter()
+                    .any(|call| matches!(call, ClientIfaceCall::ReportDisconnect { .. })),
+                "ReportDisconnect should not be called twice when SME reconnect fails"
+            );
         } else {
             // Still no messages, since the reconnect was successful.
             assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);
@@ -6199,16 +6374,31 @@ mod tests {
             Ok(())
         );
 
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        test.power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
         {
             let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_rssi_threshold_breached(-85, None)
+                .send_on_rssi_threshold_breached(-85, Some(sme_wake_lease))
                 .expect("Failed to send OnRssiThresholdBreached");
         }
         test.run_daemon_until_stalled(&mut exec);
+
+        assert!(
+            test.power_manager
+                .was_driver_lease_alive_at_take(PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE)
+        );
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!test.power_manager.is_lease_dropped(PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE));
 
         let iface_calls = test.iface_manager.get_iface_call_history();
         let rssi_dbm = assert_matches!(
@@ -6221,7 +6411,7 @@ mod tests {
             test.power_manager
                 .calls
                 .lock()
-                .contains(&"wlanix-process-rssi-threshold-breached".to_string())
+                .contains(&PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE.to_string())
         );
 
         let event = assert_matches!(
@@ -6231,6 +6421,9 @@ mod tests {
         assert_eq!(event.cmd_id, Some(42));
         assert_eq!(event.curr_bssid, Some([42, 42, 42, 42, 42, 42]));
         assert_eq!(event.curr_rssi_dbm, Some(-85));
+        assert!(event.wake_lease.is_some());
+        drop(event);
+        assert!(test.power_manager.is_lease_dropped(PROCESS_RSSI_THRESHOLD_BREACHED_WAKE_LEASE));
     }
 
     #[fuchsia::test]
@@ -6245,6 +6438,7 @@ mod tests {
             connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
                 rssi_dbm: Some(-53),
                 tx_rate_500kbps: Some(300),
+                rx_rate_500kbps: Some(144),
                 primary: Some(fidl_fuchsia_wlan_ieee80211::ChannelNumber {
                     band: fidl_fuchsia_wlan_ieee80211::WlanBand::FiveGhz,
                     number: 36,
@@ -6263,8 +6457,23 @@ mod tests {
 
         assert_eq!(result.current_rssi_dbm, Some(-53));
         assert_eq!(result.tx_bitrate_mbps, Some(150)); // 300 / 2
-        assert_eq!(result.rx_bitrate_mbps, Some(0)); // TODO(496331508): Rx rate isn't implemented yet
+        assert_eq!(result.rx_bitrate_mbps, Some(72)); // 144 / 2
         assert_eq!(result.frequency_mhz, Some(5180)); // Channel 36 center freq
+
+        // Also verify behavior when rx_rate_500kbps is None
+        let mock_report_no_rx_rate = fidl_fuchsia_wlan_stats::SignalReport {
+            connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
+                rssi_dbm: Some(-53),
+                tx_rate_500kbps: Some(300),
+                rx_rate_500kbps: None,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        test.iface_manager.get_client_iface().signal_report.lock().replace(mock_report_no_rx_rate);
+        let result = test.run(&mut exec, sta_iface.get_signal_poll_results()).unwrap().unwrap();
+        assert_eq!(result.tx_bitrate_mbps, Some(150));
+        assert_eq!(result.rx_bitrate_mbps, Some(0));
     }
 
     #[fuchsia::test]
@@ -6282,20 +6491,31 @@ mod tests {
             disconnect_info: None,
             is_credential_rejected: false,
         };
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        test.power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
         {
             let client_iface = test.iface_manager.get_client_iface();
             let transaction_handle = client_iface.transaction_handle.lock();
             transaction_handle
                 .as_ref()
                 .expect("No control handle found")
-                .send_on_roam_result(&mocked_roam_result, None)
+                .send_on_roam_result(&mocked_roam_result, Some(sme_wake_lease))
                 .expect("Failed to send OnRoamResult");
         }
         test.run_daemon_until_stalled(&mut exec);
 
-        assert!(
-            test.power_manager.calls.lock().contains(&"wlanix-process-roam-result".to_string())
+        assert!(test.power_manager.was_driver_lease_alive_at_take(PROCESS_ROAM_RESULT_WAKE_LEASE));
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
         );
+        assert!(
+            test.power_manager.calls.lock().contains(&PROCESS_ROAM_RESULT_WAKE_LEASE.to_string())
+        );
+        assert!(test.power_manager.is_lease_dropped(PROCESS_ROAM_RESULT_WAKE_LEASE));
     }
 
     #[test_case(true)]
@@ -6483,6 +6703,8 @@ mod tests {
         let rssi = -53;
         let tx_rate_500kbps = 300;
         let expected_tx_bitrate = 1500; // 300 * 5 = 1500
+        let rx_rate_500kbps = 144;
+        let expected_rx_bitrate = 720; // 144 * 5 = 720
 
         // Build stats and signal report for testing iface to use
         {
@@ -6502,6 +6724,7 @@ mod tests {
                 connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
                     rssi_dbm: Some(rssi),
                     tx_rate_500kbps: Some(tx_rate_500kbps),
+                    rx_rate_500kbps: Some(rx_rate_500kbps),
                     bandwidth: Some(fidl_fuchsia_wlan_ieee80211::ChannelBandwidth::Cbw20),
                     vht_secondary_80_channel: None,
                     ..Default::default()
@@ -6532,6 +6755,40 @@ mod tests {
             rx_packets,
             rssi,
             expected_tx_bitrate,
+            Some(expected_rx_bitrate),
+        );
+
+        // Also verify that NL80211_STA_INFO_RX_BITRATE is omitted when rx_rate_500kbps is None
+        {
+            let client_iface = test.iface_manager.get_client_iface();
+            let signal_report = fidl_fuchsia_wlan_stats::SignalReport {
+                connection_signal_report: Some(fidl_fuchsia_wlan_stats::ConnectionSignalReport {
+                    rssi_dbm: Some(rssi),
+                    tx_rate_500kbps: Some(tx_rate_500kbps),
+                    rx_rate_500kbps: None,
+                    bandwidth: Some(fidl_fuchsia_wlan_ieee80211::ChannelBandwidth::Cbw20),
+                    vht_secondary_80_channel: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            client_iface.signal_report.lock().replace(signal_report);
+        }
+        let responses = deserialize(
+            test.run(&mut exec, nl80211.message_v2(&get_station_message)).unwrap().unwrap(),
+        );
+        let message = assert_matches!(
+            &responses[0],
+            fidl_wlanix::Nl80211Message::Message(fidl_wlanix::Message { payload }) => payload
+        );
+        verify_get_station_response(
+            message,
+            tx_packets,
+            tx_failed,
+            rx_packets,
+            rssi,
+            expected_tx_bitrate,
+            None,
         );
     }
 
@@ -6542,6 +6799,7 @@ mod tests {
         expected_rx_packets: u32,
         expected_rssi: i8,
         expected_tx_bitrate: u32,
+        expected_rx_bitrate: Option<u32>,
     ) {
         // Constants are from `crate::nl80211::constants`, which isn't exposed
         // because they aren't meant to be used directly.
@@ -6551,6 +6809,7 @@ mod tests {
         const NL80211_STA_INFO_RX_PACKETS: u16 = 9;
         const NL80211_STA_INFO_TX_PACKETS: u16 = 10;
         const NL80211_STA_INFO_TX_FAILED: u16 = 12;
+        const NL80211_STA_INFO_RX_BITRATE: u16 = 14;
         const NL80211_RATE_INFO_BITRATE32: u16 = 5;
 
         // Verify that the response message type has type STA info.
@@ -6583,6 +6842,16 @@ mod tests {
                         }
                     }
                 }
+                NL80211_STA_INFO_RX_BITRATE => {
+                    let expected_rx =
+                        expected_rx_bitrate.expect("Unexpected NL80211_STA_INFO_RX_BITRATE");
+                    for rate_nla in NlasIterator::new(nla.value()) {
+                        let rate_nla = rate_nla.unwrap();
+                        if rate_nla.kind() == NL80211_RATE_INFO_BITRATE32 {
+                            assert_eq!(parse_u32(rate_nla.value()).unwrap(), expected_rx);
+                        }
+                    }
+                }
                 _ => {
                     panic!("Unexpected NLA kind: {}", nla.kind());
                 }
@@ -6599,12 +6868,16 @@ mod tests {
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_RX_PACKETS));
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_SIGNAL));
         assert!(attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_TX_BITRATE));
+        assert_eq!(
+            attrs.iter().any(|nla| nla.kind() == NL80211_STA_INFO_RX_BITRATE),
+            expected_rx_bitrate.is_some()
+        );
 
         let attr_kinds: HashSet<u16> = NlasIterator::new(sta_info.value())
             .map(|nla| nla.expect("Failed to parse NLA").kind())
             .collect();
 
-        let expected_kinds: HashSet<u16> = [
+        let mut expected_kinds: HashSet<u16> = [
             NL80211_STA_INFO_TX_PACKETS,
             NL80211_STA_INFO_TX_FAILED,
             NL80211_STA_INFO_RX_PACKETS,
@@ -6613,6 +6886,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
+        if expected_rx_bitrate.is_some() {
+            expected_kinds.insert(NL80211_STA_INFO_RX_BITRATE);
+        }
 
         assert_eq!(attr_kinds, expected_kinds);
     }
@@ -7350,8 +7626,79 @@ mod tests {
         let calls = test.iface_manager.get_iface_call_history();
         assert!(calls.lock().iter().any(|c| matches!(
             c,
-            ClientIfaceCall::TriggerScan { channels } if *channels == expected_channels
+            ClientIfaceCall::TriggerScan { ssids, channels }
+                if ssids.is_empty() && *channels == expected_channels
         )));
+    }
+
+    #[test_case(
+        vec![b"TargetNetwork".to_vec()],
+        vec![Ssid::try_from("TargetNetwork").unwrap()];
+        "named ssid"
+    )]
+    #[test_case(vec![vec![]], vec![Ssid::empty()]; "wildcard ssid")]
+    #[test_case(vec![], vec![]; "empty ssid list")]
+    fn trigger_scan_ssids(raw_ssids: Vec<Vec<u8>>, expected_ssids: Vec<Ssid>) {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(raw_ssids),
+                Nl80211Attr::ScanFrequencies(vec![2412]),
+            ],
+        );
+        assert_matches!(test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)), Ok(Ok(_)));
+
+        let calls = test.iface_manager.get_iface_call_history();
+        assert!(calls.lock().iter().any(|c| matches!(
+            c,
+            ClientIfaceCall::TriggerScan { ssids, channels }
+                if *ssids == expected_ssids && *channels == vec![1]
+        )));
+    }
+
+    #[test]
+    fn trigger_scan_invalid_ssid_len_rejected() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let invalid_ssid = vec![b'a'; 33];
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(vec![invalid_ssid]),
+            ],
+        );
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
+        );
+    }
+
+    #[test]
+    fn trigger_scan_too_many_ssids_rejected() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let nl80211 = test.get_nl80211();
+
+        let ssids = (0..=MAX_SCAN_SSIDS).map(|i| format!("ssid{i}").into_bytes()).collect();
+        let trigger_scan_message = build_nl80211_message(
+            Nl80211Cmd::TriggerScan,
+            vec![
+                Nl80211Attr::IfaceIndex(ifaces::test_utils::FAKE_IFACE_RESPONSE.id.into()),
+                Nl80211Attr::ScanSsids(ssids),
+            ],
+        );
+        assert_eq!(
+            test.run(&mut exec, nl80211.message_v2(&trigger_scan_message)).unwrap(),
+            Err(zx::sys::ZX_ERR_INVALID_ARGS)
+        );
     }
 
     #[test_case(vec![]; "empty frequencies")]
@@ -8470,5 +8817,69 @@ mod tests {
         assert_matches!(exec.run_until_stalled(&mut serve_fut), Poll::Pending);
         assert_matches!(exec.run_until_stalled(&mut after_resume_fut), Poll::Ready(Ok(())));
         assert_matches!(telemetry_rx.try_recv(), Err(_));
+    }
+
+    #[fuchsia::test]
+    fn test_select_connect_failure_forwards_wake_lease() {
+        let mut exec = fasync::TestExecutor::new();
+        let mut test = WlanixTestHelper::new(TestIfaceManager::new_with_client());
+        let supplicant = test.get_supplicant();
+        let nl80211 = test.get_nl80211();
+        let mut mcast_stream = test.get_nl80211_multicast(&nl80211, "mlme");
+        let sta_iface = test.get_supplicant_sta_iface(&supplicant, FAKE_IFACE_NAME);
+        let mut cb_stream = test.register_supplicant_sta_iface_callback(&sta_iface);
+        let network = test.add_supplicant_sta_network(&sta_iface);
+        test.run_daemon_until_stalled(&mut exec);
+
+        *test.iface_manager.get_client_iface().connect_success.lock() = false;
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        *test.iface_manager.get_client_iface().connect_wake_lease.lock() =
+            Some(WakeLease::from_token(sme_wake_lease));
+
+        network
+            .set_ssid(&fidl_wlanix::SupplicantStaNetworkSetSsidRequest {
+                ssid: Some(vec![b'f', b'o', b'o']),
+                ..Default::default()
+            })
+            .expect("set_ssid failed");
+        assert_eq!(test.run(&mut exec, network.select()).unwrap(), Ok(()));
+
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
+
+        let associating = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(
+                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnStateChanged { payload, .. }
+            )) => payload
+        );
+        assert_eq!(associating.new_state, Some(fidl_wlanix::StaIfaceCallbackState::Associating));
+        assert!(associating.wake_lease.is_some());
+        drop(associating);
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
+
+        let reject = assert_matches!(
+            test.run(&mut exec, cb_stream.next()),
+            Some(Ok(
+                fidl_wlanix::SupplicantStaIfaceCallbackRequest::OnAssociationRejected {
+                    payload,
+                    ..
+                }
+            )) => payload
+        );
+        assert!(reject.wake_lease.is_some());
+        drop(reject);
+
+        // Still held by the unread Nl80211Multicast notification.
+        assert!(!test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
+
+        let mcast_msg = test.run(&mut exec, next_mcast_message(&mut mcast_stream));
+        assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Connect);
+
+        assert!(test.power_manager.is_lease_dropped(SELECT_CONNECT_WAKE_LEASE));
     }
 }

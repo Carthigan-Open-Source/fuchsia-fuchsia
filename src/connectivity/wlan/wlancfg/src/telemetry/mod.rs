@@ -1585,7 +1585,11 @@ impl Telemetry {
                     if let Some(rssi) = report.rssi_dbm {
                         state.ap_state.tracked.signal.rssi_dbm = rssi;
                         self.stats_logger
-                            .log_signal_report_metrics(rssi, report.tx_rate_500kbps)
+                            .log_signal_report_metrics(
+                                rssi,
+                                report.tx_rate_500kbps,
+                                report.rx_rate_500kbps,
+                            )
                             .await;
                     }
                     if let Some(snr) = report.snr_db {
@@ -3223,7 +3227,12 @@ impl StatsLogger {
         ));
     }
 
-    async fn log_signal_report_metrics(&mut self, rssi: i8, _tx_rate_500kbps: Option<u32>) {
+    async fn log_signal_report_metrics(
+        &mut self,
+        rssi: i8,
+        _tx_rate_500kbps: Option<u32>,
+        _rx_rate_500kbps: Option<u32>,
+    ) {
         // The range of the RSSI histogram is -128 to 0 with bucket size 1. The buckets are:
         //     bucket 0: reserved for underflow, although not possible with i8
         //     bucket 1: -128
@@ -3238,7 +3247,8 @@ impl StatsLogger {
             .or_insert(fidl_fuchsia_metrics::HistogramBucket { index, count: 0 });
         entry.count += 1;
 
-        // TODO(b/495495294): Create a Cobalt metric ID for negotiated data rate and use it to log `tx_rate_500kbps`.
+        // TODO(b/495495294): Create Cobalt metric IDs for negotiated data rates and use them to log
+        // `tx_rate_500kbps` and `rx_rate_500kbps`.
     }
 
     async fn log_signal_velocity_metrics(&mut self, rssi_velocity: f64) {

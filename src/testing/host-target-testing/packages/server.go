@@ -19,8 +19,7 @@ import (
 	"strings"
 	"time"
 
-	tuf_data "github.com/theupdateframework/go-tuf/data"
-
+	"go.fuchsia.dev/fuchsia/src/sys/pkg/lib/repo"
 	"go.fuchsia.dev/fuchsia/src/testing/host-target-testing/build"
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 )
@@ -173,33 +172,6 @@ func genConfig(dir string, localHostname string, repoName string, port int) (con
 		Value string `json:"value"`
 	}
 
-	getRootKeys := func(root *tuf_data.Root) ([]keyConfig, error) {
-		rootKeys := make(map[string]struct{})
-		if role, ok := root.Roles["root"]; ok {
-			for _, id := range role.KeyIDs {
-				if key, ok := root.Keys[id]; ok {
-					switch key.Type {
-					case tuf_data.KeyTypeEd25519:
-						var kv struct {
-							Public tuf_data.HexBytes `json:"public"`
-						}
-						if err := json.Unmarshal(key.Value, &kv); err != nil {
-							return nil, fmt.Errorf("failed to unmarshal key: %w", err)
-						}
-						rootKeys[kv.Public.String()] = struct{}{}
-					default:
-						return nil, fmt.Errorf("unexpected key type: %q", key.Type)
-					}
-				}
-			}
-		}
-		rootKeyConfigs := make([]keyConfig, 0, len(rootKeys))
-		for key := range rootKeys {
-			rootKeyConfigs = append(rootKeyConfigs, keyConfig{"ed25519", key})
-		}
-		return rootKeyConfigs, nil
-	}
-
 	type mirrorConfig struct {
 		MirrorURL string `json:"mirror_url"`
 		Subscribe bool   `json:"subscribe"`
@@ -223,19 +195,23 @@ func genConfig(dir string, localHostname string, repoName string, port int) (con
 	}
 	defer f.Close()
 
-	var signed tuf_data.Signed
+	var signed repo.Signed
 	if err := json.NewDecoder(f).Decode(&signed); err != nil {
 		return "", "", nil, err
 	}
 
-	var root tuf_data.Root
+	var root repo.Root
 	if err := json.Unmarshal(signed.Signed, &root); err != nil {
 		return "", "", nil, err
 	}
 
-	rootKeys, err := getRootKeys(&root)
+	repoRootKeys, err := repo.GetRootKeys(&root)
 	if err != nil {
 		return "", "", nil, err
+	}
+	rootKeys := make([]keyConfig, 0, len(repoRootKeys))
+	for _, key := range repoRootKeys {
+		rootKeys = append(rootKeys, keyConfig{Type: repo.KeyTypeEd25519, Value: key.ED25519Key})
 	}
 
 	hostname := strings.ReplaceAll(localHostname, "%", "%25")

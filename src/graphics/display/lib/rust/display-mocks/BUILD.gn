@@ -74,8 +74,4 @@ fuchsia_unittest_package("display-mocks-test") {
   package_name = "display-mocks-test-gn"
   component_name = "display-mocks-test"
   deps = [ ":display-mocks_test" ]
-  visibility = [
-    ":*",
-    "//src/graphics:*",
-  ]
 }

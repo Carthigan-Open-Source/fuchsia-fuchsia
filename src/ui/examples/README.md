@@ -12,7 +12,7 @@ keyboard input handling.
 | [`snake-flatland`](snake-flatland/) | Rust (2024) | `Flatland2` (`FlatlandFactory`) | Solid-color `Layer`s (no buffers) | `GraphicalPresenter` | Touch (swipes + taps), Mouse, Keyboard (`input3`), `Focuser` |
 | [`simplest-app-flatland`](simplest-app-flatland/) | Rust (2024) | Classic `Flatland` | Single `CreateFilledRect` | `GraphicalPresenter` or `ViewProvider` | Touch, Mouse, Keyboard (`input3`), `Focuser`, Tracing |
 | [`flatland-rainbow`](flatland-rainbow/) | Rust (2024) | Classic `Flatland` | CPU (`sysmem2`) or Vulkan (`ash`) | `ViewProvider` or `GraphicalPresenter` | Touch, Mouse (logged), `ViewRefFocused`, `ThroughputScheduler`, Tracing |
-| [`simplest_sysmem`](simplest_sysmem/) | C++ (HLCPP) | Classic `Flatland` | CPU (`sysmem2` VMO / `libpng`) or `CreateFilledRect` | `ViewProvider` | Packaged PNG decoding (`libpng`) |
+| [`simplest_sysmem`](simplest_sysmem/) | C++ (Natural) | Classic `Flatland` | CPU (`sysmem2` VMO / `libpng`) or `CreateFilledRect` | `ViewProvider` | Packaged PNG decoding (`libpng`) |
 | [`screen_recording`](screen_recording/) | C++ (Natural / Wire) | Classic `Flatland` | Zero-copy `ScreenCapture` `sysmem2` + `CreateFilledRect` | `ViewProvider` | `fuchsia.ui.composition.internal.ScreenCapture` |
 | [`escher-flatland`](escher-flatland/) | C++ (Natural) | Classic `Flatland` (`escher_flatland`) | Escher (Vulkan) | `GraphicalPresenter` | Minimal `escher_flatland` integration |
 | [`escher`](escher/) (`rainfall`) | C++ (Natural) | `VkImagePipeSurfaceFUCHSIA` (swapchain layer) | Escher `RectangleCompositor` | `GraphicalPresenter` (via layer) or raw display | Escher built-in flatland shaders, `DemoHarness` (`_on_scenic` / `_on_fb`) |
@@ -149,7 +149,7 @@ Launch any session-compatible example on a running device or emulator with `ffx 
 ffx session add --name snake-flatland fuchsia-pkg://fuchsia.com/flatland-examples#meta/snake-flatland.cm
 ```
 
-To run the unit tests for the examples (`//src/ui/examples:tests` currently includes `flatland-rainbow-tests` and `snake-flatland-tests`; `//src/ui/examples/escher/test:escher_examples_test` can be built and run separately):
+To run the unit tests for the examples (`//src/ui/examples:tests` currently includes `flatland-rainbow-tests`, `simplest_sysmem_tests`, and `snake-flatland-tests`; `//src/ui/examples/escher/test:escher_examples_test` can be built and run separately):
 
 ```sh
 fx test //src/ui/examples:tests

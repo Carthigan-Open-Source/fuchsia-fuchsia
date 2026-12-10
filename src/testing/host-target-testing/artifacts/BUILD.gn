@@ -64,9 +64,5 @@ if (is_host) {
       "build_test.go",
     ]
     embed = [ ":artifacts" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
   }
 }

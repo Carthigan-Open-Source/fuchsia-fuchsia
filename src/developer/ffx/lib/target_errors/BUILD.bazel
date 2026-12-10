@@ -14,6 +14,7 @@ rustc_library(
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_deps = [
+        "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:regex",
     ],
     version = "0.1.0",
@@ -23,6 +24,7 @@ rustc_library(
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/fidl:fuchsia.developer.ffx_rust_common",
         "//src/developer/ffx/lib/errors:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/traceable_error:lib",
         "//src/lib/versioning/version-history/rust/data",
         "//third_party/rust_crates/vendor:thiserror",

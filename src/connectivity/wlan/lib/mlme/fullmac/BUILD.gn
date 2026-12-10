@@ -120,8 +120,4 @@ fuchsia_unittest_package("wlan-fullmac-mlme-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

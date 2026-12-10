@@ -12,7 +12,6 @@
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -51,7 +50,8 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   // async teardown tasks return without dereferencing |this|.
   virtual ~EndpointServer();
 
-  // Connects to the EndpointServer.
+  // Connects to the EndpointServer. Asserts that |server_end| is valid and no active binding
+  // exists. Prefer TryConnect() in production drivers to handle errors cleanly.
   void Connect(async_dispatcher_t* dispatcher,
                fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
@@ -65,8 +65,8 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
       async_dispatcher_t* dispatcher,
       fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
-  // Closes any active client connections with |close_epitaph|, suppresses their asynchronous
-  // OnUnbound callbacks, and moves registered VMOs to the deferred-unpin list. The caller is
+  // Closes any active client connection with |close_epitaph|, suppresses its asynchronous
+  // OnUnbound callback, and moves registered VMOs to the deferred-unpin list. The caller is
   // responsible for canceling active hardware transfers, waiting for hardware DMA to drain, and
   // calling UnpinDeferredVmos() once idle. Must be serialized on the same synchronized dispatcher
   // as Endpoint FIDL handlers and OnUnbound().
@@ -128,11 +128,6 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   virtual void OnUnbound(fidl::UnbindInfo info,
                          fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
-  // Tags |request| with the currently active binding proxy (if untagged) so delayed
-  // RequestComplete() calls from retired bindings are dropped, and deferred get_iter() calls after
-  // binding retirement return ZX_ERR_CANCELED instead of resolving replacement-client VMOs.
-  void TagRequest(usb::FidlRequest& request) const;
-
   // Returns true if the controller still has in-flight hardware transfers that may access
   // registered VMOs. Invoked without |lock_| held on the synchronized dispatcher during
   // UnregisterVmos() and OnUnbound().
@@ -142,28 +137,20 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   class BindingProxy;
   class ScopedUnbinding;
   struct RegisteredVmo;
-  struct LegacyBinding {
-    std::shared_ptr<BindingProxy> proxy;
-    fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint> binding_ref;
-  };
   void BindServerLocked(async_dispatcher_t* dispatcher,
                         fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end)
       __TA_REQUIRES(lock_);
   void RetireActiveBindingLocked() __TA_REQUIRES(lock_);
-  std::vector<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>>
-  TakeAllBindingsLocked(zx_status_t close_epitaph) __TA_REQUIRES(lock_);
-  bool IsOriginActiveLocked(const std::shared_ptr<const std::atomic<bool>>& origin_active) const
-      __TA_REQUIRES(lock_);
-  void TagRequestLocked(usb::FidlRequest& request) const __TA_REQUIRES(lock_);
+  std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>>
+  TakeActiveBindingLocked(zx_status_t close_epitaph) __TA_REQUIRES(lock_);
+  bool IsOriginActiveLocked(uint64_t origin_generation) const __TA_REQUIRES(lock_);
   void PruneExpiredInFlightVmosLocked() const __TA_REQUIRES(lock_);
-  std::map<fuchsia_hardware_usb_request::VmoId, std::shared_ptr<RegisteredVmo>>
-  TakeRegisteredVmosLocked() __TA_REQUIRES(lock_);
 
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> binding_ref_
       __TA_GUARDED(lock_);
   std::shared_ptr<BindingProxy> active_proxy_ __TA_GUARDED(lock_);
-  std::vector<LegacyBinding> legacy_bindings_ __TA_GUARDED(lock_);
-  bool binding_replaced_ __TA_GUARDED(lock_) = false;
+  uint64_t binding_generation_ __TA_GUARDED(lock_) = 0;
+  uint64_t initial_generation_ __TA_GUARDED(lock_) = 0;
   const zx::bti& bti_;
   uint8_t ep_addr_;
   ScatterGatherSupport sg_support_;

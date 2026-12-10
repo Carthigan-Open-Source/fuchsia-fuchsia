@@ -7,21 +7,19 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
-class BitmapTest : public F2fsFakeDevTestFixture {
- public:
-  BitmapTest()
-      : F2fsFakeDevTestFixture(TestOptions{
-            .mount_options = {{MountOption::kInlineDentry, 1}},
-        }) {}
+class BitmapTest : public F2fsTest {
+ protected:
+  BitmapTest() : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 1)) {}
 
   zx::result<fbl::RefPtr<VnodeF2fs>> Create(std::string name, bool is_file = true) {
     zx::result vnode =
-        root_dir_->Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
+        root().Create(name, is_file ? fs::CreationType::kFile : fs::CreationType::kDirectory);
     if (vnode.is_error()) {
       return vnode.take_error();
     }
@@ -57,7 +55,7 @@ TEST_F(BitmapTest, GetBitmap) {
   ASSERT_TRUE(bits.is_ok());
 
   test_dir1->SetFlag(InodeInfoFlag::kInlineDentry);
-  fs_->GetNodeManager().GetNodePage(test_dir1->GetKey(), &dir1_node_page);
+  fs().GetNodeManager().GetNodePage(test_dir1->GetKey(), &dir1_node_page);
   bits = test_dir1->GetBitmap(dir1_node_page.CopyRefPtr());
   ASSERT_TRUE(bits.is_ok());
 
@@ -116,6 +114,34 @@ TEST_F(BitmapTest, CountBits) {
   }
   ASSERT_EQ(CountBits(bits, 0, kNumBits), kNumBits / 2);
   ASSERT_EQ(CountBits(bits, kNumBits, kNumBits), 0UL);
+}
+
+TEST_F(BitmapTest, CountBitsInRange) {
+  constexpr size_t kBitsPerWord = kBitsPerByte * sizeof(uint64_t);
+  constexpr size_t kNumBits = kBitsPerWord * 4;
+  RawBitmap bits;
+  bits.Reset(kNumBits);
+  ASSERT_EQ(bits.Set(0, kNumBits), ZX_OK);
+
+  // It counts only the bits in a range, which starts and ends in a word or across words.
+  EXPECT_EQ(CountBits(bits, 1, 0), 0UL);
+  EXPECT_EQ(CountBits(bits, 1, 1), 1UL);
+  EXPECT_EQ(CountBits(bits, kBitsPerWord, 4), 4UL);
+  EXPECT_EQ(CountBits(bits, kBitsPerWord - 1, 2), 2UL);
+  EXPECT_EQ(CountBits(bits, 3, kBitsPerWord * 2), kBitsPerWord * 2);
+  EXPECT_EQ(CountBits(bits, 0, kNumBits), kNumBits);
+  // A range is limited to the size of the bitmap.
+  EXPECT_EQ(CountBits(bits, kNumBits - 3, kBitsPerWord), 3UL);
+
+  // It counts the bits at their positions. Some bits are set in and out of the ranges below.
+  bits.Reset(kNumBits);
+  for (size_t bit : {size_t{0}, size_t{5}, kBitsPerWord - 1, kBitsPerWord + 2}) {
+    ASSERT_EQ(bits.SetOne(bit), ZX_OK);
+  }
+  EXPECT_EQ(CountBits(bits, 1, 4), 0UL);
+  EXPECT_EQ(CountBits(bits, 5, 1), 1UL);
+  EXPECT_EQ(CountBits(bits, 1, kBitsPerWord - 1), 2UL);
+  EXPECT_EQ(CountBits(bits, 6, kBitsPerWord), 2UL);
 }
 
 TEST_F(BitmapTest, CloneBits) {

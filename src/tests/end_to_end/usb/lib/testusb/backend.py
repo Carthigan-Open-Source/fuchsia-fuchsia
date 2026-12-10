@@ -128,6 +128,40 @@ class USBTestBackend(ABC):
             error_message="Bulk loopback test not implemented for backend",
         )
 
+    def run_interrupt_loopback(
+        self,
+        params: TestParams,
+        length_vary: bool = False,
+        is_short: bool = False,
+        is_zlp: bool = False,
+        test_id: int = 37,
+        test_name: str = "Test 37: LOOPBACK_INT_FIXED",
+        ep_out: int | None = None,
+        ep_in: int | None = None,
+    ) -> TestResult:
+        """Run bidirectional interrupt loopback test.
+
+        Args:
+            params: Test parameters controlling transfer length and iterations.
+            length_vary: If True, vary transfer lengths across iterations.
+            is_short: If True, test short packet handling.
+            is_zlp: If True, test zero-length packet handling.
+            test_id: Numerical identifier of the test case.
+            test_name: Human-readable name of the test case.
+            ep_out: Target interrupt OUT endpoint address.
+            ep_in: Target interrupt IN endpoint address.
+
+        Returns:
+            TestResult summarizing outcome and transfer metrics.
+        """
+        return TestResult(
+            test_id=test_id,
+            test_name=test_name,
+            status=TestStatus.SKIP,
+            duration_secs=0.0,
+            error_message="Interrupt loopback test not implemented for backend",
+        )
+
     def run_control_loopback(
         self,
         params: TestParams,

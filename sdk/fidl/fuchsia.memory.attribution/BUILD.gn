@@ -40,6 +40,7 @@ fidl("fuchsia.memory.attribution") {
     "//src/devices/bin/driver_manager_rust/*",
     "//src/memory/*",
     "//src/starnix/*",
+    "//src/storage/erofs/*",
     "//src/storage/fxfs/*",
     "//src/sys/component_manager/*",
     "//src/sys/lib/elf_runner/*",

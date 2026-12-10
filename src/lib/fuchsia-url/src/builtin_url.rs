@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::UrlParts;
 pub use crate::errors::ParseError;
-use crate::{Scheme, UrlParts};
 
 pub const SCHEME: &str = "fuchsia-builtin";
 
@@ -26,9 +26,9 @@ impl BuiltinUrl {
     }
 
     fn try_from_parts(
-        UrlParts { scheme, host, path, hash, resource, .. }: UrlParts,
+        UrlParts { scheme, host, path, hash, resource, .. }: UrlParts<'_>,
     ) -> Result<Self, ParseError> {
-        if scheme.ok_or(ParseError::MissingScheme)? != Scheme::Builtin {
+        if scheme.ok_or(ParseError::MissingScheme)? != SCHEME {
             return Err(ParseError::InvalidScheme);
         }
 
@@ -36,12 +36,12 @@ impl BuiltinUrl {
             return Err(ParseError::HostMustBeEmpty);
         }
 
-        if hash.is_some() {
-            return Err(ParseError::CannotContainHash);
-        }
-
         if path.is_some() {
             return Err(ParseError::PathMustBeRoot);
+        }
+
+        if hash.is_some() {
+            return Err(ParseError::CannotContainHash);
         }
 
         Ok(Self { resource })

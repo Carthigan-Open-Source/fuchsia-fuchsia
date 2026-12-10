@@ -45,9 +45,9 @@ static_library("entry_point") {
 
 executable("bin") {
   sources = [ "driver_host.cc" ]
+  exclude_toolchain_tags = [ "custom-runtime" ]
   output_name = "driver_host2"
   deps = [ ":entry_point" ]
-  exclude_toolchain_tags = [ "custom-runtime" ]
 }
 
 fuchsia_component_manifest("manifest") {

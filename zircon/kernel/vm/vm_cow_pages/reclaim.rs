@@ -87,26 +87,12 @@ pub struct VmCowReclaimSuccess {
     pub num_loaned_pages: u64,
 }
 
-/// See DiscardableVmoTracker::DebugDiscardablePageCounts().
-#[repr(C)]
+/// See [`DiscardableVmoTracker::debug_discardable_page_counts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct DiscardablePageCounts {
     pub locked: u64,
     pub unlocked: u64,
 }
-::zr::static_assert_size_and_align!(
-    DiscardablePageCounts,
-    core::mem::size_of::<bindings::VmCowPages_DiscardablePageCounts>(),
-    core::mem::align_of::<bindings::VmCowPages_DiscardablePageCounts>(),
-);
-::zr::static_assert!(
-    core::mem::offset_of!(DiscardablePageCounts, locked)
-        == core::mem::offset_of!(bindings::VmCowPages_DiscardablePageCounts, locked)
-);
-::zr::static_assert!(
-    core::mem::offset_of!(DiscardablePageCounts, unlocked)
-        == core::mem::offset_of!(bindings::VmCowPages_DiscardablePageCounts, unlocked)
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictionAction {
@@ -286,7 +272,8 @@ impl VmCowPages {
         // pinned (`pin_count != 0`) through the node it is mapped from and remains in that node's
         // page list while pinned, so no unpinned subrange of `self` or any descendant contains such
         // a page; thus every unpinned subrange satisfies
-        // `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+        // `VmObjectPaged::range_change_update_locked`'s safety preconditions. `deferred` was
+        // constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -537,7 +524,8 @@ impl VmCowPages {
         // Remove any mappings to this page before we remove it.
         // SAFETY: `token` is from `guard`, which holds `self`'s own lock, and `offset` is page
         // aligned (checked above). `page`, the only page in the range, has `pin_count == 0` (see
-        // above), so it is not pinned for a non-dynamic kernel mapping.
+        // above), so it is not pinned for a non-dynamic kernel mapping. `deferred` was
+        // constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -673,6 +661,7 @@ impl VmCowPages {
                 // page aligned per `# Safety`. Per the safety-usable invariant of
                 // `cannot_reclaim_page_locked`, `page`, the only page in the range, has
                 // `pin_count == 0`, so it is not pinned for a non-dynamic kernel mapping.
+                // `deferred` was constructed for `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -1251,10 +1240,9 @@ impl VmCowPages {
                     // SAFETY: Per the same invariant, `owner_ptr` is the back pointer of a page in
                     // the page list of its owner, so it points to that owner, a `VmCowPages`: it
                     // is not null and is aligned. The owner's lock is held as above, and a node
-                    // whose lock is held is live. `VmCowPages` wraps an `Opaque`, whose content is
-                    // in an `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the shared
-                    // reference conflicts with no other access. The reference is not used after
-                    // this expression.
+                    // whose lock is held is live. No `&mut VmCowPages` is created while a node is
+                    // live, so the shared reference conflicts with no other access. The reference
+                    // is not used after this expression.
                     unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
                 };
                 if owner_has_page_source
@@ -1430,10 +1418,9 @@ impl VmCowPages {
                                 // of a page in the page list of its owner, so it points to that
                                 // owner, a `VmCowPages`: it is not null and is aligned. The
                                 // owner's lock is held as above, and a node whose lock is held is
-                                // live. `VmCowPages` wraps an `Opaque`, whose content is in an
-                                // `UnsafeCell`, and no `&mut VmCowPages` is ever created, so the
-                                // shared reference conflicts with no other access. The reference
-                                // is not used after this expression.
+                                // live. No `&mut VmCowPages` is created while a node is live,
+                                // so the shared reference conflicts with no other access. The
+                                // reference is not used after this expression.
                                 unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
                             };
                         if owner_has_page_source {

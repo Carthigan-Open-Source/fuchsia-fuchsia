@@ -7,14 +7,20 @@
 #include <fidl/fuchsia.hardware.usb.descriptor/cpp/fidl.h>
 #include <fuchsia/hardware/usb/hub/c/banjo.h>
 #include <fuchsia/hardware/usb/request/c/banjo.h>
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/stdcompat/span.h>
-#include <lib/synchronous-executor/executor.h>
 #include <lib/zx/clock.h>
+#include <lib/zx/thread.h>
 #include <lib/zx/time.h>
 #include <string.h>
 #include <unistd.h>
 #include <zircon/process.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/time.h>
 
 #include <array>
@@ -29,36 +35,71 @@
 #include <usb/descriptors.h>
 #include <zxtest/zxtest.h>
 
-#include "lib/fpromise/promise.h"
-#include "src/devices/testing/mock-ddk/mock-device.h"
 #include "src/devices/usb/drivers/usb-hub/fake-device.h"
 
 namespace fdescriptor = fuchsia_hardware_usb_descriptor;
 
 namespace {
 template <EmulationMode mode>
-class UsbHarness : public zxtest::Test {
+class UsbHubEnvironment : public fdf_testing::Environment {
  public:
-  void SetUp() override {
-    parent_ = MockDevice::FakeRootParent();
-    device_.emplace(mode);
+  UsbHubEnvironment() : device_(mode) {}
+
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
 
     usb_protocol_t usb_proto;
     usb_bus_protocol_t bus_proto;
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
+    if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB, &usb_proto); status != ZX_OK) {
+      return zx::error(status);
+    }
+    if (zx_status_t status = device_.GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto);
+        status != ZX_OK) {
+      return zx::error(status);
+    }
 
-    usb_hub::UsbHubDevice::Bind(nullptr, reinterpret_cast<zx_device_t*>(parent_.get()));
+    compat::DeviceServer::BanjoConfig config{ZX_PROTOCOL_USB};
+    config.callbacks[ZX_PROTOCOL_USB] = [usb_proto]() {
+      return compat::DeviceServer::GenericProtocol{
+          .ops = usb_proto.ops,
+          .ctx = usb_proto.ctx,
+      };
+    };
+    config.callbacks[ZX_PROTOCOL_USB_BUS] = [bus_proto]() {
+      return compat::DeviceServer::GenericProtocol{
+          .ops = bus_proto.ops,
+          .ctx = bus_proto.ctx,
+      };
+    };
+    device_server_.Initialize(component::kDefaultInstance, std::nullopt, std::move(config));
+    return zx::make_result(device_server_.Serve(dispatcher, &to_driver_vfs));
+  }
 
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilInitReplyCalled();
-    device_->InitComplete();
-    ASSERT_TRUE(device_->HasOps());
+  FakeDevice& fake_device() { return device_; }
 
-    auto& queue = device_->GetStateChangeQueue();
+ private:
+  FakeDevice device_;
+  compat::DeviceServer device_server_;
+};
+
+template <EmulationMode mode>
+class UsbHubTestConfig final {
+ public:
+  using DriverType = usb_hub::UsbHubDevice;
+  using EnvironmentType = UsbHubEnvironment<mode>;
+};
+
+template <EmulationMode mode>
+class UsbHarness : public zxtest::Test {
+ public:
+  void SetUp() override {
+    ConfigureFake();
+    ASSERT_OK(driver_test_.StartDriver());
+    driver_test_.RunInDriverContext(
+        [this](usb_hub::UsbHubDevice& driver) { hub_device_ = &driver; });
+    fake_device()->InitComplete();
+
+    auto& queue = fake_device()->GetStateChangeQueue();
     bool powered_on = false;
     bool initialized = false;
     while (!(powered_on && initialized)) {
@@ -76,10 +117,11 @@ class UsbHarness : public zxtest::Test {
     }
   }
 
-  auto StartDispatching() {
+  fit::deferred_callback StartDispatching() {
     dispatching_ = true;
-    device_->GetStateChangeQueue().StartThread(fit::bind_member(this, &UsbHarness::DispatchThread));
-    return fit::defer([this]() { StopDispatching(); });
+    fake_device()->GetStateChangeQueue().StartThread(
+        fit::bind_member(this, &UsbHarness::DispatchThread));
+    return fit::defer_callback([this] { StopDispatching(); });
   }
 
   void SetConnectCallback(fit::function<zx_status_t(uint32_t port, usb_speed_t speed)> callback) {
@@ -88,7 +130,7 @@ class UsbHarness : public zxtest::Test {
 
   void DispatchThread() {
     while (dispatching_) {
-      auto entry = device_->GetStateChangeQueue().Wait();
+      auto entry = fake_device()->GetStateChangeQueue().Wait();
       switch (entry->type) {
         case OperationType::kUsbBusDeviceAdded:
           entry->status = connect_callback_(entry->port, entry->speed);
@@ -106,64 +148,79 @@ class UsbHarness : public zxtest::Test {
     }
   }
 
-  void ConnectDevice(uint8_t port, usb_speed_t speed) { device_->ConnectDevice(port, speed); }
+  void ConnectDevice(uint8_t port, usb_speed_t speed) { fake_device()->ConnectDevice(port, speed); }
 
-  void DisconnectDevice(uint8_t port) { device_->DisconnectDevice(port); }
+  void DisconnectDevice(uint8_t port) { fake_device()->DisconnectDevice(port); }
 
-  zx_status_t ResetPort(uint8_t port) { return device_->ResetPort(port); }
+  zx_status_t ResetPort(uint8_t port) { return fake_device()->ResetPort(port); }
 
-  bool ResetPending(uint8_t port) { return device_->ResetPending(port); }
+  bool ResetPending(uint8_t port) { return fake_device()->ResetPending(port); }
 
-  void Interrupt() { device_->Interrupt(); }
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
-  FakeDevice* fake_device() { return &*device_; }
+  void Interrupt() { fake_device()->Interrupt(); }
 
-  void TearDown() override {
-    device()->DdkUnbind(ddk::UnbindTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    ASSERT_EQ(device_->cancel_all_count(), 1u);
-    device_->Unplug();
+  // Triggers an interrupt and waits until the next interrupt request parks,
+  // returning the new observed park count.
+  uint32_t InterruptAndWaitUntilParked(uint32_t parked_before) {
+    fake_device()->WaitForInterruptParked(parked_before);
+    Interrupt();
+    return fake_device()->WaitForInterruptParked(parked_before + 1);
   }
+
+  usb_hub::UsbHubDevice* device() { return hub_device_; }
+
+  zx_status_t ShutdownDriver() { return hub_device_->Shutdown(); }
+
+  FakeDevice* fake_device() {
+    FakeDevice* ptr = nullptr;
+    driver_test_.RunInEnvironmentTypeContext(
+        [&ptr](UsbHubEnvironment<mode>& env) { ptr = &env.fake_device(); });
+    return ptr;
+  }
+
+  void UnbindDevice() {
+    if (unbound_) {
+      return;
+    }
+    unbound_ = true;
+    ASSERT_OK(driver_test_.StopDriver());
+    EXPECT_EQ(fake_device()->cancel_all_count(), 1u);
+    hub_device_ = nullptr;
+    // Destroy the hub first so a still-pending interrupt request completes
+    // after UsbHubDevice has been destroyed.
+    driver_test_.ShutdownAndDestroyDriver();
+    fake_device()->Unplug();
+  }
+
+  void TearDown() override { UnbindDevice(); }
+
+ protected:
+  // Runs before the hub binds so a harness can override fake descriptors.
+  virtual void ConfigureFake() {}
 
  private:
-  std::shared_ptr<MockDevice> parent_;
-
   void StopDispatching() {
     dispatching_ = false;
-    device_->GetStateChangeQueue().Insert(MakeSyncEntry(OperationType::kExitEventLoop));
-    device_->GetStateChangeQueue().Join();
+    fake_device()->GetStateChangeQueue().Insert(MakeSyncEntry(OperationType::kExitEventLoop));
+    fake_device()->GetStateChangeQueue().Join();
   }
+  bool unbound_ = false;
+  usb_hub::UsbHubDevice* hub_device_ = nullptr;
+  fdf_testing::BackgroundDriverTest<UsbHubTestConfig<mode>> driver_test_;
   std::atomic_bool dispatching_ = false;
-  std::optional<FakeDevice> device_;
   fit::function<zx_status_t(uint32_t port, usb_speed_t speed)> connect_callback_;
 };
 
-// The SyntheticHarness tests currently assume DdkInit() has not been invoked.
+// The SyntheticHarness tests currently assume Start() has not been invoked.
 class SyntheticHarness : public zxtest::Test {
  public:
-  SyntheticHarness() : loop_(&kAsyncLoopConfigNeverAttachToThread) {}
   void SetUp() override {
-    zx_status_t status = loop_.StartThread();
-    if (status != ZX_OK) {
-      return;
-    }
-    auto executor = std::make_unique<async::Executor>(loop_.dispatcher());
-    executor_ = executor.get();
-
-    parent_ = MockDevice::FakeRootParent();
     device_.emplace(EmulationMode::Smays);
     device_->SetSynthetic(true);
 
     usb_protocol_t usb_proto;
-    usb_bus_protocol_t bus_proto;
     ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
 
-    usb_hub::UsbHubDevice::Bind(std::move(executor), reinterpret_cast<zx_device_t*>(parent_.get()));
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    ASSERT_TRUE(device_->HasOps());
+    hub_device_ = std::make_unique<usb_hub::UsbHubDevice>(ddk::UsbProtocolClient(&usb_proto));
   }
 
   void SetRequestCallback(
@@ -171,19 +228,14 @@ class SyntheticHarness : public zxtest::Test {
     device_->SetRequestCallback(std::move(callback));
   }
 
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
+  usb_hub::UsbHubDevice* device() { return hub_device_.get(); }
 
-  void TearDown() override {
-    device()->DdkUnbind(ddk::UnbindTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    loop_.Shutdown();
-  }
+  void TearDown() override { hub_device_.reset(); }
 
  private:
-  std::shared_ptr<MockDevice> parent_;
+  fdf_testing::ScopedGlobalLogger logger_;
   std::optional<FakeDevice> device_;
-  async::Loop loop_;
-  fpromise::executor* executor_;
+  std::unique_ptr<usb_hub::UsbHubDevice> hub_device_;
 };
 
 class SmaysHarness : public UsbHarness<EmulationMode::Smays> {
@@ -394,7 +446,7 @@ TEST_F(UnbrandedHarness, UnbindHubDisconnects) {
     return ZX_OK;
   });
 
-  ASSERT_OK(device()->Shutdown());
+  ASSERT_OK(ShutdownDriver());
   sync_completion_wait(&disconnect_complete, ZX_TIME_INFINITE);
 }
 
@@ -572,41 +624,28 @@ TEST_F(SyntheticHarness, ControlInErrorPropagationTest) {
 
 class InitErrorHarness : public zxtest::Test {
  public:
-  void SetUp() override {
-    parent_ = MockDevice::FakeRootParent();
-    device_.emplace(EmulationMode::Smays);
-
-    usb_protocol_t usb_proto;
-    usb_bus_protocol_t bus_proto;
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB, &usb_proto));
-    ASSERT_OK(device_->GetProtocol(ZX_PROTOCOL_USB_BUS, &bus_proto));
-    parent_->AddProtocol(ZX_PROTOCOL_USB, usb_proto.ops, usb_proto.ctx);
-    parent_->AddProtocol(ZX_PROTOCOL_USB_BUS, bus_proto.ops, bus_proto.ctx);
-
-    ASSERT_OK(usb_hub::UsbHubDevice::Bind(nullptr, reinterpret_cast<zx_device_t*>(parent_.get())));
-    device_->SetChildContext(parent_->GetLatestChild()->GetDeviceContext<usb_hub::UsbHubDevice>());
-    ASSERT_TRUE(device_->HasOps());
-  }
-
   void TearDown() override {
-    device()->DdkUnbind(ddk::UnbindTxn(device()->zxdev()));
-    parent_->GetLatestChild()->WaitUntilUnbindReplyCalled();
-    ASSERT_EQ(device_->cancel_all_count(), expected_cancel_all_count_);
-    device_->Unplug();
+    driver_test_.ShutdownAndDestroyDriver();
+    ASSERT_EQ(fake_device()->cancel_all_count(), expected_cancel_all_count_);
+    fake_device()->Unplug();
   }
+
+  zx::result<> StartDriver() { return driver_test_.StartDriver(); }
 
   void set_expected_cancel_all_count(uint32_t count) { expected_cancel_all_count_ = count; }
-  MockDevice* child_mock() { return parent_->GetLatestChild(); }
-  usb_hub::UsbHubDevice* device() { return device_->device(); }
-  FakeDevice* fake_device() { return &*device_; }
+  FakeDevice* fake_device() {
+    FakeDevice* ptr = nullptr;
+    driver_test_.RunInEnvironmentTypeContext(
+        [&ptr](UsbHubEnvironment<EmulationMode::Smays>& env) { ptr = &env.fake_device(); });
+    return ptr;
+  }
 
  private:
-  std::shared_ptr<MockDevice> parent_;
-  std::optional<FakeDevice> device_;
+  fdf_testing::BackgroundDriverTest<UsbHubTestConfig<EmulationMode::Smays>> driver_test_;
   uint32_t expected_cancel_all_count_ = 0;
 };
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenNoInterruptEndpoint) {
+TEST_F(InitErrorHarness, StartFailsWhenNoInterruptEndpoint) {
   // Configuration descriptor with three hub interfaces: one with b_num_endpoints == 0, one with a
   // single Bulk IN endpoint (exercising !usb_ep_is_int), and one with a single Interrupt OUT
   // endpoint (exercising !usb_ep_is_in).
@@ -621,42 +660,39 @@ TEST_F(InitErrorHarness, DdkInitFailsWhenNoInterruptEndpoint) {
   fake_device()->SetDescriptorOverride(
       cpp20::span(kNoEndpointHubDescriptor, sizeof(kNoEndpointHubDescriptor)));
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
   ASSERT_EQ(fake_device()->configure_hub_seq(), 0u);
   ASSERT_EQ(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenConfigureHubFails) {
+TEST_F(InitErrorHarness, StartFailsWhenConfigureHubFails) {
   fake_device()->SetConfigureHubStatus(ZX_ERR_IO);
   set_expected_cancel_all_count(1u);
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO);
   ASSERT_GT(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_GT(fake_device()->set_hub_interface_seq(), fake_device()->enable_endpoint_seq());
   ASSERT_GT(fake_device()->configure_hub_seq(), fake_device()->set_hub_interface_seq());
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(InitErrorHarness, DdkInitFailsWhenEnableEndpointFails) {
+TEST_F(InitErrorHarness, StartFailsWhenEnableEndpointFails) {
   fake_device()->SetEnableEndpointStatus(ZX_ERR_IO_REFUSED);
 
-  device()->DdkInit(ddk::InitTxn(device()->zxdev()));
-  child_mock()->WaitUntilInitReplyCalled();
-  ASSERT_EQ(child_mock()->InitReplyCallStatus(), ZX_ERR_IO_REFUSED);
+  zx::result result = StartDriver();
+  ASSERT_EQ(result.status_value(), ZX_ERR_IO_REFUSED);
   ASSERT_GT(fake_device()->enable_endpoint_seq(), 0u);
   ASSERT_EQ(fake_device()->set_hub_interface_seq(), 0u);
   ASSERT_EQ(fake_device()->configure_hub_seq(), 0u);
   ASSERT_EQ(fake_device()->power_on_seq(), 0u);
 }
 
-TEST_F(SmaysHarness, UnbindRepliesWhenCancelAllFails) {
-  // SmaysHarness::TearDown() invokes DdkUnbind() and WaitUntilUnbindReplyCalled(), verifying that
-  // Shutdown() still replies to unbind_txn_ even when CancelAll() returns an error.
+TEST_F(SmaysHarness, StopCompletesWhenCancelAllFails) {
+  // SmaysHarness::TearDown() invokes StopDriver(), verifying that Stop() still completes even when
+  // CancelAll() returns an error.
   fake_device()->SetCancelAllStatus(ZX_ERR_IO);
 }
 
@@ -752,8 +788,8 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
   ASSERT_TRUE(fake_device()->PortEnabled(1));
   ASSERT_TRUE(fake_device()->GetClearTtBufferCalls().empty());
 
-  // Disconnect both ports before stopping DispatchThread so TearDown's DdkUnbind does not block on
-  // state_change_queue_ when removing Port 2, and verify that DeviceRemoved is only invoked for
+  // Disconnect both ports before stopping DispatchThread so TearDown's StopDriver() does not block
+  // on state_change_queue_ when removing Port 2, and verify that DeviceRemoved is only invoked for
   // Port 2.
   sync_completion_t disconnect_complete;
   uint32_t removed_ports_mask = 0;
@@ -768,6 +804,530 @@ TEST_F(UnbrandedHarness, SuperSpeedFailedDeviceAddedDoesNotClearPortEnable) {
   Interrupt();
   ASSERT_OK(sync_completion_wait(&disconnect_complete, ZX_TIME_INFINITE));
   ASSERT_EQ(removed_ports_mask, 0b10u);
+}
+
+constexpr usb_speed_t kDisconnectedSpeed = ~usb_speed_t{0};
+
+// Disconnecting a port clears link_active so reconnecting that port and
+// tearing down the hub before HandleResetComplete() runs does not emit a
+// second DeviceRemoved().
+TEST_F(SmaysHarness, ReconnectedPortTeardownBeforeEnumerationDoesNotRemoveAgain) {
+  sync_completion_t port1_removed;
+  std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
+  std::atomic<uint32_t> port1_added_count = 0;
+  std::atomic<uint32_t> port2_added_count = 0;
+  std::atomic<uint32_t> port2_removed_count = 0;
+  std::atomic<uint32_t> unexpected_port_calls = 0;
+
+  SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    if (port == 1) {
+      if (speed == kDisconnectedSpeed) {
+        sync_completion_signal(&port1_removed);
+      } else {
+        port1_added_count++;
+        // Shut down while port 2 is still in pending_enumeration_list_.
+        shutdown_status = device()->Shutdown();
+      }
+      return ZX_OK;
+    }
+    if (port == 2) {
+      if (speed == kDisconnectedSpeed) {
+        port2_removed_count++;
+      } else {
+        port2_added_count++;
+      }
+      return ZX_OK;
+    }
+    unexpected_port_calls++;
+    return ZX_ERR_INVALID_ARGS;
+  });
+  auto stop_dispatching = StartDispatching();
+  auto unbind = fit::defer([&] { UnbindDevice(); });
+
+  // Enumerate and disconnect port 2 once so PortStatus::Reset() runs.
+  uint32_t parked = fake_device()->WaitForInterruptParked();
+  ConnectDevice(1, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  ASSERT_EQ(port2_added_count.load(), 1u);
+
+  DisconnectDevice(1);
+  InterruptAndWaitUntilParked(parked);
+  ASSERT_EQ(port2_removed_count.load(), 1u);
+
+  // Reconnect port 2 behind port 1; DeviceAdded(1) triggers Shutdown() before
+  // port 2 reaches HandleResetComplete().
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  Interrupt();
+  sync_completion_wait(&port1_removed, ZX_TIME_INFINITE);
+
+  // Join InterruptCallback() so port 2's teardown has finished before checking
+  // the counters.
+  UnbindDevice();
+  EXPECT_OK(shutdown_status.load());
+  EXPECT_EQ(port1_added_count.load(), 1u);
+  EXPECT_EQ(port2_added_count.load(), 1u);
+  EXPECT_EQ(port2_removed_count.load(), 1u);
+  EXPECT_EQ(unexpected_port_calls.load(), 0u);
+}
+
+// Tracks port 4, the last port InterruptCallback() tears down, and owns the
+// state-change dispatcher so the hub is unbound while DispatchThread is still
+// alive and DispatchThread is joined before any captured state is destroyed.
+class Port4Tracker {
+ public:
+  explicit Port4Tracker(SmaysHarness* harness, fit::closure on_added = nullptr)
+      : harness_(harness), on_added_(std::move(on_added)) {
+    harness_->SetConnectCallback([this](uint32_t port, usb_speed_t speed) {
+      if (port != 4) {
+        unexpected_port_calls_++;
+        return ZX_ERR_INVALID_ARGS;
+      }
+      if (speed == kDisconnectedSpeed) {
+        sync_completion_signal(&removed_);
+        return ZX_OK;
+      }
+      if (on_added_) {
+        on_added_();
+      }
+      sync_completion_signal(&added_);
+      return ZX_OK;
+    });
+    dispatcher_ = harness_->StartDispatching();
+  }
+
+  Port4Tracker(const Port4Tracker&) = delete;
+  Port4Tracker& operator=(const Port4Tracker&) = delete;
+
+  ~Port4Tracker() { harness_->UnbindDevice(); }
+
+  // Connects a device, waits for enumeration, and waits until the next
+  // interrupt request is parked, returning the observed park count.
+  uint32_t ConnectAndWaitUntilParked() {
+    FakeDevice* fake = harness_->fake_device();
+    // Wait for SetUp()'s request to park; Interrupt() completes it and the
+    // next pass parks again once enumeration finishes.
+    const uint32_t parked_before = fake->WaitForInterruptParked();
+    harness_->ConnectDevice(3, USB_SPEED_HIGH);
+    harness_->Interrupt();
+    WaitAdded();
+    return fake->WaitForInterruptParked(parked_before + 1);
+  }
+
+  void WaitAdded() { sync_completion_wait(&added_, ZX_TIME_INFINITE); }
+  void WaitRemoved() { sync_completion_wait(&removed_, ZX_TIME_INFINITE); }
+  uint32_t unexpected_port_calls() const { return unexpected_port_calls_.load(); }
+
+ private:
+  SmaysHarness* const harness_;
+  const fit::closure on_added_;
+  std::atomic<uint32_t> unexpected_port_calls_ = 0;
+  sync_completion_t added_;
+  sync_completion_t removed_;
+  // Declared last so ~Port4Tracker() runs while DispatchThread is alive, then
+  // StopDispatching() joins DispatchThread before earlier members are freed.
+  fit::deferred_callback dispatcher_;
+};
+
+// InterruptCallback() handles a port change with its interrupt request in
+// hand; a concurrent Shutdown() keeps it from queuing again.
+TEST_F(SmaysHarness, ShutdownWhileHandlingPortChangeLeavesNoInterruptRequestInFlight) {
+  std::atomic<int32_t> in_flight_when_added = -1;
+  std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
+  Port4Tracker port4(this, [&] {
+    in_flight_when_added = fake_device()->interrupt_requests_in_flight();
+    shutdown_status = device()->Shutdown();
+  });
+
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+  port4.WaitRemoved();
+  EXPECT_EQ(in_flight_when_added.load(), 0);
+  EXPECT_OK(shutdown_status.load());
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+}
+
+// InterruptCallback() holds interrupt_queue_lock_ across RequestQueue(), so a
+// concurrent Shutdown() cannot run CancelAll() until the request is queued.
+TEST_F(SmaysHarness, ShutdownSerializesWithInFlightInterruptRequestQueue) {
+  sync_completion_t entered_queue;
+  sync_completion_t release_queue;
+  sync_completion_t shutdown_started;
+  sync_completion_t shutdown_done;
+  std::atomic<bool> hooked = false;
+  std::atomic<zx_status_t> shutdown_status = ZX_ERR_INTERNAL;
+  zx::thread shutdown_handle;
+  zx_status_t dup_status = ZX_ERR_INTERNAL;
+  Port4Tracker port4(this);
+  std::thread shutdown_thread;
+  auto cleanup = fit::defer([&] {
+    fake_device()->SetInterruptQueueHook(nullptr);
+    sync_completion_signal(&release_queue);
+    if (shutdown_thread.joinable()) {
+      shutdown_thread.join();
+    }
+  });
+
+  port4.ConnectAndWaitUntilParked();
+  fake_device()->SetInterruptQueueHook(
+      [&](usb_request_t* req, const usb_request_complete_callback_t* completion) {
+        if (hooked.exchange(true)) {
+          return false;
+        }
+        sync_completion_signal(&entered_queue);
+        sync_completion_wait(&release_queue, ZX_TIME_INFINITE);
+        return false;
+      });
+
+  fake_device()->SetInterruptActual(0);
+  Interrupt();
+  sync_completion_wait(&entered_queue, ZX_TIME_INFINITE);
+
+  shutdown_thread = std::thread([&] {
+    dup_status = zx::thread::self()->duplicate(ZX_RIGHT_INSPECT, &shutdown_handle);
+    sync_completion_signal(&shutdown_started);
+    if (dup_status != ZX_OK) {
+      return;
+    }
+    shutdown_status = device()->Shutdown();
+    sync_completion_signal(&shutdown_done);
+  });
+  sync_completion_wait(&shutdown_started, ZX_TIME_INFINITE);
+  ASSERT_OK(dup_status);
+  // Shutdown() must block on interrupt_queue_lock_ until RequestQueue()
+  // finishes, so CancelAll() cannot race ahead of the request being queued.
+  while (true) {
+    ASSERT_FALSE(sync_completion_signaled(&shutdown_done));
+    ASSERT_EQ(fake_device()->cancel_all_count(), 0u);
+    zx_info_thread_t info = {};
+    ASSERT_OK(shutdown_handle.get_info(ZX_INFO_THREAD, &info, sizeof(info), nullptr, nullptr));
+    if (info.state == ZX_THREAD_STATE_BLOCKED_FUTEX) {
+      break;
+    }
+    ASSERT_NE(info.state, ZX_THREAD_STATE_DEAD);
+    zx::nanosleep(zx::deadline_after(zx::usec(100)));
+  }
+  EXPECT_EQ(fake_device()->cancel_all_count(), 0u);
+  EXPECT_FALSE(sync_completion_signaled(&shutdown_done));
+
+  sync_completion_signal(&release_queue);
+  shutdown_thread.join();
+  EXPECT_OK(shutdown_status.load());
+  EXPECT_EQ(fake_device()->cancel_all_count(), 1u);
+  port4.WaitRemoved();
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+}
+
+// Synchronous inline completion inside RequestQueue() acquires
+// InterruptAttempt::lock while interrupt_queue_lock_ is held and pre-signals
+// attempt->done without deadlocking.
+TEST_F(SmaysHarness, InlineInterruptCompletionDoesNotDeadlock) {
+  std::atomic<bool> completed_inline = false;
+  Port4Tracker port4(this);
+  auto clear_hook = fit::defer([&] { fake_device()->SetInterruptQueueHook(nullptr); });
+
+  const uint32_t parked_before = port4.ConnectAndWaitUntilParked();
+  fake_device()->SetInterruptQueueHook(
+      [&](usb_request_t* req, const usb_request_complete_callback_t* completion) {
+        if (completed_inline.exchange(true)) {
+          return false;
+        }
+        usb_request_complete(req, ZX_OK, 0, completion);
+        return true;
+      });
+
+  fake_device()->SetInterruptActual(0);
+  Interrupt();
+  fake_device()->WaitForInterruptParked(parked_before + 1);
+  EXPECT_TRUE(completed_inline.load());
+  EXPECT_OK(device()->Shutdown());
+  port4.WaitRemoved();
+}
+
+// A failed CancelAll() leaves the interrupt request with the parent, so only
+// Shutdown() can wake InterruptCallback(). UnbindDevice() releases the hub
+// before Unplug() completes the request.
+void ExpectShutdownWakesWhenCancelAllFails(SmaysHarness* harness, zx_status_t cancel_status,
+                                           zx_status_t expected_shutdown_status) {
+  Port4Tracker port4(harness);
+  port4.ConnectAndWaitUntilParked();
+
+  harness->fake_device()->SetCancelAllStatus(cancel_status);
+  EXPECT_EQ(harness->device()->Shutdown(), expected_shutdown_status);
+  port4.WaitRemoved();
+  EXPECT_EQ(harness->fake_device()->interrupt_requests_in_flight(), 1);
+}
+
+TEST_F(SmaysHarness, ShutdownWakesInterruptThreadWhenCancelAllFails) {
+  ExpectShutdownWakesWhenCancelAllFails(this, ZX_ERR_IO, ZX_ERR_IO);
+}
+
+TEST_F(SmaysHarness, ShutdownWakesInterruptThreadWhenCancelAllReturnsNotPresent) {
+  ExpectShutdownWakesWhenCancelAllFails(this, ZX_ERR_IO_NOT_PRESENT, ZX_OK);
+}
+
+TEST_F(SmaysHarness, FailedInterruptRequestRemovesDevices) {
+  Port4Tracker port4(this);
+  port4.ConnectAndWaitUntilParked();
+
+  // Completes the parked interrupt request with ZX_ERR_IO_REFUSED.
+  fake_device()->Unplug();
+  port4.WaitRemoved();
+}
+
+TEST_F(SmaysHarness, GetPortStatusErrorRemovesDevicesAndLeavesNoInterruptRequestInFlight) {
+  Port4Tracker port4(this);
+  port4.ConnectAndWaitUntilParked();
+  const uint32_t get_port_status_before = fake_device()->get_port_status_count();
+
+  fake_device()->SetGetPortStatusStatus(ZX_ERR_IO);
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  Interrupt();
+  port4.WaitRemoved();
+  EXPECT_EQ(fake_device()->get_port_status_count(), get_port_status_before + 1);
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+}
+
+TEST_F(SmaysHarness, GetPortStatusErrorClearsPendingEnumerationList) {
+  sync_completion_t port4_added;
+  sync_completion_t port4_removed;
+  std::atomic<uint32_t> port1_removed_count = 0;
+  std::atomic<uint32_t> unexpected_port_calls = 0;
+  SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    if (port == 4) {
+      sync_completion_signal(speed == kDisconnectedSpeed ? &port4_removed : &port4_added);
+      return ZX_OK;
+    }
+    if (port == 1) {
+      if (speed == kDisconnectedSpeed) {
+        port1_removed_count++;
+      } else {
+        // Port 2 is queued in pending_enumeration_list_; fail its post-reset
+        // GetPortStatus() before InterruptCallback() finishes enumerating it.
+        fake_device()->SetGetPortStatusStatus(ZX_ERR_IO);
+      }
+      return ZX_OK;
+    }
+    unexpected_port_calls++;
+    return ZX_ERR_INVALID_ARGS;
+  });
+  auto stop_dispatching = StartDispatching();
+  auto unbind = fit::defer([&] { UnbindDevice(); });
+
+  // Enumerate port 4 so teardown (ports 1..4) reports port 4 removed last,
+  // strictly after port 2 is removed from pending_enumeration_list_.
+  const uint32_t parked_before = fake_device()->WaitForInterruptParked();
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+  sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
+  fake_device()->WaitForInterruptParked(parked_before + 1);
+
+  ConnectDevice(0, USB_SPEED_HIGH);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  Interrupt();
+
+  sync_completion_wait(&port4_removed, ZX_TIME_INFINITE);
+  EXPECT_FALSE(device()->HasPendingEnumerationsForTesting());
+  EXPECT_EQ(fake_device()->interrupt_requests_in_flight(), 0);
+  UnbindDevice();
+  EXPECT_EQ(port1_removed_count.load(), 1u);
+  EXPECT_EQ(unexpected_port_calls.load(), 0u);
+}
+
+// Completes the interrupt request with `actual` bytes, which UsbHubDevice must
+// reject, and expects port 4 to be reported removed.
+void ExpectInvalidInterruptLengthRemovesDevice(SmaysHarness* harness, size_t actual) {
+  Port4Tracker port4(harness);
+  port4.ConnectAndWaitUntilParked();
+
+  harness->fake_device()->SetInterruptActual(actual);
+  harness->Interrupt();
+  port4.WaitRemoved();
+}
+
+// kSmaysHubDescriptor with an 8-byte interrupt endpoint.
+constexpr uint8_t kWideInterruptHubDescriptor[] = {
+    9, 2, 25,   0, 1, 1, 0,  224, 50,  // Configuration descriptor (1 interface, 25 bytes)
+    9, 4, 0,    0, 1, 9, 0,  0,   0,   // Interface 0 (b_num_endpoints = 1)
+    7, 5, 0x81, 3, 8, 0, 12,           // Interrupt IN endpoint (w_max_packet_size = 8)
+};
+
+// A SMAYS hub whose interrupt request holds more bytes than UsbHubDevice
+// accepts.
+class WideInterruptHarness : public SmaysHarness {
+ protected:
+  void ConfigureFake() override {
+    fake_device()->SetDescriptorOverride(
+        cpp20::span(kWideInterruptHubDescriptor, sizeof(kWideInterruptHubDescriptor)));
+  }
+};
+
+// Pre-existing data_length > hub_bit_count compares bytes against the bit count
+// (b_nbr_ports + 1 = 5 for this 4-port hub, looser than USB 2.0 §11.12.4's
+// ceil((N + 1) / 8) = 1 byte). This tests the current bound as implemented.
+TEST_F(WideInterruptHarness, MaxLengthInterruptDataIsAccepted) {
+  Port4Tracker port4(this);
+  fake_device()->WaitForInterruptParked();
+
+  fake_device()->SetInterruptActual(5);
+  ConnectDevice(3, USB_SPEED_HIGH);
+  Interrupt();
+  port4.WaitAdded();
+  EXPECT_OK(device()->Shutdown());
+  port4.WaitRemoved();
+}
+
+// Six bytes fit in this harness's request, so only the hub_bit_count limit
+// rejects them.
+TEST_F(WideInterruptHarness, OversizedInterruptDataRemovesDevices) {
+  ExpectInvalidInterruptLengthRemovesDevice(this, 6);
+}
+
+// This hub's interrupt request holds 1 byte, so 2 bytes cannot be copied.
+TEST_F(SmaysHarness, UncopyableInterruptDataRemovesDevices) {
+  ExpectInvalidInterruptLengthRemovesDevice(this, 2);
+}
+
+// A short interrupt transfer must not replay stale bits from the prior pass.
+TEST_F(SmaysHarness, ShortInterruptDoesNotReplayStaleBitmap) {
+  Port4Tracker port4(this);
+  const uint32_t parked_before = port4.ConnectAndWaitUntilParked();
+  const uint32_t before = fake_device()->get_port_status_count();
+
+  fake_device()->SetInterruptActual(0);
+  Interrupt();
+  fake_device()->WaitForInterruptParked(parked_before + 1);
+  EXPECT_EQ(fake_device()->get_port_status_count(), before);
+  EXPECT_OK(device()->Shutdown());
+  port4.WaitRemoved();
+}
+
+// A failed port reset removes the port from pending_enumeration_list_, so
+// another port can enumerate and disconnecting the failed port later (live or
+// during teardown) does not erase it from the list a second time.
+TEST_F(SmaysHarness, DisconnectAfterFailedPortResetDoesNotDoubleErase) {
+  Port4Tracker port4(this);
+  uint32_t parked = fake_device()->WaitForInterruptParked();
+
+  fake_device()->SetNextPortResetStatus(ZX_ERR_IO);
+  ConnectDevice(0, USB_SPEED_HIGH);
+  parked = InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  // Port 4 can only enumerate if port 1 was removed from the pending list.
+  parked = port4.ConnectAndWaitUntilParked();
+
+  // Disconnecting port 1 must not double-erase from pending_enumeration_list_.
+  DisconnectDevice(0);
+  parked = InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  DisconnectDevice(3);
+  Interrupt();
+  port4.WaitRemoved();
+  parked = fake_device()->WaitForInterruptParked(parked + 1);
+
+  // Fail a reset on port 2 with ZX_ERR_IO_NOT_PRESENT and leave it connected so
+  // UnbindDevice() exercises hub teardown on a failed-reset port.
+  fake_device()->SetNextPortResetStatus(ZX_ERR_IO_NOT_PRESENT);
+  ConnectDevice(1, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 3u);
+  UnbindDevice();
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+}
+
+// Exercises queued port 2 failing ResetPort() with `reset_status` while port 4
+// is already queued behind it. On transient failures, BeginEnumeration()
+// advances to port 4; on ZX_ERR_IO_NOT_PRESENT (hub disconnected), it skips
+// advancing and teardown cleans up the stranded queued port.
+void RunQueuedPortResetFailure(SmaysHarness* harness, zx_status_t reset_status,
+                               bool expect_port4_enumerates) {
+  sync_completion_t port1_added;
+  sync_completion_t port4_added;
+  sync_completion_t port4_removed;
+  std::atomic<bool> unexpected_port_call = false;
+  harness->SetConnectCallback([&](uint32_t port, usb_speed_t speed) {
+    switch (port) {
+      case 1:
+        if (speed != kDisconnectedSpeed) {
+          harness->fake_device()->SetNextPortResetStatus(reset_status);
+          sync_completion_signal(&port1_added);
+        }
+        return ZX_OK;
+      case 4:
+        if (speed == kDisconnectedSpeed) {
+          sync_completion_signal(&port4_removed);
+        } else {
+          sync_completion_signal(&port4_added);
+        }
+        return ZX_OK;
+      default:
+        unexpected_port_call = true;
+        return ZX_ERR_INVALID_ARGS;
+    }
+  });
+  fit::deferred_callback dispatcher = harness->StartDispatching();
+  auto unbind = fit::defer([&] { harness->UnbindDevice(); });
+
+  uint32_t parked = harness->fake_device()->WaitForInterruptParked();
+  harness->ConnectDevice(0, USB_SPEED_HIGH);
+  harness->ConnectDevice(1, USB_SPEED_HIGH);
+  harness->ConnectDevice(3, USB_SPEED_HIGH);
+  harness->Interrupt();
+  if (expect_port4_enumerates) {
+    sync_completion_wait(&port4_added, ZX_TIME_INFINITE);
+    EXPECT_TRUE(sync_completion_signaled(&port1_added));
+    EXPECT_EQ(harness->fake_device()->port_reset_count(), 3u);
+
+    parked = harness->fake_device()->WaitForInterruptParked(parked + 1);
+    harness->DisconnectDevice(1);
+    harness->InterruptAndWaitUntilParked(parked);
+
+    harness->DisconnectDevice(0);
+    harness->DisconnectDevice(3);
+    harness->Interrupt();
+    sync_completion_wait(&port4_removed, ZX_TIME_INFINITE);
+  } else {
+    sync_completion_wait(&port1_added, ZX_TIME_INFINITE);
+    harness->fake_device()->WaitForInterruptParked(parked + 1);
+    EXPECT_FALSE(sync_completion_signaled(&port4_added));
+    EXPECT_EQ(harness->fake_device()->port_reset_count(), 2u);
+  }
+  harness->UnbindDevice();
+  EXPECT_FALSE(unexpected_port_call.load());
+}
+
+TEST_F(SmaysHarness, FailedPortResetAdvancesQueuedEnumeration) {
+  RunQueuedPortResetFailure(this, ZX_ERR_IO, /*expect_port4_enumerates=*/true);
+}
+
+TEST_F(SmaysHarness, HubDisconnectedPortResetSkipsQueuedEnumeration) {
+  RunQueuedPortResetFailure(this, ZX_ERR_IO_NOT_PRESENT, /*expect_port4_enumerates=*/false);
+}
+
+// Disconnecting a port mid-reset while it is alone in pending_enumeration_list_
+// erases it via InContainer() so the list becomes empty and subsequently
+// connected ports can enumerate.
+TEST_F(SmaysHarness, MidResetDisconnectErasesQueuedPort) {
+  Port4Tracker port4(this);
+  const uint32_t parked = fake_device()->WaitForInterruptParked();
+
+  fake_device()->SetDisconnectOnNextPortReset(true);
+  ConnectDevice(0, USB_SPEED_HIGH);
+  InterruptAndWaitUntilParked(parked);
+  EXPECT_EQ(fake_device()->port_reset_count(), 1u);
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
+
+  port4.ConnectAndWaitUntilParked();
+
+  DisconnectDevice(3);
+  Interrupt();
+  port4.WaitRemoved();
+  UnbindDevice();
+  EXPECT_EQ(port4.unexpected_port_calls(), 0u);
 }
 
 }  // namespace

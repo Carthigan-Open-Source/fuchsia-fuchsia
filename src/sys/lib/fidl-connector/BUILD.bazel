@@ -50,5 +50,4 @@ rustc_test(
 fx_unittest_package(
     name = "fidl-connector-tests",
     unit_tests = [":fidl-connector_test"],
-    visibility = ["//visibility:public"],
 )

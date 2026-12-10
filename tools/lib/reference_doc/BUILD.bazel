@@ -27,5 +27,4 @@ host_rustc_test(
     crate = ":reference_doc",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

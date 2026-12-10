@@ -88,7 +88,7 @@ extern fc_status_t ffx_target_wait(ffx_env_context_t* ctx, uint64_t timeout_seco
 
 // Attempts to close the channel. In the vast majority of cases this will return
 // an FC_OK status. The only other error this can return is FC_ERR_INTERRUPTED
-// in the event that the SIGINT signal was received while closing the channel.
+// if SIGINT or SIGTERM is received or the command thread has already shut down.
 extern fc_status_t ffx_close_handle(ffx_lib_context_t* ctx, zx_handle_t handle);
 
 extern fc_status_t ffx_channel_create(ffx_env_context_t* ctx, uint32_t options, zx_handle_t* out0,

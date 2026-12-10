@@ -679,12 +679,15 @@ pub fn arbitrary_v2_constraints(
 /// Runs `f` with a fresh in-process [`SysmemServer`] instance on a [`fasync::LocalExecutor`] and
 /// guarantees `SysmemServer::shutdown` runs before the executor exits so handles never leak across
 /// fuzz iterations.
+const MAX_FUZZ_ALLOCATION_SIZE_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn with_inproc_sysmem(f: impl AsyncFnOnce(&SysmemServer)) {
     let mut executor = fasync::LocalExecutor::default();
     executor.run_singlethreaded(async move {
         let server = SysmemServer::create(CreateArgs {
             disable_inspect_and_config: true,
             fail_secure_required_immediately: true,
+            max_allocation_size: Some(MAX_FUZZ_ALLOCATION_SIZE_BYTES),
             ..Default::default()
         })
         .expect("SysmemServer::create");

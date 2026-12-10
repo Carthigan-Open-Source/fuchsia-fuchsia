@@ -38,8 +38,8 @@ declare_args() {
 
 # Put python_forkserver_client_args right after the interpreter flags of a
 # `python_exe_src -S` command to run its script on the build's Python
-# forkserver: python3 -S <client.py> SCRIPT ARGS. Both lists are empty when the
-# forkserver is off, so that it stays out of the build graph and toggling it
+# forkserver: python3 -S <client_main.py> SCRIPT ARGS. Both lists are empty when
+# the forkserver is off, so that it stays out of the build graph and toggling it
 # rebuilds the commands. python_forkserver_client is for `inputs`.
 #
 # Both are also empty in traced builds (build_should_trace_actions): fsatrace's
@@ -47,8 +47,13 @@ declare_args() {
 # so traced builds run every Python command directly.
 import("//build/tracer/tracer.gni")
 python_forkserver_client = []
+python_forkserver_client_args = []
 if (enable_python_forkserver && !build_should_trace_actions) {
-  python_forkserver_client = [ "//build/scripts/python_forkserver/client.py" ]
+  python_forkserver_client = [
+    "//build/scripts/python_forkserver/client_main.py",
+    "//build/scripts/python_forkserver/client.py",
+  ]
+  python_forkserver_client_args =
+      [ rebase_path("//build/scripts/python_forkserver/client_main.py",
+                    root_build_dir) ]
 }
-python_forkserver_client_args =
-    rebase_path(python_forkserver_client, root_build_dir)

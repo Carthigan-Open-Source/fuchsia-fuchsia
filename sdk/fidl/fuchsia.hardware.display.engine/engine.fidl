@@ -377,6 +377,12 @@ open protocol Engine {
 
     /// Releases the resources needed to use a Sysmem BufferCollection.
     ///
+    /// The display coordinator does not call this while a
+    /// [`fuchsia.hardware.display.engine/Engine.ImportImage`] or
+    /// [`fuchsia.hardware.display.engine/Engine.ImportImageForCapture`] call
+    /// that uses the BufferCollection is outstanding. It does not send this call
+    /// before every such import has replied.
+    ///
     /// TODO(https://fxbug.dev/394954078): Make this method infallible.
     flexible ReleaseBufferCollection(struct {
         /// Identifies a previously imported BufferCollection.
@@ -401,6 +407,13 @@ open protocol Engine {
     /// handles. Display stack consumers are responsible for ensuring that weak
     /// VMOs are closed in a timely manner, which may involve calling
     /// [`Engine.ReleaseImage`] and [`Engine.SubmitConfiguration`].
+    ///
+    /// The display coordinator may have several `ImportImage` calls
+    /// outstanding (sent, and not yet replied to) at once, and may issue other
+    /// `Engine` calls while they are outstanding, other than
+    /// [`fuchsia.hardware.display.engine/Engine.ReleaseBufferCollection`] for
+    /// the same BufferCollection. The driver may reply to them in any order. A
+    /// driver that handles requests one at a time conforms to this protocol.
     flexible ImportImage(struct {
         // TODO(https://fxbug.dev/329163718): Some of the information in
         // `image_metadata` was negotiated by sysmem. The display coordinator or

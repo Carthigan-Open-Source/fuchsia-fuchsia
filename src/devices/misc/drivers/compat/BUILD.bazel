@@ -90,6 +90,7 @@ driver_bind_bytecode(
     disable_autobind = True,
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "v1_test",
     srcs = [
@@ -125,6 +126,7 @@ fidl_library(
     srcs = ["test.echo.fidl"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "v1_create_test",
     srcs = [
@@ -182,6 +184,7 @@ deprecated_do_not_use_legacy_dfv1_driver_component(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 deprecated_do_not_use_legacy_dfv1_cc_driver(
     name = "v1_device_add_null_test",
     srcs = [
@@ -233,6 +236,12 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Allow dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them, and transitively #include headers
+# from dependencies without declaring direct deps on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes{,_strict} = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_test_binary(
     name = "unittests",
     srcs = [

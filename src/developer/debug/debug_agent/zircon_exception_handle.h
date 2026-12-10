@@ -40,6 +40,7 @@ class ZirconExceptionHandle : public ExceptionHandle {
   uint64_t GetPid() const override;
   uint64_t GetTid() const override;
   uint64_t GetKoid() const override;
+  fit::result<debug::Status, bool> HandleBacktraceRequest(bool consume) override;
 
  private:
   zx::exception exception_;

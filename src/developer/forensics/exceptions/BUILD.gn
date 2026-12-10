@@ -2,29 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-###############################################################################
-# SOURCES
-###############################################################################
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics:exceptions_config migrate
-source_set("main") {
-  sources = [
-    "main.cc",
-    "main.h",
-  ]
-
-  deps = [
-    ":lib",
-    "//src/developer/forensics:exceptions_config",
-    "//src/developer/forensics/exceptions:constants",
-    "//src/developer/forensics/utils/component",
-  ]
-
-  visibility = [
-    "//src/developer/forensics:*",
-    "//src/developer/forensics/exceptions/*",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -97,5 +74,21 @@ source_set("lib") {
     "//third_party/rapidjson",
     "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/zx",
+  ]
+}
+
+source_set("main") {
+  sources = [ "main.cc" ]
+  public = [ "main.h" ]
+  deps = [
+    ":constants",
+    ":lib",
+    "//src/developer/forensics:exceptions_config",
+    "//src/developer/forensics/utils/component",
+  ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics:*",
+    "//src/developer/forensics/exceptions/*",
   ]
 }

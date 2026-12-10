@@ -18,6 +18,20 @@ from readme_fuchsia import ReadmesDB
 from spdx_writer import SpdxWriter
 
 
+def _resolve_source_relative_path(
+    path: str | None, fuchsia_source_path: str
+) -> str | None:
+    if path is None:
+        return None
+    rel_path = os.path.relpath(
+        os.path.abspath(path),
+        os.path.abspath(fuchsia_source_path),
+    )
+    if rel_path == ".." or rel_path.startswith(f"..{os.sep}"):
+        return None
+    return rel_path.replace(os.sep, "/")
+
+
 def main() -> int:
     """
     Generates licenses SPDX json file from GN license metadata.
@@ -77,6 +91,13 @@ def main() -> int:
         default="WARNING",
         help="Python logging level",
     )
+    parser.add_argument(
+        "--cipd-prebuilt-root",
+        type=str,
+        default=None,
+        help="Path to the root directory where GN cipd_prebuilt() stages prebuilt files, "
+        "used to canonicalize SPDX crossRef URLs without build-dir prefixes",
+    )
 
     args = parser.parse_args()
 
@@ -124,10 +145,15 @@ def main() -> int:
 
     logging.info(f"Collection stats: {collector.stats}")
 
+    cipd_prebuilt_root = _resolve_source_relative_path(
+        args.cipd_prebuilt_root, fuchsia_source_path_str
+    )
+
     # Generate an SPDX file:
     spdx_writer = SpdxWriter.create(
         root_package_name=args.spdx_root_package_name,
         file_access=file_access,
+        cipd_prebuilt_root=cipd_prebuilt_root,
     )
 
     sorted_licenses = sorted(collector.unique_licenses)

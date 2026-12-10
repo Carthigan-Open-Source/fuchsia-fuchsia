@@ -46,5 +46,4 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-test_data_dir=testdata"],
     test_data = [":model_testdata"],
-    visibility = ["//sdk:__pkg__"],
 )

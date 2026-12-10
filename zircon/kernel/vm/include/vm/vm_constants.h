@@ -19,22 +19,6 @@
 // fbl::RefCounted in RegionOrMappingCommon, VmAspace, and VmObject must make the same choice.
 constexpr bool kRefCountedAdoptionValidator = ZX_DEBUG_ASSERT_IMPLEMENTED;
 
-// Size and alignment for VmCowPages state stored in C++ OpaqueStorage.
-#if WITH_LOCK_DEP
-#if EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-constexpr size_t kVmCowPagesStateSize = 144;
-#else
-constexpr size_t kVmCowPagesStateSize = 136;
-#endif
-#else  // !WITH_LOCK_DEP
-#if EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-constexpr size_t kVmCowPagesStateSize = 136;
-#else
-constexpr size_t kVmCowPagesStateSize = 128;
-#endif
-#endif  // WITH_LOCK_DEP
-constexpr size_t kVmCowPagesStateAlign = 8;
-
 // Size and alignment for VmAddressRegionSubregions stored in Rust.
 constexpr size_t kVmAddressRegionSubregionsSize = 8;
 constexpr size_t kVmAddressRegionSubregionsAlign = 8;
@@ -50,11 +34,6 @@ constexpr size_t kVmMappingProtectionRangesAlign = 8;
 // Size and alignment for VmMappingProtectionRangesCursor stored in Rust.
 constexpr size_t kVmMappingProtectionRangesCursorSize = 16;
 constexpr size_t kVmMappingProtectionRangesCursorAlign = 8;
-
-// Size and alignment for MultiPageRequest, which is a Rust struct that C++ callers allocate
-// (typically on the stack) through an OpaqueStorage-backed shell.
-constexpr size_t kMultiPageRequestSize = 248;
-constexpr size_t kMultiPageRequestAlign = 8;
 
 // VM Page List Constants
 constexpr uint32_t kPmmNodeIndexZeroBits = 3;

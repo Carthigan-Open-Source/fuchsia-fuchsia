@@ -33,5 +33,4 @@ rustc_test(
 fx_unittest_package(
     name = "driver_debug_tests",
     unit_tests = [":driver_debug_lib_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

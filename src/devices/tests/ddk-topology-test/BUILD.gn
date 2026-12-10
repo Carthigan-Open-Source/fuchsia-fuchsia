@@ -39,6 +39,7 @@ fuchsia_cc_driver("ddk-topology-test") {
     "//src/lib/ddk",
     "//src/lib/ddktl",
     "//src/lib/files",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
   ]
 }

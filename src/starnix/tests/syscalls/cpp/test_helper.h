@@ -12,12 +12,15 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -327,12 +330,6 @@ class ScopedSocketPair {
     } while (eintr_wrapper_result == -1 && errno == EINTR); \
     eintr_wrapper_result;                                   \
   })
-
-void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                          int (*parentRunFunction)(void *));
-
-void waitForChildFails(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                       int (*parentRunFunction)(void *));
 
 std::string get_tmp_path();
 
@@ -776,6 +773,11 @@ class Holder {
 
   void hold();
 
+  // Blocks until the peer pokes, closes the pipe, or `timeout` elapses. A zero or negative
+  // `timeout` performs a non-blocking check. Returns success if the peer poked, or a descriptive
+  // failure on invalid FD, `poll()` error, timeout, or peer hangup without poking.
+  testing::AssertionResult hold(std::chrono::milliseconds timeout);
+
  private:
   fbl::unique_fd pipe_read_side_;
 };
@@ -862,6 +864,12 @@ struct ScopedUinputDevice {
   static std::optional<ScopedUinputDevice> Create(const char *name, uint16_t product = 2,
                                                   std::optional<int> evbit = std::nullopt);
 };
+
+// Polls `CLOCK_REALTIME_COARSE` until it strictly advances past `prev` (so subsequent metadata
+// updates produce a strictly greater `st_ctim`), or fails if `timeout` elapses first. A zero or
+// negative `timeout` performs a single check without sleeping.
+testing::AssertionResult WaitForCtimeTick(
+    const struct timespec &prev, std::chrono::milliseconds timeout = std::chrono::seconds(1));
 
 }  // namespace test_helper
 

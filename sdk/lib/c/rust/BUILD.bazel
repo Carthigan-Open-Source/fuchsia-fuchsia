@@ -47,5 +47,4 @@ rustc_test(
 fx_unittest_package(
     name = "zx-libc-unittests",
     unit_tests = [":zx-libc_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

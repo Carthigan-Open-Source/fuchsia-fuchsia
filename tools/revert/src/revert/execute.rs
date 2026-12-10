@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use super::{
     AUTO_SUBMIT_LABEL, RUBBER_STAMPER_REVIEWER, RevertOptions, RevertPlan, STATUS_MERGED,
-    change_ref,
+    change_ref, guards,
 };
 use crate::gerrit::{ChangeDetail, GerritFetcher};
 use crate::graph::{DependsOnKey, PlannedRevert, RevertWave, SubmissionCluster};
@@ -129,24 +129,7 @@ impl<'a, F: GerritFetcher> RevertExecutor<'a, F> {
         if opts.whole_stack && opts.no_whole_stack {
             return Err(anyhow!("Cannot specify both --whole-stack and --no-whole-stack"));
         }
-        if !plan.excluded_related_changes.is_empty() && !opts.whole_stack && !opts.no_whole_stack {
-            let mut msg = format!(
-                "Refusing to upload: {} merged descendant CL(s) in the Gerrit relation chain (stack) were excluded because they do not physically conflict:\n",
-                plan.excluded_related_changes.len()
-            );
-            for rel in &plan.excluded_related_changes {
-                msg.push_str(&format!(
-                    "  - {} : [{}] \"{}\"\n",
-                    rel.gerrit_url(),
-                    rel.project,
-                    rel.subject
-                ));
-            }
-            msg.push_str(
-                "Inspect these CLs for semantic dependencies, then re-run with `--whole-stack`, `--include <cl1>,<cl2> --no-whole-stack`, or `--no-whole-stack`.",
-            );
-            return Err(anyhow!("{msg}"));
-        }
+        guards::check_upload(plan, opts)?;
 
         if plan.waves.is_empty() {
             println!("==> No reverts to execute.");
@@ -515,12 +498,12 @@ impl<'a, F: GerritFetcher> RevertExecutor<'a, F> {
 mod tests {
     use super::*;
     use crate::git::test_util::{commit_files, require_git};
-    use crate::revert::RevertEngine;
     use crate::revert::test_util::{
         Call, FUCHSIA_HOST, INTERNAL_HOST, MockFetcher, Poll, TARGET_URL, atomic_pair_setup,
-        change, compute_plan, init_checkout, options, plan_ids, planned_revert,
+        change, commit_reviewed, compute_plan, init_checkout, options, plan_ids, planned_revert,
         reverse_dependency_setup, revert_change, separate_submission_stack_setup,
     };
+    use crate::revert::{PlanGuards, RevertEngine};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
 
@@ -941,6 +924,7 @@ mod tests {
                 }],
             }],
             excluded_related_changes: Vec::new(),
+            guards: PlanGuards::default(),
         };
         let fetcher = MockFetcher::default();
         let opts = options(Path::new("/fuchsia"), TARGET_URL, true);
@@ -959,6 +943,7 @@ mod tests {
             reverts: vec![original.clone()],
             waves: Vec::new(),
             excluded_related_changes: Vec::new(),
+            guards: PlanGuards::default(),
         };
         let mut revert = change("fuchsia", 90000, "", &"a".repeat(40), "Revert", "s");
         revert.change_id.clear();
@@ -1054,5 +1039,136 @@ mod tests {
             .wait_for_wave_to_merge(&[])
             .unwrap_err();
         assert!(format!("{err:#}").contains("No pollable revert CLs"), "{err:#}");
+    }
+
+    #[fuchsia::test]
+    fn test_no_rollback_inside_revert_submission_cluster_blocks_and_surfaces_justification() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        let base_msg = "Base\n\nChange-Id: I_base";
+        let top_msg = "[NoRollback][fxfs] Bump format\n\n\
+            NoRollback: On-disk format version bump\n\
+            cannot be rolled back safely.\n\
+            Change-Id: I_top";
+        let base_sha = commit_files(&repo, &[("base.txt", "base\n")], base_msg);
+        let top_sha = commit_files(&repo, &[("top.txt", "top\n")], top_msg);
+
+        let base = change("fuchsia", 100, "I_base", &base_sha, base_msg, "sub");
+        let top = change("fuchsia", 101, "I_top", &top_sha, top_msg, "sub");
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, base.clone());
+        fetcher.add_change(FUCHSIA_HOST, top.clone());
+        fetcher.submitted_together.insert((FUCHSIA_HOST.into(), "100".into()), vec![top, base]);
+
+        let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/100";
+        let opts = options(temp_dir.path(), url, true);
+        let plan = compute_plan(&fetcher, &opts).unwrap();
+        assert_eq!(plan.guards.no_rollback.len(), 1);
+        let warn = guards::format_warnings(&plan, &opts, true);
+        assert!(
+            warn.contains("On-disk format version bump cannot be rolled back safely."),
+            "{warn}"
+        );
+
+        // Blocked without `--allow-no-rollback`.
+        let err = RevertExecutor::new(&fetcher).execute(&plan, &opts).unwrap_err();
+        assert!(format!("{err}").contains("--allow-no-rollback"), "{err}");
+        assert!(fetcher.call_log.lock().unwrap().is_empty());
+
+        // Succeeds via `revert_submission` with `--allow-no-rollback`.
+        let mut allow_opts = opts;
+        allow_opts.allow_no_rollback = true;
+        RevertExecutor::new(&fetcher).execute(&plan, &allow_opts).unwrap();
+        assert_eq!(fetcher.revert_submission_calls.lock().unwrap().len(), 1);
+    }
+
+    #[fuchsia::test]
+    fn test_conflict_pulled_no_rollback_cl_blocks_upload() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        commit_files(&repo, &[("a.txt", "l1\nl2\nl3\n")], "Initial");
+        let t_msg = "[core] Target\n\nChange-Id: I_t";
+        let t_sha = commit_files(&repo, &[("a.txt", "l1\nX\nl3\n")], t_msg);
+        let (l_sha, l_msg) =
+            commit_reviewed(&repo, "l1\nY\nl3\n", "[NoRollback] Later\n\nChange-Id: I_l", 202);
+
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 123456, "I_t", &t_sha, t_msg, "st"));
+        fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 202, "I_l", &l_sha, &l_msg, "sl"));
+
+        let opts = options(temp_dir.path(), TARGET_URL, true);
+        let plan = compute_plan(&fetcher, &opts).unwrap();
+        assert_eq!(plan.guards.no_rollback.len(), 1);
+        assert_eq!(plan.guards.no_rollback[0].change.change_number, 202);
+
+        let err = RevertExecutor::new(&fetcher).execute(&plan, &opts).unwrap_err();
+        assert!(format!("{err}").contains("--allow-no-rollback"), "{err}");
+        assert!(fetcher.call_log.lock().unwrap().is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_pulled_in_revert_requires_allow_reland_while_explicit_revert_does_not() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        commit_files(&repo, &[("a.txt", "l1\nl2\nl3\nl4\nl5\n")], "Initial");
+        let (x_sha, x_msg) =
+            commit_reviewed(&repo, "l1\nl2\nx3\nl4\nl5\n", "[core] X\n\nChange-Id: I_x", 401);
+        let t_msg = "[core] Target\n\nChange-Id: I_t";
+        let t_sha = commit_files(&repo, &[("a.txt", "l1\nt2\nx3\nl4\nl5\n")], t_msg);
+        // Merge-revert style message (`<sha>, reversing`) with `revert_of = None` is also detected.
+        let (rev_x_sha, rev_x_msg) = commit_reviewed(
+            &repo,
+            "l1\nt2\nl3\nl4\nl5\n",
+            &format!(
+                "Revert \"[core] X\"\n\nThis reverts commit {x_sha}, reversing\nchanges.\n\nChange-Id: I_revx"
+            ),
+            402,
+        );
+
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 401, "I_x", &x_sha, &x_msg, "s401"));
+        fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 123456, "I_t", &t_sha, t_msg, "st"));
+        fetcher.add_change(
+            FUCHSIA_HOST,
+            change("fuchsia", 402, "I_revx", &rev_x_sha, &rev_x_msg, "s402"),
+        );
+
+        // Pulled in via conflict -> gated by `--allow-reland`.
+        let opts = options(temp_dir.path(), TARGET_URL, true);
+        let plan = compute_plan(&fetcher, &opts).unwrap();
+        assert_eq!(plan.guards.pulled_in_reverts.len(), 1);
+        assert_eq!(plan.guards.pulled_in_reverts[0].change.change_number, 402);
+        assert!(plan.guards.pulled_in_reverts[0].reverts.contains(&x_sha));
+
+        let err = RevertExecutor::new(&fetcher).execute(&plan, &opts).unwrap_err();
+        assert!(format!("{err}").contains("--allow-reland"), "{err}");
+        assert!(fetcher.call_log.lock().unwrap().is_empty());
+
+        let mut allow_opts = opts;
+        allow_opts.allow_reland = true;
+        RevertExecutor::new(&fetcher)
+            .with_poll_interval(Duration::ZERO)
+            .execute(&plan, &allow_opts)
+            .unwrap();
+        assert_eq!(fetcher.revert_single_calls.lock().unwrap().len(), 2);
+
+        // Explicit target (402) is NOT gated by `--allow-reland`.
+        let explicit_url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/402";
+        let explicit_opts = options(temp_dir.path(), explicit_url, true);
+        let explicit_plan = compute_plan(&fetcher, &explicit_opts).unwrap();
+        assert!(explicit_plan.guards.pulled_in_reverts.is_empty());
+        RevertExecutor::new(&fetcher)
+            .with_poll_interval(Duration::ZERO)
+            .execute(&explicit_plan, &explicit_opts)
+            .unwrap();
+
+        // Explicit `--include 402` is also NOT gated by `--allow-reland`.
+        let mut include_opts = options(temp_dir.path(), TARGET_URL, true);
+        include_opts.include = vec!["402".into()];
+        let include_plan = compute_plan(&fetcher, &include_opts).unwrap();
+        assert!(include_plan.guards.pulled_in_reverts.is_empty());
     }
 }

@@ -37,5 +37,4 @@ rustc_test(
 fx_unittest_package(
     name = "display-mocks-test",
     unit_tests = [":display-mocks_test"],
-    visibility = ["//src/graphics:__pkg__"],
 )

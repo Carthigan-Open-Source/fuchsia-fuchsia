@@ -98,8 +98,7 @@ impl<'w, 'a> LockedParentWalker<'w, 'a> {
     }
 }
 
-/// Selects the entry type (the `P` template parameter of the C++
-/// `ForEveryOwnedHierarchyPageInRange`) handed to the callbacks of
+/// Selects the entry type handed to the callbacks of
 /// `VmCowPages::for_every_owned_hierarchy_page_in_range`, and the matching page list traversal.
 trait OwnedHierarchyWalk {
     /// The entry type handed to the callback for each slot.
@@ -115,7 +114,7 @@ trait OwnedHierarchyWalk {
     ///
     /// If `Self` mutates slots in `cow`'s page list (`MutEntry` or `RefEntry`):
     ///
-    /// * `per_page_fn` and `per_gap_fn` must not access `cow.state().page_list` (other than through
+    /// * `per_page_fn` and `per_gap_fn` must not access `cow.page_list` (other than through
     ///   the `Self::Entry` passed to `per_page_fn`).
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it). The traversal reads the page list and gives
@@ -180,7 +179,7 @@ impl OwnedHierarchyWalk for MutEntry {
     /// # Safety
     ///
     /// * `token` must be for the lock of `cow`.
-    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.state().page_list` other than
+    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.page_list` other than
     ///   through the `&mut VmPageOrMarker` passed to `per_page_fn`.
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it).
@@ -216,7 +215,7 @@ impl OwnedHierarchyWalk for MutEntry {
         // one derived from `list`, and the only nodes removed are those it erases.
         let list = unsafe { cow.page_list_locked_ptr_unchecked(token) };
         // SAFETY: Contract of `remove_pages_and_iterate_gaps_ptr`: `list` points to the page list
-        // inside `cow.state()`, whose lock is held, so it is valid and no other thread accesses
+        // inside `cow`, whose lock is held, so it is valid and no other thread accesses
         // it. `list` comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or
         // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
         // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),
@@ -247,7 +246,7 @@ impl OwnedHierarchyWalk for RefEntry {
     /// # Safety
     ///
     /// * `token` must be for the lock of `cow`.
-    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.state().page_list` other than
+    /// * Neither `per_page_fn` nor `per_gap_fn` may access `cow.page_list` other than
     ///   through the `VmPageOrMarkerRef` passed to `per_page_fn`.
     /// * No reference or cursor into `cow`'s page list may be live across the call (obtained before
     ///   it and used during or after it).
@@ -282,7 +281,7 @@ impl OwnedHierarchyWalk for RefEntry {
         // or cursor into it from before the call is in use.
         let list = unsafe { cow.page_list_locked_ptr_unchecked(token) };
         // SAFETY: Contract of `for_every_page_and_gap_in_range_raw`: `list` points to the page
-        // list inside `cow.state()`, whose lock is held, so it is valid and no other thread
+        // list inside `cow`, whose lock is held, so it is valid and no other thread
         // accesses it. `list` comes from the `KCell`'s `UnsafeCell`, not from a `&VmPageList` or
         // `&mut VmPageList`, and no reference into the list is live across the call (`# Safety`).
         // The callbacks reach the list only through the slot handed to `per_page` (`# Safety`),
@@ -1657,7 +1656,8 @@ impl<'a> LookupCursor<'a> {
         };
         debug_assert!(!old.is_page_or_ref());
         if unmap_zero_page {
-            // SAFETY: `self.token` witnesses ownership of `target`'s own lock.
+            // SAFETY: `self.token` witnesses ownership of `target`'s own lock, and per `# Safety`
+            // `deferred` was made for `target`.
             unsafe {
                 target.range_change_update_locked(
                     &self.token,
@@ -2885,5 +2885,68 @@ impl VmCowPages {
                 lookup_fn(off, pa)
             },
         )
+    }
+
+    /// Allocates a new page and populates it with the data at `parent_paddr`.
+    ///
+    /// Placed in `lookup.rs` so it shares a codegen unit with all three callers
+    /// (`require_owned_page` via inlined `clone_cow_page_locked`/`fork_marker_locked`, and
+    /// `target_allocate_copy_page_as_result`), letting LLVM inline per site without cross-CGU
+    /// duplication.
+    ///
+    /// # Safety
+    ///
+    /// * Any page in `alloc_list` must be a valid `VmPage` in the `ALLOC` state that the caller
+    ///   conceptually owns.
+    /// * If `parent_paddr != vm_get_zero_page_paddr()`, `parent_paddr` must be a valid
+    ///   page-aligned physical RAM address in the physmap that is not concurrently mutated for the
+    ///   duration of the copy.
+    pub(super) unsafe fn allocate_copy_page(
+        &self,
+        parent_paddr: PAddr,
+        alloc_list: Option<Pin<&mut VmPageDoublyLinkedList>>,
+        mut request: Option<&mut AnonymousPageRequest>,
+    ) -> Result<VmPagePtr, Status> {
+        debug_assert!(request.is_some() || (self.pmm_alloc_flags() & ALLOC_FLAG_CAN_WAIT) == 0);
+        debug_assert_matches!(
+            self.page_source_type(),
+            PageSourceType::Anonymous | PageSourceType::UserPager
+        );
+
+        let p_clone = match request
+            .as_deref_mut()
+            .and_then(AnonymousPageRequest::take_page)
+            .or_else(|| alloc_list.and_then(|list| list.pop_front().map(VmPagePtr::new)))
+        {
+            Some(page) => page,
+            None => self.alloc_uninitialized_page(request)?,
+        };
+        // SAFETY: `p_clone` was taken from `AnonymousPageRequest`, popped from `alloc_list` (per
+        // `# Safety`), or returned by `alloc_uninitialized_page`, so the caller conceptually owns
+        // it in the `ALLOC` state and it is not in any list.
+        unsafe { initialize_vm_page(p_clone) };
+
+        // SAFETY: `p_clone` is a valid allocated page in the physmap.
+        let dst_paddr = unsafe { p_clone.as_ref() }.paddr();
+        let dst = paddr_to_physmap_mut::<u8>(dst_paddr);
+        debug_assert!(!dst.is_null());
+
+        if parent_paddr != vm_get_zero_page_paddr() {
+            // Do a direct copy of the two pages.
+            let src = paddr_to_physmap_ptr::<u8>(parent_paddr);
+            debug_assert!(!src.is_null());
+            // SAFETY: `src` and `dst` point to distinct, valid `PAGE_SIZE`-byte physmap pages.
+            unsafe {
+                ptr::copy_nonoverlapping(src, dst, ::page::SIZE);
+            }
+        } else {
+            // Avoid pointless fetches by directly zeroing `dst`.
+            // SAFETY: `dst_paddr` maps to a valid writable `PAGE_SIZE`-byte physmap page.
+            unsafe {
+                arch_zero_page(paddr_to_physmap(dst_paddr));
+            }
+        }
+
+        Ok(p_clone)
     }
 }

@@ -6019,7 +6019,9 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             self.assertNotIn("`item.txt`", findings[0]["message"])
 
     def test_shac_bazel_lint_allowlist_removal_allowed_in_scope(self):
-        allow_rel = "scripts/shac/bazel_lint/allowlists/bazel_package_default_visibility.json"
+        allow_rel = (
+            "build/bazel/shac/allowlists/bazel_package_default_visibility.json"
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
             base = _init_repo(
                 tmpdir,
@@ -6082,13 +6084,17 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
                 [
                     h
                     for h in findings_ok
-                    if h["category"] == "out_of_scope_package_modified"
+                    if h["category"]
+                    in (
+                        "out_of_scope_package_modified",
+                        "build_directory_modification_forbidden",
+                    )
                 ],
                 [],
                 findings_ok,
             )
 
-            # Removing the out-of-scope entry must still trigger out_of_scope_package_modified.
+            # Removing an out-of-scope entry under build/ must still be rejected.
             with open(allow_abs, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"entries": []}, indent=4) + "\n")
             findings_bad = _run_minimality(
@@ -6099,7 +6105,7 @@ class PythonRulesAndDataPackageTest(unittest.TestCase):
             )
             self.assertTrue(
                 any(
-                    h["category"] == "out_of_scope_package_modified"
+                    h["category"] == "build_directory_modification_forbidden"
                     for h in findings_bad
                 ),
                 findings_bad,
@@ -6554,6 +6560,224 @@ class BazelMinimalityPreexistingTodoTest(unittest.TestCase):
             ]
             self.assertEqual(len(todo_hits), 1, todo_hits)
             self.assertEqual(todo_hits[0]["line"], 5)
+
+
+class DanglingLocalGnDepTest(unittest.TestCase):
+    def _run_gn_dep_parity(
+        self,
+        repo: str,
+        base_sha: str,
+        target_dir: str,
+        changed_files: list[str],
+    ) -> list[dict]:
+        script_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "gn_dep_parity.sh"
+        )
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith("PLANTER_")
+        }
+        env.update(
+            {
+                "PLANTER_WORKDIR": repo,
+                "PLANTER_TARGET_DIR": target_dir,
+                "PLANTER_TARGET_DIRS": target_dir,
+                "PLANTER_CHANGE_BASE": base_sha,
+                "PLANTER_RESOLVED_CHANGE_BASE": base_sha,
+                "PLANTER_CHANGED_FILES": "\n".join(changed_files),
+            }
+        )
+        out = subprocess.run(
+            ["bash", script_path],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(out.stdout)
+
+    def test_implicit_subtargets_with_unit_tests_string_and_ffx_plugin(self):
+        base_gn = (
+            'rustc_library("lib_a") {\n'
+            '  with_unit_tests = "host"\n'
+            '  sources = ["src/lib.rs"]\n'
+            "}\n"
+            'ffx_plugin("ffx_foo") {\n'
+            "  args_with_unit_tests = true\n"
+            '  sources = ["src/lib.rs"]\n'
+            "}\n"
+            'group("tests") {\n'
+            "  testonly = true\n"
+            "  deps = [\n"
+            '    ":ffx_foo_args_test",\n'
+            '    ":ffx_foo_tests",\n'
+            '    ":lib_a_test",\n'
+            "  ]\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(tmpdir, {"src/foo/BUILD.gn": base_gn})
+            # Drop with_unit_tests from ffx_foo only (keep ffx_foo and args_with_unit_tests):
+            # :ffx_foo_tests and :ffx_foo_args_test remain valid.
+            # Drop with_unit_tests = "host" from lib_a AND switch to removed target: flags :lib_a_test.
+            new_gn = (
+                'rustc_library("lib_a") {\n'
+                '  sources = ["src/lib.rs"]\n'
+                "}\n"
+                'ffx_plugin("ffx_foo") {\n'
+                "  args_with_unit_tests = true\n"
+                '  sources = ["src/lib.rs"]\n'
+                "}\n"
+                'group("tests") {\n'
+                "  testonly = true\n"
+                "  deps = [\n"
+                '    ":ffx_foo_args_test",\n'
+                '    ":ffx_foo_tests",\n'
+                '    ":lib_a_test",\n'
+                "  ]\n"
+                "}\n"
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(new_gn)
+            findings = self._run_gn_dep_parity(
+                tmpdir, base, "src/foo", ["src/foo/BUILD.gn"]
+            )
+            dangling = [
+                x for x in findings if x["category"] == "dangling_local_gn_dep"
+            ]
+            self.assertEqual(len(dangling), 1, dangling)
+            self.assertIn(":lib_a_test", dangling[0]["message"])
+
+            # Removing ffx_foo itself flags both :ffx_foo_tests and :ffx_foo_args_test.
+            new_gn2 = (
+                'group("tests") {\n'
+                "  testonly = true\n"
+                "  deps = [\n"
+                '    ":ffx_foo_args_test",\n'
+                '    ":ffx_foo_tests",\n'
+                "  ]\n"
+                "}\n"
+            )
+            with open(
+                os.path.join(tmpdir, "src/foo/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(new_gn2)
+            findings2 = self._run_gn_dep_parity(
+                tmpdir, base, "src/foo", ["src/foo/BUILD.gn"]
+            )
+            dangling2 = {
+                x["line"]: x["message"]
+                for x in findings2
+                if x["category"] == "dangling_local_gn_dep"
+            }
+            self.assertEqual(len(dangling2), 2, dangling2)
+
+    def test_no_gn_equivalent_dynamic_and_removed_target_remediations(self):
+        constants_go = (
+            "package bazel2gn\n"
+            "var m = map[string]string{\n"
+            '  "fx_package": noGNEquivalent,\n'
+            '  "host_cc_test": noGNEquivalent,\n'
+            "}\n"
+        )
+        base_gn = (
+            'test("cc_test") {\n  sources = ["a_test.cc"]\n}\n'
+            'fuchsia_package("pkg") {}\n'
+            'source_set("helper") {}\n'
+            'group("tests") {\n'
+            "  testonly = true\n"
+            '  deps = [":cc_test", ":pkg", ":helper"]\n'
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = _init_repo(
+                tmpdir,
+                {
+                    "build/tools/bazel2gn/constants.go": constants_go,
+                    "src/bar/BUILD.gn": base_gn,
+                },
+            )
+            with open(
+                os.path.join(tmpdir, "src/bar/BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                f.write(
+                    HEADER
+                    + 'host_cc_test(name = "cc_test")\n'
+                    + 'fx_package(name = "pkg")\n'
+                )
+            with open(
+                os.path.join(tmpdir, "src/bar/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    'shared_deps = [":helper"]\n'
+                    'group("tests") {\n'
+                    "  testonly = true\n"
+                    '  deps = [":cc_test", ":pkg"] + shared_deps\n'
+                    "}\n"
+                    'bazel_test_suite("later_suite") {\n'
+                    '  deps = [":helper"]\n'
+                    "}\n"
+                )
+            findings = self._run_gn_dep_parity(
+                tmpdir,
+                base,
+                "src/bar",
+                ["src/bar/BUILD.gn", "src/bar/BUILD.bazel"],
+            )
+            by_msg = [
+                x for x in findings if x["category"] == "dangling_local_gn_dep"
+            ]
+            self.assertEqual(len(by_msg), 3, by_msg)
+            by_sub = {
+                next(
+                    k
+                    for k in (":cc_test", ":pkg", ":helper")
+                    if k in f["message"]
+                ): f
+                for f in by_msg
+            }
+            self.assertIn(
+                "bazel_test_suite()", by_sub[":cc_test"]["remediation"]
+            )
+            self.assertNotIn(
+                "bazel_test_suite()", by_sub[":pkg"]["remediation"]
+            )
+            self.assertIn("bridge target", by_sub[":pkg"]["remediation"])
+            self.assertIn(
+                "Remove the dangling `:helper`",
+                by_sub[":helper"]["remediation"],
+            )
+            # Inherited :helper must report group("tests") line (2), not later_suite line (7).
+            self.assertEqual(by_sub[":helper"]["line"], 2)
+
+            # Dynamic GN targets suppress missing no_gn_bazel false positives.
+            with open(
+                os.path.join(tmpdir, "src/bar/BUILD.gn"), "w", encoding="utf-8"
+            ) as f:
+                f.write(
+                    'template("dyn_pkg") {}\n'
+                    'group("tests") {\n'
+                    "  testonly = true\n"
+                    '  deps = [":pkg"]\n'
+                    "}\n"
+                )
+            findings_dyn = self._run_gn_dep_parity(
+                tmpdir,
+                base,
+                "src/bar",
+                ["src/bar/BUILD.gn", "src/bar/BUILD.bazel"],
+            )
+            self.assertEqual(
+                [
+                    x
+                    for x in findings_dyn
+                    if x["category"] == "dangling_local_gn_dep"
+                ],
+                [],
+            )
 
 
 if __name__ == "__main__":

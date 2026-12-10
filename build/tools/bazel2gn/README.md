@@ -142,13 +142,13 @@ GN-built packages contain the GN-built `.so`, and Bazel-built packages contain
 the Bazel-built one. To avoid this, make GN use the Bazel-built library in the
 toolchain that matches Bazel's build configuration (see
 `//build/bazel/bazel_shared_library.gni`). Both macros define a
-`<name>_gn_outputs` target for this, which is passed to GN as `bazel_target`
+`<name>.gn_outputs` target for this, which is passed to GN as `bazel_target`
 with a `raw_attribute` annotation:
 
 ```bzl
 # In GN, the Bazel-built library replaces the GN-built one in the toolchain that
 # matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
-# @bazel2gn:raw_attribute:bazel_target = ":foo_gn_outputs"
+# @bazel2gn:raw_attribute:bazel_target = ":foo.gn_outputs"
 idk_cc_shared_library(
     name = "foo",
     ...
@@ -262,6 +262,51 @@ concatenation of those. `newline` may only be `"auto"` or `"unix"`, `testonly`,
 `visibility`, and `target_compatible_with` are passed through (wrapping the
 generated target in an `if` block when `target_compatible_with` is set), and
 `tags` is ignored. Any other attribute (such as `is_executable`) is an error.
+
+#### `gzip()`
+
+`gzip()` (from `//build/tools/gzip:gzip.bzl`) maps to GN's `gzip()` (from
+`//build/tools/gzip/gzip.gni`), which writes the same bytes to
+`$target_gen_dir/<output>`:
+
+```bzl
+gzip(
+    name = "gzip_config",
+    src = "data/config",
+    output = "config.gz",
+)
+
+resource(
+    name = "config",
+    src = ":gzip_config",
+    dest = "data/config.gz",
+)
+```
+
+is synced to:
+
+```gn
+gzip("gzip_config") {
+  input = "data/config"
+  output = "$target_gen_dir/config.gz"
+}
+
+resource("config") {
+  sources = [ "$target_gen_dir/config.gz" ]
+  outputs = [ "data/config.gz" ]
+  deps = [ ":gzip_config" ]
+}
+```
+
+`src` must be a source file in the package. A label is an error, and so is a
+name that Bazel resolves to a target or to a generated file of the same
+`BUILD.bazel`, because the GN target would also need the target that generates
+the file in its `deps`; use `# @bazel2gn:skip` and write the GN copy by hand
+instead. `testonly`,
+`visibility`, and `target_compatible_with` are passed through (wrapping the
+generated target in an `if` block when `target_compatible_with` is set), and
+`tags` is ignored. Any other attribute is an error. A `# @bazel2gn:skip` on an
+attribute is an error too: skip the whole target instead.
 
 #### `copy_file()`
 
@@ -523,9 +568,9 @@ counterparts in `//build/devicetree/devicetree.gni` and
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
     refers to an output of a `compiled_action()`, `copy_file()`, `write_file()`,
-    `dtb()`, or `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites
-    it to the corresponding `$target_gen_dir/...` or `$target_out_dir/...` path
-    and adds the generating target to `deps`.
+    `gzip()`, `dtb()`, or `devicetree()` in the same `BUILD.bazel`, `bazel2gn`
+    rewrites it to the corresponding `$target_gen_dir/...` or
+    `$target_out_dir/...` path and adds the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or
     `resource_group()` with `srcs` and `dest`) converts to GN `resource()` with
@@ -825,24 +870,28 @@ Most Bazel `tags` have no GN equivalent and are ignored, except:
     Comment annotations such as `# @bazel2gn:path_overwrite:` and
     `# @bazel2gn:raw_overwrite:` are forwarded onto the generated GN
     dependencies, allowing toolchain qualifiers (e.g. `($current_toolchain)`).
-*   `exclude_toolchain_tags=<tag>` on Rust binary, cdylib/dylib/DSO, and test
-    rules (and on library rules with `with_unit_tests`, where it only affects
-    the unit test) is ignored by Bazel, and converted to GN
-    `exclude_toolchain_tags`, so the GN target isn't built in toolchains
-    (variants) with `<tag>`, such as `heapdump`. This is the Rust counterpart of
-    `disable_instrumentation = True` on `fx_cc_binary()` / `fuchsia_cc_dso()`,
-    which becomes `exclude_toolchain_tags = [ "instrumented" ]`.
-    TODO(https://fxbug.dev/578022348): Add canonical Bazel support for excluding
-    Rust targets from toolchain variants (e.g. heapdump).
+*   `exclude_toolchain_tags = ["<tag>", ...]` on C++ and Rust rules
+    (`fx_cc_binary`, `fx_cc_shared_library`, `fx_cc_test_binary`, `fuchsia_cc_dso`,
+    `cc_binary_host_tool`, `icu_executable`, `rustc_binary`, `icu_rustc_binary`,
+    `rustc_test`, `host_rustc_test`, `rustc_cdylib`, `rust_driver`, `rustc_dylib`,
+    `fuchsia_rust_dso`, and on `rustc_library` with `with_unit_tests` or
+    `with_host_unit_tests`, where it affects the unit test) transitions the
+    target and its transitive dependencies out of the matching toolchain variant
+    (e.g. `asan`, `hwasan`, `heapdump`, or `instrumented`), and is converted to
+    GN `exclude_toolchain_tags`. `disable_instrumentation = True` on any of
+    these rules is syntactic sugar for
+    `exclude_toolchain_tags = [ "instrumented" ]`. Legacy
+    `tags = ["exclude_toolchain_tags=<tag>"]` remains supported for backward
+    compatibility during migration.
 
 ```bzl
 rustc_binary(
     name = "bin",
     srcs = ["src/main.rs"],
+    exclude_toolchain_tags = ["heapdump"],
     tags = [
         "assert_no_deps=//third_party/rust_crates/vendor:regex",
         "assert_no_deps=//third_party/rust_crates/vendor:serde_json5",  # @bazel2gn:path_overwrite://third_party/rust_crates:serde_json5($current_toolchain)
-        "exclude_toolchain_tags=heapdump",
     ],
 )
 ```
@@ -1023,7 +1072,7 @@ rustc_library("list_concatenation") {
 
 In addition to `@platforms//...` and `//build/bazel/platforms:...` conditions,
 `select()` supports the build variant predicates in
-`//build/bazel/config/variant_features/<feature>:{true,false,<feature>}` and
+`//build/bazel/config/variant_features:<feature>_{true,false}` and
 `//build/bazel/config/select/is_{coverage,profile,sanitizer}:{true,false}`,
 converting them into `toolchain_variant.tags` and `toolchain_variant.configs`
 checks matching `//build/bazel/config/bazel_args.gni`.

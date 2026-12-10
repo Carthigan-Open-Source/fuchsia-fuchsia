@@ -51,10 +51,6 @@ if (is_host) {
       "qemu_test.go",
     ]
     embed = [ ":qemu" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

@@ -5,6 +5,7 @@
 """Unit tests for fx_cli.main."""
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -22,6 +23,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any, TextIO
 from unittest import mock
 
+import builder
 import main as fx_main
 import test_utils
 
@@ -393,7 +395,7 @@ class MainTest(unittest.TestCase):
         stderr_target = io.StringIO()
         with mock.patch.dict(os.environ, inherited_target_env, clear=False):
             with mock.patch.object(
-                fx_main.builder,
+                builder,
                 "ensure_registered_host_tool",
                 autospec=True,
                 spec_set=True,
@@ -667,7 +669,8 @@ class MainTest(unittest.TestCase):
         reentry_script = self.fuchsia_dir / "scripts" / "fx-reentry"
         reentry_script.parent.mkdir(parents=True, exist_ok=True)
         reentry_script.write_text(
-            env_leak_check_script + 'echo "CLEAN_FN_REENTRY|$*"\n',
+            env_leak_check_script
+            + 'echo "CLEAN_FN_REENTRY|reentry=${_FX_IN_REENTRY_EXEC:-unset}|$*"\n',
             encoding="utf-8",
         )
         reentry_script.chmod(0o755)
@@ -688,7 +691,7 @@ class MainTest(unittest.TestCase):
         )
         self.assertEqual(remaining, {})
 
-        # `run_fx_reentry -f <fn>` still delegates to scripts/fx-reentry and strips _FX_PRE_RESOLVED_*.
+        # `run_fx_reentry -f <fn>` delegates to scripts/fx-reentry without setting _FX_IN_REENTRY_EXEC.
         with mock.patch.dict(
             os.environ, {**stale_env, "FX_ENTRY_CMD": "parent"}, clear=False
         ):
@@ -705,9 +708,27 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc_fn_reentry, 0)
         self.assertEqual(
             out_fn_reentry.getvalue().strip(),
-            "CLEAN_FN_REENTRY|-f fx-config-read arg1",
+            "CLEAN_FN_REENTRY|reentry=unset|-f fx-config-read arg1",
         )
         self.assertEqual(remaining_fn, {})
+
+        # `run_fx_reentry` on a declined built-in delegates to scripts/fx-reentry with _FX_IN_REENTRY_EXEC=1.
+        with _patch_declining_builtin():
+            with mock.patch.dict(
+                os.environ, {**stale_env, "FX_ENTRY_CMD": "parent"}, clear=False
+            ):
+                out_declined_reentry = io.StringIO()
+                rc_declined_reentry = fx_main.run_fx_reentry(
+                    self.fuchsia_dir,
+                    ("_declining-builtin", "arg1"),
+                    stdout=out_declined_reentry,
+                    stderr=io.StringIO(),
+                )
+        self.assertEqual(rc_declined_reentry, 0)
+        self.assertEqual(
+            out_declined_reentry.getvalue().strip(),
+            "CLEAN_FN_REENTRY|reentry=1|_declining-builtin arg1",
+        )
 
     @mock.patch.object(fx_main, "_run_iterative", autospec=True, spec_set=True)
     def test_iterative_mode_does_not_populate_pre_resolved_env(
@@ -1068,7 +1089,7 @@ class MainTest(unittest.TestCase):
         fx_main.metrics, "init_command_metrics", autospec=True, spec_set=True
     )
     @mock.patch.object(
-        fx_main.builder,
+        builder,
         "ensure_registered_host_tool",
         autospec=True,
         spec_set=True,
@@ -1116,7 +1137,7 @@ class MainTest(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "build failed"
         )
         stderr_build = io.StringIO()
@@ -2785,7 +2806,7 @@ class MainTest(unittest.TestCase):
         out_target = io.StringIO()
         with mock.patch.dict(os.environ, base_env | shell_handoff, clear=True):
             with mock.patch.object(
-                fx_main.builder,
+                builder,
                 "ensure_registered_host_tool",
                 autospec=True,
                 spec_set=True,
@@ -3523,21 +3544,35 @@ class MainTest(unittest.TestCase):
             err3.getvalue(),
         )
 
-        # 4. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` dispatch tools/devshell/vendor directly.
-        for vendor_argv, expected_out in (
-            (("vendor",), "BARE_VENDOR:"),
-            (("vendor", "-h"), "BARE_VENDOR:-h"),
-            (("vendor", "acme"), "BARE_VENDOR:acme"),
-        ):
+        # 4. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` execute the Python `vendor` built-in directly.
+        out_vh = io.StringIO()
+        err_vh = io.StringIO()
+        rc_vh = fx_main.main(
+            ("vendor", "-h"),
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vh,
+            stderr=err_vh,
+        )
+        self.assertEqual(rc_vh, 0)
+        self.assertIn(
+            "usage: fx vendor <vendor-dir> [command]", out_vh.getvalue()
+        )
+        self.assertEqual(err_vh.getvalue(), "")
+
+        for vendor_argv in (("vendor",), ("vendor", "acme")):
             out_b = io.StringIO()
+            err_b = io.StringIO()
             rc_b = fx_main.main(
                 vendor_argv,
                 fuchsia_dir=self.fuchsia_dir,
                 stdout=out_b,
-                stderr=io.StringIO(),
+                stderr=err_b,
             )
-            self.assertEqual(rc_b, 0)
-            self.assertEqual(out_b.getvalue().strip(), expected_out)
+            self.assertEqual(rc_b, 1)
+            self.assertIn(
+                "usage: fx vendor <vendor-dir> [command]", out_b.getvalue()
+            )
+            self.assertIn("commands: ", err_b.getvalue())
 
         self.assertEqual(mock_legacy.call_count, 0)
 
@@ -3729,7 +3764,7 @@ class MainTest(unittest.TestCase):
         )
 
     @mock.patch.object(
-        fx_main.builder,
+        builder,
         "ensure_registered_host_tool",
         autospec=True,
         spec_set=True,
@@ -3753,7 +3788,7 @@ class MainTest(unittest.TestCase):
         )
 
         # Unreported HostToolBuildError must be printed to stderr.
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "Built host tool artifact not found in BEP output for @//tools/foo:bar"
         )
         stderr_unreported = io.StringIO()
@@ -3771,7 +3806,7 @@ class MainTest(unittest.TestCase):
         )
 
         # Already-reported HostToolBuildError must not be printed a second time.
-        mock_ensure_tool.side_effect = fx_main.builder.HostToolBuildError(
+        mock_ensure_tool.side_effect = builder.HostToolBuildError(
             "ERROR: already printed", reported=True
         )
         stderr_reported = io.StringIO()
@@ -3784,6 +3819,371 @@ class MainTest(unittest.TestCase):
         )
         self.assertEqual(rc_reported, 1)
         self.assertEqual(stderr_reported.getvalue(), "")
+
+    @mock.patch.object(fx_main, "exec_legacy_fx", autospec=True, spec_set=True)
+    def test_vendor_and_metrics_builtins_and_vendor_subcommand_routing(
+        self, mock_legacy: mock.MagicMock
+    ) -> None:
+        # 1. Even if fx_host_tools.json registers a "vendor" tool, `fx vendor <v> <cmd>`
+        #    still routes through full vendor subcommand dispatch (with --no-build / lookup logs).
+        v_dir = self.fuchsia_dir / "vendor" / "acme" / "scripts" / "devshell"
+        v_dir.mkdir(parents=True, exist_ok=True)
+        v_script = v_dir / "v_impl.sh"
+        v_script.write_text(
+            '#!/bin/bash\necho "V_SUBCMD:$*"\n', encoding="utf-8"
+        )
+        v_script.chmod(0o755)
+        (v_dir / "fx_host_tools.json").write_text(
+            json.dumps(
+                {
+                    "v-cmd": {
+                        "category": "Build",
+                        "script": "//vendor/acme/scripts/devshell/v_impl.sh",
+                        "summary": "vendor registered subcommand",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        bogus_vendor = (
+            self.fuchsia_dir / "tools" / "devshell" / "bogus_vendor.sh"
+        )
+        bogus_vendor.write_text(
+            '#!/bin/bash\necho "BOGUS_VENDOR"\n', encoding="utf-8"
+        )
+        bogus_vendor.chmod(0o755)
+        (
+            self.fuchsia_dir / "tools" / "devshell" / "fx_host_tools.json"
+        ).write_text(
+            json.dumps(
+                {
+                    "vendor": {
+                        "category": "Other",
+                        "script": "//tools/devshell/bogus_vendor.sh",
+                        "summary": "should not shadow fx vendor",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        out_vcmd = io.StringIO()
+        err_vcmd = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}, clear=False
+        ):
+            rc_vcmd = fx_main.main(
+                ["--no-build", "vendor", "acme", "v-cmd", "arg1"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_vcmd,
+                stderr=err_vcmd,
+            )
+        self.assertEqual(rc_vcmd, 0)
+        self.assertEqual(out_vcmd.getvalue().strip(), "V_SUBCMD:arg1")
+        self.assertIn(
+            "lookup 'vendor acme v-cmd': found in vendor 'acme' registry",
+            err_vcmd.getvalue(),
+        )
+
+        # 2. Bare `fx vendor`, `fx vendor -h`, and `fx vendor acme` dispatch to
+        #    the Python `vendor` built-in without exec_legacy_fx.
+        out_vh = io.StringIO()
+        rc_vh = fx_main.main(
+            ["vendor", "-h"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vh,
+            stderr=io.StringIO(),
+        )
+        self.assertEqual(rc_vh, 0)
+        self.assertIn(
+            "usage: fx vendor <vendor-dir> [command]", out_vh.getvalue()
+        )
+
+        out_vlist = io.StringIO()
+        err_vlist = io.StringIO()
+        rc_vlist = fx_main.main(
+            ["vendor"],
+            fuchsia_dir=self.fuchsia_dir,
+            stdout=out_vlist,
+            stderr=err_vlist,
+        )
+        self.assertEqual(rc_vlist, 1)
+        self.assertIn("vendor acme v-cmd", out_vlist.getvalue())
+        self.assertIn("commands: ", err_vlist.getvalue())
+
+        # 3. `fx metrics -h` and `fx metrics status` dispatch directly without exec_legacy_fx.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOSTNAME": "developer.local",
+                "XDG_DATA_HOME": str(self.fuchsia_dir / "xdg"),
+                "METRICS_CONFIG": str(
+                    self.fuchsia_dir / ".fx" / "config" / "metrics"
+                ),
+            },
+            clear=False,
+        ):
+            out_mh = io.StringIO()
+            rc_mh = fx_main.main(
+                ["metrics", "-h"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_mh,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_mh, 0)
+            self.assertIn("fx metrics status", out_mh.getvalue())
+
+            out_mst = io.StringIO()
+            rc_mst = fx_main.main(
+                ["metrics", "status"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=out_mst,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_mst, 0)
+            self.assertIn(
+                "Collection of metrics is currently", out_mst.getvalue()
+            )
+
+        self.assertEqual(mock_legacy.call_count, 0)
+
+    def test_fx_reentry_preserves_caller_env_symlinks_and_inherited_fds(
+        self,
+    ) -> None:
+        # 1. Symlinked FUCHSIA_DIR, outer FX_ARGV, and cleared FX_BUILD_QUIET
+        #    in an agent environment must remain intact across `fx fx-reentry`.
+        sym_parent = tempfile.TemporaryDirectory()
+        self.addCleanup(sym_parent.cleanup)
+        sym_root = pathlib.Path(sym_parent.name) / "symlinked_checkout"
+        sym_root.symlink_to(self.fuchsia_dir)
+
+        probe_cmd = self.fuchsia_dir / "tools" / "devshell" / "env-probe"
+        probe_cmd.write_text(
+            "#!/bin/bash\n"
+            'printf "FDIR=%s|ARGV=%s|QUIET=%s|BDIR=%s|ARGS=%s\\n" '
+            '"${FUCHSIA_DIR-<unset>}" '
+            '"${FX_ARGV-<unset>}" '
+            '"${FX_BUILD_QUIET-<unset>}" '
+            '"${_FX_BUILD_DIR-<unset>}" '
+            '"$*"\n',
+            encoding="utf-8",
+        )
+        probe_cmd.chmod(0o755)
+
+        out_re = io.StringIO()
+        err_re = io.StringIO()
+        re_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "FUCHSIA_DIR": str(sym_root),
+            "FX_ENTRY_CMD": "outer-cmd",
+            "FX_ARGV": "outer-cmd --flag",
+            "ANTIGRAVITY_AGENT": "1",
+        }
+        with mock.patch.dict(os.environ, re_env, clear=True):
+            rc_re = fx_main.main(
+                ("fx-reentry", "env-probe", "hello"),
+                stdout=out_re,
+                stderr=err_re,
+            )
+        self.assertEqual(rc_re, 0, msg=err_re.getvalue())
+        self.assertEqual(
+            out_re.getvalue().strip(),
+            f"FDIR={sym_root}|ARGV=outer-cmd --flag|QUIET=<unset>|BDIR=<unset>|ARGS=hello",
+        )
+
+        # Explicit global flags (e.g. --dir) before fx-reentry still apply.
+        out_flag = io.StringIO()
+        with mock.patch.dict(os.environ, re_env, clear=True):
+            rc_flag = fx_main.main(
+                ("--dir", "out/custom", "fx-reentry", "env-probe", "with-dir"),
+                stdout=out_flag,
+                stderr=io.StringIO(),
+            )
+        self.assertEqual(rc_flag, 0)
+        self.assertEqual(
+            out_flag.getvalue().strip(),
+            f"FDIR={sym_root}|ARGV=outer-cmd --flag|QUIET=<unset>|BDIR=out/custom|ARGS=with-dir",
+        )
+
+        # 2. Inherited FDs > 2 (e.g., FD 3 / /dev/fd/N process substitution)
+        #    and process identity survive real CLI `fx fx-reentry` via exec.
+        fd_cmd = self.fuchsia_dir / "tools" / "devshell" / "fd-reader"
+        fd_cmd.write_text(
+            "#!/bin/bash\n"
+            'echo "PID=$$|FD3=$(cat <&3)|ARGFILE=$(cat "$1")"\n',
+            encoding="utf-8",
+        )
+        fd_cmd.chmod(0o755)
+
+        main_py_path = pathlib.Path(fx_main.__file__).resolve()
+        if main_py_path.is_file():
+            pypath_entry = str(main_py_path.parent)
+            py_cmd = (
+                f'exec "{sys.executable}" -B "{main_py_path}" '
+                'fx-reentry fd-reader <(echo "proc-sub-ok") 3<<<"fd3-ok"'
+            )
+        else:
+            archive_path = next(p for p in main_py_path.parents if p.is_file())
+            pypath_entry = str(archive_path)
+            py_cmd = (
+                f'exec "{sys.executable}" -B -c '
+                '"import sys, main; sys.exit(main.main(sys.argv[1:]))" '
+                'fx-reentry fd-reader <(echo "proc-sub-ok") 3<<<"fd3-ok"'
+            )
+        existing_pypath = os.environ.get("PYTHONPATH", "")
+        new_pypath = (
+            f"{pypath_entry}:{existing_pypath}"
+            if existing_pypath
+            else pypath_entry
+        )
+        sub_env = os.environ | {
+            "FUCHSIA_DIR": str(sym_root),
+            "FX_ENTRY_CMD": "outer-cmd",
+            "PYTHONPATH": new_pypath,
+        }
+        sub_env.pop("_FX_TEST_FUCHSIA_DIR", None)
+        sub_env.pop("PYTHONSAFEPATH", None)
+
+        shell_script = f'echo "SHELL_PID=$$"\n{py_cmd}\n'
+        completed = subprocess.run(
+            ("bash", "-c", shell_script),
+            cwd=str(self.fuchsia_dir),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        lines = completed.stdout.splitlines()
+        self.assertEqual(len(lines), 2, msg=completed.stdout)
+        shell_pid = lines[0].removeprefix("SHELL_PID=")
+        self.assertEqual(
+            lines[1], f"PID={shell_pid}|FD3=fd3-ok|ARGFILE=proc-sub-ok"
+        )
+
+        # 3. Direct `-f` delegation also uses exec_subprocess when stdio is inherited.
+        reentry_script = self.fuchsia_dir / "scripts" / "fx-reentry"
+        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        reentry_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        reentry_script.chmod(0o755)
+        with (
+            mock.patch.dict(os.environ, {"FX_ENTRY_CMD": "outer"}, clear=False),
+            mock.patch.object(
+                fx_main.fx_builtins,
+                "exec_subprocess",
+                autospec=True,
+                spec_set=True,
+                return_value=0,
+            ) as mock_exec,
+        ):
+            rc_fn = fx_main.run_fx_reentry(
+                self.fuchsia_dir,
+                ("-f", "fx-config-read"),
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
+        self.assertEqual(rc_fn, 0)
+        mock_exec.assert_called_once()
+        self.assertSequenceEqual(
+            mock_exec.call_args.args[0],
+            (str(reentry_script), "-f", "fx-config-read"),
+        )
+        self.assertIsNone(mock_exec.call_args.kwargs["env"])
+
+    def test_exec_legacy_fx_resets_exec_signals(self) -> None:
+        expected_sigs = tuple(
+            sig
+            for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ")
+            if (sig := getattr(signal, name, None)) is not None
+        )
+        self.assertIn(signal.SIGPIPE, expected_sigs)
+        orig_handlers = {sig: signal.getsignal(sig) for sig in expected_sigs}
+
+        def _restore_handlers() -> None:
+            for sig, handler in orig_handlers.items():
+                if handler is not None:
+                    signal.signal(sig, handler)
+
+        self.addCleanup(_restore_handlers)
+        for sig in expected_sigs:
+            signal.signal(sig, signal.SIG_IGN)
+
+        # 1. Mocked os.execv observes SIG_DFL and restores SIG_IGN on return.
+        observed: dict[int, object] = {}
+
+        def _record_execv(path: str, argv: list[str]) -> None:
+            observed.update(
+                {sig: signal.getsignal(sig) for sig in expected_sigs}
+            )
+            self.assertEqual(os.environ.get("_FX_LEGACY_FALLBACK"), "1")
+            self.assertEqual(path, str(self.fuchsia_dir / "scripts" / "fx"))
+            self.assertEqual(argv, [path, "status"])
+
+        with mock.patch.object(
+            os, "execv", autospec=True, spec_set=True, side_effect=_record_execv
+        ) as mock_execv:
+            rc = fx_main.exec_legacy_fx(self.fuchsia_dir, ("status",))
+        self.assertEqual(rc, 1)
+        mock_execv.assert_called_once()
+        for sig in expected_sigs:
+            self.assertEqual(observed[sig], signal.SIG_DFL)
+            self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
+
+        # 2. Signal handlers are also restored if os.execv raises OSError.
+        with mock.patch.object(
+            os,
+            "execv",
+            autospec=True,
+            spec_set=True,
+            side_effect=PermissionError(errno.EACCES, "Denied"),
+        ):
+            with self.assertRaises(PermissionError):
+                fx_main.exec_legacy_fx(self.fuchsia_dir, ("status",))
+        for sig in expected_sigs:
+            self.assertEqual(signal.getsignal(sig), signal.SIG_IGN)
+
+        # 3. End-to-end subprocess: real exec_legacy_fx launches a bash script
+        #    with SIGPIPE restored to SIG_DFL (no `Broken pipe` stderr).
+        legacy_fx = self.fuchsia_dir / "scripts" / "fx"
+        legacy_fx.parent.mkdir(parents=True, exist_ok=True)
+        legacy_fx.write_text(
+            "#!/bin/bash\nbash -c 'yes | head -1'\n", encoding="utf-8"
+        )
+        legacy_fx.chmod(0o755)
+        main_py_path = pathlib.Path(fx_main.__file__).resolve()
+        pypath_entry = (
+            str(main_py_path.parent)
+            if main_py_path.is_file()
+            else str(next(p for p in main_py_path.parents if p.is_file()))
+        )
+        existing_pypath = os.environ.get("PYTHONPATH", "")
+        sub_env = os.environ | {
+            "PYTHONPATH": (
+                f"{pypath_entry}:{existing_pypath}"
+                if existing_pypath
+                else pypath_entry
+            )
+        }
+        sub_env.pop("PYTHONSAFEPATH", None)
+        completed = subprocess.run(
+            (
+                sys.executable,
+                "-B",
+                "-c",
+                "import pathlib, sys, main; "
+                "main.exec_legacy_fx(pathlib.Path(sys.argv[1]), ())",
+                str(self.fuchsia_dir),
+            ),
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, msg=completed.stderr)
+        self.assertEqual(completed.stdout, "y\n")
+        self.assertEqual(completed.stderr, "")
 
 
 if __name__ == "__main__":

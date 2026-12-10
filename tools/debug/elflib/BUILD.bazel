@@ -52,5 +52,4 @@ host_go_test(
     embed = [":elflib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_data = [":testdata"],
-    visibility = ["//tools:__pkg__"],
 )

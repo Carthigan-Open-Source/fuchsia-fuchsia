@@ -24,7 +24,7 @@ load("@rules_rust//crate_universe:defs.bzl", "crate")
 CRATE_ANNOTATIONS = {
     "ahash": [
         crate.annotation(
-            version = "0.8.12",
+            version = "0.8.13",
             gen_build_script = False,
             rustc_flags = [
                 '--cfg=feature="folded_multiply"',
@@ -42,7 +42,7 @@ CRATE_ANNOTATIONS = {
     ],
     "anyhow": [
         crate.annotation(
-            version = "1.0.104",
+            version = "1.0.105",
             gen_build_script = False,
             rustc_flags = [
                 "--cfg=std_backtrace",
@@ -653,9 +653,9 @@ CRATE_ANNOTATIONS = {
     ],
     "zip": [
         crate.annotation(
-            version = "9.8.1",
+            version = "9.8.2",
             rustc_env = {
-                "CARGO_PKG_VERSION": "9.8.1",
+                "CARGO_PKG_VERSION": "9.8.2",
             },
         ),
     ],

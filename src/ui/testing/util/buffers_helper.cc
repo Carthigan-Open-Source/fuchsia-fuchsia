@@ -30,22 +30,6 @@ zx_vm_option_t HostPointerAccessModeToVmoOptions(HostPointerAccessMode host_poin
 
 }  // namespace
 
-void MapHostPointer(const fuchsia::sysmem2::BufferCollectionInfo& collection_info, uint32_t vmo_idx,
-                    HostPointerAccessMode host_pointer_access_mode,
-                    std::function<void(uint8_t*, uint32_t)> callback) {
-  // If the vmo idx is out of bounds pass in a nullptr and 0 bytes back to the caller.
-  if (vmo_idx >= collection_info.buffers().size()) {
-    callback(nullptr, 0);
-    return;
-  }
-
-  auto vmo_bytes = collection_info.settings().buffer_settings().size_bytes();
-  ZX_ASSERT(vmo_bytes > 0);
-
-  MapHostPointer(collection_info.buffers()[vmo_idx].vmo(), host_pointer_access_mode, callback,
-                 vmo_bytes);
-}
-
 void MapHostPointer(const fuchsia_sysmem2::BufferCollectionInfo& collection_info, uint32_t vmo_idx,
                     HostPointerAccessMode host_pointer_access_mode,
                     std::function<void(uint8_t*, uint32_t)> callback) {

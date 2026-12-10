@@ -7,8 +7,8 @@
 load("@bazel_skylib//lib:paths.bzl", "paths")
 load("@fuchsia_rules_common//:local_actions.bzl", "LOCAL_ONLY_ACTION_KWARGS")
 
-def find_dir_containing(ctx, files, file):
-    """Finds the directory of the single file in `files` named `file`.
+def find_single_file(ctx, files, file):
+    """Finds the single file in `files` named `file`.
 
     The files may come from a glob over another build system's outputs and not
     exist when Bazel analyzes the graph (such as during a `bazel cquery` on a
@@ -22,19 +22,17 @@ def find_dir_containing(ctx, files, file):
         file: The basename of the file to find.
 
     Returns:
-        A (directory, error_outputs) tuple. `directory` is the directory that
-        contains `file` (or `files` itself, if it's a single directory), or a
-        placeholder path if `file` is missing. Add `error_outputs` to both
-        `DefaultInfo.files`, so direct builds and downstream actions consuming
-        `files` fail before using the placeholder path, and
-        `OutputGroupInfo(_validation = ...)`, so downstream builds fail even if
-        they don't consume `DefaultInfo.files` as action inputs.
+        A (matched_file, error_outputs) tuple. `matched_file` is the single
+        file named `file`, or the failing action's output File if `file` is
+        missing. Add `error_outputs` to both `DefaultInfo.files`, so direct
+        builds and downstream actions consuming `files` fail before using the
+        placeholder file, and `OutputGroupInfo(_validation = ...)`, so
+        downstream builds fail even if they don't consume `DefaultInfo.files`
+        as action inputs.
     """
-    if len(files) == 1 and files[0].is_directory:
-        return files[0].path, []
     matching_files = [f for f in files if f.basename == file]
     if matching_files:
-        return paths.dirname(select_single_file(matching_files, file).path), []
+        return select_single_file(matching_files, file), []
 
     error_output = ctx.actions.declare_file(ctx.label.name + "_missing_" + file + ".error")
     ctx.actions.run_shell(
@@ -52,9 +50,35 @@ def find_dir_containing(ctx, files, file):
         **LOCAL_ONLY_ACTION_KWARGS
     )
 
-    # Queries only see this path in providers, and any build that would pass
-    # it to a tool also has to run the failing action above first.
-    return paths.join(error_output.dirname, ctx.label.name + "_missing_dir"), [error_output]
+    return error_output, [error_output]
+
+def find_dir_containing(ctx, files, file):
+    """Finds the directory of the single file in `files` named `file`.
+
+    Like `find_single_file()`, a missing `file` creates a failing action instead
+    of failing analysis, so queries over unbuilt outputs still succeed. Multiple
+    matches of `file` still fail analysis.
+
+    Args:
+        ctx: The rule context.
+        files: A list of files.
+        file: The basename of the file to find.
+
+    Returns:
+        A (directory, error_outputs) tuple. `directory` is the directory that
+        contains `file` (or `files` itself, if it's a single directory), or a
+        placeholder path if `file` is missing. Add `error_outputs` to both
+        `DefaultInfo.files` and `OutputGroupInfo(_validation = ...)`.
+    """
+    if len(files) == 1 and files[0].is_directory:
+        return files[0].path, []
+    matched, error_outputs = find_single_file(ctx, files, file)
+    if error_outputs:
+        # Queries only see this path in providers, and any build that would pass
+        # it to a tool also has to run the failing action from
+        # find_single_file() first.
+        return paths.join(matched.dirname, ctx.label.name + "_missing_dir"), error_outputs
+    return paths.dirname(matched.path), []
 
 def select_root_dir(files):
     """Finds the top-most directory in a set of files.

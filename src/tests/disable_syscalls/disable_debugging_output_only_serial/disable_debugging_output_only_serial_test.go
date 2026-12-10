@@ -5,7 +5,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,8 +14,8 @@ import (
 )
 
 func TestDisableDebuggingOutputOnlySerialSyscalls(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	testDataDir := emulatortest.TestDataDir(t)
+	distro := emulatortest.UnpackFrom(t, testDataDir, emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -25,8 +24,8 @@ func TestDisableDebuggingOutputOnlySerialSyscalls(t *testing.T) {
 
 	stdout, stderr := distro.RunNonInteractive(
 		"/boot/bin/syscall-check",
-		filepath.Join(exDir, "test_data", "tools", "extract-logs"),
-		filepath.Join(exDir, "test_data", "tools", "zbi"),
+		filepath.Join(testDataDir, "tools", "extract-logs"),
+		filepath.Join(testDataDir, "tools", "zbi"),
 		device,
 	)
 
@@ -40,14 +39,6 @@ func TestDisableDebuggingOutputOnlySerialSyscalls(t *testing.T) {
 	if stderr != "" {
 		t.Fatal(stderr)
 	}
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }
 
 func ensureContains(t *testing.T, output string, lookFor string) {

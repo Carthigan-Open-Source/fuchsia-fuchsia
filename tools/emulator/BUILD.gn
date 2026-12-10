@@ -87,6 +87,8 @@ if (is_host) {
       "./*",
       "//bundles/buildbot/core:*",
       "//src/connectivity/network/testing/conformance/emulator:*",
+      "//src/devices/block/drivers/ufs/test/e2e:*",
+      "//src/recovery/simulator:*",
       "//src/tests/*",
       "//third_party/network-conformance/orchestrator:*",
     ]
@@ -106,9 +108,5 @@ if (is_host) {
   go_test("emulator_tests") {
     sources = [ "emulator_test.go" ]
     embed = [ ":emulator" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

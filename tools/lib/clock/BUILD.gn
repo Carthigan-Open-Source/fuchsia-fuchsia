@@ -48,9 +48,5 @@ if (is_host) {
   go_test("clock_tests") {
     sources = [ "clock_test.go" ]
     embed = [ ":clock" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

@@ -10,6 +10,8 @@
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 
+#include <optional>
+
 #include "src/devices/block/drivers/ufs/transfer_request_processor.h"
 #include "src/devices/block/drivers/ufs/upiu/attributes.h"
 #include "src/devices/block/drivers/ufs/upiu/descriptors.h"
@@ -17,12 +19,13 @@
 
 namespace ufs {
 
-// UFS Specification Version 3.1, section 7.4.3 "Power Mode Control".
+// UFS 4.0 section 7.4.3, Table 7.10 and section 14.3, Table 14.28 (bCurrentPowerMode).
 enum class UfsPowerMode : uint8_t {
   kIdle = 0x00,
   kPreActive = 0x10,
   kActive = 0x11,
-  kSleep = 0x21,
+  kPreSleep = 0x20,
+  kSleep = 0x22,
   kPrePowerDown = 0x30,
   kPowerDown = 0x33,
 };
@@ -202,11 +205,17 @@ class DeviceManager {
            runtime_sleep_in_progress_.load(std::memory_order_acquire);
   }
 
-  bool IsResumed() TA_EXCL(power_lock_) {
-    std::lock_guard<std::mutex> lock(power_lock_);
+  std::mutex &power_lock() const TA_RET_CAP(power_lock_) { return power_lock_; }
+
+  bool IsResumedLocked() const TA_REQ(power_lock_) {
     return !suspend_in_progress_ && current_power_mode_ == UfsPowerMode::kActive &&
            current_power_condition_ == scsi::PowerCondition::kActive &&
            current_link_state_ == LinkState::kActive;
+  }
+
+  bool IsResumed() TA_EXCL(power_lock_) {
+    std::lock_guard<std::mutex> lock(power_lock_);
+    return IsResumedLocked();
   }
 
   GeometryDescriptor &GetGeometryDescriptor() { return geometry_descriptor_; }
@@ -300,10 +309,10 @@ class DeviceManager {
   GeometryDescriptor geometry_descriptor_{};
   zx::duration suspend_io_drain_timeout_ = kSuspendIoDrainTimeout;
 
-  uint8_t max_lun_count_;
+  uint8_t max_lun_count_ = 0;
 
   // Exception Event Control
-  ExceptionEventControl exception_event_control_;
+  ExceptionEventControl exception_event_control_{};
 
   // Write Protect
   bool is_power_on_write_protect_enabled_ = false;
@@ -316,9 +325,10 @@ class DeviceManager {
   // WriteBooster
   bool is_write_booster_enabled_ = false;
   bool is_write_booster_flush_enabled_ = false;
-  uint8_t write_booster_dedicated_lu_;
-  WriteBoosterBufferType write_booster_buffer_type_;
-  UserSpaceConfigurationOption user_space_configuration_option_;
+  uint8_t write_booster_dedicated_lu_ = 0;
+  WriteBoosterBufferType write_booster_buffer_type_ = WriteBoosterBufferType::kLuDedicatedBuffer;
+  UserSpaceConfigurationOption user_space_configuration_option_ =
+      UserSpaceConfigurationOption::kUserSpaceReduction;
 
   // Static UniPro link capabilities and baseline timing attributes, queried once during initial
   // boot so PowerDown resume does not repeat those DME_GETs and PA_TActivate / PA_Hibern8Time are

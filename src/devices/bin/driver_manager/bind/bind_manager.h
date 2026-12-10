@@ -5,9 +5,11 @@
 #ifndef SRC_DEVICES_BIN_DRIVER_MANAGER_BIND_BIND_MANAGER_H_
 #define SRC_DEVICES_BIN_DRIVER_MANAGER_BIND_BIND_MANAGER_H_
 
+#include <lib/async/cpp/task.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/inspect/cpp/inspector.h>
+#include <lib/stdcompat/span.h>
 
 #include "src/devices/bin/driver_manager/bind/bind_resource_set.h"
 #include "src/devices/bin/driver_manager/bind/bind_result_tracker.h"
@@ -67,6 +69,10 @@ class BindManagerBridge {
                                                       CompositeParents composite_parents,
                                                       std::weak_ptr<Resource> resource,
                                                       bool enable_multibind) = 0;
+
+  virtual CompositeParents MatchParentSpecs(
+      fidl::AnyArena& arena,
+      cpp20::span<const fuchsia_driver_framework::NodeProperty2> props) const = 0;
 
   virtual zx::result<std::string> StartDriver(
       Node& node, fuchsia_driver_framework::wire::DriverInfo driver_info) = 0;
@@ -139,6 +145,10 @@ class BindManager {
       const Resource& resource,
       cpp20::span<const fuchsia_driver_framework::ParentSpec2> parent_specs);
 
+  // Schedules ProcessPendingBindRequests() on |dispatcher_| if not already pending.
+  // Avoids synchronous reentrancy when a wave tracker completes inline.
+  void ScheduleProcessPendingBindRequests();
+
   // Process any pending bind requests that were queued during an ongoing bind process.
   // Should only be called when |bind_resource_set_.is_bind_ongoing()| is true.
   void ProcessPendingBindRequests();
@@ -150,18 +160,14 @@ class BindManager {
       BindMatchCompleteCallback match_complete_callback);
 
   // Binds |node|'s self-resource to |result|.
-  // Result contains a vector of composite spec info that the resource bound to if it matched
-  // composite spec parents, or it will have a string with the driver URL if it matched directly to
-  // a driver.
+  // Result will have a string with the driver URL if it matched directly to a driver.
   BindResult BindNodeToResult(
-      Node& node, bool composite_only,
-      fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
+      Node& node, fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
       bool has_tracker);
 
-  BindResult BindResourceToResult(
-      Resource& resource,
-      fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>& result,
-      bool has_tracker);
+  void CompleteBindAttempt(BindRequest& request, const std::shared_ptr<Resource>& resource,
+                           Node* node, BindResult bind_result,
+                           BindMatchCompleteCallback& match_complete_callback);
 
   zx::result<CompositeParents> BindNodeToSpec(fidl::AnyArena& arena, Node& node,
                                               CompositeParents composite_parents);
@@ -197,8 +203,14 @@ class BindManager {
   // which is used to determine if a non-forced resolution pass is needed.
   bool has_provided_resource_change_ = false;
 
+  async_dispatcher_t* const dispatcher_;
+
   // Must outlive BindManager.
   BindManagerBridge* bridge_;
+
+  // Declared last so any pending task is canceled before other members are destroyed.
+  async::TaskClosureMethod<BindManager, &BindManager::ProcessPendingBindRequests>
+      process_pending_task_{this};
 };
 
 }  // namespace driver_manager

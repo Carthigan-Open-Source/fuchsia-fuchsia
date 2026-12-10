@@ -4,12 +4,12 @@
 
 use smallvec::SmallVec;
 use starnix_core::fileops_impl_nonseekable;
-use starnix_core::perf::{TraceEvent, TraceEventQueueList};
 use starnix_core::task::{CurrentTask, complete_syscall_trace};
 use starnix_core::vfs::buffers::InputBuffer;
 use starnix_core::vfs::pseudo::simple_file::SimpleFileNode;
 use starnix_core::vfs::{FileObject, FileOps, FsNodeOps, OutputBuffer, fileops_impl_noop_sync};
 use starnix_logging::CATEGORY_TRACE_META;
+use starnix_trace_events::{TraceEvent, TraceEventQueueList};
 
 use starnix_types::PAGE_SIZE;
 use starnix_uapi::errors::Errno;

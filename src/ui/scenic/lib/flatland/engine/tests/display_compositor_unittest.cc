@@ -3960,8 +3960,8 @@ TEST_F(DisplayCompositorTest,
   EXPECT_EQ(never_shown_image->display_state(), ImportState::kQueued);
 
   // A repeated vsync with the same `kConfigStamp1` after `idle_after` must still reach
-  // `image_importer_->OnVsync()` before `DisplayCompositor::OnVsync()`'s repeated-stamp early
-  // return so `ImageImporterImpl` enters idle and dispatches the stamp-0 import.
+  // `image_importer_->OnVsync()` even when `DisplayCompositor::OnVsync()` takes its repeated-stamp
+  // early return, so `ImageImporterImpl` enters idle and dispatches the stamp-0 import.
   EXPECT_CALL(*renderer_, CreateGpuImage(metadata, _, _))
       .WillRepeatedly(
           [](const ImageMetadata&, Renderer::GpuCollection&,
@@ -3973,6 +3973,84 @@ TEST_F(DisplayCompositorTest,
   SendOnVsyncEventAt(kConfigStamp1, t0 + zx::msec(200));
   PumpLoops();
   EXPECT_EQ(never_shown_image->display_state(), ImportState::kReady);
+
+  ExpectDisplayCleanup();
+}
+
+TEST_F(DisplayCompositorTest, OnVsyncNotifiesImageImporterAfterFramePresentedCallback) {
+  std::vector<std::string> events;
+  class RecordingImageImporter final : public EngineImageImporter {
+   public:
+    RecordingImageImporter(std::shared_ptr<EngineImageImporter> inner,
+                           std::vector<std::string>* events)
+        : inner_(std::move(inner)), events_(events) {}
+
+    bool SupportsDirectToDisplay() const override { return inner_->SupportsDirectToDisplay(); }
+    void BeginFrame() override { inner_->BeginFrame(); }
+    FrameOutcome CheckDisplayStates(std::span<ImportedImage* const> images) const override {
+      return inner_->CheckDisplayStates(images);
+    }
+    FrameOutcome PrepareForDirectToDisplay(std::span<ImportedImage* const> images) override {
+      return inner_->PrepareForDirectToDisplay(images);
+    }
+    void PrepareForGpuComposition(std::span<ImportedImage* const> images) override {
+      inner_->PrepareForGpuComposition(images);
+    }
+    void OnFrameCommitted(const FrameReport& report) override { inner_->OnFrameCommitted(report); }
+    void OnVsync(display::WireConfigStamp stamp, zx::time_monotonic timestamp) override {
+      events_->push_back("importer_on_vsync");
+      inner_->OnVsync(stamp, timestamp);
+    }
+
+   private:
+    std::shared_ptr<EngineImageImporter> inner_;
+    std::vector<std::string>* events_;
+  };
+
+  EXPECT_CALL(*mock_display_coordinator_, DiscardConfig(_)).Times(1).WillOnce(Return());
+  display_compositor_.reset();
+  display_compositor_ = std::make_shared<flatland::DisplayCompositor>(
+      dispatcher(), coordinator_proxy_, renderer_,
+      utils::CreateSysmemAllocatorClient(dispatcher(), "display_compositor_unittest"),
+      std::make_shared<RecordingImageImporter>(image_importer_, &events),
+      DisplayCompositorConfig{});
+
+  const display::DisplayId kDisplayId(1);
+  const glm::uvec2 kResolution(1024, 768);
+  const DisplayInfo kDisplayInfo = {
+      .dimensions = kResolution,
+      .formats = {kPixelFormat},
+      .max_layer_count = kMaxDisplayLayersCount,
+  };
+  display::Display display({kDisplayId.ToFidl()}, kResolution.x, kResolution.y,
+                           kMaxDisplayLayersCount);
+  AddDisplayWithExpectations(&display, kDisplayInfo);
+
+  EXPECT_CALL(*mock_display_coordinator_, SetLayerColorConfig(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayLayers(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, SetDisplayMode(_, _)).Times(1).WillOnce(Return());
+  EXPECT_CALL(*mock_display_coordinator_, CheckConfig(_))
+      .Times(1)
+      .WillOnce(testing::Invoke([](MockDisplayCoordinator::CheckConfigCompleter::Sync& completer) {
+        completer.Reply(display::WireConfigResult::kOk);
+      }));
+  EXPECT_CALL(*mock_display_coordinator_, CommitConfig(_, _)).Times(1).WillOnce(Return());
+
+  RenderData empty_render_data = {.display_id = kDisplayId, .layers = {}};
+  const zx::time_monotonic t0 = async::Now(dispatcher());
+  EXPECT_EQ(display_compositor_->RenderFrame(
+                1, t0, std::span<const RenderData>(&empty_render_data, 1), {}, {}, {},
+                [&events](const scheduling::Timestamps&) { events.push_back("frame_presented"); }),
+            DisplayCompositor::RenderFrameResult::kDirectToDisplay);
+
+  static constexpr display::WireConfigStamp kConfigStamp1(1);
+  SendOnVsyncEventAt(kConfigStamp1, t0);
+  EXPECT_THAT(events, testing::ElementsAre("frame_presented", "importer_on_vsync"));
+
+  // Repeated-stamp early return must still forward to `image_importer_->OnVsync()`.
+  SendOnVsyncEventAt(kConfigStamp1, t0 + zx::msec(16));
+  EXPECT_THAT(events,
+              testing::ElementsAre("frame_presented", "importer_on_vsync", "importer_on_vsync"));
 
   ExpectDisplayCleanup();
 }

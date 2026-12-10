@@ -5,6 +5,7 @@
 
 import logging
 import subprocess
+from typing import Any
 
 from honeydew import errors
 from honeydew.typing import custom_types
@@ -116,10 +117,10 @@ def run(
         raise errors.HostCmdError(message) from err
 
 
-def popen(  # type: ignore[no-untyped-def]
+def popen(
     cmd: list[str],
     text: bool = True,  # to decode the output to str
-    **kwargs,  # ignore no-untyped-def because of missing type annotation for kwargs
+    **kwargs: Any,
 ) -> subprocess.Popen[custom_types.AnyString]:
     """Starts a new process to run the cmd and returns the corresponding
     process.

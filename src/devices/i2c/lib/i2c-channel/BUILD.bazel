@@ -49,5 +49,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "i2c-channel-test",
     unit_tests = [":i2c-channel-test-bin"],
-    visibility = ["//src/devices:__pkg__"],
 )

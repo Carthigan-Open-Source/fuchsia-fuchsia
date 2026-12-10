@@ -5,7 +5,6 @@
 all_ffx_libraries = [
   # keep-sorted start
   "addr",
-  "agent",
   "arg_parsing",
   "auth",
   "buildid",
@@ -60,7 +59,6 @@ all_ffx_libraries = [
 
 tests_migrated_ffx_libraries = [
   # keep-sorted start
-  "agent",
   "arg_parsing",
   "buildid",
   "compat_info",

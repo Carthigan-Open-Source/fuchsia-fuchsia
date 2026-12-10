@@ -37,10 +37,6 @@ host_rustc_test(
     compile_data = ["//build/sdk/meta:test_data/virtual_device.json"],
     crate = ":lib",
     crate_name = "ffx_product_show_lib_test",
-    visibility = [
-        "//src/developer/ffx:__pkg__",
-        "//src/developer/ffx/plugins/product:__pkg__",
-    ],
     deps = [
         "//src/lib/assembly/partitions_config",
         "//src/lib/fuchsia",

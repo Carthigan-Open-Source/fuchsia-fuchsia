@@ -6,8 +6,6 @@ package simulator
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -16,8 +14,7 @@ import (
 
 // TestUnpack checks that we can unpack emulator.
 func TestBoot(t *testing.T) {
-	exPath := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exPath, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -27,12 +24,4 @@ func TestBoot(t *testing.T) {
 	i := distro.NewInstance(ctx, device)
 	i.Start()
 	i.WaitForLogMessage("recovery: AppAssistant setup")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

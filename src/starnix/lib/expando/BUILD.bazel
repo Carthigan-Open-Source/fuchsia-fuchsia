@@ -23,5 +23,4 @@ rustc_library(
 fx_unittest_package(
     name = "starnix-expando-tests",
     unit_tests = [":expando_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

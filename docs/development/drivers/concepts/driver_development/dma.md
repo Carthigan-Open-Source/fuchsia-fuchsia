@@ -1,8 +1,5 @@
 # DMA (Direct Memory Access)
 
-Caution: This page may contain information that is specific to the legacy
-version of the driver framework (DFv1).
-
 Direct Memory Access (**DMA**) is a feature that allows hardware to access
 memory without CPU intervention.
 At the highest level, the hardware is given the source and destination of the
@@ -162,20 +159,20 @@ kernel object provides an abstraction of the model, and an API to deal with
 physical (or device-physical) addresses associated with
 [VMO](/docs/reference/kernel_objects/vm_object.md)s.
 
-In your driver's initialization, call
-**Pci::GetBti()**
-to obtain a [BTI](/docs/reference/kernel_objects/bus_transaction_initiator.md) handle:
+In your driver's initialization, connect to the PCI device using `fdf::Pci::Connect()`
+and call `fdf::Pci::GetBti()` to obtain a
+[BTI](/docs/reference/kernel_objects/bus_transaction_initiator.md) handle:
 
 ```cpp
 #include <lib/driver/pci/cpp/pci.h>
 
 zx_status_t Pci::GetBti(uint32_t index,
-                        zx::bti* out_bti);
+                        zx::bti* out_bti) const;
 ```
 
-The **GetBti()**
-function lives on the `fdf::Pci` class (just like all the other PCI functions
-discussed above) and takes an `index` parameter (reserved for future use, use `0`).
+The `GetBti()` method on the `fdf::Pci` helper class wraps the
+`fuchsia.hardware.pci/Device` FIDL protocol and takes an `index` parameter
+(reserved for future use; pass `0`).
 It returns a [BTI](/docs/reference/kernel_objects/bus_transaction_initiator.md)
 object through the `out_bti` pointer argument.
 

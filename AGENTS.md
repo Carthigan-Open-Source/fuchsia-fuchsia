@@ -153,24 +153,11 @@ files outside `//build/bazel_sdk/`, follow the
 skill and the
 [Bazel style guide](docs/development/languages/bazel/style/README.md).
 
-*   **`vendor/google` transition**: For `vendor/google/`, apply these Bazel
-    guidelines and skills only to **new** `BUILD.bazel` and `*.bzl` files (do
-    not enforce them when editing pre-existing `vendor/google/` files).
-*   **`.bzl` files, rules, and macros**: When authoring or modifying `.bzl`
-    files, also read and follow
-    [`fuchsia-bzl-file-guidelines`](build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
-    [`fuchsia-bazel-rules-and-macros-guidelines`](build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md),
-    and
-    [`docs/development/languages/bazel/style/rules_macros.md`](docs/development/languages/bazel/style/rules_macros.md).
-    Keep changes to shared `.bzl` rules/macros in dedicated CLs separate from
-    production target definitions.
-*   **Fuchsia Bazel SDK (`//build/bazel_sdk/`)**: Files in the Fuchsia Bazel
-    SDK follow separate out-of-tree SDK conventions; read and follow
-    [`fuchsia-bazel-sdk-guidelines`](build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
-*   **Static checks and rule tests**: Run `fx format-code` and `fx lint`
-    locally from the modified repository root before committing, and run
-    `fx bazel test` directly on platform rule/analysis test targets (which do
-    not fail `fx build` or run under `fx test`).
+### FIDL Development
+
+FIDL protocols are typically defined under `//sdk/fidl/`; see
+[`sdk/fidl/AGENTS.md`](sdk/fidl/AGENTS.md) for guidance on finding or moving
+FIDL methods and language binding conventions.
 
 ### CIPD Prebuilt Dependencies
 
@@ -185,36 +172,6 @@ pass staged tool paths to scripts via CLI arguments from GN/Bazel, or package
 `fx` tools with `fx_script_host_tool(runtime_tools = [...])` /
 `fx_host_tool(runtime_tools = [...])` (see
 [`build/prebuilt/docs/users/scripts_and_tools.md`](build/prebuilt/docs/users/scripts_and_tools.md)).
-
-## Finding or moving a FIDL method
-
-When trying to find FIDL methods, they are typically defined somewhere
-under //sdk/fidl. A given protocol, such as `fuchsia.fshost`, will be
-defined under //sdk/fidl/fuchsia.fshost/, and contain several child
-`.fidl` files which may be unrelated to the protocol name. When searching
-for a particular protocol or method, you may have to search through all
-child files within a given //sdk/fidl/fuchsia.*/ folder.
-
-FIDL methods follow different conventions depending on the target language.
-For example, a method called `WriteDataFile` will use a similar name in C++.
-However, Rust client bindings may call the method `write_data_file`, and
-server bindings may use request matching of the form `ProtocolName::Method`.
-
-As an example, let's say we have a method `Mount` defined under the `Admin`
-protocol in a FIDL library (say `fuchsia.fshost` as an example). To find
-all client/server targets that use or implement this method, we can search
-all BUILD.gn files for targets that depend on the FIDL definition. These
-are typically of the form `//sdk/fidl/fuchsia.fshost:fuchsia.fshost_rust`
-for the Rust bindings, or `//sdk/fidl/fuchsia.fshost:fuchsia.fshost_cpp` for
-the C++ bindings.
-
-For Rust bindings, client methods would call a method called `mount`, and
-servers would handle requests of the form `Admin::Mount`. For C++ bindings,
-clients would make a wire call to a method called `Mount`, and servers would
-override a class method of the same name.
-
-Do not assume you know current best practices, look up the Fuchsia FIDL source
-files in case the bindings have changed since your training.
 
 ## Regarding Dependencies
 
@@ -320,6 +277,10 @@ the first argument to `fx`: `fx -t <device name> test ...`.
 To filter test cases, use the `--test-filter` flag. This works for both C++
 (GTest) and Rust tests: `fx test <target> --test-filter <filter_pattern>`.
 
+For running QEMU boot tests (`fx run-boot-test`, `fx core-tests`, `fx qemu`),
+Zircon kernel development, or changing syscall structs, see
+[`zircon/AGENTS.md`](zircon/AGENTS.md).
+
 ### Targets
 
 `ffx target list` will show you if any running Fuchsia development devices are
@@ -357,57 +318,6 @@ _sub-command_ of `ffx log`, _not_ a flag preceded by `--` or `-`.
 serial logs also go to `ffx log` output, but when debugging issues involving a
 device crash or restart, starting `fx serial` before triggering the issue can
 yield more detailed logs than `ffx log`.
-
-### Kernel development
-
-#### Kernel boot tests
-
-`fx run-boot-test` runs kernel boot tests and provides more control over the
-test environment than `fx test`. It is useful to run Zircon's core tests.
-`fx core-tests` wraps `fx run-boot-test core-tests.eng`, and
-`--kernel-unittest <suite>` runs a kernel `ut` suite (C++ or Rust) before the
-core tests.
-
-When running QEMU boot tests (`fx run-boot-test`, `fx core-tests`, `fx qemu`)
-from a shell command harness or other non-interactive shell:
-
-*   **Detach stdin.** QEMU runs with `-nographic`, which connects the serial
-    console to stdin. If it is started from a background job, the shell stops
-    it with SIGTTIN/SIGTTOU (state `T` in `ps`, no CPU time) and it looks like
-    a hang. Start it with `setsid -w ... </dev/null` (use `-w`/`--wait` so `setsid` blocks until completion).
-*   **Disable halt-on-panic.** `fx qemu` (`zircon/scripts/run-zircon`) always
-    adds `kernel.halt-on-panic=true`, so a kernel panic halts in the panic
-    shell and QEMU never exits. Override it with
-    `-c kernel.halt-on-panic=false` (the last value wins). Together with the
-    `-no-reboot` that `fx run-boot-test` passes, a panic then makes QEMU exit.
-    Only leave `kernel.halt-on-panic=true` when you explicitly intend to
-    interact with the panic shell.
-*   **Bound and log.** Wrap the command in `timeout` and redirect its output
-    to a file. Do not pipe it into `grep`, which hides all progress until QEMU
-    exits.
-*   **Check the log, not just the exit code.** Look for `All tests passed`
-    (kernel `ut` suites) and `[  PASSED  ]` (core-tests). A fully passing run
-    can still exit nonzero (e.g. 31 on x64 after `graceful-shutdown`).
-
-```bash
-setsid -w timeout 1800 fx run-boot-test core-tests.eng \
-  -c kernel.halt-on-panic=false --kernel-unittest <suite> \
-  </dev/null > /tmp/boot-test.log 2>&1
-```
-
-#### Core tests
-
-`fx core-tests` runs Zircon core tests and is a good way to verify that
-Zircon core tests have not regressed.
-
-#### Changing syscall structs
-
-Never change the layout, size, or field meaning of a struct that crosses the
-Zircon syscall boundary in place (for example, the `zx_info_*_t` structs used
-by `zx_object_get_info()`, or anything under `zircon/system/public/zircon/` or
-`sdk/rust/zx-types`). Instead, add a new versioned struct and keep the old one
-until no callers use it. Before you make such a change, read
-[`docs/development/kernel/syscall_struct_versioning.md`](docs/development/kernel/syscall_struct_versioning.md).
 
 ### Debugging
 

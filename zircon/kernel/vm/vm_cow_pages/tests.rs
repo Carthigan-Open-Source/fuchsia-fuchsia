@@ -11,11 +11,12 @@ use super::*;
 
 #[cfg(ktest)]
 #[unittest::suite]
-/// Tests for `VmCowRange`, `LockedPtr`, and `LookupCursor`.
+/// Tests for `VmCowRange`, `LockedPtr`, `LookupCursor`, and clone creation.
 mod vm_cow_pages_rs {
+    use super::clone::BATCH_PQ_UPDATE_BACKLINK_MAX_PAGES;
     use super::{
-        DeferredOps, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions, VmCowPages,
-        VmCowRange,
+        DeferredOps, LifeCycle, LockedPtr, PAGE_CACHE, ScopedPageFreedList, SupplyOptions,
+        VmCowPages, VmCowPagesOptions, VmCowRange,
     };
     use crate::arch_rs::curr_cpu_num;
     use crate::kernel::thread::{AutoPreemptDisabler, ThreadPtr};
@@ -34,8 +35,32 @@ mod vm_cow_pages_rs {
     use core::num::NonZeroUsize;
     use core::ptr;
     use pin_init::{stack_pin_init, stack_try_pin_init};
-    use unittest::{assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok};
+    use unittest::{
+        assert_ok, expect_eq, expect_err, expect_false, expect_true, unwrap_ok, unwrap_some,
+    };
     use zx_status::Status;
+
+    /// Tests dropping a `VmCowPages` that never left `Init`.
+    #[test]
+    fn create_test() {
+        let page_size = ::page::SIZE as u64;
+
+        // A discardable node that never leaves `Init`, as when the creation of its
+        // `VmObjectPaged` fails, can be dropped: its tracker was never locked, so it is in no
+        // discardable list.
+        let cow = unwrap_ok!(VmCowPages::create(
+            VmCowPagesOptions::NONE,
+            pmm::ALLOC_FLAG_ANY,
+            page_size,
+            true
+        ));
+        expect_true!(cow.is_discardable());
+        {
+            ksync::lock!(let guard = cow.lock());
+            expect_true!(cow.life_cycle_locked(guard.token()) == LifeCycle::Init);
+        }
+        drop(cow);
+    }
 
     /// Tests various methods of VmCowRange.
     #[test]
@@ -408,8 +433,8 @@ mod vm_cow_pages_rs {
 
         // Creates a VMO and a full snapshot, optionally pinning and unpinning the page first, and
         // forks the page in the snapshot so the hidden parent's page is only visible to `vmo`.
-        // `CloneNewHiddenParentLocked` moves `ever_pinned` to the hidden parent and clears it on
-        // `vmo`.
+        // `clone_new_hidden_parent_locked` moves `ever_pinned` to the hidden parent and clears it
+        // on `vmo`.
         macro_rules! make_vmos {
             ($pin:expr) => {{
                 let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
@@ -463,7 +488,7 @@ mod vm_cow_pages_rs {
         }
 
         for pin in [false, true] {
-            // `release_owned_pages_locked` (used by `DeadTransitionLocked` and `ResizeLocked`).
+            // `release_owned_pages_locked` (used by `dead_transition_locked` and `resize`).
             {
                 let (vmo, _clone) = make_vmos!(pin);
                 let cow = vmo.cow_pages();
@@ -603,7 +628,6 @@ mod vm_cow_pages_rs {
                                 pages.as_mut(),
                                 SupplyOptions::TransferData,
                                 deferred.as_mut(),
-                                None,
                             )
                         });
                         expect_eq!(deferred.freed_list.delay_reuse, pin);
@@ -648,7 +672,8 @@ mod vm_cow_pages_rs {
                     {
                         ksync::lock!(let guard = LockedPtr::new(cow));
                         let (cow_ref, token) = guard.as_mut().locked_mut();
-                        // SAFETY: `guard` holds `cow_ref`'s own lock, witnessed by `token`.
+                        // SAFETY: `guard` holds `cow_ref`'s own lock, witnessed by `token`, and
+                        // `deferred` was constructed for `cow`.
                         let freed = unwrap_ok!(unsafe {
                             cow_ref.unmap_and_free_pages_locked(
                                 token,
@@ -686,6 +711,241 @@ mod vm_cow_pages_rs {
                 let after = unsafe { PAGE_CACHE.available_pages() };
                 drop(preempt_disable);
                 expect_eq!(after, if pin { before } else { before + 1 });
+            }
+        }
+    }
+
+    /// Returns the root of the hierarchy that `vmo` is in.
+    fn hierarchy_root(vmo: &VmObjectPaged) -> RefPtr<VmCowPages> {
+        ksync::lock!(let guard = LockedPtr::new(vmo.cow_pages()));
+        let (start, tok) = guard.locked();
+        ksync::lock!(let current = LockedPtr::empty());
+        while current.as_mut().step_to_parent(start, tok) {}
+        let (root, _root_tok) = current.locked_or(start, tok);
+        RefPtr::from_ref(root)
+    }
+
+    /// Tests `range_change_update_cow_children` with unaligned ranges on a node with children.
+    #[test]
+    fn range_change_update_cow_children_unaligned_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+
+        // Cloning `vmo` moves its pages to a hidden root that has `vmo` and `clone` as its
+        // children. Neither child has content of its own, so each of them sees the root in any
+        // range, and the walk applies the operation to every range that it projects onto them.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page_size));
+        assert_ok!(vmo.commit_range(0, 2 * page_size));
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            2 * page_size,
+            true,
+        ));
+        let root_ref = hierarchy_root(&vmo);
+        {
+            ksync::lock!(let guard = root_ref.lock());
+            expect_eq!(root_ref.children_list_len_locked(guard.token()), 2);
+        }
+
+        // The walk expands each range to page alignment before it projects it onto a child. The
+        // mapping update that it then does for the child debug-asserts that its range is
+        // page-aligned, so without the expansion each of these ranges fails that assertion.
+        let ranges = [
+            // Within the first page.
+            VmCowRange::new(1, 1),
+            // Across the boundary between the two pages.
+            VmCowRange::new(page_size - 1, 2),
+            // Within the second page, up to one byte short of its end.
+            VmCowRange::new(page_size + 1, page_size - 2),
+        ];
+        for range in ranges {
+            // SAFETY: The lock of `root_ref` is not held. Each range, expanded to page alignment,
+            // is within the two pages of the hierarchy, so it has no overflow. No node of the
+            // hierarchy is mapped anywhere, in particular not in the kernel address space, so
+            // every subrange satisfies the preconditions of
+            // `VmObjectPaged::range_change_update_locked`.
+            unsafe { root_ref.range_change_update_cow_children(range, RangeChangeOp::Unmap) };
+        }
+
+        drop(clone);
+        drop(vmo);
+    }
+
+    /// Tests `TreeWalkCursor` traversal/skip/reset and `debug_dump_tree`.
+    #[test]
+    fn tree_walk_cursor_and_descendants_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+
+        // Build a 3-level hierarchy:
+        //         hidden_root
+        //          /       \
+        //     clone_a   hidden_mid
+        //                /      \
+        //              vmo     clone_b
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * page_size));
+        let clone_a = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            2 * page_size,
+            true,
+        ));
+        // Commit a page in `vmo` so `clone_b` cannot attach directly to `hidden_root` and must
+        // insert an intermediate hidden parent between `hidden_root` and `{vmo, clone_b}`.
+        assert_ok!(vmo.commit_range(page_size, page_size));
+        let clone_b = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            page_size,
+            page_size,
+            true,
+        ));
+
+        // Walk up to the hidden root of the hierarchy.
+        let root_ref = hierarchy_root(&vmo);
+
+        // `TreeWalkCursor::with` full pre-order walk visits all 5 nodes (root + 4 descendants)
+        // with max depth 2 and 3 leaves, tracking cumulative parent offsets and depths accurately
+        // across sibling subtrees.
+        let clone_b_paged = unwrap_some!(VmObject::downcast_paged(clone_b.clone()));
+        let mut visited_count = 0usize;
+        let mut max_depth = 0i32;
+        let mut leaf_count = 0usize;
+        let mut clone_b_offset = None;
+        let mut clone_b_depth = None;
+        let mut vmo_depth = None;
+        let mut other_bad = false;
+        TreeWalkCursor::with(&root_ref, |mut cursor| {
+            loop {
+                visited_count += 1;
+                let depth = cursor.debug_depth();
+                if depth > max_depth {
+                    max_depth = depth;
+                }
+                let (node, tok) = cursor.cur();
+                let offset = cursor.current_offset();
+                if ptr::eq(node, &*root_ref) {
+                    other_bad |= offset != 0 || depth != 0;
+                } else if ptr::eq(node, clone_b_paged.cow_pages()) {
+                    clone_b_offset = Some(offset);
+                    clone_b_depth = Some(depth);
+                } else if ptr::eq(node, vmo.cow_pages()) {
+                    other_bad |= offset != 0;
+                    vmo_depth = Some(depth);
+                } else {
+                    other_bad |= offset != 0 || depth != 1;
+                }
+                if node.children_list_len_locked(tok) == 0 {
+                    leaf_count += 1;
+                }
+                if !cursor.as_mut().next_child() {
+                    break;
+                }
+            }
+        });
+        expect_eq!(visited_count, 5);
+        expect_eq!(max_depth, 2);
+        expect_eq!(leaf_count, 3);
+        expect_true!(clone_b_offset == Some(page_size));
+        expect_true!(clone_b_depth == Some(2));
+        expect_true!(vmo_depth == Some(2));
+        expect_false!(other_bad);
+        // `TreeWalkCursor::next_sibling` skips a node's subtree: descending once from the root and
+        // then calling `next_sibling` visits only the 2 direct children of `root_ref`.
+        let mut direct_children = 0usize;
+        let mut direct_depth_bad = false;
+        TreeWalkCursor::with(&root_ref, |mut cursor| {
+            let mut has = cursor.as_mut().next_child();
+            while has {
+                direct_children += 1;
+                direct_depth_bad |= cursor.debug_depth() != 1;
+                has = cursor.as_mut().next_sibling();
+            }
+        });
+        expect_eq!(direct_children, 2);
+        expect_false!(direct_depth_bad);
+
+        // Early exit via `PinnedDrop` (`reset`) while still at the root covers `erase_same_locked`.
+        let (at_root_depth, at_root_offset) = TreeWalkCursor::with(&root_ref, |cursor| {
+            (cursor.debug_depth(), cursor.current_offset())
+        });
+        expect_eq!(at_root_depth, 0);
+        expect_eq!(at_root_offset, 0);
+
+        // Early exit via `PinnedDrop` (`reset`) after visiting a single node covers
+        // `erase_distinct_locked` and leaves the cursor lists empty (asserted on teardown).
+        let saw_first_child =
+            TreeWalkCursor::with(&root_ref, |mut cursor| cursor.as_mut().next_child());
+        expect_true!(saw_first_child);
+
+        drop(clone_b);
+        drop(clone_a);
+        drop(vmo);
+        drop(root_ref);
+
+        // `debug_dump_tree` on a non-`Alive` (`Dead`) node takes the cold path without panicking
+        // in `TreeWalkCursor::with_locked`.
+        let dead_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page_size));
+        let dead_cow = RefPtr::from_ref(dead_vmo.cow_pages());
+        drop(dead_vmo);
+        {
+            ksync::lock!(let guard = dead_cow.lock());
+            expect_eq!(dead_cow.life_cycle_locked(guard.token()), LifeCycle::Dead);
+        }
+        dead_cow.debug_dump_tree();
+    }
+
+    /// Tests bidirectional clone page backlink updates across a `BatchPQUpdateBacklink` flush.
+    #[test]
+    fn clone_new_hidden_parent_backlink_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let page_size = ::page::SIZE as u64;
+        // More pages than fit in one batch, and not a whole number of batches, so that both the
+        // flush of a full batch and the final flush of a partial one are exercised.
+        let page_count = BATCH_PQ_UPDATE_BACKLINK_MAX_PAGES as u64 + 3;
+        let vmo_size = page_count * page_size;
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, vmo_size));
+        assert_ok!(vmo.commit_range(0, vmo_size));
+        let cow = vmo.cow_pages();
+
+        let clone = unwrap_ok!(vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Full,
+            0,
+            vmo_size,
+            false,
+        ));
+        let clone = unwrap_some!(VmObject::downcast_paged(clone));
+        let clone_cow = clone.cow_pages();
+        let hidden_parent = unwrap_some!(cow.debug_get_parent());
+        expect_true!(clone_cow.debug_get_parent().is_some_and(|p| ptr::eq(&*p, &*hidden_parent)));
+
+        for i in 0..page_count {
+            let offset = i * page_size;
+            // Both leaf nodes are left with a parent content marker for the page.
+            expect_true!(cow.debug_is_parent_content(offset));
+            expect_true!(clone_cow.debug_is_parent_content(offset));
+
+            // No other `VmCowPages` lock is acquired while held, so unordered locking is valid.
+            ksync::lock!(let guard = hidden_parent.lock());
+            let page = hidden_parent.debug_get_page_locked(guard.token(), offset);
+            expect_true!(page.is_some());
+            if let Some(page) = page {
+                // SAFETY: `page` is in the page list of `hidden_parent`, so it is in the `OBJECT`
+                // state, and `guard` holds the lock of `hidden_parent`, which every writer of the
+                // backlink and of the share count of the page holds.
+                let object = unsafe { page.get_object() };
+                // SAFETY: As above.
+                let page_offset = unsafe { page.get_page_offset() };
+                // SAFETY: As above.
+                let share_count = unsafe { page.get_share_count() };
+                expect_eq!(object, hidden_parent.as_raw().cast::<core::ffi::c_void>());
+                expect_eq!(page_offset, offset);
+                // The page is shared between the two leaf nodes.
+                expect_eq!(share_count, 1);
             }
         }
     }

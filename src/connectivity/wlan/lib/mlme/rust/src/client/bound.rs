@@ -342,13 +342,15 @@ impl<'a, D: DeviceOps> BoundClient<'a, D> {
             })?;
 
         // Adjust the start of the slice stored in the ArenaBox.
-        //
-        // Safety: buffer is a valid pointer to a slice allocated in arena.
-        let buffer = unsafe {
-            arena.assume_unchecked(NonNull::new_unchecked(
-                &mut ArenaBox::into_ptr(buffer).as_mut()[frame_start..],
-            ))
-        };
+        let subslice = NonNull::from(&mut ArenaBox::leak(buffer)[frame_start..]);
+        // TODO(https://fxbug.dev/587510557): `Arena::assume` requires a pointer to the start of an
+        // object and `Arena::assume_unchecked` does not explicitly document interior sub-slices;
+        // replace this with a safe `ArenaBox<[T]>` sub-slicing API or documented contract in `fdf`.
+        // SAFETY: (Partial; see TODO above.) `subslice` is a uniquely owned, initialized,
+        // bounds-checked `[u8]` sub-slice within `arena`'s allocation from `buffer`
+        // (`insert_default_slice` initialized all bytes, `ArenaBox::leak` consumed the original
+        // `ArenaBox`, and `u8` has alignment 1 with no `Drop` glue skipped on `..frame_start`).
+        let buffer = unsafe { arena.assume_unchecked(subslice) };
         let buffer = arena.make_static(buffer);
         self.ctx.device.send_wlan_frame(buffer, tx_flags, Some(async_id)).map_err(|s| {
             if !async_id_provided {

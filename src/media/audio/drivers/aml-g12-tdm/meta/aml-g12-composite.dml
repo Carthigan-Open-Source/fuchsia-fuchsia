@@ -6,6 +6,7 @@
     composite_name: "aml_tdm_composite",
     capabilities: [
         { service: "fuchsia.hardware.audio.CompositeService" },
+        { devfs_class: "audio-composite" },
     ],
     use: [
         {

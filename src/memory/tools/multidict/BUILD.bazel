@@ -26,6 +26,5 @@ host_py_test(
     name = "multidict_test",
     srcs = ["multidict_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":multidict"],
 )

@@ -23,5 +23,4 @@ rustc_test(
 fx_unittest_package(
     name = "ergonomic-inspect-tests",
     unit_tests = [":ergonomic_inspect_tests"],
-    visibility = ["//examples:__pkg__"],
 )

@@ -47,5 +47,4 @@ fx_unittest_package(
     name = "wlan-service-util-tests",
     max_log_severity = "ERROR",
     unit_tests = [":wlan-service-util_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

@@ -73,10 +73,6 @@ if (is_host) {
   go_test("ffxutil_tests") {
     sources = [ "ffx_test.go" ]
     embed = [ ":ffxutil" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//tools/lib/clock" ]
   }
 }

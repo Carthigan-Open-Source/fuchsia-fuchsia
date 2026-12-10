@@ -26,6 +26,11 @@ pub enum SerializeError {
     /// Attempted to serialize an enum variant annotated with `#[fxfs_serialize(skip)]`.
     #[error("Attempted to serialize a skipped enum variant")]
     SkippedVariant,
+
+    /// Sequence or string length fell outside the compile-time bounds declared via
+    /// `#[fxfs_serialize(min_length = ..., max_length = ...)]`.
+    #[error("Value length is outside allowed bounds")]
+    InvalidLength,
 }
 
 /// Errors that can occur while deserializing a value from a [`crate::Reader`].
@@ -72,4 +77,9 @@ pub enum DeserializeError {
     /// Attempted to deserialize an enum variant annotated with `#[fxfs_serialize(skip)]`.
     #[error("Attempted to deserialize a skipped enum variant")]
     SkippedVariant,
+
+    /// Decoded sequence or string length fell outside the compile-time bounds declared via
+    /// `#[fxfs_serialize(min_length = ..., max_length = ...)]`.
+    #[error("Length is outside allowed bounds")]
+    InvalidLength,
 }

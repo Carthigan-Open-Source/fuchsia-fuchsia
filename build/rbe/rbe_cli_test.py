@@ -23,6 +23,7 @@ from build.rbe import (
     rbe_settings,
     reclient_e2e,
 )
+from build.resultstore import rs_profile
 
 
 class RbeCliTest(unittest.TestCase):
@@ -40,27 +41,46 @@ class RbeCliTest(unittest.TestCase):
 
     @mock.patch.object(reclient_e2e, "run_reclient_e2e", autospec=True)
     @mock.patch.object(bazel_rbe_e2e, "run_bazel_rbe_e2e", autospec=True)
+    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
     @mock.patch.object(rbe_profile, "load", autospec=True)
-    def test_auth_skips_when_profile_auth_type_is_none(
+    def test_auth_runs_e2e_probes_without_cred_setup_when_auth_type_is_none(
         self,
         mock_load: mock.Mock,
+        mock_ensure_creds: mock.Mock,
         mock_bazel_e2e: mock.Mock,
         mock_reclient_e2e: mock.Mock,
     ) -> None:
         mock_load.return_value = rbe_profile.fake(
-            profile_name="local-grid", auth_type="none"
+            profile_name="local-grid",
+            rbe_service="grpc://localhost:50051",
+            rbe_instance="main",
+            auth_type="none",
         )
+        empty_env: dict[str, str] = {}
+        mock_bazel_e2e.return_value = empty_env
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             exit_code = rbe_cli.main(
-                ("--fuchsia-dir", str(self.fuchsia_dir), "auth"),
+                ("--fuchsia-dir", str(self.fuchsia_dir), "auth", "-f"),
                 {},
             )
 
         self.assertEqual(exit_code, 0)
         self.assertIn("does not require authentication", stdout.getvalue())
-        mock_bazel_e2e.assert_not_called()
-        mock_reclient_e2e.assert_not_called()
+        self.assertIn("You can now 'fx build' with RBE.", stdout.getvalue())
+        mock_ensure_creds.assert_not_called()
+        mock_bazel_e2e.assert_called_once_with(
+            self.fuchsia_dir,
+            mock.ANY,
+            no_resultstore=False,
+            gcloud_args=(),
+        )
+        mock_reclient_e2e.assert_called_once_with(
+            self.fuchsia_dir,
+            {},
+            xtrace=False,
+            gcloud_args=(),
+        )
 
     @mock.patch.object(reclient_e2e, "run_reclient_e2e", autospec=True)
     @mock.patch.object(bazel_rbe_e2e, "run_bazel_rbe_e2e", autospec=True)
@@ -82,10 +102,12 @@ class RbeCliTest(unittest.TestCase):
     ) -> None:
         mock_load.return_value = self.profile
         mock_bazel_e2e.return_value = {
-            "FX_BUILD_RBE_PROFILE": "custom",
-            "FX_BUILD_RS_PROFILE": "custom",
+            rbe_profile.ENV_PROFILE_NAME: "custom",
             auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/tmp/adc.json",
         }
+        ambient_rbe_env = rbe_profile.fake(
+            rbe_instance="projects/ambient/instances/default"
+        ).to_env_dict()
 
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -101,13 +123,16 @@ class RbeCliTest(unittest.TestCase):
                     "--no-rs",
                     "--no-browser",
                 ),
-                {},
+                ambient_rbe_env,
             )
 
         self.assertEqual(exit_code, 0)
         loaded_env = mock_load.call_args.args[1]
-        self.assertEqual(loaded_env["FX_BUILD_RBE_PROFILE"], "custom")
-        self.assertEqual(loaded_env["FX_BUILD_RS_PROFILE"], "custom")
+        self.assertEqual(mock_load.call_args.kwargs.get("name"), "custom")
+        self.assertEqual(loaded_env[rbe_profile.ENV_PROFILE_NAME], "custom")
+        for key in ambient_rbe_env:
+            self.assertNotIn(key, loaded_env)
+        self.assertNotIn(rs_profile.ENV_PROFILE_NAME, loaded_env)
         mock_ensure_creds.assert_called_once_with(
             auth_env.AuthType.OAUTH,
             force=True,
@@ -129,6 +154,32 @@ class RbeCliTest(unittest.TestCase):
             gcloud_args=("--no-browser",),
         )
         self.assertIn("You can now 'fx build' with RBE.", stdout.getvalue())
+
+        # When a matching ResultStore profile exists on disk, -p also selects it.
+        rs_profiles_dir = self.fuchsia_dir / "build/resultstore/profiles"
+        rs_profiles_dir.mkdir(parents=True)
+        (rs_profiles_dir / "paired.json").write_text("{}", encoding="utf-8")
+        ambient_rs_env = rs_profile.fake(
+            rs_instance="projects/ambient-rs/instances/default"
+        ).to_env_dict()
+        mock_load.reset_mock()
+        with contextlib.redirect_stdout(io.StringIO()):
+            exit_code = rbe_cli.main(
+                (
+                    "--fuchsia-dir",
+                    str(self.fuchsia_dir),
+                    "auth",
+                    "-p",
+                    "paired",
+                ),
+                ambient_rs_env,
+            )
+        self.assertEqual(exit_code, 0)
+        paired_env = mock_load.call_args.args[1]
+        self.assertEqual(paired_env[rbe_profile.ENV_PROFILE_NAME], "paired")
+        self.assertEqual(paired_env[rs_profile.ENV_PROFILE_NAME], "paired")
+        for key in ambient_rs_env:
+            self.assertNotIn(key, paired_env)
 
     @mock.patch.object(
         auth_env,
@@ -340,27 +391,78 @@ class RbeCliTest(unittest.TestCase):
         mock_load.return_value = rbe_profile.fake(auth_type="none")
         build_dir = self.fuchsia_dir / "out/default"
         build_dir.mkdir(parents=True)
+        rbe_settings.save(build_dir, rbe_settings.fake(needs_auth=True))
 
         exit_code = rbe_cli.main(
             ("--fuchsia-dir", str(self.fuchsia_dir), "preflight"),
             {
                 "FUCHSIA_BUILD_DIR": str(build_dir),
-                "FX_BUILD_RESULTSTORE_OVERRIDE": "all",
+                "CONFIG_RESULTSTORE_ENABLED": "none",
             },
         )
         self.assertEqual(exit_code, 0)
         mock_ensure_creds.assert_not_called()
+
+    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
+    @mock.patch.object(
+        auth_env,
+        "resolve_and_cache_auth_type",
+        autospec=True,
+        return_value=auth_env.AuthType.OAUTH,
+    )
+    @mock.patch.object(rs_profile, "load", autospec=True)
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_preflight_refreshes_creds_for_resultstore_when_rbe_auth_is_none(
+        self,
+        mock_rbe_load: mock.Mock,
+        mock_rs_load: mock.Mock,
+        _mock_resolve_auth: mock.Mock,
+        mock_ensure_creds: mock.Mock,
+    ) -> None:
+        mock_rbe_load.return_value = rbe_profile.fake(auth_type="none")
+        mock_rs_load.return_value = rs_profile.fake(
+            rs_instance="projects/rs-proj/instances/default",
+            auth_type="google",
+        )
+        build_dir = self.fuchsia_dir / "out/default"
+        build_dir.mkdir(parents=True)
+        rbe_settings.save(build_dir, rbe_settings.fake(needs_auth=True))
+        env = {
+            "FUCHSIA_BUILD_DIR": str(build_dir),
+            "FX_BUILD_RESULTSTORE_OVERRIDE": "all",
+        }
+
+        exit_code = rbe_cli.main(
+            ("--fuchsia-dir", str(self.fuchsia_dir), "preflight"),
+            env,
+        )
+        self.assertEqual(exit_code, 0)
+        mock_ensure_creds.assert_called_once_with(
+            auth_env.AuthType.OAUTH,
+            out_dir=self.fuchsia_dir / "out",
+            quota_project="rs-proj",
+            env=env,
+        )
 
     @mock.patch.object(rbe_diagnose, "main", autospec=True, return_value=0)
     def test_diagnose_delegates_to_rbe_diagnose(
         self, mock_diagnose: mock.Mock
     ) -> None:
         exit_code = rbe_cli.main(
-            ("--fuchsia-dir", str(self.fuchsia_dir), "diagnose"),
+            (
+                "--fuchsia-dir",
+                str(self.fuchsia_dir),
+                "diagnose",
+                "-p",
+                "custom",
+            ),
             {"FOO": "bar"},
         )
         self.assertEqual(exit_code, 0)
-        mock_diagnose.assert_called_once_with((), {"FOO": "bar"})
+        mock_diagnose.assert_called_once_with(
+            ("--fuchsia-dir", str(self.fuchsia_dir), "-p", "custom"),
+            {"FOO": "bar"},
+        )
 
     @mock.patch.object(rbe_cli.subprocess, "run", autospec=True)
     def test_version_invokes_reproxy(self, mock_run: mock.Mock) -> None:

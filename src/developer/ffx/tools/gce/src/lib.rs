@@ -47,6 +47,46 @@ mod tests {
                 assert_eq!(s.name.as_deref(), Some("my-vm"));
                 assert_eq!(s.machine_type.as_deref(), Some("e2-standard-8"));
                 assert!(s.serial);
+                assert_eq!(s.network, None);
+                assert_eq!(s.subnetwork, None);
+                assert!(!s.skip_firewall_check);
+                assert!(s.label.is_empty());
+                assert_eq!(s.max_run_duration_seconds, None);
+            }
+            _ => panic!("expected Start subcommand"),
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_parse_start_command_headless_options() {
+        let cmd = GceCommand::from_args(
+            &["gce"],
+            &[
+                "start",
+                "--name",
+                "ephemeral-vm",
+                "--network",
+                "custom-vpc",
+                "--subnetwork",
+                "custom-subnet",
+                "--skip-firewall-check",
+                "--label",
+                "managed-by=ffx",
+                "--label",
+                "env=ci",
+                "--max-run-duration-seconds",
+                "7200",
+            ],
+        )
+        .expect("parsed start with headless options");
+        match cmd.subcommand {
+            GceSubCommand::Start(s) => {
+                assert_eq!(s.name.as_deref(), Some("ephemeral-vm"));
+                assert_eq!(s.network.as_deref(), Some("custom-vpc"));
+                assert_eq!(s.subnetwork.as_deref(), Some("custom-subnet"));
+                assert!(s.skip_firewall_check);
+                assert_eq!(s.label, vec!["managed-by=ffx".to_string(), "env=ci".to_string()]);
+                assert_eq!(s.max_run_duration_seconds, Some(7200));
             }
             _ => panic!("expected Start subcommand"),
         }

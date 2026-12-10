@@ -101,6 +101,7 @@ _COMMON_DEPS = [
     "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_rust",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_rust",
     "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_rust",
+    "//sdk/fidl/fuchsia.time.alarms:fuchsia.time.alarms_rust",
     "//sdk/rust/zx",
     "//src/connectivity/lib/fidl_fuchsia_net_neighbor_ext",
     "//src/connectivity/lib/net-declare",
@@ -472,6 +473,7 @@ fx_package(
     package_name = "netstack-debug",
     testonly = True,
     components = [":component-debug-less-logs"],
+    visibility = ["//src/connectivity/network:__subpackages__"],
 )
 
 fx_component_manifest(

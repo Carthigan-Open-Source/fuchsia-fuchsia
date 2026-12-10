@@ -472,9 +472,28 @@ zx::result<display::DriverImageId> DisplayEngine::ImportImage(
 }
 
 void DisplayEngine::ReleaseImage(display::DriverImageId image_id) {
+  // Destroyed after all mutexes are released.
+  std::unique_ptr<ImageInfo> image_to_destroy;
   fbl::AutoLock lock(&image_mutex_);
-  if (imported_images_.erase(image_id) == nullptr) {
+  std::unique_ptr<ImageInfo> image_info = imported_images_.erase(image_id);
+  if (image_info == nullptr) {
     fdf::warn("Rejected request to release image with unknown ID: {}", image_id.value());
+    return;
+  }
+
+  const bool in_use =
+      image_info->last_submitted_config_stamp != display::kInvalidDriverConfigStamp &&
+      (last_latched_config_stamp_ == display::kInvalidDriverConfigStamp ||
+       image_info->last_submitted_config_stamp >= last_latched_config_stamp_);
+  if (in_use) {
+    fdf::warn(
+        "Deferring release of image {} (last submitted stamp {}, last latched stamp {}) "
+        "until a newer configuration is latched",
+        image_id.value(), image_info->last_submitted_config_stamp.value(),
+        last_latched_config_stamp_.value());
+    pending_release_images_.push_back(std::move(image_info));
+  } else {
+    image_to_destroy = std::move(image_info);
   }
 }
 
@@ -482,6 +501,11 @@ const ImageInfo* DisplayEngine::FindImportedImageForTesting(display::DriverImage
   fbl::AutoLock lock(&image_mutex_);
   auto it = imported_images_.find(image_id);
   return it.IsValid() ? &(*it) : nullptr;
+}
+
+size_t DisplayEngine::PendingReleaseImageCountForTesting() {
+  fbl::AutoLock lock(&image_mutex_);
+  return pending_release_images_.size();
 }
 
 display::ConfigCheckResult DisplayEngine::CheckConfiguration(
@@ -617,6 +641,13 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
                                         display::DriverConfigStamp config_stamp) {
   fbl::AutoLock lock(&display_mutex_);
 
+  if (config_stamp == display::kInvalidDriverConfigStamp ||
+      config_stamp <= last_submitted_config_stamp_ || config_stamp.value() >= kRdmaTableReserved) {
+    fdf::error("Rejecting invalid or non-monotonic config stamp {} (last submitted: {})",
+               config_stamp.value(), last_submitted_config_stamp_.value());
+    return;
+  }
+
   ZX_DEBUG_ASSERT_MSG(layers.size() == kEngineInfo.max_layer_count(), "Invalid layer size: %zu",
                       layers.size());
 
@@ -650,7 +681,7 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
     if (!display_attached_ || display_id != display_id_) {
       return;
     }
-    const ImageInfo& image_info = *image_it;
+    ImageInfo& image_info = *image_it;
     {
       fbl::AutoLock capture_lock(&capture_mutex_);
       if (image_info.is_afbc &&
@@ -661,8 +692,11 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
       current_image_is_afbc_ = image_info.is_afbc;
     }
 
-    video_input_unit_->FlipOnVsync(layers[0], image_info, display_mode, color_conversion,
-                                   config_stamp);
+    if (video_input_unit_->FlipOnVsync(layers[0], image_info, display_mode, color_conversion,
+                                       config_stamp)) {
+      image_info.last_submitted_config_stamp = config_stamp;
+      last_submitted_config_stamp_ = config_stamp;
+    }
   } else {
     if (fully_initialized()) {
       {
@@ -674,12 +708,39 @@ void DisplayEngine::SubmitConfiguration(display::DisplayId display_id, display::
         }
       }
       video_input_unit_->DisableLayer(config_stamp);
+      last_submitted_config_stamp_ = config_stamp;
       {
         fbl::AutoLock lock2(&capture_mutex_);
         current_image_is_afbc_ = false;
       }
     }
   }
+}
+
+std::vector<std::unique_ptr<ImageInfo>> DisplayEngine::DrainPendingReleaseImagesSubmittedBefore(
+    display::DriverConfigStamp latched_stamp) {
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy;
+  fbl::AutoLock image_lock(&image_mutex_);
+  last_latched_config_stamp_ = latched_stamp;
+  std::erase_if(pending_release_images_, [&](std::unique_ptr<ImageInfo>& image_info) {
+    if (image_info->last_submitted_config_stamp < latched_stamp) {
+      images_to_destroy.push_back(std::move(image_info));
+      return true;
+    }
+    return false;
+  });
+  return images_to_destroy;
+}
+
+std::vector<std::unique_ptr<ImageInfo>>
+DisplayEngine::ResetSubmittedImagesAndDrainPendingRelease() {
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy;
+  fbl::AutoLock image_lock(&image_mutex_);
+  images_to_destroy.swap(pending_release_images_);
+  for (ImageInfo& image_info : imported_images_) {
+    image_info.last_submitted_config_stamp = display::kInvalidDriverConfigStamp;
+  }
+  return images_to_destroy;
 }
 
 void DisplayEngine::Deinitialize() {
@@ -699,6 +760,10 @@ void DisplayEngine::Deinitialize() {
   if (vpu_) {
     (void)vpu_->PowerOff();
   }
+
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy =
+      ResetSubmittedImagesAndDrainPendingRelease();
+  images_to_destroy.clear();
 
   capture_.reset();
   hot_plug_detection_.reset();
@@ -834,6 +899,7 @@ zx::result<> DisplayEngine::SetBufferCollectionConstraints(
 
 zx::result<> DisplayEngine::SetDisplayPowerMode(display::DisplayId display_id,
                                                 display::PowerMode power_mode) {
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy;
   fbl::AutoLock lock(&display_mutex_);
   if (display_id != display_id_ || !display_attached_) {
     return zx::error(ZX_ERR_NOT_FOUND);
@@ -872,7 +938,14 @@ zx::result<> DisplayEngine::SetDisplayPowerMode(display::DisplayId display_id,
   if (power_on) {
     return vout_->PowerOn();
   }
-  return vout_->PowerOff();
+  zx::result<> power_off_result = vout_->PowerOff();
+  if (power_off_result.is_ok()) {
+    if (fully_initialized()) {
+      video_input_unit_->DisableLayer();
+    }
+    images_to_destroy = ResetSubmittedImagesAndDrainPendingRelease();
+  }
+  return power_off_result;
 }
 
 zx::result<display::DriverCaptureImageId> DisplayEngine::ImportImageForCapture(
@@ -1078,10 +1151,20 @@ void DisplayEngine::OnVsync(zx::time_monotonic timestamp) {
     return;
   }
 
-  fbl::AutoLock lock(&display_mutex_);
-  if (display_attached_) {
-    engine_events_.OnDisplayVsync(display_id_, timestamp, current_config_stamp);
+  {
+    fbl::AutoLock lock(&display_mutex_);
+    if (display_attached_) {
+      engine_events_.OnDisplayVsync(display_id_, timestamp, current_config_stamp);
+    }
   }
+
+  // Update the latched stamp and drain pending-release images after emitting
+  // VSync so VSync delivery is not delayed by vector allocation/erasure, and
+  // destroy drained images outside both mutexes (which may invoke synchronous
+  // Canvas::Free FIDL calls).
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy =
+      DrainPendingReleaseImagesSubmittedBefore(current_config_stamp);
+  images_to_destroy.clear();
 }
 
 void DisplayEngine::OnCaptureComplete() {
@@ -1102,6 +1185,7 @@ void DisplayEngine::OnCaptureComplete() {
 }
 
 void DisplayEngine::OnHotPlugStateChange(HotPlugDetectionState current_state) {
+  std::vector<std::unique_ptr<ImageInfo>> images_to_destroy;
   fbl::AutoLock lock(&display_mutex_);
 
   if (current_state == HotPlugDetectionState::kDetected && !display_attached_) {
@@ -1124,6 +1208,10 @@ void DisplayEngine::OnHotPlugStateChange(HotPlugDetectionState current_state) {
   if (current_state == HotPlugDetectionState::kNotDetected && display_attached_) {
     fdf::info("Display Disconnected!");
     vout_->DisplayDisconnected();
+    if (fully_initialized()) {
+      video_input_unit_->DisableLayer();
+    }
+    images_to_destroy = ResetSubmittedImagesAndDrainPendingRelease();
 
     const display::DisplayId removed_display_id = display_id_;
     display_id_++;

@@ -119,7 +119,6 @@
             protocol: [
                 "fuchsia.bluetooth.bredr.Profile",
                 "fuchsia.bluetooth.fastpair.Provider",
-                "fuchsia.bluetooth.gatt.Server",
                 "fuchsia.bluetooth.gatt2.Server",
                 "fuchsia.bluetooth.le.Central",
                 "fuchsia.bluetooth.le.Peripheral",

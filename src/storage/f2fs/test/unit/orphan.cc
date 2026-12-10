@@ -14,6 +14,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -23,83 +24,57 @@ namespace {
 constexpr uint32_t kOrphanCnt = 10;
 
 TEST(OrphanInode, RecoverOrphanInode) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  ASSERT_FALSE(fs->GetSuperblockInfo().TestCpFlags(CpFlag::kCpOrphanPresentFlag));
+  F2fsTestEnv env;
+  SuperblockInfo &superblock_info = env.fs().GetSuperblockInfo();
+  ASSERT_FALSE(superblock_info.TestCpFlags(CpFlag::kCpOrphanPresentFlag));
+  ASSERT_EQ(superblock_info.GetValidInodeCount(), 1U);
+  ASSERT_EQ(superblock_info.GetValidNodeCount(), 1U);
+  ASSERT_EQ(superblock_info.GetValidBlockCount(), 2U);
 
   // 1. Create files
-  std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
-  std::vector<uint32_t> inos;
-
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidInodeCount(), static_cast<uint64_t>(1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidNodeCount(), static_cast<uint64_t>(1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidBlockCount(), static_cast<uint64_t>(2));
-
-  FileTester::CreateChildren(fs.get(), vnodes, inos, root_dir, "orphan_", kOrphanCnt);
-  ASSERT_EQ(vnodes.size(), kOrphanCnt);
-  ASSERT_EQ(inos.size(), kOrphanCnt);
-
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidInodeCount(), static_cast<uint64_t>(kOrphanCnt + 1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidNodeCount(), static_cast<uint64_t>(kOrphanCnt + 1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidBlockCount(), static_cast<uint64_t>(kOrphanCnt + 2));
-
-  for (const auto &iter : vnodes) {
-    ASSERT_EQ(iter->GetLinkCount(), static_cast<uint32_t>(1));
+  std::vector<OpenVnode<File>> files;
+  std::vector<nid_t> inos;
+  for (uint32_t i = 0; i < kOrphanCnt; ++i) {
+    files.push_back(env.CreateFile(env.root(), "orphan_" + std::to_string(i)));
+    ASSERT_TRUE(files.back());
+    ASSERT_EQ(files.back()->GetLinkCount(), 1U);
+    inos.push_back(files.back()->Ino());
   }
+  ASSERT_EQ(superblock_info.GetValidInodeCount(), kOrphanCnt + 1);
+  ASSERT_EQ(superblock_info.GetValidNodeCount(), kOrphanCnt + 1);
+  ASSERT_EQ(superblock_info.GetValidBlockCount(), kOrphanCnt + 2);
 
   // 2. Make orphan inodes
-  ASSERT_EQ(fs->GetVnodeSetSize(VnodeSet::kOrphan), static_cast<uint64_t>(0));
-  FileTester::DeleteChildren(vnodes, root_dir, kOrphanCnt);
-  ASSERT_EQ(fs->GetVnodeSetSize(VnodeSet::kOrphan), kOrphanCnt);
-
-  for (const auto &iter : vnodes) {
-    ASSERT_EQ(iter->GetLinkCount(), (uint32_t)0);
+  ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), 0U);
+  for (const auto &file : files) {
+    ASSERT_EQ(env.root().Unlink(file->GetNameView(), false), ZX_OK);
+    ASSERT_EQ(file->GetLinkCount(), 0U);
   }
+  ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), kOrphanCnt);
 
-  fs->SyncFs();
-  ASSERT_EQ(fs->GetVnodeSetSize(VnodeSet::kOrphan), 0UL);
+  env.fs().SyncFs();
+  ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), 0U);
 
   // 3. Sudden power off
-  for (const auto &iter : vnodes) {
-    iter->Close();
-  }
-
-  vnodes.clear();
-  vnodes.shrink_to_fit();
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir.reset();
-
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  files.clear();
+  env.PowerCut();
 
   // 4. Remount and purge orphan inodes
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  ASSERT_EQ(fs->GetVnodeSetSize(VnodeSet::kOrphan), static_cast<uint64_t>(0));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidInodeCount(), static_cast<uint64_t>(1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidNodeCount(), static_cast<uint64_t>(1));
-  ASSERT_EQ(fs->GetSuperblockInfo().GetValidBlockCount(), static_cast<uint64_t>(2));
+  env.Mount();
+  ASSERT_EQ(env.fs().GetVnodeSetSize(VnodeSet::kOrphan), 0U);
+  ASSERT_EQ(env.fs().GetSuperblockInfo().GetValidInodeCount(), 1U);
+  ASSERT_EQ(env.fs().GetSuperblockInfo().GetValidNodeCount(), 1U);
+  ASSERT_EQ(env.fs().GetSuperblockInfo().GetValidBlockCount(), 2U);
 
   // Check Orphan nids has been freed
-  for (const auto &iter : inos) {
+  for (nid_t ino : inos) {
     NodeInfo ni;
-    fs->GetNodeManager().GetNodeInfo(iter, ni);
+    env.fs().GetNodeManager().GetNodeInfo(ino, ni);
     ASSERT_EQ(ni.blk_addr, kNullAddr);
   }
-
-  FileTester::Unmount(std::move(fs), &bc);
 }
 
-using OrphanTest = F2fsFakeDevTestFixture;
+using OrphanTest = F2fsTest;
 
 TEST_F(OrphanTest, VnodeSet) {
   uint32_t inode_count = 100;
@@ -107,30 +82,30 @@ TEST_F(OrphanTest, VnodeSet) {
   std::iota(inos.begin(), inos.end(), 0);
 
   for (auto ino : inos) {
-    fs_->AddToVnodeSet(VnodeSet::kOrphan, ino);
+    fs().AddToVnodeSet(VnodeSet::kOrphan, ino);
   }
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
 
   // Duplicate ino insertion
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 1);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 2);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 3);
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 4);
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 1);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 2);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 3);
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 4);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count);
 
-  fs_->RemoveFromVnodeSet(VnodeSet::kOrphan, 10);
-  ASSERT_EQ(fs_->GetVnodeSetSize(VnodeSet::kOrphan), inode_count - 1);
+  fs().RemoveFromVnodeSet(VnodeSet::kOrphan, 10);
+  ASSERT_EQ(fs().GetVnodeSetSize(VnodeSet::kOrphan), inode_count - 1);
 
-  ASSERT_FALSE(fs_->FindVnodeSet(VnodeSet::kOrphan, 10));
-  ASSERT_TRUE(fs_->FindVnodeSet(VnodeSet::kOrphan, 11));
-  fs_->AddToVnodeSet(VnodeSet::kOrphan, 10);
+  ASSERT_FALSE(fs().FindVnodeSet(VnodeSet::kOrphan, 10));
+  ASSERT_TRUE(fs().FindVnodeSet(VnodeSet::kOrphan, 11));
+  fs().AddToVnodeSet(VnodeSet::kOrphan, 10);
 
   std::vector<uint32_t> tmp_inos;
-  fs_->ForAllVnodeSet(VnodeSet::kOrphan, [&tmp_inos](nid_t ino) { tmp_inos.push_back(ino); });
+  fs().ForAllVnodeSet(VnodeSet::kOrphan, [&tmp_inos](nid_t ino) { tmp_inos.push_back(ino); });
   ASSERT_TRUE(std::equal(inos.begin(), inos.end(), tmp_inos.begin()));
 
   for (auto ino : inos) {
-    fs_->RemoveFromVnodeSet(VnodeSet::kOrphan, ino);
+    fs().RemoveFromVnodeSet(VnodeSet::kOrphan, ino);
   }
 }
 

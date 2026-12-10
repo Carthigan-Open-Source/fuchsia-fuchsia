@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 """Unit tests for usb.py."""
 
+import functools
 import time
 import unittest
 from unittest import mock
@@ -21,6 +22,16 @@ from honeydew.transports.serial import errors as serial_errors
 from honeydew.transports.serial import serial as serial_transport
 
 _DEVICE_NAME: str = "fuchsia-emulator"
+
+
+def _record_wait_for_rcs_connection(
+    call_order: list[str],
+    include_target_name: bool,
+    timeout: float | None = None,
+):
+    call_order.append(
+        f"wait_for_rcs_connection:{include_target_name}:{timeout}"
+    )
 
 
 class UsbTests(unittest.TestCase):
@@ -177,10 +188,8 @@ class UsbTests(unittest.TestCase):
         self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
             "power_on"
         )
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: call_order.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, call_order
         )
         self.mock_device_address_change.resolve_device_address.side_effect = (
             lambda: call_order.append("resolve_device_address")
@@ -216,10 +225,8 @@ class UsbTests(unittest.TestCase):
         self.mock_power_hub.power_on.side_effect = lambda: call_order.append(
             "power_on"
         )
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: call_order.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, call_order
         )
         self.mock_fc.create_context.side_effect = lambda: call_order.append(
             "create_context"
@@ -296,6 +303,52 @@ class UsbTests(unittest.TestCase):
         self.mock_health_check.health_check.assert_not_called()
         after_connect_cb.assert_not_called()
 
+    def test_set_role_success(self) -> None:
+        """Verifies set_role() delegates to power_hub.set_usb_role()."""
+        self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+        self.mock_power_hub.set_usb_role.assert_called_once_with(
+            usb_power_hub_interface.UsbRole.HOST
+        )
+
+    def test_set_role_without_power_hub_raises_not_supported_error(
+        self,
+    ) -> None:
+        """Verifies set_role() raises NotSupportedError when power_hub is None."""
+        usb_without_hub = usb.USB(
+            device_name=_DEVICE_NAME,
+            ffx=self.mock_ffx,
+            fuchsia_controller=self.mock_fc,
+            reboot_affordance=self.mock_reboot_affordance,
+            device_address_change=self.mock_device_address_change,
+            health_check=self.mock_health_check,
+        )
+        with self.assertRaises(errors.NotSupportedError):
+            usb_without_hub.set_role(usb_power_hub_interface.UsbRole.OPEN)
+
+    def test_set_role_propagates_not_supported_error(self) -> None:
+        """Verifies set_role() propagates NotSupportedError from power_hub."""
+        self.mock_power_hub.set_usb_role.side_effect = errors.NotSupportedError(
+            "unsupported"
+        )
+        with self.assertRaises(errors.NotSupportedError):
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+
+    def test_set_role_wraps_usb_power_hub_error(self) -> None:
+        """Verifies set_role() wraps UsbPowerHubError in UsbError."""
+        cause = usb_power_hub_interface.UsbPowerHubError("set_usb_role failed")
+        self.mock_power_hub.set_usb_role.side_effect = cause
+        with self.assertRaises(usb_errors.UsbError) as ctx:
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.HOST)
+        self.assertIs(ctx.exception.__cause__, cause)
+
+    def test_set_role_wraps_honeydew_error(self) -> None:
+        """Verifies set_role() wraps HoneydewError in UsbError."""
+        cause = errors.HoneydewTimeoutError("dmc timed out")
+        self.mock_power_hub.set_usb_role.side_effect = cause
+        with self.assertRaises(usb_errors.UsbError) as ctx:
+            self.usb_obj.set_role(usb_power_hub_interface.UsbRole.DEBUG)
+        self.assertIs(ctx.exception.__cause__, cause)
+
     def test_register_and_call_before_disconnect(self) -> None:
         """Verifies before_disconnect() calls notify_intentional_disconnect() and all registered callbacks in order."""
         calls: list[str] = []
@@ -315,10 +368,8 @@ class UsbTests(unittest.TestCase):
     def test_register_and_call_after_connect(self) -> None:
         """Verifies after_connect() re-establishes connection and invokes all registered callbacks in order."""
         calls: list[str] = []
-        self.mock_ffx.wait_for_rcs_connection.side_effect = (
-            lambda include_target_name, timeout=None: calls.append(
-                f"wait_for_rcs_connection:{include_target_name}:{timeout}"
-            )
+        self.mock_ffx.wait_for_rcs_connection.side_effect = functools.partial(
+            _record_wait_for_rcs_connection, calls
         )
         self.mock_device_address_change.resolve_device_address.side_effect = (
             lambda: calls.append("resolve_device_address")

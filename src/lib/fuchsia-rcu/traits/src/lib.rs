@@ -90,6 +90,22 @@ impl_rcu_droppable!(std::collections::hash_map::RandomState, std::time::Instant,
 unsafe impl<T: ?Sized + Sync + 'static> RcuDroppable for &'static T {}
 // SAFETY: BuildHasherDefault is a zero-sized type with no drop side effects.
 unsafe impl<H: 'static> RcuDroppable for core::hash::BuildHasherDefault<H> {}
+// SAFETY: `rapidhash::inner::GlobalState` is a zero-sized `Copy` type with no drop side effects.
+unsafe impl<const AVALANCHE: bool, const SPONGE: bool, const COMPACT: bool, const PROTECTED: bool>
+    RcuDroppable for rapidhash::inner::GlobalState<AVALANCHE, SPONGE, COMPACT, PROTECTED>
+{
+}
+const _: () = assert!(!core::mem::needs_drop::<rapidhash::fast::GlobalState>());
+const _: () = assert!(!core::mem::needs_drop::<rapidhash::quality::GlobalState>());
+
+// SAFETY: `rapidhash::inner::RandomState` is a `Copy` type containing only a `u64` seed and
+// zero-sized global secret marker, so it has no drop side effects.
+unsafe impl<const AVALANCHE: bool, const SPONGE: bool, const COMPACT: bool, const PROTECTED: bool>
+    RcuDroppable for rapidhash::inner::RandomState<AVALANCHE, SPONGE, COMPACT, PROTECTED>
+{
+}
+const _: () = assert!(!core::mem::needs_drop::<rapidhash::fast::RandomState>());
+const _: () = assert!(!core::mem::needs_drop::<rapidhash::quality::RandomState>());
 // SAFETY: PhantomData has no drop side effects.
 unsafe impl<T: ?Sized + Send + 'static> RcuDroppable for core::marker::PhantomData<T> {}
 // SAFETY: Option<T> only drops its inner value T when present, which is RcuDroppable.
@@ -210,5 +226,7 @@ mod tests {
     fn test_rcu_droppable_trait() {
         assert_rcu_droppable::<UnitStruct>();
         assert_rcu_droppable::<bstr::BString>();
+        assert_rcu_droppable::<rapidhash::fast::GlobalState>();
+        assert_rcu_droppable::<rapidhash::fast::RandomState>();
     }
 }

@@ -35,13 +35,17 @@ from typing import (
     TypeAlias,
 )
 
-import cl_utils
-import depfile
-import fuchsia
-import output_leak_scanner
-import remotetool
-import textpb
-from build.rbe import casfs, rbe_profile, reclient
+from build.rbe import (
+    casfs,
+    cl_utils,
+    depfile,
+    fuchsia,
+    output_leak_scanner,
+    rbe_profile,
+    reclient,
+    remotetool,
+    textpb,
+)
 from build.scripts import lock_utils
 
 DownloaderCallback: TypeAlias = Callable[[], remotetool.RemoteTool]
@@ -1468,7 +1472,7 @@ class RemoteAction(object):
           remote_debug_command: if True, run different command remotely instead of
             the original command, for debugging the remote inputs setup.
           use_xattr: if True, use xattrs to record artifact digests.
-            Incompatible with casfs_virtualize.
+            Overridden to False when casfs_virtualize is active.
           casfs_virtualize: if True, virtualize remote outputs on casfs via
             casfs.ari_size instead of downloading them.
         """
@@ -1497,7 +1501,7 @@ class RemoteAction(object):
         self._options = options or []
         self._post_remote_run_success_action = post_remote_run_success_action
         self._remote_debug_command = remote_debug_command or []
-        self._use_xattr = use_xattr
+        self._use_xattr = use_xattr and not casfs_virtualize
 
         # When comparing local vs. remote, force exec_strategy=remote
         # to eliminate any unintended local execution cases.
@@ -1565,10 +1569,6 @@ class RemoteAction(object):
         self._casfs_virtualize = casfs_virtualize
 
         if casfs_virtualize:
-            if self._use_xattr:
-                raise ValueError(
-                    f"Cannot enable use_xattr (missing --disable-xattr) when {casfs.ENV_CASFS_VIRTUALIZE}=1."
-                )
             if download_regex is not None:
                 self.vmsg(
                     f"Warning: Ignoring --download_regex={download_regex} when {casfs.ENV_CASFS_VIRTUALIZE}=1."
@@ -1583,6 +1583,10 @@ class RemoteAction(object):
     @property
     def casfs_virtualize(self) -> bool:
         return self._casfs_virtualize
+
+    @property
+    def use_xattr(self) -> bool:
+        return self._use_xattr
 
     @property
     def verbose(self) -> bool:

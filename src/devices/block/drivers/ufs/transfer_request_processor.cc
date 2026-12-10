@@ -42,6 +42,9 @@ void WriteToUncachedDescriptor(T *dest, const T &src) {
 void FillPrdt(PhysicalRegionDescriptionTableEntry *prdt,
               std::span<const zx_paddr_t> buffer_physical_addresses, uint32_t prdt_count,
               uint32_t data_length) {
+  ZX_ASSERT_MSG(buffer_physical_addresses.size() >= prdt_count,
+                ": Insufficient physical addresses (%zu) for PRDT entry count (%u)",
+                buffer_physical_addresses.size(), prdt_count);
   for (uint32_t i = 0; i < prdt_count; ++i) {
     // It only supports 4KB data buffers for each entry in the scatter-gather.
     ZX_ASSERT(buffer_physical_addresses[i] != 0);
@@ -487,6 +490,14 @@ TransferRequestProcessor::CaptureTimeoutRegisters() {
   };
 }
 
+void TransferRequestProcessor::RecordStallLocked(RequestSlot &request_slot) {
+  if (!request_slot.stalled) {
+    request_slot.stalled = true;
+    ++stalled_slot_count_;
+    controller_.RecordIoTimeout();
+  }
+}
+
 void TransferRequestProcessor::RequestCompletion(uint8_t slot_num, RequestSlot &request_slot,
                                                  zx_status_t completion_status,
                                                  fit::callback<void(zx_status_t)> &cb,
@@ -579,6 +590,7 @@ bool TransferRequestProcessor::ProcessSlotCompletion(
       timeout_snapshot->emplace(CaptureTimeoutRegisters());
     }
     const TimeoutRegisterSnapshot &regs = **timeout_snapshot;
+    RecordStallLocked(request_slot);
     timeout_log_count_.fetch_add(1, std::memory_order_acq_rel);
     fdf::error(
         "UTP transfer slot[{}] (opcode=0x{:02x}) still scheduled past {}ms timeout; leaving "
@@ -653,6 +665,9 @@ uint32_t TransferRequestProcessor::ProcessCompletionOfIoRequests() {
         },
         /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
     if (active_slots == 0) {
+      if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+        controller_.ClearIoTimeout();
+      }
       return 0;
     }
     doorbell = ReadDoorBellRegister();
@@ -669,6 +684,9 @@ uint32_t TransferRequestProcessor::ProcessCompletionOfIoRequests() {
     {
       std::scoped_lock lock(slot_lock_);
       if (controller_.IsHardwarePoweredOff()) {
+        if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+          controller_.ClearIoTimeout();
+        }
         return completion_count;
       }
       if (ProcessSlotCompletion(slot_num, doorbell, cb, status, &timeout_snapshot)) {
@@ -677,6 +695,12 @@ uint32_t TransferRequestProcessor::ProcessCompletionOfIoRequests() {
     }
     if (cb) {
       cb(status);
+    }
+  }
+  {
+    std::scoped_lock lock(slot_lock_);
+    if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+      controller_.ClearIoTimeout();
     }
   }
   return completion_count;
@@ -700,6 +724,9 @@ void TransferRequestProcessor::AbortInflightIoRequests(bool controller_stopped,
           }
         },
         /*excluded_mask=*/(1u << kAdminCommandSlotNumber));
+    if (stalled_slot_count_ == 0 && controller_.HasActiveIoTimeout()) {
+      controller_.ClearIoTimeout();
+    }
     RequestSlot &admin_slot = slots_.GetSlot(kAdminCommandSlotNumber);
     if (admin_slot.state == SlotState::kTimeout) {
       if (!controller_stopped && admin_slot.pmt.is_valid()) {

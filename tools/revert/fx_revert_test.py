@@ -54,6 +54,8 @@ class RevertHostToolTests(unittest.TestCase):
         sources_text = sources_manifest.read_text(encoding="utf-8")
         self.assertIn("tools/revert/src/main.rs", sources_text)
         self.assertIn("tools/revert/src/revert.rs", sources_text)
+        self.assertIn("tools/revert/src/revert/guards.rs", sources_text)
+        self.assertIn("tools/revert/src/revert/local_scan.rs", sources_text)
         self.assertIn("tools/revert/src/revert/plan.rs", sources_text)
         self.assertNotIn("third_party/", sources_text)
 
@@ -73,6 +75,11 @@ class RevertHostToolTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("Usage: revert", proc.stdout)
         self.assertIn("--dry-run", proc.stdout)
+        self.assertIn("--allow-no-rollback", proc.stdout)
+        self.assertIn("--allow-duplicate-revert", proc.stdout)
+        self.assertIn("--allow-reland", proc.stdout)
+        self.assertIn("--depends-on-scan-depth", proc.stdout)
+        self.assertIn("100,000", proc.stdout)
 
 
 if __name__ == "__main__":

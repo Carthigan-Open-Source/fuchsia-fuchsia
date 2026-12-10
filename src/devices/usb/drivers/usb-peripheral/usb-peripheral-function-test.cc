@@ -2943,5 +2943,1974 @@ TEST_F(UsbPeripheralFunctionTest, AllocResourcesOmitsEndpointAndConnectsLater) {
   });
 }
 
+TEST_F(UsbPeripheralFunctionTest, FunctionInitiatedEndpointStallTrackedInGetStatus) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> configure_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(configure_result);
+  uint8_t ep_addr = configure_result.value();
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  fdescriptor::wire::UsbSetup set_cfg = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kDevice |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg, fidl::VectorView<uint8_t>()).value());
+
+  // Function-initiated EndpointSetStall should report halted (bit 0 = 1) in GET_STATUS(Endpoint).
+  auto stall_res = function_client->EndpointSetStall(ep_addr);
+  ASSERT_TRUE(stall_res.ok()) << stall_res.FormatDescription();
+  ASSERT_OK(stall_res.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "after EndpointSetStall"));
+
+  // Function-initiated EndpointClearStall should clear the halted bit in GET_STATUS(Endpoint).
+  auto clear_res = function_client->EndpointClearStall(ep_addr);
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ASSERT_OK(clear_res.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, false, "after EndpointClearStall"));
+
+  // Function-initiated EndpointSetStall followed by host CLEAR_FEATURE(ENDPOINT_HALT) should clear
+  // the halted bit in GET_STATUS(Endpoint).
+  auto stall_res2 = function_client->EndpointSetStall(ep_addr);
+  ASSERT_TRUE(stall_res2.ok()) << stall_res2.FormatDescription();
+  ASSERT_OK(stall_res2.value());
+
+  fdescriptor::wire::UsbSetup clear_halt = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kEndpoint |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  auto clear_halt_res = dci().buffer(arena)->Control(clear_halt, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(clear_halt_res.ok()) << clear_halt_res.FormatDescription();
+  ASSERT_OK(clear_halt_res.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, false, "after host CLEAR_FEATURE"));
+
+  // Disabling a stalled endpoint should also clear its cached stall state.
+  auto stall_res3 = function_client->EndpointSetStall(ep_addr);
+  ASSERT_TRUE(stall_res3.ok()) << stall_res3.FormatDescription();
+  ASSERT_OK(stall_res3.value());
+
+  auto disable_res = function_client->DisableEndpoint(ep_addr);
+  ASSERT_TRUE(disable_res.ok()) << disable_res.FormatDescription();
+  ASSERT_OK(disable_res.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, false, "after DisableEndpoint"));
+}
+
+TEST_F(UsbPeripheralFunctionTest, EndpointStallTrackingPreservesHardwareStateOnDciErrors) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> configure_result = ConfigureDefaultFunction(function_client, arena);
+  ASSERT_OK(configure_result);
+  uint8_t ep_addr = configure_result.value();
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  fdescriptor::wire::UsbSetup set_cfg = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kDevice |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg, fidl::VectorView<uint8_t>()).value());
+
+  fdescriptor::wire::UsbSetup set_halt = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kEndpoint |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  fdescriptor::wire::UsbSetup clear_halt = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kEndpoint |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+
+  auto dci_cleanup = fit::defer([&]() {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().fail_stall_.store(false);
+      env.dci().fail_clear_stall_status_.store(ZX_OK);
+      env.dci().fail_disable_status_.store(ZX_OK);
+    });
+  });
+
+  // Failing EndpointSetStall and host SET_FEATURE(ENDPOINT_HALT) must not mark endpoint halted.
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(true); });
+
+  auto fn_stall_fail = function_client->EndpointSetStall(ep_addr);
+  ASSERT_TRUE(fn_stall_fail.ok()) << fn_stall_fail.FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, false, "after failed EndpointSetStall"));
+
+  auto host_stall_fail = dci().buffer(arena)->Control(set_halt, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(host_stall_fail.ok()) << host_stall_fail.FormatDescription();
+  ASSERT_TRUE(host_stall_fail->is_error());
+  EXPECT_STATUS(host_stall_fail->error_value(), ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, false, "after failed SET_FEATURE(ENDPOINT_HALT)"));
+
+  // Stall succeeds once DCI recovers.
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(false); });
+  auto fn_stall_ok = function_client->EndpointSetStall(ep_addr);
+  ASSERT_TRUE(fn_stall_ok.ok()) << fn_stall_ok.FormatDescription();
+  ASSERT_OK(fn_stall_ok.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "after successful EndpointSetStall"));
+
+  // Failing EndpointClearStall and host CLEAR_FEATURE(ENDPOINT_HALT) must preserve halted state.
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(true); });
+
+  auto fn_clear_fail = function_client->EndpointClearStall(ep_addr);
+  ASSERT_TRUE(fn_clear_fail.ok()) << fn_clear_fail.FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "after failed EndpointClearStall"));
+
+  auto host_clear_fail = dci().buffer(arena)->Control(clear_halt, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(host_clear_fail.ok()) << host_clear_fail.FormatDescription();
+  ASSERT_TRUE(host_clear_fail->is_error());
+  EXPECT_STATUS(host_clear_fail->error_value(), ZX_ERR_IO_NOT_PRESENT);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "after failed CLEAR_FEATURE(ENDPOINT_HALT)"));
+
+  // Genuine hardware/transport error (ZX_ERR_IO) on EndpointClearStall must also preserve halted
+  // state and propagate the error to the host.
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().fail_stall_.store(false);
+    env.dci().fail_clear_stall_status_.store(ZX_ERR_IO);
+  });
+  auto fn_clear_io_fail = function_client->EndpointClearStall(ep_addr);
+  ASSERT_TRUE(fn_clear_io_fail.ok()) << fn_clear_io_fail.FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "after ZX_ERR_IO EndpointClearStall"));
+
+  auto host_clear_io_fail = dci().buffer(arena)->Control(clear_halt, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(host_clear_io_fail.ok()) << host_clear_io_fail.FormatDescription();
+  ASSERT_TRUE(host_clear_io_fail->is_error());
+  EXPECT_STATUS(host_clear_io_fail->error_value(), ZX_ERR_IO);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "after ZX_ERR_IO CLEAR_FEATURE(ENDPOINT_HALT)"));
+
+  // ZX_ERR_NOT_SUPPORTED (e.g., dwc2) on EndpointClearStall must clear tracked stall state and
+  // succeed for both function-initiated EndpointClearStall and host CLEAR_FEATURE(ENDPOINT_HALT).
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().fail_clear_stall_status_.store(ZX_ERR_NOT_SUPPORTED);
+  });
+  auto fn_clear_not_supported = function_client->EndpointClearStall(ep_addr);
+  ASSERT_TRUE(fn_clear_not_supported.ok()) << fn_clear_not_supported.FormatDescription();
+  ASSERT_OK(fn_clear_not_supported.value());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, false, "after ZX_ERR_NOT_SUPPORTED EndpointClearStall"));
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_clear_stall_status_.store(ZX_OK); });
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "re-stalled before CLEAR_FEATURE"));
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().fail_clear_stall_status_.store(ZX_ERR_NOT_SUPPORTED);
+  });
+  auto host_clear_not_supported =
+      dci().buffer(arena)->Control(clear_halt, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(host_clear_not_supported.ok()) << host_clear_not_supported.FormatDescription();
+  ASSERT_OK(host_clear_not_supported.value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(
+      ep_addr, false, "after ZX_ERR_NOT_SUPPORTED CLEAR_FEATURE(ENDPOINT_HALT)"));
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_clear_stall_status_.store(ZX_OK); });
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "re-stalled before DisableEndpoint"));
+
+  // Unexpected DisableEndpoint failure (ZX_ERR_INTERNAL) must preserve halted state, while
+  // ZX_ERR_IO_NOT_PRESENT (unpowered/disconnected endpoint) clears halted state.
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().fail_disable_status_.store(ZX_ERR_INTERNAL);
+  });
+  auto disable_err = function_client->DisableEndpoint(ep_addr);
+  ASSERT_TRUE(disable_err.ok()) << disable_err.FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "after DisableEndpoint ZX_ERR_INTERNAL"));
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().fail_disable_status_.store(ZX_ERR_IO_NOT_PRESENT);
+  });
+  auto disable_not_present = function_client->DisableEndpoint(ep_addr);
+  ASSERT_TRUE(disable_not_present.ok()) << disable_not_present.FormatDescription();
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, false, "after DisableEndpoint ZX_ERR_IO_NOT_PRESENT"));
+}
+
+TEST_F(UsbPeripheralFunctionTest, FunctionInitiatedEndpointStallClearedAcrossLifecycle) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  std::shared_ptr<FakeUsbFunction> fake_function;
+  zx::result<uint8_t> configure_result =
+      ConfigureDefaultFunction(function_client, arena, &fake_function);
+  ASSERT_OK(configure_result);
+  uint8_t ep_addr = configure_result.value();
+  uint8_t interface_num = 0;
+  dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+    auto allocs = peripheral.GetResourceAllocations(0);
+    ASSERT_FALSE(allocs.interface_nums.empty());
+    interface_num = allocs.interface_nums[0];
+  });
+
+  const std::string clear_event = std::format("endpoint 0x{:02x} stall cleared", ep_addr);
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  auto make_set_cfg = [](uint16_t cfg_val) -> fdescriptor::wire::UsbSetup {
+    return {
+        .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                           fdescriptor::RequestRecipient::kDevice |
+                           fdescriptor::RequestType::kStandard,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+        .w_value = cfg_val,
+        .w_index = 0,
+        .w_length = 0,
+    };
+  };
+  const fdescriptor::wire::UsbSetup set_cfg_0 = make_set_cfg(0);
+  const fdescriptor::wire::UsbSetup set_cfg_1 = make_set_cfg(1);
+
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg_1, fidl::VectorView<uint8_t>()).value());
+  // Initial SET_CONFIGURATION(1) on an unstalled endpoint must not record a stall-cleared event.
+  EXPECT_EQ(CountDciInspectEvents(clear_event), 0u);
+
+  // 1. SET_CONFIGURATION(0) clears function-initiated stall (recording one inspect event), and a
+  // subsequent SET_CONFIGURATION(1) sees no residual tracked stall.
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "stalled before SET_CONFIGURATION(0)"));
+  size_t clear_events = CountDciInspectEvents(clear_event);
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg_0, fidl::VectorView<uint8_t>()).value());
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events + 1);
+  clear_events = CountDciInspectEvents(clear_event);
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg_1, fidl::VectorView<uint8_t>()).value());
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, false, "cleared after SET_CONFIGURATION(0)"));
+
+  // 2. Deconfigure()/Configure() clears stalled_eps_ inside FunctionUnregistered before the next
+  // SET_CONFIGURATION(1) runs.
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "stalled before Deconfigure"));
+  {
+    fidl::WireResult deconfig_res = function_client->Deconfigure();
+    ASSERT_TRUE(deconfig_res.ok()) << deconfig_res.FormatDescription();
+    ASSERT_OK(deconfig_res.value());
+  }
+  fake_function->WaitUntilUnbound();
+  ExpectState(UsbPeripheral::DeviceState::kWaitForFunctionBind);
+
+  zx::result new_fake_res = BindFakeFunction();
+  ASSERT_OK(new_fake_res);
+  auto [new_fake, new_fake_ep] = std::move(new_fake_res.value());
+  fake_function = std::move(new_fake);
+
+  usb_interface_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = interface_num,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 1,
+      .b_interface_class = 8,
+      .b_interface_sub_class = 6,
+      .b_interface_protocol = 80,
+  };
+  usb_endpoint_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = ep_addr,
+      .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+      .w_max_packet_size = 512,
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc) + sizeof(ep_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  memcpy(descriptors.data() + sizeof(intf_desc), &ep_desc, sizeof(ep_desc));
+  ASSERT_OK(function_client
+                ->Configure(
+                    fidl::VectorView<uint8_t>::FromExternal(descriptors.data(), descriptors.size()),
+                    std::move(new_fake_ep))
+                .value());
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetConnected(true).status());
+  clear_events = CountDciInspectEvents(clear_event);
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg_1, fidl::VectorView<uint8_t>()).value());
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events);
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, false, "cleared after Deconfigure"));
+
+  // 3. Host disconnect (SetConnected(false)) clears stalled_eps_ in OnDisconnectUnconfigureComplete
+  // before reconnect and SET_CONFIGURATION(1).
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep_addr, true, "stalled before disconnect"));
+  ASSERT_OK(dci()->SetConnected(false).status());
+  ASSERT_OK(dci()->SetConnected(true).status());
+  clear_events = CountDciInspectEvents(clear_event);
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg_1, fidl::VectorView<uint8_t>()).value());
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, false, "cleared after disconnect and reconnect"));
+
+  // 4. Bus reset / fast reconnect and EndpointSetStall while unconfiguring_functions_ is held must
+  // leave stalled_eps_ empty when teardown finishes.
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectEndpointHalted(ep_addr, true, "stalled before fast-reconnect bus reset"));
+
+  std::mutex completer_lock;
+  bool cleaning_up = false;
+  std::optional<FakeUsbFunction::SetConfiguredCompleterAsync> held_unconfigure;
+  libsync::Completion unconfigure_started;
+  libsync::Completion disconnect_done;
+  libsync::Completion reconnect_done;
+  bool disconnect_sent = false;
+  bool reconnect_sent = false;
+
+  fdf::UnownedSynchronizedDispatcher bg_dispatcher = dut().runtime().StartBackgroundDispatcher();
+  fidl::WireSharedClient<fdci::UsbDciInterface> async_dci(dci().TakeClientEnd(),
+                                                          bg_dispatcher->async_dispatcher());
+
+  auto unconfigure_cleanup = fit::defer([&]() {
+    fake_function->set_on_set_configured_async(nullptr);
+    std::optional<FakeUsbFunction::SetConfiguredCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(completer_lock);
+      cleaning_up = true;
+      to_reply = std::move(held_unconfigure);
+      held_unconfigure.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+    if (disconnect_sent) {
+      disconnect_done.Wait();
+    }
+    if (reconnect_sent) {
+      reconnect_done.Wait();
+    }
+  });
+
+  fake_function->set_on_set_configured_async(
+      [&](bool configured, FakeUsbFunction::SetConfiguredCompleterAsync completer) {
+        if (!configured) {
+          std::optional<FakeUsbFunction::SetConfiguredCompleterAsync> immediate_reply;
+          {
+            std::lock_guard lock(completer_lock);
+            if (cleaning_up) {
+              immediate_reply = std::move(completer);
+            } else {
+              held_unconfigure = std::move(completer);
+              unconfigure_started.Signal();
+            }
+          }
+          if (immediate_reply.has_value()) {
+            immediate_reply->ReplySuccess();
+          }
+        } else {
+          completer.ReplySuccess();
+        }
+      });
+
+  disconnect_sent = true;
+  async_dci->SetConnected(false).ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fdci::UsbDciInterface::SetConnected>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        disconnect_done.Signal();
+      });
+
+  unconfigure_started.Wait();
+
+  // Function EndpointSetStall while unconfiguring_functions_ is true must succeed without
+  // re-inserting into stalled_eps_.
+  size_t stalls_before_unconfig = 0;
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    stalls_before_unconfig = env.dci().set_stalls().size();
+  });
+  {
+    auto mid_unconfig_stall = function_client->EndpointSetStall(ep_addr);
+    ASSERT_TRUE(mid_unconfig_stall.ok()) << mid_unconfig_stall.FormatDescription();
+    ASSERT_OK(mid_unconfig_stall.value());
+  }
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    EXPECT_EQ(env.dci().set_stalls().size(), stalls_before_unconfig + 1);
+  });
+
+  reconnect_sent = true;
+  async_dci->SetConnected(true).ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fdci::UsbDciInterface::SetConnected>& res) {
+        EXPECT_TRUE(res.ok()) << res.FormatDescription();
+        reconnect_done.Signal();
+      });
+  reconnect_done.Wait();
+
+  {
+    std::lock_guard lock(completer_lock);
+    EXPECT_TRUE(held_unconfigure.has_value());
+  }
+  unconfigure_cleanup.call();
+
+  auto async_set_cfg = [&](uint16_t cfg_val) {
+    libsync::Completion done;
+    async_dci.buffer(arena)
+        ->Control(make_set_cfg(cfg_val), fidl::VectorView<uint8_t>())
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<fdci::UsbDciInterface::Control>& res) {
+          auto signal = fit::defer([&] { done.Signal(); });
+          EXPECT_TRUE(res.ok()) << res.FormatDescription();
+          if (res.ok()) {
+            EXPECT_OK(res.value());
+          }
+        });
+    done.Wait();
+  };
+  auto async_expect_ep_halted = [&](uint8_t target_ep, bool expected_halted,
+                                    std::string_view step) {
+    SCOPED_TRACE(step);
+    fdescriptor::wire::UsbSetup get_status = {
+        .bm_request_type = fdescriptor::EndpointDirection::kIn |
+                           fdescriptor::RequestRecipient::kEndpoint |
+                           fdescriptor::RequestType::kStandard,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus),
+        .w_value = 0,
+        .w_index = target_ep,
+        .w_length = 2,
+    };
+    libsync::Completion done;
+    async_dci.buffer(arena)
+        ->Control(get_status, fidl::VectorView<uint8_t>())
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<fdci::UsbDciInterface::Control>& res) {
+          auto signal = fit::defer([&] { done.Signal(); });
+          EXPECT_TRUE(res.ok()) << res.FormatDescription();
+          if (res.ok() && res->is_ok()) {
+            ASSERT_EQ(res->value()->read.size(), 2u);
+            EXPECT_EQ(res->value()->read[0], expected_halted ? 0x01u : 0x00u);
+            EXPECT_EQ(res->value()->read[1], 0x00u);
+          } else {
+            ADD_FAILURE() << "GET_STATUS failed";
+          }
+        });
+    done.Wait();
+  };
+
+  clear_events = CountDciInspectEvents(clear_event);
+  async_set_cfg(1);
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events);
+  async_expect_ep_halted(ep_addr, false, "cleared after fast-reconnect bus reset");
+
+  // 5. ClearFunctions clears stalled_eps_. Configure a different endpoint direction afterward and
+  // verify SET_CONFIGURATION(1) clears only the new endpoint (excluding the old endpoint from
+  // DCI clear_stalls()).
+  ASSERT_OK(function_client->EndpointSetStall(ep_addr).value());
+  async_expect_ep_halted(ep_addr, true, "stalled before ClearFunctions");
+
+  auto peripheral_client_res = ConnectPeripheral();
+  ASSERT_OK(peripheral_client_res);
+  auto peripheral_client = std::move(peripheral_client_res.value());
+  ASSERT_TRUE(peripheral_client->ClearFunctions().ok());
+  WaitUntilState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  fperipheral::wire::DeviceDescriptor device_desc = {};
+  device_desc.bcd_usb = 0x0200;
+  device_desc.b_max_packet_size0 = 64;
+  device_desc.id_vendor = 0x18D1;
+  device_desc.id_product = 0xA4A2;
+  device_desc.bcd_device = 0x0100;
+  device_desc.manufacturer = "Google";
+  device_desc.product = "Fuchsia";
+  device_desc.serial = "123456";
+  device_desc.b_num_configurations = 1;
+  fperipheral::wire::FunctionDescriptor func_desc = {
+      .interface_class = 0xFF,
+      .interface_subclass = 0,
+      .interface_protocol = 0,
+  };
+  fidl::VectorView<fperipheral::wire::FunctionDescriptor> func_list(arena, 1);
+  func_list[0] = func_desc;
+  fidl::VectorView<fidl::VectorView<fperipheral::wire::FunctionDescriptor>> configs(arena, 1);
+  configs[0] = func_list;
+  ASSERT_OK(peripheral_client->SetConfiguration(device_desc, configs).value());
+
+  zx::result fn2_client_res = ConnectFunction();
+  ASSERT_OK(fn2_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn2_client = std::move(fn2_client_res.value());
+  zx::result<uint8_t> reconfig_ep = ConfigureDefaultFunction(
+      fn2_client, arena, nullptr, fdescriptor::wire::EndpointDirection::kOut);
+  ASSERT_OK(reconfig_ep);
+  uint8_t ep_out = reconfig_ep.value();
+  EXPECT_NE(ep_out, ep_addr);
+
+  size_t clear_stalls_before = 0;
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    clear_stalls_before = env.dci().clear_stalls().size();
+  });
+  clear_events = CountDciInspectEvents(clear_event);
+
+  {
+    libsync::Completion re_conn_done;
+    async_dci->SetConnected(true).ThenExactlyOnce(
+        [&](fidl::WireUnownedResult<fdci::UsbDciInterface::SetConnected>& res) {
+          EXPECT_TRUE(res.ok()) << res.FormatDescription();
+          re_conn_done.Signal();
+        });
+    re_conn_done.Wait();
+  }
+  async_set_cfg(1);
+
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    auto clear_stalls = env.dci().clear_stalls();
+    ASSERT_GE(clear_stalls.size(), clear_stalls_before);
+    auto begin = clear_stalls.begin() + static_cast<ptrdiff_t>(clear_stalls_before);
+    EXPECT_NE(std::find(begin, clear_stalls.end(), ep_out), clear_stalls.end());
+    EXPECT_EQ(std::find(begin, clear_stalls.end(), ep_addr), clear_stalls.end());
+  });
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events);
+  async_expect_ep_halted(ep_out, false, "new OUT endpoint starts unhalted");
+}
+
+TEST_F(UsbPeripheralFunctionTest, ConfigureRejectsEndpointAddressWithReservedBits) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  auto endpoints = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  endpoints[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  endpoints[0].ep_info = BulkEpInfo(arena);
+  endpoints[0].max_packet_size = 512;
+  auto ep_endpoints = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  endpoints[0].endpoint = std::move(ep_endpoints.server);
+
+  fidl::WireResult alloc_res =
+      function_client->AllocResources(1, endpoints, fidl::VectorView<fidl::StringView>());
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  uint8_t interface_num = alloc_res->value()->interface_nums[0];
+  uint8_t ep_addr = alloc_res->value()->endpoint_addrs[0];
+
+  zx::result fake_res = BindFakeFunction();
+  ASSERT_OK(fake_res);
+  auto [fake_fn, fake_ep] = std::move(fake_res.value());
+
+  usb_interface_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = interface_num,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 1,
+      .b_interface_class = 8,
+      .b_interface_sub_class = 6,
+      .b_interface_protocol = 80,
+  };
+  usb_endpoint_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = static_cast<uint8_t>(ep_addr | 0x20u),
+      .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+      .w_max_packet_size = 512,
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc) + sizeof(ep_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  memcpy(descriptors.data() + sizeof(intf_desc), &ep_desc, sizeof(ep_desc));
+
+  fidl::WireResult cfg_res = function_client->Configure(
+      fidl::VectorView<uint8_t>::FromExternal(descriptors.data(), descriptors.size()),
+      std::move(fake_ep));
+  ASSERT_TRUE(cfg_res.ok()) << cfg_res.FormatDescription();
+  EXPECT_STATUS(cfg_res.value(), ZX_ERR_INVALID_ARGS);
+}
+
+TEST_F(UsbPeripheralDualFunctionTest, EndpointStallRejectsUnownedAndReservedAddresses) {
+  zx::result fn0_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_client = std::move(fn0_client_res.value());
+
+  zx::result fn1_client_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_client = std::move(fn1_client_res.value());
+
+  fidl::Arena arena;
+  zx::result<uint8_t> ep0_res = ConfigureDefaultFunction(fn0_client, arena);
+  ASSERT_OK(ep0_res);
+  uint8_t ep0 = ep0_res.value();
+
+  zx::result<uint8_t> ep1_res = ConfigureDefaultFunction(fn1_client, arena);
+  ASSERT_OK(ep1_res);
+  uint8_t ep1 = ep1_res.value();
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  fdescriptor::wire::UsbSetup set_cfg = {
+      .bm_request_type = fdescriptor::EndpointDirection::kOut |
+                         fdescriptor::RequestRecipient::kDevice |
+                         fdescriptor::RequestType::kStandard,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+  ASSERT_OK(dci().buffer(arena)->Control(set_cfg, fidl::VectorView<uint8_t>()).value());
+
+  // Cross-function isolation: Function 0 cannot stall, clear, or disable Function 1's endpoint.
+  EXPECT_STATUS(fn0_client->EndpointSetStall(ep1).value(), ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(fn0_client->EndpointClearStall(ep1).value(), ZX_ERR_NOT_FOUND);
+  EXPECT_STATUS(fn0_client->DisableEndpoint(ep1).value(), ZX_ERR_NOT_FOUND);
+
+  // Reserved bits (0x20) or EP0 (0x00, 0x80) must be rejected by function endpoint ops.
+  for (uint8_t bad_ep : {static_cast<uint8_t>(ep0 | 0x20), uint8_t{0x00}, uint8_t{0x80}}) {
+    EXPECT_STATUS(fn0_client->EndpointSetStall(bad_ep).value(), ZX_ERR_NOT_FOUND);
+    EXPECT_STATUS(fn0_client->EndpointClearStall(bad_ep).value(), ZX_ERR_NOT_FOUND);
+    EXPECT_STATUS(fn0_client->DisableEndpoint(bad_ep).value(), ZX_ERR_NOT_FOUND);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(ep1, false, "function 1 endpoint unhalted"));
+}
+
+// Verifies that when AllocResources() is in flight on an async dynamic AllocEndpoint() call:
+// 1. Concurrent Configure() and AllocResources() on the same function are rejected with
+//    ZX_ERR_BAD_STATE.
+// 2. If ClearFunctions() + SetConfiguration() advances config_generation_ and a new generation
+//    allocates the same interface/endpoint/string indices, completing the stale AllocEndpoint()
+//    frees only the orphaned stale endpoint and does NOT wipe or double-free the new generation's
+//    live resources.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       AllocResourcesDynamicCrossGenerationDoesNotCorruptNewGeneration) {
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().SetHardwareInfo({}, true); });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  WaitForChildNode("function-000");
+  auto fn0_gen1_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_gen1_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_gen1_async(
+      fn0_gen1_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  std::mutex alloc_lock;
+  uint32_t alloc_calls = 0;
+  std::optional<FakeDevice::AllocEndpointCompleterAsync> held_alloc;
+  auto alloc_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_on_alloc_endpoint_async(nullptr); });
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_alloc);
+      held_alloc.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_alloc_endpoint_async([&](fdescriptor::wire::EndpointDirection,
+                                              FakeDevice::AllocEndpointCompleterAsync completer) {
+      std::lock_guard lock(alloc_lock);
+      if (alloc_calls++ == 0) {
+        completer.ReplySuccess(0x81);
+        return;
+      }
+      held_alloc.emplace(std::move(completer));
+    });
+  });
+
+  fidl::Arena arena;
+  auto gen1_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  auto gen1_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto gen1_ep1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  gen1_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  gen1_eps[0].ep_info = BulkEpInfo(arena);
+  gen1_eps[0].max_packet_size = 512;
+  gen1_eps[0].endpoint = std::move(gen1_ep0.server);
+  gen1_eps[1].direction = fdescriptor::wire::EndpointDirection::kIn;
+  gen1_eps[1].ep_info = BulkEpInfo(arena);
+  gen1_eps[1].max_packet_size = 512;
+  gen1_eps[1].endpoint = std::move(gen1_ep1.server);
+  auto gen1_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  gen1_strings[0] = fidl::StringView(arena, "gen1_str");
+
+  auto gen1_alloc_done = std::make_shared<bool>(false);
+  fn0_gen1_async->AllocResources(1, gen1_eps, gen1_strings)
+      .ThenExactlyOnce(
+          [gen1_alloc_done](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+            if (res.ok()) {
+              EXPECT_TRUE(res->is_error());
+            }
+            *gen1_alloc_done = true;
+          });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(alloc_lock);
+    return held_alloc.has_value();
+  });
+  EXPECT_FALSE(*gen1_alloc_done);
+
+  // While AllocResources() is in flight, concurrent Configure() and AllocResources() must be
+  // rejected with ZX_ERR_BAD_STATE.
+  {
+    auto iface_eps = fidl::CreateEndpoints<ffunction::UsbFunctionInterface>();
+    ASSERT_OK(iface_eps);
+    bool conf_done = false;
+    zx_status_t conf_status = ZX_OK;
+    fn0_gen1_async->Configure(fidl::VectorView<uint8_t>(), std::move(iface_eps->client))
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+          ASSERT_TRUE(res.ok()) << res.FormatDescription();
+          conf_status = res->is_ok() ? ZX_OK : res->error_value();
+          conf_done = true;
+        });
+    dut().runtime().RunUntil([&] { return conf_done; });
+    EXPECT_STATUS(conf_status, ZX_ERR_BAD_STATE);
+
+    bool dup_alloc_done = false;
+    zx_status_t dup_alloc_status = ZX_OK;
+    fn0_gen1_async->AllocResources(1, {}, {}).ThenExactlyOnce(
+        [&](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+          ASSERT_TRUE(res.ok()) << res.FormatDescription();
+          dup_alloc_status = res->is_ok() ? ZX_OK : res->error_value();
+          dup_alloc_done = true;
+        });
+    dut().runtime().RunUntil([&] { return dup_alloc_done; });
+    EXPECT_STATUS(dup_alloc_status, ZX_ERR_BAD_STATE);
+  }
+
+  // Advance config_generation_ via ClearFunctions() + SetConfiguration() and allocate the same
+  // interface (0), endpoint (0x81), and string slot (4) in the new generation.
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_alloc_endpoint_async(nullptr);
+    env.dci().ResetDynamicEpAllocator();
+  });
+
+  auto periph_client = Client();
+  auto clear_res = periph_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  auto set_cfg_res = periph_client->SetConfiguration(CreateTestDeviceDescriptor(),
+                                                     CreateTestFunctionDescriptors(arena));
+  ASSERT_TRUE(set_cfg_res.ok()) << set_cfg_res.FormatDescription();
+  ASSERT_TRUE(set_cfg_res->is_ok());
+  WaitForChildNode("function-000");
+
+  auto fn0_gen2_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_gen2_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_gen2 = std::move(fn0_gen2_res.value());
+
+  auto gen2_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto gen2_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  gen2_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  gen2_eps[0].ep_info = BulkEpInfo(arena);
+  gen2_eps[0].max_packet_size = 512;
+  gen2_eps[0].endpoint = std::move(gen2_ep0.server);
+  auto gen2_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  gen2_strings[0] = fidl::StringView(arena, "gen2_str");
+
+  auto gen2_alloc_res = fn0_gen2->AllocResources(1, gen2_eps, gen2_strings);
+  ASSERT_TRUE(gen2_alloc_res.ok()) << gen2_alloc_res.FormatDescription();
+  ASSERT_TRUE(gen2_alloc_res->is_ok()) << zx_status_get_string(gen2_alloc_res->error_value());
+  ASSERT_EQ(gen2_alloc_res->value()->interface_nums.size(), 1u);
+  ASSERT_EQ(gen2_alloc_res->value()->endpoint_addrs.size(), 1u);
+  ASSERT_EQ(gen2_alloc_res->value()->string_indices.size(), 1u);
+  const uint8_t gen2_intf = gen2_alloc_res->value()->interface_nums[0];
+  const uint8_t gen2_ep = gen2_alloc_res->value()->endpoint_addrs[0];
+  const uint8_t gen2_str_idx = gen2_alloc_res->value()->string_indices[0];
+  EXPECT_EQ(gen2_intf, 0u);
+  EXPECT_EQ(gen2_ep, 0x81u);
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().clear_freed_endpoints(); });
+
+  // Complete the stale generation-1 AllocEndpoint() with 0x82. Only 0x82 should be freed; gen 2's
+  // 0x81, interface 0, and string must remain intact.
+  {
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_alloc);
+      held_alloc.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplySuccess(0x82);
+  }
+
+  dut().runtime().RunUntil([&] {
+    return dut().RunInEnvironmentTypeContext<bool>(
+        [](UsbPeripheralTestEnvironment& env) { return !env.dci().freed_endpoints().empty(); });
+  });
+  dut().runtime().RunUntil([&] { return *gen1_alloc_done; });
+
+  // Configure gen 2 (also acting as a FIFO barrier on the dci_ channel via StartController).
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_gen2, fake_gen2_ep] = std::move(bind_res.value());
+  usb_interface_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = gen2_intf,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 1,
+      .b_interface_class = 0xff,
+      .b_interface_sub_class = 0,
+      .b_interface_protocol = 0,
+      .i_interface = gen2_str_idx,
+  };
+  usb_endpoint_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = gen2_ep,
+      .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+      .w_max_packet_size = 512,
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc) + sizeof(ep_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  memcpy(descriptors.data() + sizeof(intf_desc), &ep_desc, sizeof(ep_desc));
+  auto gen2_conf_res = fn0_gen2->Configure(fidl::VectorView<uint8_t>::FromExternal(descriptors),
+                                           std::move(fake_gen2_ep));
+  ASSERT_TRUE(gen2_conf_res.ok()) << gen2_conf_res.FormatDescription();
+  ASSERT_OK(gen2_conf_res.value());
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().freed_endpoints(), ::testing::ElementsAre(uint8_t{0x82}));
+  });
+  dut().RunInDriverContext([gen2_intf, gen2_ep, gen2_str_idx](UsbPeripheral& driver) {
+    auto alloc = driver.GetResourceAllocations(0);
+    EXPECT_THAT(alloc.interface_nums, ::testing::ElementsAre(gen2_intf));
+    EXPECT_THAT(alloc.endpoint_addrs, ::testing::ElementsAre(gen2_ep));
+    EXPECT_THAT(alloc.string_indices, ::testing::ElementsAre(gen2_str_idx));
+  });
+
+  fdescriptor::wire::UsbSetup get_str = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+      .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, gen2_str_idx),
+      .w_index = 0,
+      .w_length = 256,
+  };
+  auto str_res = dci().buffer(arena)->Control(get_str, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(str_res.ok()) << str_res.FormatDescription();
+  ASSERT_TRUE(str_res->is_ok());
+  std::string decoded;
+  const auto& raw = str_res->value()->read;
+  for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+    decoded.push_back(static_cast<char>(raw[i]));
+  }
+  EXPECT_EQ(decoded, "gen2_str");
+}
+
+// Verifies that holding dci_->ConnectToEndpoint() during AllocResources() rejects concurrent
+// Configure() with ZX_ERR_BAD_STATE, and if ClearFunctions() + SetConfiguration() advances
+// config_generation_, completing the stale ConnectToEndpoint() does not wipe or double-free the
+// new generation's live resources.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       AllocResourcesConnectToEndpointCrossGenerationDoesNotCorruptNewGeneration) {
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().SetHardwareInfo({}, true); });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  WaitForChildNode("function-000");
+  auto fn0_gen1_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_gen1_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_gen1_async(
+      fn0_gen1_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  std::mutex connect_lock;
+  std::optional<FakeDevice::ConnectToEndpointCompleterAsync> held_connect;
+  fidl::ServerEnd<fendpoint::Endpoint> held_ep_server;
+  auto connect_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_connect_to_endpoint_async(nullptr);
+    });
+    std::optional<FakeDevice::ConnectToEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(connect_lock);
+      to_reply = std::move(held_connect);
+      held_connect.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_connect_to_endpoint_async(
+        [&](uint8_t, fidl::ServerEnd<fendpoint::Endpoint> ep,
+            FakeDevice::ConnectToEndpointCompleterAsync completer) {
+          std::lock_guard lock(connect_lock);
+          held_ep_server = std::move(ep);
+          held_connect.emplace(std::move(completer));
+        });
+  });
+
+  fidl::Arena arena;
+  auto gen1_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto gen1_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  gen1_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  gen1_eps[0].ep_info = BulkEpInfo(arena);
+  gen1_eps[0].max_packet_size = 512;
+  gen1_eps[0].endpoint = std::move(gen1_ep0.server);
+  auto gen1_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  gen1_strings[0] = fidl::StringView(arena, "gen1_connect_str");
+
+  fn0_gen1_async->AllocResources(1, gen1_eps, gen1_strings)
+      .ThenExactlyOnce([](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+        if (res.ok()) {
+          EXPECT_TRUE(res->is_error());
+        }
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(connect_lock);
+    return held_connect.has_value();
+  });
+
+  // Concurrent Configure() while ConnectToEndpoint() is in flight must be rejected.
+  {
+    auto iface_eps = fidl::CreateEndpoints<ffunction::UsbFunctionInterface>();
+    ASSERT_OK(iface_eps);
+    bool conf_done = false;
+    zx_status_t conf_status = ZX_OK;
+    fn0_gen1_async->Configure(fidl::VectorView<uint8_t>(), std::move(iface_eps->client))
+        .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+          ASSERT_TRUE(res.ok()) << res.FormatDescription();
+          conf_status = res->is_ok() ? ZX_OK : res->error_value();
+          conf_done = true;
+        });
+    dut().runtime().RunUntil([&] { return conf_done; });
+    EXPECT_STATUS(conf_status, ZX_ERR_BAD_STATE);
+  }
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_connect_to_endpoint_async(nullptr);
+    env.dci().ResetDynamicEpAllocator();
+  });
+
+  auto periph_client = Client();
+  auto clear_res = periph_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  auto set_cfg_res = periph_client->SetConfiguration(CreateTestDeviceDescriptor(),
+                                                     CreateTestFunctionDescriptors(arena));
+  ASSERT_TRUE(set_cfg_res.ok()) << set_cfg_res.FormatDescription();
+  ASSERT_TRUE(set_cfg_res->is_ok());
+  WaitForChildNode("function-000");
+
+  auto fn0_gen2_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_gen2_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_gen2 = std::move(fn0_gen2_res.value());
+
+  auto gen2_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto gen2_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  gen2_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  gen2_eps[0].ep_info = BulkEpInfo(arena);
+  gen2_eps[0].max_packet_size = 512;
+  gen2_eps[0].endpoint = std::move(gen2_ep0.server);
+  auto gen2_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  gen2_strings[0] = fidl::StringView(arena, "gen2_connect_str");
+
+  auto gen2_alloc_res = fn0_gen2->AllocResources(1, gen2_eps, gen2_strings);
+  ASSERT_TRUE(gen2_alloc_res.ok()) << gen2_alloc_res.FormatDescription();
+  ASSERT_TRUE(gen2_alloc_res->is_ok()) << zx_status_get_string(gen2_alloc_res->error_value());
+  const uint8_t gen2_intf = gen2_alloc_res->value()->interface_nums[0];
+  const uint8_t gen2_ep = gen2_alloc_res->value()->endpoint_addrs[0];
+  const uint8_t gen2_str_idx = gen2_alloc_res->value()->string_indices[0];
+  EXPECT_EQ(gen2_intf, 0u);
+  EXPECT_EQ(gen2_ep, 0x81u);
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().clear_freed_endpoints(); });
+
+  // Complete stale gen-1 ConnectToEndpoint().
+  {
+    std::optional<FakeDevice::ConnectToEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(connect_lock);
+      to_reply = std::move(held_connect);
+      held_connect.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplySuccess();
+  }
+
+  // Configure gen 2: StartController() on the same dci_ channel guarantees the earlier stale
+  // ConnectToEndpoint() reply has been processed, and validates gen 2's allocations are intact.
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_gen2, fake_gen2_ep] = std::move(bind_res.value());
+  usb_interface_descriptor_t intf_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = gen2_intf,
+      .b_alternate_setting = 0,
+      .b_num_endpoints = 1,
+      .b_interface_class = 0xff,
+      .b_interface_sub_class = 0,
+      .b_interface_protocol = 0,
+      .i_interface = gen2_str_idx,
+  };
+  usb_endpoint_descriptor_t ep_desc = {
+      .b_length = sizeof(usb_endpoint_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+      .b_endpoint_address = gen2_ep,
+      .bm_attributes = static_cast<uint8_t>(fdescriptor::EndpointType::kBulk),
+      .w_max_packet_size = 512,
+  };
+  std::vector<uint8_t> descriptors(sizeof(intf_desc) + sizeof(ep_desc));
+  memcpy(descriptors.data(), &intf_desc, sizeof(intf_desc));
+  memcpy(descriptors.data() + sizeof(intf_desc), &ep_desc, sizeof(ep_desc));
+  auto gen2_conf_res = fn0_gen2->Configure(fidl::VectorView<uint8_t>::FromExternal(descriptors),
+                                           std::move(fake_gen2_ep));
+  ASSERT_TRUE(gen2_conf_res.ok()) << gen2_conf_res.FormatDescription();
+  ASSERT_OK(gen2_conf_res.value());
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { EXPECT_TRUE(env.dci().freed_endpoints().empty()); });
+  dut().RunInDriverContext([gen2_intf, gen2_ep, gen2_str_idx](UsbPeripheral& driver) {
+    auto alloc = driver.GetResourceAllocations(0);
+    EXPECT_THAT(alloc.interface_nums, ::testing::ElementsAre(gen2_intf));
+    EXPECT_THAT(alloc.endpoint_addrs, ::testing::ElementsAre(gen2_ep));
+    EXPECT_THAT(alloc.string_indices, ::testing::ElementsAre(gen2_str_idx));
+  });
+
+  fdescriptor::wire::UsbSetup get_str = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+      .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, gen2_str_idx),
+      .w_index = 0,
+      .w_length = 256,
+  };
+  auto str_res = dci().buffer(arena)->Control(get_str, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(str_res.ok()) << str_res.FormatDescription();
+  ASSERT_TRUE(str_res->is_ok());
+  std::string decoded;
+  const auto& raw = str_res->value()->read;
+  for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+    decoded.push_back(static_cast<char>(raw[i]));
+  }
+  EXPECT_EQ(decoded, "gen2_connect_str");
+}
+
+// Verifies that when a function node unbinds mid-AllocResources() (same config_generation_,
+// functions_[0] becomes nullptr while functions_[1] stays live), completing the stale in-flight
+// AllocEndpoint() frees the orphaned endpoint without touching the sibling function's resources.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       AllocResourcesFunctionUnbindMidAllocRollsBackOnlyUnboundFunction) {
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().SetHardwareInfo({}, true); });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test", "cdc"};
+  StartDriverWithConfig(config);
+
+  WaitForChildNode("function-000");
+  WaitForChildNode("function-001");
+
+  // Allocate resources for sibling function-001 first so its resources are live in the same
+  // config_generation_.
+  auto fn1_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_client = std::move(fn1_res.value());
+  fidl::Arena arena;
+  auto fn1_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto fn1_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn1_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn1_eps[0].ep_info = BulkEpInfo(arena);
+  fn1_eps[0].max_packet_size = 512;
+  fn1_eps[0].endpoint = std::move(fn1_ep0.server);
+  auto fn1_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  fn1_strings[0] = fidl::StringView(arena, "fn1_str");
+
+  auto fn1_alloc = fn1_client->AllocResources(1, fn1_eps, fn1_strings);
+  ASSERT_TRUE(fn1_alloc.ok()) << fn1_alloc.FormatDescription();
+  ASSERT_TRUE(fn1_alloc->is_ok()) << zx_status_get_string(fn1_alloc->error_value());
+  const uint8_t fn1_intf = fn1_alloc->value()->interface_nums[0];
+  const uint8_t fn1_ep = fn1_alloc->value()->endpoint_addrs[0];
+  const uint8_t fn1_str_idx = fn1_alloc->value()->string_indices[0];
+
+  // Now hold the second AllocEndpoint() call for function-000.
+  std::mutex alloc_lock;
+  uint32_t alloc_calls = 0;
+  std::optional<FakeDevice::AllocEndpointCompleterAsync> held_alloc;
+  auto alloc_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_on_alloc_endpoint_async(nullptr); });
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_alloc);
+      held_alloc.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_alloc_endpoint_async([&](fdescriptor::wire::EndpointDirection,
+                                              FakeDevice::AllocEndpointCompleterAsync completer) {
+      std::lock_guard lock(alloc_lock);
+      if (alloc_calls++ == 0) {
+        completer.ReplySuccess(0x82);
+        return;
+      }
+      held_alloc.emplace(std::move(completer));
+    });
+  });
+
+  auto fn0_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_async(
+      fn0_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  auto fn0_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  auto fn0_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto fn0_ep1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn0_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn0_eps[0].ep_info = BulkEpInfo(arena);
+  fn0_eps[0].max_packet_size = 512;
+  fn0_eps[0].endpoint = std::move(fn0_ep0.server);
+  fn0_eps[1].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn0_eps[1].ep_info = BulkEpInfo(arena);
+  fn0_eps[1].max_packet_size = 512;
+  fn0_eps[1].endpoint = std::move(fn0_ep1.server);
+  auto fn0_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  fn0_strings[0] = fidl::StringView(arena, "fn0_str");
+
+  fn0_async->AllocResources(1, fn0_eps, fn0_strings)
+      .ThenExactlyOnce([](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+        if (res.ok()) {
+          EXPECT_TRUE(res->is_error());
+        }
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(alloc_lock);
+    return held_alloc.has_value();
+  });
+
+  // Unbind function-000 while its second AllocEndpoint() is still in flight.
+  SimulateFunctionUnbind({"function-000"});
+  dut().runtime().RunUntil([&] {
+    bool cleared = false;
+    dut().RunInDriverContext([&](UsbPeripheral& driver) {
+      cleared = driver.active_functions_count() == 1u &&
+                driver.GetResourceAllocations(0).interface_nums.empty();
+    });
+    if (!cleared) {
+      return false;
+    }
+    return dut().RunInEnvironmentTypeContext<bool>([](UsbPeripheralTestEnvironment& env) {
+      return env.dci().freed_endpoints() == std::vector<uint8_t>{0x82};
+    });
+  });
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().clear_freed_endpoints(); });
+
+  {
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_alloc);
+      held_alloc.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplySuccess(0x83);
+  }
+
+  dut().runtime().RunUntil([&] {
+    return dut().RunInEnvironmentTypeContext<bool>(
+        [](UsbPeripheralTestEnvironment& env) { return !env.dci().freed_endpoints().empty(); });
+  });
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().freed_endpoints(), ::testing::ElementsAre(uint8_t{0x83}));
+  });
+  dut().RunInDriverContext([fn1_intf, fn1_ep, fn1_str_idx](UsbPeripheral& driver) {
+    auto alloc0 = driver.GetResourceAllocations(0);
+    EXPECT_TRUE(alloc0.interface_nums.empty());
+    EXPECT_TRUE(alloc0.endpoint_addrs.empty());
+    EXPECT_TRUE(alloc0.string_indices.empty());
+
+    auto alloc1 = driver.GetResourceAllocations(1);
+    EXPECT_THAT(alloc1.interface_nums, ::testing::ElementsAre(fn1_intf));
+    EXPECT_THAT(alloc1.endpoint_addrs, ::testing::ElementsAre(fn1_ep));
+    EXPECT_THAT(alloc1.string_indices, ::testing::ElementsAre(fn1_str_idx));
+  });
+
+  fdescriptor::wire::UsbSetup get_str = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+      .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, fn1_str_idx),
+      .w_index = 0,
+      .w_length = 256,
+  };
+  auto str_res = dci().buffer(arena)->Control(get_str, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(str_res.ok()) << str_res.FormatDescription();
+  ASSERT_TRUE(str_res->is_ok());
+  std::string decoded;
+  const auto& raw = str_res->value()->read;
+  for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+    decoded.push_back(static_cast<char>(raw[i]));
+  }
+  EXPECT_EQ(decoded, "fn1_str");
+}
+
+// Verifies that closing the UsbFunction client channel mid-AllocResources() releases its
+// allocated resources, clears alloc_in_progress_ so a restarted client can allocate immediately,
+// cancels the stale allocation chain without calling ConnectToEndpoint or clobbering the restarted
+// client's in-flight allocation or sibling function resources, and frees any late DCI endpoint.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       AllocResourcesClientCloseMidAllocRollsBackAndAllowsRestart) {
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().SetHardwareInfo({}, true); });
+
+  usb_peripheral_config::Config config;
+  config.functions() = {"test", "cdc"};
+  StartDriverWithConfig(config);
+
+  WaitForChildNode("function-000");
+  WaitForChildNode("function-001");
+
+  std::mutex connect_lock;
+  std::vector<uint8_t> connected_eps;
+  auto connect_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_connect_to_endpoint_async(nullptr);
+    });
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_connect_to_endpoint_async(
+        [&](uint8_t ep_addr, fidl::ServerEnd<fendpoint::Endpoint>,
+            FakeDevice::ConnectToEndpointCompleterAsync completer) {
+          {
+            std::lock_guard lock(connect_lock);
+            connected_eps.push_back(ep_addr);
+          }
+          completer.ReplySuccess();
+        });
+  });
+
+  // Allocate resources for sibling function-001 first so its resources are live in the same
+  // config_generation_.
+  auto fn1_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_client = std::move(fn1_res.value());
+  fidl::Arena arena;
+  auto fn1_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto fn1_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn1_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn1_eps[0].ep_info = BulkEpInfo(arena);
+  fn1_eps[0].max_packet_size = 512;
+  fn1_eps[0].endpoint = std::move(fn1_ep0.server);
+  auto fn1_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  fn1_strings[0] = fidl::StringView(arena, "fn1_str");
+
+  auto fn1_alloc = fn1_client->AllocResources(1, fn1_eps, fn1_strings);
+  ASSERT_TRUE(fn1_alloc.ok()) << fn1_alloc.FormatDescription();
+  ASSERT_TRUE(fn1_alloc->is_ok()) << zx_status_get_string(fn1_alloc->error_value());
+  const uint8_t fn1_intf = fn1_alloc->value()->interface_nums[0];
+  const uint8_t fn1_ep = fn1_alloc->value()->endpoint_addrs[0];
+  const uint8_t fn1_str_idx = fn1_alloc->value()->string_indices[0];
+
+  // Hold both the second AllocEndpoint() for the initial function-000 client and the first
+  // AllocEndpoint() for the restarted function-000 client.
+  std::mutex alloc_lock;
+  uint32_t alloc_calls = 0;
+  std::optional<FakeDevice::AllocEndpointCompleterAsync> held_stale_alloc;
+  std::optional<FakeDevice::AllocEndpointCompleterAsync> held_restarted_alloc;
+  auto alloc_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_on_alloc_endpoint_async(nullptr); });
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> stale_to_reply;
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> restarted_to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      stale_to_reply = std::move(held_stale_alloc);
+      restarted_to_reply = std::move(held_restarted_alloc);
+      held_stale_alloc.reset();
+      held_restarted_alloc.reset();
+    }
+    if (stale_to_reply.has_value()) {
+      stale_to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+    if (restarted_to_reply.has_value()) {
+      restarted_to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_alloc_endpoint_async([&](fdescriptor::wire::EndpointDirection,
+                                              FakeDevice::AllocEndpointCompleterAsync completer) {
+      std::lock_guard lock(alloc_lock);
+      uint32_t call = alloc_calls++;
+      if (call == 0) {
+        completer.ReplySuccess(0x82);
+      } else if (call == 1) {
+        held_stale_alloc.emplace(std::move(completer));
+      } else {
+        held_restarted_alloc.emplace(std::move(completer));
+      }
+    });
+  });
+
+  auto fn0_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_async(
+      fn0_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  auto fn0_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  auto fn0_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto fn0_ep1 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  fn0_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn0_eps[0].ep_info = BulkEpInfo(arena);
+  fn0_eps[0].max_packet_size = 512;
+  fn0_eps[0].endpoint = std::move(fn0_ep0.server);
+  fn0_eps[1].direction = fdescriptor::wire::EndpointDirection::kIn;
+  fn0_eps[1].ep_info = BulkEpInfo(arena);
+  fn0_eps[1].max_packet_size = 512;
+  fn0_eps[1].endpoint = std::move(fn0_ep1.server);
+  auto fn0_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  fn0_strings[0] = fidl::StringView(arena, "fn0_str");
+
+  fn0_async->AllocResources(1, fn0_eps, fn0_strings)
+      .ThenExactlyOnce([](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>&) {});
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(alloc_lock);
+    return held_stale_alloc.has_value();
+  });
+
+  // Close the UsbFunction client channel while its second AllocEndpoint() is still in flight.
+  fn0_async = {};
+  dut().runtime().RunUntil([&] {
+    bool released = false;
+    dut().RunInDriverContext([&](UsbPeripheral& driver) {
+      released = driver.GetResourceAllocations(0).interface_nums.empty();
+    });
+    if (!released) {
+      return false;
+    }
+    return dut().RunInEnvironmentTypeContext<bool>([](UsbPeripheralTestEnvironment& env) {
+      return env.dci().freed_endpoints() == std::vector<uint8_t>{0x82};
+    });
+  });
+
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().clear_freed_endpoints(); });
+
+  // A restarted client must be able to start AllocResources() immediately before the stale
+  // AllocEndpoint() RPC completes.
+  auto fn0_restarted_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_restarted_res);
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_restarted_async(
+      fn0_restarted_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  auto restarted_eps = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 1);
+  auto restarted_ep0 = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  restarted_eps[0].direction = fdescriptor::wire::EndpointDirection::kIn;
+  restarted_eps[0].ep_info = BulkEpInfo(arena);
+  restarted_eps[0].max_packet_size = 512;
+  restarted_eps[0].endpoint = std::move(restarted_ep0.server);
+  auto restarted_strings = fidl::VectorView<fidl::StringView>(arena, 1);
+  restarted_strings[0] = fidl::StringView(arena, "fn0_restarted_str");
+
+  bool restarted_done = false;
+  uint8_t restarted_intf = 0;
+  uint8_t restarted_ep = 0;
+  uint8_t restarted_str_idx = 0;
+  fn0_restarted_async->AllocResources(1, restarted_eps, restarted_strings)
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::AllocResources>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        ASSERT_TRUE(res->is_ok()) << zx_status_get_string(res->error_value());
+        ASSERT_EQ(res->value()->interface_nums.size(), 1u);
+        ASSERT_EQ(res->value()->endpoint_addrs.size(), 1u);
+        ASSERT_EQ(res->value()->string_indices.size(), 1u);
+        restarted_intf = res->value()->interface_nums[0];
+        restarted_ep = res->value()->endpoint_addrs[0];
+        restarted_str_idx = res->value()->string_indices[0];
+        restarted_done = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(alloc_lock);
+    return held_restarted_alloc.has_value();
+  });
+
+  // Complete the stale AllocEndpoint(); it must free 0x83 without wiping the restarted client's
+  // allocations or clearing the restarted client's alloc_in_progress_.
+  {
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_stale_alloc);
+      held_stale_alloc.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplySuccess(0x83);
+  }
+
+  dut().runtime().RunUntil([&] {
+    return dut().RunInEnvironmentTypeContext<bool>(
+        [](UsbPeripheralTestEnvironment& env) { return !env.dci().freed_endpoints().empty(); });
+  });
+
+  // Verify the restarted client's alloc_in_progress_ is still true by checking Configure() fails
+  // with ZX_ERR_BAD_STATE while its AllocEndpoint() is in flight.
+  auto fake_intf_eps = fidl::CreateEndpoints<ffunction::UsbFunctionInterface>();
+  ASSERT_OK(fake_intf_eps);
+  bool configure_rejected = false;
+  uint8_t dummy_desc[] = {0x09, 0x04, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00};
+  fn0_restarted_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(dummy_desc),
+                  std::move(fake_intf_eps->client))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        ASSERT_TRUE(res->is_error());
+        EXPECT_EQ(res->error_value(), ZX_ERR_BAD_STATE);
+        configure_rejected = true;
+      });
+  dut().runtime().RunUntil([&] { return configure_rejected; });
+
+  // Now complete the restarted client's AllocEndpoint().
+  {
+    std::optional<FakeDevice::AllocEndpointCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(alloc_lock);
+      to_reply = std::move(held_restarted_alloc);
+      held_restarted_alloc.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplySuccess(0x84);
+  }
+  dut().runtime().RunUntil([&] { return restarted_done; });
+  EXPECT_EQ(restarted_ep, 0x84);
+
+  {
+    std::lock_guard lock(connect_lock);
+    EXPECT_THAT(connected_eps, ::testing::ElementsAre(fn1_ep, uint8_t{0x84}));
+  }
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    EXPECT_THAT(env.dci().freed_endpoints(), ::testing::ElementsAre(uint8_t{0x83}));
+  });
+  dut().RunInDriverContext([&](UsbPeripheral& driver) {
+    auto alloc0 = driver.GetResourceAllocations(0);
+    EXPECT_THAT(alloc0.interface_nums, ::testing::ElementsAre(restarted_intf));
+    EXPECT_THAT(alloc0.endpoint_addrs, ::testing::ElementsAre(uint8_t{0x84}));
+    EXPECT_THAT(alloc0.string_indices, ::testing::ElementsAre(restarted_str_idx));
+
+    auto alloc1 = driver.GetResourceAllocations(1);
+    EXPECT_THAT(alloc1.interface_nums, ::testing::ElementsAre(fn1_intf));
+    EXPECT_THAT(alloc1.endpoint_addrs, ::testing::ElementsAre(fn1_ep));
+    EXPECT_THAT(alloc1.string_indices, ::testing::ElementsAre(fn1_str_idx));
+  });
+}
+
+TEST_F(UsbPeripheralDualFunctionTest, FreedNonTrailingStringDescriptorStalls) {
+  zx::result fn0_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn0_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_client = std::move(fn0_client_res.value());
+
+  zx::result fn1_client_res = ConnectFunction("function-001");
+  ASSERT_OK(fn1_client_res);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_client = std::move(fn1_client_res.value());
+
+  fidl::Arena arena;
+  auto strings0 = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings0[0] = fidl::StringView(arena, "func0_str");
+  auto alloc0 = fn0_client->AllocResources(0, {}, strings0);
+  ASSERT_TRUE(alloc0.ok());
+  ASSERT_OK(alloc0.value());
+  uint8_t str_idx_0 = alloc0->value()->string_indices[0];
+
+  auto strings1 = fidl::VectorView<fidl::StringView>(arena, 1);
+  strings1[0] = fidl::StringView(arena, "func1_str");
+  auto alloc1 = fn1_client->AllocResources(0, {}, strings1);
+  ASSERT_TRUE(alloc1.ok());
+  ASSERT_OK(alloc1.value());
+  uint8_t str_idx_1 = alloc1->value()->string_indices[0];
+  ASSERT_LT(str_idx_0, str_idx_1);
+
+  auto make_get_string_setup = [](uint8_t str_idx, uint16_t lang_id = 0x0409,
+                                  uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, str_idx),
+        .w_index = lang_id,
+        .w_length = w_length,
+    };
+  };
+
+  // Both string descriptors are valid while both functions hold allocations.
+  {
+    auto res0 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_0), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res0.ok());
+    ASSERT_OK(res0.value());
+    EXPECT_GT(res0->value()->read.size(), 2u);
+
+    auto res1 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_1), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res1.ok());
+    ASSERT_OK(res1.value());
+    EXPECT_GT(res1->value()->read.size(), 2u);
+  }
+
+  // Close function-000 so its non-trailing string slot (str_idx_0) is freed while str_idx_1
+  // remains allocated.
+  fn0_client = {};
+  dut().runtime().RunUntil([&] {
+    UsbPeripheral::ResourceAllocations allocations;
+    dut().RunInDriverContext(
+        [&](UsbPeripheral& peripheral) { allocations = peripheral.GetResourceAllocations(0); });
+    return allocations.string_indices.empty();
+  });
+
+  // Requesting the freed non-trailing string index or an out-of-range index must fail with
+  // ZX_ERR_INVALID_ARGS, while str_idx_1 remains valid.
+  {
+    auto res0 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_0), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res0.ok());
+    ASSERT_TRUE(res0->is_error());
+    EXPECT_STATUS(res0->error_value(), ZX_ERR_INVALID_ARGS);
+
+    auto res_oob =
+        dci().buffer(arena)->Control(make_get_string_setup(255), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_oob.ok());
+    ASSERT_TRUE(res_oob->is_error());
+    EXPECT_STATUS(res_oob->error_value(), ZX_ERR_INVALID_ARGS);
+
+    auto res1 =
+        dci().buffer(arena)->Control(make_get_string_setup(str_idx_1), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res1.ok());
+    ASSERT_OK(res1.value());
+    EXPECT_GT(res1->value()->read.size(), 2u);
+  }
+}
+
+TEST_F(UsbPeripheralFunctionTest, StringDescriptorUtf8ToUtf16LeEncoding) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  fidl::Arena arena;
+  // UTF-8 string containing 1-byte ('A' U+0041), 2-byte ('é' U+00E9), 3-byte ('€' U+20AC),
+  // and 4-byte ('😀' U+1F600 -> surrogate pair 0xD83D, 0xDE00) sequences, plus max BMP and empty
+  // strings.
+  auto strings = fidl::VectorView<fidl::StringView>(arena, 3);
+  strings[0] = fidl::StringView(arena, "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80");
+  std::string max_bmp(126, 'B');
+  strings[1] = fidl::StringView(arena, max_bmp);
+  strings[2] = fidl::StringView(arena, "");
+
+  auto alloc_res = function_client->AllocResources(0, {}, strings);
+  ASSERT_TRUE(alloc_res.ok());
+  ASSERT_OK(alloc_res.value());
+  uint8_t str_idx = alloc_res->value()->string_indices[0];
+  uint8_t max_bmp_str_idx = alloc_res->value()->string_indices[1];
+  uint8_t empty_str_idx = alloc_res->value()->string_indices[2];
+
+  // FIDL enforces valid UTF-8 and MAX_STRING_LEN (126), so allocate malformed UTF-8 and
+  // >126-byte boundary strings directly on the driver instance.
+  // Truncated 2-byte (\xC3), overlong 2-byte (\xC0\x80), overlong 3-byte (\xE0\x80\x80), UTF-16
+  // surrogate (\xED\xA0\x80), >U+10FFFF 4-byte (\xF4\x90\x80\x80), stray continuation (\x80),
+  // invalid lead byte (\xFF), and truncated 4-byte at EOF (\xF0\x9F\x98).
+  constexpr std::string_view kMalformedUtf8 =
+      "\xC3\xC0\x80\xE0\x80\x80\xED\xA0\x80\xF4\x90\x80\x80\x80\xFF\xF0\x9F\x98";
+  zx::result<UsbPeripheral::ResourceAllocations> extra_alloc_res = zx::error(ZX_ERR_INTERNAL);
+  bool extra_alloc_called = false;
+  dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+    std::vector<std::string> extra_strings = {
+        std::string(kMalformedUtf8),
+        std::string(125, 'A') + "\xF0\x9F\x9A\x80Z",
+        std::string(127, 'C'),
+    };
+    peripheral.AllocResources(0, 0, {}, std::move(extra_strings),
+                              [&](zx::result<UsbPeripheral::ResourceAllocations> res) {
+                                extra_alloc_res = std::move(res);
+                                extra_alloc_called = true;
+                              });
+  });
+  ASSERT_TRUE(extra_alloc_called);
+  ASSERT_OK(extra_alloc_res);
+  ASSERT_EQ(extra_alloc_res->string_indices.size(), 3u);
+  uint8_t malformed_str_idx = extra_alloc_res->string_indices[0];
+  uint8_t boundary_str_idx = extra_alloc_res->string_indices[1];
+  uint8_t overflow_bmp_str_idx = extra_alloc_res->string_indices[2];
+
+  auto make_get_str = [](uint8_t idx, uint16_t lang_id = 0x0409, uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kString, idx),
+        .w_index = lang_id,
+        .w_length = w_length,
+    };
+  };
+
+  auto res = dci().buffer(arena)->Control(make_get_str(str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(res.ok());
+  ASSERT_OK(res.value());
+
+  const std::vector<uint8_t> expected = {
+      12,   fidl::ToUnderlying(fdescriptor::DescriptorType::kString), 0x41,
+      0x00,  // 'A' (U+0041)
+      0xE9,
+      0x00,  // 'é' (U+00E9)
+      0xAC,
+      0x20,  // '€' (U+20AC)
+      0x3D,
+      0xD8,  // '😀' high surrogate (0xD83D)
+      0x00,
+      0xDE,  // '😀' low surrogate (0xDE00)
+  };
+  std::vector<uint8_t> actual(res->value()->read.begin(), res->value()->read.end());
+  EXPECT_EQ(actual, expected);
+
+  // An allocated empty string returns only the 2-byte descriptor header (bLength == 2).
+  auto empty_res =
+      dci().buffer(arena)->Control(make_get_str(empty_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(empty_res.ok());
+  ASSERT_OK(empty_res.value());
+  ASSERT_EQ(empty_res->value()->read.size(), 2u);
+  EXPECT_EQ(empty_res->value()->read[0], 2u);
+  EXPECT_EQ(empty_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  // Malformed UTF-8 bytes each emit U+FFFD (0xFD, 0xFF in UTF-16LE).
+  constexpr size_t kExpectedMalformedLen = 2 + (kMalformedUtf8.size() * 2);
+  auto malformed_res =
+      dci().buffer(arena)->Control(make_get_str(malformed_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(malformed_res.ok());
+  ASSERT_OK(malformed_res.value());
+  ASSERT_EQ(malformed_res->value()->read.size(), kExpectedMalformedLen);
+  EXPECT_EQ(malformed_res->value()->read[0], kExpectedMalformedLen);
+  for (size_t i = 2; i < kExpectedMalformedLen; i += 2) {
+    EXPECT_EQ(malformed_res->value()->read[i], 0xFDu);
+    EXPECT_EQ(malformed_res->value()->read[i + 1], 0xFFu);
+  }
+
+  // Exact 126-code-unit BMP string fills 254 bytes; 127-code-unit BMP string truncates to 254.
+  for (uint8_t idx : {max_bmp_str_idx, overflow_bmp_str_idx}) {
+    auto max_res = dci().buffer(arena)->Control(make_get_str(idx), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(max_res.ok());
+    ASSERT_OK(max_res.value());
+    ASSERT_EQ(max_res->value()->read.size(), 254u);
+    EXPECT_EQ(max_res->value()->read[0], 254u);
+    EXPECT_EQ(max_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+  }
+
+  // 125 ASCII characters (250 UTF-16LE bytes) followed by a 4-byte supplementary character (4
+  // UTF-16LE bytes) and trailing ASCII 'Z' exceeds the 126-code-unit (252-payload-byte) limit by
+  // 1 code unit and must stop cleanly at bLength == 252 without emitting an unpaired surrogate or
+  // appending the trailing 'Z'.
+  auto boundary_res =
+      dci().buffer(arena)->Control(make_get_str(boundary_str_idx), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(boundary_res.ok());
+  ASSERT_OK(boundary_res.value());
+  ASSERT_EQ(boundary_res->value()->read.size(), 252u);
+  EXPECT_EQ(boundary_res->value()->read[0], 252u);
+  EXPECT_EQ(boundary_res->value()->read[1],
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  // Short wLength and zero wLength truncate cleanly while preserving bLength in header reads.
+  auto short_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0409, 2), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(short_res.ok());
+  ASSERT_OK(short_res.value());
+  ASSERT_EQ(short_res->value()->read.size(), 2u);
+  EXPECT_EQ(short_res->value()->read[0], 12u);
+  EXPECT_EQ(short_res->value()->read[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kString));
+
+  auto zero_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0409, 0), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(zero_res.ok());
+  ASSERT_OK(zero_res.value());
+  EXPECT_EQ(zero_res->value()->read.size(), 0u);
+
+  // LANGID validation: index 0 returns the LANGID list for all languages (USB 2.0 §9.6.7 /
+  // USB 3.2 §9.6.9); index > 0 accepts 0x0409 or default 0x0000 and rejects unsupported non-zero
+  // LANGIDs.
+  const std::vector<uint8_t> expected_lang0 = {
+      4,
+      fidl::ToUnderlying(fdescriptor::DescriptorType::kString),
+      0x09,
+      0x04,
+  };
+  for (uint16_t lang0_windex : {uint16_t{0x0000}, uint16_t{0x0409}}) {
+    auto lang0_ok =
+        dci().buffer(arena)->Control(make_get_str(0, lang0_windex), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(lang0_ok.ok());
+    ASSERT_OK(lang0_ok.value());
+    std::vector<uint8_t> actual_lang0(lang0_ok->value()->read.begin(),
+                                      lang0_ok->value()->read.end());
+    EXPECT_EQ(actual_lang0, expected_lang0);
+  }
+
+  auto default_lang_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0000), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(default_lang_res.ok());
+  ASSERT_OK(default_lang_res.value());
+  std::vector<uint8_t> actual_default_lang(default_lang_res->value()->read.begin(),
+                                           default_lang_res->value()->read.end());
+  EXPECT_EQ(actual_default_lang, expected);
+
+  auto bad_lang_res =
+      dci().buffer(arena)->Control(make_get_str(str_idx, 0x0407), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(bad_lang_res.ok());
+  ASSERT_TRUE(bad_lang_res->is_error());
+  EXPECT_STATUS(bad_lang_res->error_value(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST_F(UsbPeripheralFunctionTest, OtherSpeedConfigurationAdjustsBulkMaxPacketSize) {
+  zx::result function_client_result = ConnectFunction();
+  ASSERT_OK(function_client_result);
+  fidl::WireSyncClient<ffunction::UsbFunction> function_client =
+      std::move(function_client_result.value());
+
+  zx::result fake_function_result = BindFakeFunction();
+  ASSERT_OK(fake_function_result);
+  auto [fake_function, fake_function_endpoint] = std::move(fake_function_result.value());
+
+  fidl::Arena arena;
+  auto bulk_ep_ends = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto intr_ep_ends = fidl::Endpoints<fendpoint::Endpoint>::Create();
+  auto ep_resources = fidl::VectorView<ffunction::wire::EndpointResource>(arena, 2);
+  ep_resources[0].direction = fdescriptor::EndpointDirection::kIn;
+  ep_resources[0].ep_info = BulkEpInfo(arena);
+  ep_resources[0].max_packet_size = 512;
+  ep_resources[0].endpoint = std::move(bulk_ep_ends.server);
+  ep_resources[1].direction = fdescriptor::EndpointDirection::kIn;
+  ep_resources[1].ep_info = InterruptEpInfo(arena);
+  ep_resources[1].max_packet_size = 16;
+  ep_resources[1].endpoint = std::move(intr_ep_ends.server);
+
+  auto alloc_res = function_client->AllocResources(1, ep_resources, {});
+  ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+  ASSERT_OK(alloc_res.value());
+  ASSERT_EQ(alloc_res->value()->endpoint_addrs.size(), 2u);
+
+  struct FunctionDesc {
+    usb_interface_descriptor_t intf;
+    usb_endpoint_descriptor_t bulk_ep;
+    usb_endpoint_descriptor_t intr_ep;
+  } __attribute__((packed)) func_desc = {
+      .intf = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = alloc_res->value()->interface_nums[0],
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 2,
+          .b_interface_class = 8,
+          .b_interface_sub_class = 6,
+          .b_interface_protocol = 80,
+          .i_interface = 0,
+      },
+      .bulk_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = alloc_res->value()->endpoint_addrs[0],
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = htole16(512),
+          .b_interval = 0,
+      },
+      .intr_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = alloc_res->value()->endpoint_addrs[1],
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+          .w_max_packet_size = htole16(16),
+          .b_interval = 4,
+      },
+  };
+  auto cfg_res =
+      function_client->Configure(fidl::VectorView<uint8_t>::FromExternal(
+                                     reinterpret_cast<uint8_t*>(&func_desc), sizeof(func_desc)),
+                                 std::move(fake_function_endpoint));
+  ASSERT_TRUE(cfg_res.ok()) << cfg_res.FormatDescription();
+  ASSERT_OK(cfg_res.value());
+
+  ExpectControllerStarted(true);
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  ASSERT_OK(dci()->SetConnected(true).status());
+
+  constexpr size_t kExpectedTotalLen =
+      sizeof(usb_configuration_descriptor_t) + sizeof(FunctionDesc);
+  constexpr size_t kBulkEpOffset =
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
+  constexpr size_t kIntrEpOffset = kBulkEpOffset + sizeof(usb_endpoint_descriptor_t);
+
+  auto make_get_desc = [](fdescriptor::DescriptorType desc_type, uint8_t desc_idx = 0,
+                          uint16_t w_index = 0, uint16_t w_length = 255) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = kStandardDeviceIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(desc_type, desc_idx),
+        .w_index = w_index,
+        .w_length = w_length,
+    };
+  };
+
+  // At High Speed, OTHER_SPEED_CONFIGURATION describes Full Speed (Bulk wMaxPacketSize = 64)
+  // while leaving the Interrupt endpoint (16) and CONFIGURATION (Bulk = 512) unchanged.
+  {
+    auto other_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(other_res.ok());
+    ASSERT_OK(other_res.value());
+    ASSERT_EQ(other_res->value()->read.size(), kExpectedTotalLen);
+    EXPECT_EQ(other_res->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+    usb_configuration_descriptor_t cfg_hdr;
+    memcpy(&cfg_hdr, other_res->value()->read.data(), sizeof(cfg_hdr));
+    EXPECT_EQ(le16toh(cfg_hdr.w_total_length), kExpectedTotalLen);
+
+    usb_endpoint_descriptor_t bulk_ep;
+    memcpy(&bulk_ep, other_res->value()->read.data() + kBulkEpOffset, sizeof(bulk_ep));
+    EXPECT_EQ(le16toh(bulk_ep.w_max_packet_size), 64u);
+
+    usb_endpoint_descriptor_t intr_ep;
+    memcpy(&intr_ep, other_res->value()->read.data() + kIntrEpOffset, sizeof(intr_ep));
+    EXPECT_EQ(le16toh(intr_ep.w_max_packet_size), 16u);
+
+    auto cfg_res2 = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kConfiguration), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(cfg_res2.ok());
+    ASSERT_OK(cfg_res2.value());
+    ASSERT_EQ(cfg_res2->value()->read.size(), kExpectedTotalLen);
+    EXPECT_EQ(cfg_res2->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration));
+    memcpy(&bulk_ep, cfg_res2->value()->read.data() + kBulkEpOffset, sizeof(bulk_ep));
+    EXPECT_EQ(le16toh(bulk_ep.w_max_packet_size), 512u);
+  }
+
+  // Short-read and zero-length wLength truncation on OTHER_SPEED_CONFIGURATION.
+  {
+    auto short_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0,
+                      sizeof(usb_configuration_descriptor_t)),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(short_res.ok());
+    ASSERT_OK(short_res.value());
+    ASSERT_EQ(short_res->value()->read.size(), sizeof(usb_configuration_descriptor_t));
+    usb_configuration_descriptor_t cfg_hdr;
+    memcpy(&cfg_hdr, short_res->value()->read.data(), sizeof(cfg_hdr));
+    EXPECT_EQ(cfg_hdr.b_descriptor_type,
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+    EXPECT_EQ(le16toh(cfg_hdr.w_total_length), kExpectedTotalLen);
+
+    auto zero_res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0, 0),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(zero_res.ok());
+    ASSERT_OK(zero_res.value());
+    EXPECT_EQ(zero_res->value()->read.size(), 0u);
+  }
+
+  // Non-zero wIndex and out-of-range configuration index must stall.
+  {
+    auto bad_windex = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 1),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(bad_windex.ok());
+    ASSERT_TRUE(bad_windex->is_error());
+    EXPECT_STATUS(bad_windex->error_value(), ZX_ERR_NOT_SUPPORTED);
+
+    auto bad_idx = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 1),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(bad_idx.ok());
+    ASSERT_TRUE(bad_idx->is_error());
+    EXPECT_STATUS(bad_idx->error_value(), ZX_ERR_INVALID_ARGS);
+  }
+
+  // SuperSpeed, Enhanced SuperSpeed, Low-Speed, and Undefined speeds must reject
+  // OTHER_SPEED_CONFIGURATION (including wLength == 0) per USB 3.2 §9.2.6.6 / §9.4.3 and
+  // USB 2.0 §9.4.3 / §9.6.4.
+  for (fdescriptor::UsbSpeed invalid_speed : {
+           fdescriptor::UsbSpeed::kSuper,
+           fdescriptor::UsbSpeed::kEnhancedSuper,
+           fdescriptor::UsbSpeed::kLow,
+           fdescriptor::UsbSpeed::kUndefined,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(invalid_speed).status());
+    for (uint16_t req_len : {uint16_t{255}, uint16_t{0}}) {
+      auto res = dci().buffer(arena)->Control(
+          make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, 0, 0, req_len),
+          fidl::VectorView<uint8_t>());
+      ASSERT_TRUE(res.ok());
+      ASSERT_TRUE(res->is_error());
+      EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+    }
+  }
+
+  // USB 3.x devices operating in USB 2.0 mode (High-Speed) must still serve
+  // OTHER_SPEED_CONFIGURATION per USB 3.2 §9.2.6.6.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(USB_3_0); });
+  {
+    auto res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok());
+    ASSERT_OK(res.value());
+    ASSERT_EQ(res->value()->read.size(), kExpectedTotalLen);
+  }
+
+  // USB 1.x devices (bcdUSB < 0x0200) are not High-Speed capable and must reject
+  // OTHER_SPEED_CONFIGURATION per USB 2.0 §9.4.3 / §9.6.4.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(0x0110); });
+  {
+    auto res = dci().buffer(arena)->Control(
+        make_get_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration),
+        fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok());
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+  }
+}
+
 }  // namespace
 }  // namespace usb_peripheral::test

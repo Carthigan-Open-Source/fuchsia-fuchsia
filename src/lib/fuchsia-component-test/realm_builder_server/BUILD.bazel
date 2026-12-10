@@ -145,7 +145,6 @@ fx_package(
 fx_test(
     name = "realm_builder_server_unit_tests",
     package = ":realm_builder_server_unit_tests_package",
-    visibility = ["//src/lib/fuchsia-component-test:__pkg__"],
 )
 
 fx_packaged_binary(

@@ -32,6 +32,5 @@ source_set("rndis") {
   visibility = [
     ":*",
     "//src/connectivity/ethernet/drivers/rndis-function:*",
-    "//src/connectivity/ethernet/drivers/rndis-host:*",
   ]
 }

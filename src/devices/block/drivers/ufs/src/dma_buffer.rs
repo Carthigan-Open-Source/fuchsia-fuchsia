@@ -2,14 +2,17 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Physically contiguous, BTI-pinned, uncached DMA buffers for UFS descriptor lists and command
-//! descriptors.
+//! Physically contiguous, BTI-pinned DMA buffers for UFS descriptor lists and command descriptors.
 
 use core::ptr::{read_volatile, write_volatile};
 use std::{fmt, slice};
 use zx::{self, Bti, BtiOptions, CachePolicy, Pmt, VmarFlags, Vmo};
 
-/// A physically contiguous buffer pinned for DMA and mapped uncached into the root VMAR.
+/// A physically contiguous buffer pinned for DMA and mapped into the root VMAR.
+///
+/// Defaults to [`CachePolicy::UnCached`]; [`CachePolicy::Cached`] via
+/// [`ContiguousDmaBuffer::new_with_cache_policy`] must only be used when host-controller DMA is
+/// hardware-coherent with CPU caches, as no explicit cache maintenance is performed.
 ///
 /// Dropping the buffer unmaps it but does not unpin it: if the controller might still access the
 /// memory, closing the PMT handle makes the kernel quarantine the pages instead of freeing them.
@@ -22,6 +25,7 @@ pub struct ContiguousDmaBuffer {
     phys_address: usize,
     virt_address: usize,
     size: usize,
+    cache_policy: CachePolicy,
 }
 
 impl fmt::Debug for ContiguousDmaBuffer {
@@ -29,6 +33,7 @@ impl fmt::Debug for ContiguousDmaBuffer {
         f.debug_struct("ContiguousDmaBuffer")
             .field("phys_address", &format_args!("{:#x}", self.phys_address))
             .field("size", &self.size)
+            .field("cache_policy", &self.cache_policy)
             .field("pinned", &self.pmt.is_some())
             .finish()
     }
@@ -52,14 +57,38 @@ impl ContiguousDmaBuffer {
         self.pmt.is_some()
     }
 
-    /// Allocates and pins a physically contiguous buffer of at least `size` bytes (rounded up to
-    /// a page) and maps it into the root VMAR.
+    #[cfg(test)]
+    pub fn cache_policy(&self) -> CachePolicy {
+        self.cache_policy
+    }
+
+    /// Allocates and pins an uncached physically contiguous buffer of at least `size` bytes
+    /// (rounded up to a page) and maps it into the root VMAR.
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGS` for `size == 0`, or the error from VMO creation, pinning, or
-    /// mapping.
+    /// Returns `INVALID_ARGS` for `size == 0`, or the error from VMO creation, cache policy
+    /// selection, pinning, or mapping.
+    #[cfg(test)]
     pub fn new(bti: &Bti, size: usize) -> Result<Self, zx::Status> {
+        Self::new_with_cache_policy(bti, size, CachePolicy::UnCached)
+    }
+
+    /// Allocates and pins a physically contiguous buffer of at least `size` bytes (rounded up to
+    /// a page) using `cache_policy` and maps it into the root VMAR.
+    ///
+    /// `Vmo::create_contiguous` already yields kernel-zeroed pages with [`CachePolicy::Cached`],
+    /// so that case skips both `set_cache_policy` and manual zeroing.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGS` for `size == 0`, or the error from VMO creation, cache policy
+    /// selection, pinning, or mapping.
+    pub fn new_with_cache_policy(
+        bti: &Bti,
+        size: usize,
+        cache_policy: CachePolicy,
+    ) -> Result<Self, zx::Status> {
         if size == 0 {
             return Err(zx::Status::INVALID_ARGS);
         }
@@ -68,9 +97,12 @@ impl ContiguousDmaBuffer {
             size.checked_next_multiple_of(page_size).ok_or(zx::Status::OUT_OF_RANGE)?;
         let vmo = Vmo::create_contiguous(bti, rounded_size, 0)?;
 
-        // Descriptors are shared with the controller, so map them uncached. On AArch64 this is a
-        // strongly ordered (device) mapping, hence the naturally aligned accesses below.
-        vmo.set_cache_policy(CachePolicy::UnCached)?;
+        // `Vmo::create_contiguous` defaults to kernel-zeroed `CachePolicy::Cached` pages. On
+        // AArch64 uncached mappings require naturally aligned accesses, enforced by
+        // `aligned_chunks` below.
+        if cache_policy != CachePolicy::Cached {
+            vmo.set_cache_policy(cache_policy)?;
+        }
 
         let mut phys_address = 0usize;
         let pmt = bti.pin(
@@ -100,7 +132,14 @@ impl ContiguousDmaBuffer {
             }
         };
 
-        Ok(Self { _vmo: vmo, pmt: Some(pmt), phys_address, virt_address, size: rounded_size })
+        Ok(Self {
+            _vmo: vmo,
+            pmt: Some(pmt),
+            phys_address,
+            virt_address,
+            size: rounded_size,
+            cache_policy,
+        })
     }
 
     /// Returns a reference to the underlying VMO.
@@ -243,8 +282,8 @@ impl Drop for ContiguousDmaBuffer {
         // The PMT (if still present) is closed without unpinning so the kernel quarantines the
         // pages in case the controller is still running.
         let root_vmar = fuchsia_runtime::vmar_root_self();
-        // SAFETY: `[virt_address, virt_address + size)` was mapped in `new()` and is only
-        // unmapped here. No references into the mapping outlive `self`.
+        // SAFETY: `[virt_address, virt_address + size)` was mapped in `new_with_cache_policy()`
+        // and is only unmapped here. No references into the mapping outlive `self`.
         unsafe {
             let _ = root_vmar.unmap(self.virt_address, self.size);
         }
@@ -279,6 +318,8 @@ mod tests {
         let mut buffer = ContiguousDmaBuffer::new(&bti, 8192).expect("Failed to create DMA buffer");
         assert!(buffer.phys_address() > 0);
         assert_eq!(buffer.size(), 8192);
+        assert_eq!(buffer.cache_policy(), CachePolicy::UnCached);
+        assert_eq!(buffer.vmo().info().unwrap().cache_policy(), CachePolicy::UnCached);
 
         #[derive(
             Debug,
@@ -307,6 +348,38 @@ mod tests {
         assert_eq!(buffer.write(8190, &[0; 4]), Err(zx::Status::OUT_OF_RANGE));
         assert_eq!(buffer.read(usize::MAX, &mut [0; 4]), Err(zx::Status::OUT_OF_RANGE));
         assert_eq!(buffer.zero(8192, 1), Err(zx::Status::OUT_OF_RANGE));
+
+        // SAFETY: The buffer's physical address was never given to a controller.
+        unsafe {
+            buffer.unpin().unwrap();
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_contiguous_dma_buffer_cached() {
+        let bti = FakeBti::create().expect("Failed to create fake bti");
+        let mut buffer =
+            ContiguousDmaBuffer::new_with_cache_policy(&bti, 8192, CachePolicy::Cached)
+                .expect("Failed to create cached DMA buffer");
+        assert!(buffer.phys_address() > 0);
+        assert_eq!(buffer.size(), 8192);
+        assert_eq!(buffer.cache_policy(), CachePolicy::Cached);
+        assert_eq!(buffer.vmo().info().unwrap().cache_policy(), CachePolicy::Cached);
+
+        let mut initial = [0xAAu8; 64];
+        buffer.read(0, &mut initial).unwrap();
+        assert_eq!(initial, [0u8; 64]);
+
+        let pattern = [0x5Au8; 36];
+        buffer.write(32, &pattern).unwrap();
+
+        let mut readback = [0u8; 36];
+        buffer.read(32, &mut readback).unwrap();
+        assert_eq!(readback, pattern);
+
+        buffer.zero(32, pattern.len()).unwrap();
+        buffer.read(32, &mut readback).unwrap();
+        assert_eq!(readback, [0u8; 36]);
 
         // SAFETY: The buffer's physical address was never given to a controller.
         unsafe {

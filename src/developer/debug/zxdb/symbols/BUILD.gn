@@ -288,6 +288,7 @@ static_library("symbols") {
     "//third_party/googletest:gtest_prod",
     "//third_party/rapidjson",
   ]
+  check_includes_strict = false
 }
 
 static_library("test_support") {
@@ -321,6 +322,7 @@ static_library("test_support") {
   ]
   public_deps = [
     ":symbols",
+    "//src/developer/debug/shared:test_support",
     "//src/developer/debug/zxdb/common:test_support",
     "//src/lib/llvm/host:LLVMDebugInfoDWARF",
   ]

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use core::mem::{DropGuard, MaybeUninit};
+use core::mem::DropGuard;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -32,9 +32,7 @@ use fbl::{DoublyLinkedList, DoublyLinkedListContainable, Recyclable, RefPtr, ref
 use ksync::{KMutex, LockToken, guarded, kcell_init};
 use page_bindings::vm_page_state;
 use pin_init::{pin_data, pinned_drop, stack_pin_init};
-use vm_cow_pages_bindings::VmCowPages as CppVmCowPages;
 use zx_status::Status;
-use zx_types::{ZX_OK, zx_status_t};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -108,7 +106,7 @@ pub struct PhysicalPageProvider {
     /// `wait_on_event`, each document why it is live there. It must never be dereferenced in
     /// `drop`: a `PageRequest` can keep our `PageSource` (and hence us) alive past the
     /// `VmCowPages` lifetime (https://fxbug.dev/565516649).
-    cow_pages: AtomicPtr<CppVmCowPages>,
+    cow_pages: AtomicPtr<VmCowPages>,
 
     /// Same write-once discipline as `phys_base`.
     page_source: AtomicPtr<PageSource>,
@@ -190,29 +188,26 @@ impl PhysicalPageProvider {
     /// # Safety
     ///
     /// Must be called at most once. `cow_pages` must be the `VmCowPages` this provider is attached
-    /// to and `page_source` the non-null `PageSource` that owns this provider. `cow_pages` must
-    /// stay live until `page_source` has been detached (by `PageSource::detach` or
-    /// `PageSource::close`), and that detach must happen with the `cow_pages` lock held.
-    /// `page_source` must stay live for at least as long as `cow_pages` does. `phys_base` must be
-    /// the page-aligned base of the contiguous range of `size` bytes of allocated pages owned by
-    /// that `VmCowPages`, since the provider returns that whole range to the PMM when it is
-    /// dropped.
-    unsafe fn init_ptrs(
+    /// to and `page_source` the `PageSource` that owns this provider. `cow_pages` must stay live
+    /// until `page_source` has been detached (by `PageSource::detach` or `PageSource::close`),
+    /// and that detach must happen with the `cow_pages` lock held. `page_source` must stay live
+    /// for at least as long as `cow_pages` does. `phys_base` must be the page-aligned base of the
+    /// contiguous range of `size` bytes of allocated pages owned by that `VmCowPages`, since the
+    /// provider returns that whole range to the PMM when it is dropped.
+    pub(super) unsafe fn init_ptrs(
         &self,
-        cow_pages: *mut CppVmCowPages,
-        page_source: *mut PageSource,
-        phys_base: u64,
+        cow_pages: &VmCowPages,
+        page_source: &PageSource,
+        phys_base: PAddr,
     ) {
-        debug_assert!(!cow_pages.is_null());
-        debug_assert!(!page_source.is_null());
         debug_assert!(!::page::is_aligned(Self::INVALID_PHYS_BASE as usize));
-        debug_assert!(::page::is_aligned(phys_base as usize));
+        debug_assert!(::page::is_aligned(phys_base.0));
         debug_assert!(self.cow_pages.load(Ordering::Acquire).is_null());
         debug_assert_eq!(self.phys_base.load(Ordering::Acquire), Self::INVALID_PHYS_BASE);
         ksync::lock!(let _guard = self.lock_mtx());
-        self.cow_pages.store(cow_pages, Ordering::Release);
-        self.page_source.store(page_source, Ordering::Release);
-        self.phys_base.store(phys_base, Ordering::Release);
+        self.cow_pages.store(cow_pages.as_raw(), Ordering::Release);
+        self.page_source.store(core::ptr::from_ref(page_source).cast_mut(), Ordering::Release);
+        self.phys_base.store(phys_base.0 as u64, Ordering::Release);
     }
 
     /// Dequeues the next pending request from the queue, returning (offset, length).
@@ -624,7 +619,7 @@ impl PhysicalPageProvider {
                         // each owned by its one slot of the splice list.
                         // `cow_ref` was `LifeCycle::Alive` when `deferred` was constructed above.
                         // It was past `LifeCycle::Init`: the `cow_pages` pointer it was upgraded
-                        // from is only set by `init_ptrs`, which `VmObjectPaged::CreateContiguous`
+                        // from is only set by `init_ptrs`, which `VmObjectPaged::create_contiguous`
                         // calls after the creation of the VMO has made it `Alive`. And it had not
                         // begun its dead transition, as that sets `LifeCycle::Dying` and runs
                         // `on_detach` (through `PageSource::close`) under one hold of the lock of
@@ -640,7 +635,6 @@ impl PhysicalPageProvider {
                                 splice_list.as_mut(),
                                 SupplyOptions::PhysicalPageProvider,
                                 deferred.as_mut(),
-                                None,
                             )
                         };
                         if let Err(supply_result) = supply_result {
@@ -1015,44 +1009,6 @@ impl PinnedDrop for PhysicalPageProvider {
             pmm::node().free_list(free_list, PmmOptDelayReuse::Yes);
         }
     }
-}
-
-/// FFI for `PhysicalPageProvider::create_page_source`.
-///
-/// `out_provider` and `out_source` are written only on success.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_physical_page_provider_create_page_source(
-    size: u64,
-    out_provider: &mut MaybeUninit<*mut PhysicalPageProvider>,
-    out_source: &mut MaybeUninit<*mut PageSource>,
-) -> zx_status_t {
-    match PhysicalPageProvider::create_page_source(size) {
-        Ok((page_source, provider)) => {
-            out_provider.write(provider.as_ptr());
-            out_source.write(RefPtr::into_raw(page_source).cast_mut());
-            ZX_OK
-        }
-        Err(status) => status.into_raw(),
-    }
-}
-
-/// FFI for `PhysicalPageProvider::init_ptrs`.
-///
-/// # Safety
-///
-/// See `PhysicalPageProvider::init_ptrs`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_physical_page_provider_init_ptrs(
-    provider: &PhysicalPageProvider,
-    cow_pages: *mut CppVmCowPages,
-    page_source: *mut PageSource,
-    phys_base: u64,
-) {
-    // SAFETY: The caller upholds the whole `init_ptrs` contract: a single call, the attached
-    // `cow_pages` (kept live until `page_source` is detached under its lock), the owning non-null
-    // `page_source` (live at least as long as `cow_pages`), and a `phys_base` range owned by that
-    // `VmCowPages`.
-    unsafe { provider.init_ptrs(cow_pages, page_source, phys_base) };
 }
 
 #[cfg(ktest)]

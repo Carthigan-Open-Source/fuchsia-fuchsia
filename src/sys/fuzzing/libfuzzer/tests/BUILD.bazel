@@ -1,0 +1,98 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+fx_cc_binary(
+    name = "fuzzer-bin",
+    testonly = True,
+    build_flags = ["//src/sys/fuzzing/libfuzzer/testing:libfuzzer"],
+    disable_instrumentation = True,
+    gn_output_name = "libfuzzer_test_fuzzer",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/sys/fuzzing/common/testing:sanitizer",
+        "//src/sys/fuzzing/common/tests:fuzzer-lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "fuzzer-bin_packaged_bin",
+    testonly = True,
+    binary = ":fuzzer-bin",
+    binary_name = "libfuzzer_test_fuzzer",
+)
+
+# Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+fx_cc_test_binary(
+    name = "tests-bin",
+    srcs = ["integration-tests.cc"],
+    gn_output_name = "libfuzzer_integration_tests",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/sys/fuzzing/common/testing",
+        "//src/sys/fuzzing/common/tests:integration-tests-lib",
+    ],
+)
+
+fx_packaged_binary(
+    name = "tests-bin_packaged_bin",
+    testonly = True,
+    binary = ":tests-bin",
+    binary_name = "libfuzzer_integration_tests",
+    install_root = "test/",
+)
+
+fx_component_manifest(
+    name = "integration-tests-manifest",
+    testonly = True,
+    component_name = "integration-tests",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/gtest:default.shard.cml",
+    ],
+    manifest = "meta/fuzzer.cml",
+)
+
+fx_test_component(
+    name = "integration-tests",
+    compiled_manifest = ":integration-tests-manifest",
+    deps = [
+        ":fuzzer-bin_packaged_bin",
+        ":tests-bin_packaged_bin",
+        "//src/sys/fuzzing/common/testing/data:corpus",
+        # GN packages the engine executable directly; Bazel wraps it in an
+        # fx_packaged_binary in the libfuzzer package.
+        "//src/sys/fuzzing/libfuzzer:engine-bin_packaged_bin",  # @bazel2gn:path_overwrite://src/sys/fuzzing/libfuzzer:engine-bin
+    ],
+)
+
+fx_package(
+    name = "tests",
+    package_name = "libfuzzer-integration-tests",
+    test_components = [":integration-tests"],
+    visibility = ["//src/sys/fuzzing/libfuzzer:__pkg__"],
+)
+
+fx_test(
+    name = "libfuzzer-integration-tests",
+    package = ":tests",
+)

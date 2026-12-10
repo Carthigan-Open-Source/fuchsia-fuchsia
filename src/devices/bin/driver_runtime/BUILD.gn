@@ -99,6 +99,7 @@ if (is_fuchsia) {
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/driver/runtime:driver_runtime_internal",
       "//sdk/lib/driver/runtime:driver_runtime_testing",
+      "//sdk/lib/stdcompat",
       "//src/devices/lib/log",
       "//zircon/system/ulib/trace",
     ]
@@ -110,8 +111,11 @@ if (is_fuchsia) {
       "//src/tests/benchmarks/fidl/driver_cpp_wire:*",
     ]
     public_deps = [
+      "//sdk/lib/async",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/driver/runtime:driver_runtime",
+      "//sdk/lib/driver/runtime:driver_runtime_cpp",
       "//sdk/lib/driver/runtime:driver_runtime_env",
       "//sdk/lib/fidl/cpp/wire",
       "//src/zircon/lib/zircon:headers",
@@ -136,7 +140,9 @@ cc_test_executable("driver_runtime_test") {
   ]
   deps = [
     ":driver_runtime_impl",
+    "//sdk/lib/async",
     "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/runtime:driver_runtime",
@@ -156,6 +162,7 @@ cc_test_executable("driver_runtime_test") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 cc_test_executable("driver_runtime_scheduler_role_test") {
@@ -179,6 +186,7 @@ cc_test_executable("driver_runtime_scheduler_role_test") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 cc_test_executable("driver_runtime_death_test") {
@@ -191,6 +199,7 @@ cc_test_executable("driver_runtime_death_test") {
     "//sdk/lib/driver/runtime:driver_runtime",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
     "//zircon/system/ulib/sync",
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zx",
@@ -198,6 +207,7 @@ cc_test_executable("driver_runtime_death_test") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 cc_test_executable("driver_runtime_dispatcher_death_test") {
@@ -230,6 +240,7 @@ cc_test_executable("driver_runtime_shutdown_process_test") {
     ":driver_runtime_impl",
     "//sdk/lib/driver/runtime:driver_runtime",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
     "//sdk/lib/driver/runtime:driver_runtime_testing",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fidl/cpp/wire",
@@ -241,6 +252,7 @@ cc_test_executable("driver_runtime_shutdown_process_test") {
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 cc_test_executable("fixture_test") {

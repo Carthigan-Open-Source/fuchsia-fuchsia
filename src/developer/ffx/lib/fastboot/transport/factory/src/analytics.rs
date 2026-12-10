@@ -27,6 +27,7 @@ fn format_interface_factory_error_type(error: &InterfaceFactoryError) -> String 
             "rediscover_target_not_in_correct_transport"
         }
         InterfaceFactoryError::ConnectionError(..) => "connection_error",
+        InterfaceFactoryError::ReconnectTimeout { .. } => "reconnect_timeout",
     }
     .to_owned()
 }
@@ -59,6 +60,11 @@ fn redacted_clone(err: &InterfaceFactoryError) -> Option<InterfaceFactoryError> 
                 REDACTED_ADDRESS.clone(),
                 p3.clone(),
             ))
+        }
+        InterfaceFactoryError::ReconnectTimeout { last_error } => {
+            last_error.as_deref().and_then(redacted_clone).map(|redacted| {
+                InterfaceFactoryError::ReconnectTimeout { last_error: Some(Box::new(redacted)) }
+            })
         }
     }
 }

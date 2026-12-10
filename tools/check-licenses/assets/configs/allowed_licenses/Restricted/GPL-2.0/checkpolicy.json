@@ -1,0 +1,14 @@
+{
+    "allowed_licenses": {
+        "GPL-2.0": [
+            {
+                "bug": "https://fxbug.dev/417193322",
+                "description": "Approved GPL-2.0 license usage for host-only SELinux checkpolicy build tool",
+                "paths": [
+                    "prebuilt/third_party/checkpolicy/linux-arm64",
+                    "prebuilt/third_party/checkpolicy/linux-x64"
+                ]
+            }
+        ]
+    }
+}

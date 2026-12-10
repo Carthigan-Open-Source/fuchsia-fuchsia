@@ -514,10 +514,7 @@ def get_default_compile_flags_feature(
                     flag_group(flags = ["-Wa,--mrelax-relocations=yes"]),
                 ] if (target_cpu == "x64" and target_os in ("fuchsia", "linux")) else [],
             ),
-            # LINT.ThenChange(
-            #     //build/config/BUILD.bazel:clang_defaults,
-            #     //build/config/BUILD.gn:clang_defaults,
-            # )
+            # LINT.ThenChange(//build/config/BUILD.gn:clang_defaults)
         ] + ([] if use_default_build_flags else [
             # Apply -fno-rtti unless ubsan is enabled (UBSan's vptr check
             # requires RTTI; matches GN _ubsan_remove_common_configs and
@@ -605,8 +602,10 @@ def get_default_compile_flags_feature(
                     ],
                 ),
             ),
-            # Apply --no-undefined to shared libraries only when no
-            # clang sanitizers are used on the host.
+            # In GN (BUILDCONFIG.gn), _sanitizer_host_only removes
+            # symbol_no_undefined for host asan, tsan, ubsan, and ubsan-sancov
+            # (all of which imply clang_sanitizer), while fuzzer removes it on
+            # both host and Fuchsia.
             flag_set(
                 actions = [
                     ACTION_NAMES.cpp_link_dynamic_library,
@@ -617,9 +616,9 @@ def get_default_compile_flags_feature(
                 ]),
                 with_features = [
                     with_feature_set(
-                        not_features = ["clang_sanitizer"],
+                        not_features = ["clang_sanitizer"] if is_host else ["fuzzer"],
                     ),
-                ] if is_host else [],
+                ],
             ),
             # LINT.ThenChange(
             #   //build/config/BUILD.bazel:symbol_no_undefined,

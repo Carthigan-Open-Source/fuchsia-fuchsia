@@ -5,6 +5,11 @@
 """A macro for defining a Rust library with optional unit tests."""
 
 load(
+    "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
+    "resolve_exclude_toolchain_tags",
+)
+load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
     "wrap_rust_macro_args_with_build_flags",
@@ -28,6 +33,8 @@ def _rustc_library_impl(
         rustc_flags,
         build_flags,
         disable_build_flags,
+        disable_instrumentation,
+        exclude_toolchain_tags,
         output_name,  # buildifier: disable=unused-variable
         validations,
         visibility,
@@ -59,6 +66,13 @@ def _rustc_library_impl(
         compile_data = kwargs.get("compile_data")
         kwargs["compile_data"] = (compile_data if compile_data != None else []) + validations
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
+
+    resolved_exclude_tags = resolve_exclude_toolchain_tags(
+        exclude_toolchain_tags = exclude_toolchain_tags,
+        disable_instrumentation = disable_instrumentation,
+    )
+    if resolved_exclude_tags and not (with_unit_tests or with_host_unit_tests):
+        fail("In %s, exclude_toolchain_tags / disable_instrumentation on rustc_library only applies to unit tests (with_unit_tests or with_host_unit_tests); libraries follow their consuming binary's configuration." % name)
 
     library_kwargs = wrap_rust_macro_args_with_build_flags(
         kwargs = kwargs,
@@ -99,6 +113,7 @@ def _rustc_library_impl(
             with_unit_tests = with_unit_tests,
             test_deps = test_deps,
             lint_config = test_lint_config,
+            exclude_toolchain_tags = resolved_exclude_tags,
             visibility = visibility,
             **test_kwargs
         )
@@ -159,5 +174,5 @@ keep output paths stable when migrating an existing GN target. Ignored by
 Bazel.""",
             configurable = False,
         ),
-    } | BUILD_FLAGS_RUST_MACRO_ATTRS,
+    } | BUILD_FLAGS_RUST_MACRO_ATTRS | EXCLUDE_TOOLCHAIN_TAGS_ATTRS,
 )

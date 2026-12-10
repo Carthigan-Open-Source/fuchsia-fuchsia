@@ -57,6 +57,7 @@ source_set("lib") {
   deps = [
     "//sdk/lib/syslog/cpp",
     "//src/lib/fsl",
+    "//src/zircon/lib/zircon",
     "//third_party/rapidjson",
     "//zircon/system/ulib/inspector",
     "//zircon/system/ulib/task-utils",
@@ -67,8 +68,11 @@ source_set("lib") {
   ]
   public_deps = [
     "//sdk/fidl/fuchsia.process.explorer:fuchsia.process.explorer_cpp",
+    "//sdk/lib/async",
     "//sdk/lib/component/outgoing/cpp",
     "//src/lib/fxl:fxl_cli",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -80,6 +84,7 @@ executable("bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/syslog/cpp",
+    "//src/lib/fxl:cli",
   ]
 }
 

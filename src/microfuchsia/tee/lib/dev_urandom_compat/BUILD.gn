@@ -61,8 +61,4 @@ fuchsia_unittest_package("dev_urandom_compat_test_package") {
   package_name = "dev_urandom_compat_test-gn"
   component_name = "dev_urandom_compat_test"
   deps = [ ":dev_urandom_compat_test" ]
-  visibility = [
-    ":*",
-    "//src/microfuchsia:*",
-  ]
 }

@@ -25,6 +25,7 @@ fx_cc_library(
     hdrs = ["memory-pressure.h"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/fsl",
         "//zircon/system/ulib/sysmem-version",

@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include <fbl/ref_ptr.h>
+#include <fbl/string.h>
 #include <gtest/gtest.h>
 
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
@@ -123,6 +124,13 @@ TEST(PseudoDir, ApiTest) {
     dc.ExpectEntry(".", fio::DirentType::kDirectory);
     dc.ExpectEnd();
   }
+}
+
+TEST(PseudoDir, AddEntryRejectsEmbeddedNul) {
+  auto dir = fbl::MakeRefCounted<fs::PseudoDir>();
+  auto file = fbl::MakeRefCounted<fs::UnbufferedPseudoFile>();
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, dir->AddEntry(fbl::String("\0", 1), file));
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, dir->AddEntry(fbl::String("a\0b", 3), file));
 }
 
 }  // namespace

@@ -103,5 +103,4 @@ fx_package(
 fx_test(
     name = "getaddrinfo_tests",
     package = ":getaddrinfo_tests-package",
-    visibility = ["//sdk/lib:__pkg__"],
 )

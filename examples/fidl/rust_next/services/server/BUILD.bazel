@@ -70,5 +70,4 @@ fx_component(
 fx_unittest_package(
     name = "echo-server-rust-next-unittests",
     unit_tests = [":bin_test"],
-    visibility = ["//examples/fidl/rust_next:__pkg__"],
 )

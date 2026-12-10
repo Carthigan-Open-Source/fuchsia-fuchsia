@@ -8,13 +8,21 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 #include <zircon/compiler.h>
 
@@ -39,6 +47,7 @@
 #include <linux/fuse.h>
 #include <linux/magic.h>
 
+#include "src/lib/files/file.h"
 #include "src/lib/fxl/strings/string_printf.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
@@ -290,6 +299,17 @@ class File : public Node {
   File(uint64_t id) : Node(S_IFREG, id) {}
 };
 
+class Symlink : public Node {
+ public:
+  Symlink(uint64_t id, std::string target) : Node(S_IFLNK, id), target_(std::move(target)) {
+    SetSize(target_.size());
+  }
+  const std::string& target() const { return target_; }
+
+ private:
+  std::string target_;
+};
+
 class FileSystem {
  public:
   FileSystem() {
@@ -337,6 +357,16 @@ class FileSystem {
 
   std::shared_ptr<File> AddFileAtRoot(const std::string& name) {
     return AddFileAt(RootDir(), name);
+  }
+
+  std::shared_ptr<Symlink> AddSymlinkAt(const std::shared_ptr<Directory>& at,
+                                        const std::string& name, const std::string& target) {
+    return AddNodeAt<Symlink>(
+        at, name, [&](uint64_t nodeid) { return std::make_shared<Symlink>(nodeid, target); });
+  }
+
+  std::shared_ptr<Symlink> AddSymlinkAtRoot(const std::string& name, const std::string& target) {
+    return AddSymlinkAt(RootDir(), name, target);
   }
 
   std::shared_ptr<Node> Lookup(uint64_t nodeid) {
@@ -446,7 +476,7 @@ class FuseServer {
     return negotiated_init_flags_.load(std::memory_order_acquire);
   }
 
-  testing::AssertionResult Mount(const std::string& path) {
+  testing::AssertionResult Mount(const std::string& path, unsigned long mount_flags = 0) {
     OK_OR_RETURN(OpenFuseDevice());
 
     struct stat stat_buffer;
@@ -457,7 +487,7 @@ class FuseServer {
     std::string options =
         fxl::StringPrintf("fd=%i,rootmode=%o,user_id=%u,group_id=%u", fuse_fd_.get(),
                           stat_buffer.st_mode & S_IFMT, getuid(), getgid());
-    if (mount("fuse", path.c_str(), "fuse", 0, options.c_str()) == -1) {
+    if (mount("fuse", path.c_str(), "fuse", mount_flags, options.c_str()) == -1) {
       return testing::AssertionFailure() << "Failed to mount fuse device: " << strerror(errno);
     }
     return testing::AssertionSuccess();
@@ -706,12 +736,45 @@ class FuseServer {
         OK_OR_RETURN(HandleUnlink(node, in_header, reinterpret_cast<const char*>(in_payload)));
         break;
       }
+      case FUSE_RENAME: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_rename_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_rename_in rename_in = {};
+        memcpy(&rename_in, in_payload, sizeof(rename_in));
+        struct fuse_rename2_in rename2_in = {.newdir = rename_in.newdir, .flags = 0};
+        const char* name = nullptr;
+        const char* target_name = nullptr;
+        if (!ParseTwoNullTerminatedNames(
+                reinterpret_cast<const char*>(in_payload) + sizeof(rename_in),
+                message.size() - sizeof(fuse_in_header) - sizeof(rename_in), &name, &target_name)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        OK_OR_RETURN(HandleRename(node, in_header, &rename2_in, name, target_name));
+        break;
+      }
       case FUSE_RENAME2: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_rename2_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
         struct fuse_rename2_in rename_in = {};
         memcpy(&rename_in, in_payload, sizeof(rename_in));
-        const char* name = reinterpret_cast<const char*>(in_payload) + sizeof(rename_in);
-        const char* target_name = name + strlen(name) + 1;
+        const char* name = nullptr;
+        const char* target_name = nullptr;
+        if (!ParseTwoNullTerminatedNames(
+                reinterpret_cast<const char*>(in_payload) + sizeof(rename_in),
+                message.size() - sizeof(fuse_in_header) - sizeof(rename_in), &name, &target_name)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
         OK_OR_RETURN(HandleRename(node, in_header, &rename_in, name, target_name));
+        break;
+      }
+      case FUSE_READLINK: {
+        OK_OR_RETURN(HandleReadlink(node, in_header));
+        break;
+      }
+      case FUSE_STATFS: {
+        OK_OR_RETURN(HandleStatfs(node, in_header));
         break;
       }
       case FUSE_FALLOCATE: {
@@ -721,6 +784,39 @@ class FuseServer {
         struct fuse_fallocate_in fallocate_in = {};
         memcpy(&fallocate_in, in_payload, sizeof(fallocate_in));
         OK_OR_RETURN(HandleFallocate(node, in_header, &fallocate_in));
+        break;
+      }
+      case FUSE_LSEEK: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_lseek_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_lseek_in lseek_in = {};
+        memcpy(&lseek_in, in_payload, sizeof(lseek_in));
+        OK_OR_RETURN(HandleLseek(node, in_header, &lseek_in));
+        break;
+      }
+      case FUSE_POLL: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_poll_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_poll_in poll_in = {};
+        memcpy(&poll_in, in_payload, sizeof(poll_in));
+        OK_OR_RETURN(HandlePoll(node, in_header, &poll_in));
+        break;
+      }
+      case FUSE_READDIR: {
+        if (message.size() < sizeof(fuse_in_header) + sizeof(fuse_read_in)) {
+          return WriteDataFreeResponse(in_header, -EINVAL);
+        }
+        struct fuse_read_in read_in = {};
+        memcpy(&read_in, in_payload, sizeof(read_in));
+        OK_OR_RETURN(HandleReaddir(node, in_header, &read_in));
+        break;
+      }
+      case FUSE_COPY_FILE_RANGE:
+      // FUSE_COPY_FILE_RANGE_64 (Linux 6.8+, absent from older UAPI headers).
+      case 53: {
+        OK_OR_RETURN(WriteDataFreeResponse(in_header, -ENOSYS));
         break;
       }
       default:
@@ -838,6 +934,32 @@ class FuseServer {
     return WriteDataFreeResponse(in_header, -ENOSYS);
   }
 
+  virtual testing::AssertionResult HandleReadlink(const std::shared_ptr<Node>& node,
+                                                  const struct fuse_in_header& in_header) {
+    const std::shared_ptr sym = std::dynamic_pointer_cast<Symlink>(node);
+    if (!sym) {
+      return WriteDataFreeResponse(in_header, -EINVAL);
+    }
+    return WriteDataResponse(in_header, sym->target().data(), sym->target().size());
+  }
+
+  virtual testing::AssertionResult HandleStatfs(const std::shared_ptr<Node>& node,
+                                                const struct fuse_in_header& in_header) {
+    struct fuse_statfs_out statfs_out = {
+        .st = {
+            .blocks = 1024,
+            .bfree = 512,
+            .bavail = 512,
+            .files = 100,
+            .ffree = 50,
+            .bsize = 4096,
+            .namelen = 255,
+            .frsize = 4096,
+        },
+    };
+    return WriteStructResponse(in_header, statfs_out);
+  }
+
   virtual testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
                                               const struct fuse_in_header& in_header,
                                               const struct fuse_open_in* open_in) {
@@ -893,6 +1015,40 @@ class FuseServer {
                                                    const struct fuse_in_header& in_header,
                                                    const struct fuse_fallocate_in* fallocate_in) {
     return WriteDataFreeResponse(in_header, -ENOSYS);
+  }
+
+  virtual testing::AssertionResult HandleLseek(const std::shared_ptr<Node>& node,
+                                               const struct fuse_in_header& in_header,
+                                               const struct fuse_lseek_in* lseek_in) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
+  }
+
+  virtual testing::AssertionResult HandlePoll(const std::shared_ptr<Node>& node,
+                                              const struct fuse_in_header& in_header,
+                                              const struct fuse_poll_in* poll_in) {
+    return WriteDataFreeResponse(in_header, -ENOSYS);
+  }
+
+  virtual testing::AssertionResult HandleReaddir(const std::shared_ptr<Node>& node,
+                                                 const struct fuse_in_header& in_header,
+                                                 const struct fuse_read_in* read_in) {
+    return WriteAckResponse(in_header);
+  }
+
+  static bool ParseTwoNullTerminatedNames(const char* name, size_t payload_size, const char** first,
+                                          const char** second) {
+    const size_t name_len = strnlen(name, payload_size);
+    if (name_len == payload_size) {
+      return false;
+    }
+    const char* target_name = name + name_len + 1;
+    const size_t remaining = payload_size - name_len - 1;
+    if (strnlen(target_name, remaining) == remaining) {
+      return false;
+    }
+    *first = name;
+    *second = target_name;
+    return true;
   }
 
   virtual testing::AssertionResult HandleRename(const std::shared_ptr<Node>& source_dir_node,
@@ -1136,14 +1292,15 @@ class FuseServerTest : public ::testing::Test {
  protected:
   std::string GetMountDir() { return mount_dir_->path(); }
 
-  testing::AssertionResult Mount(std::shared_ptr<FuseServer> server) {
+  testing::AssertionResult Mount(std::shared_ptr<FuseServer> server,
+                                 unsigned long mount_flags = 0) {
     test_helper::ScopedTempDir mount_dir;
     if (mount_dir.path().empty()) {
       return testing::AssertionFailure()
              << "Unable to create temporary directory: " << strerror(errno);
     }
 
-    OK_OR_RETURN(server->Mount(mount_dir.path()));
+    OK_OR_RETURN(server->Mount(mount_dir.path(), mount_flags));
     mount_dir_ = std::move(mount_dir);
     server_ = std::move(server);
 
@@ -1153,6 +1310,31 @@ class FuseServerTest : public ::testing::Test {
     });
 
     return testing::AssertionSuccess();
+  }
+
+  template <typename ServerT, typename ConfigureFn>
+  std::shared_ptr<ServerT> CreateAndMountPassthrough(ConfigureFn&& configure,
+                                                     unsigned long mount_flags = 0) {
+    auto server = std::make_shared<ServerT>();
+    configure(*server);
+    if (::testing::Test::HasFatalFailure()) {
+      return nullptr;
+    }
+    auto res = Mount(server, mount_flags);
+    if (!res) {
+      ADD_FAILURE() << res.message();
+      return nullptr;
+    }
+    server->WaitForInit();
+    if (!server->kernel_supports_passthrough()) {
+      if (test_helper::IsStarnix()) {
+        ADD_FAILURE() << "FUSE passthrough is not supported by Starnix";
+      } else {
+        [] { GTEST_SKIP() << "FUSE passthrough is not supported by the kernel"; }();
+      }
+      return nullptr;
+    }
+    return server;
   }
 
  private:
@@ -3075,6 +3257,1124 @@ TEST_F(FuseServerTest, PassthroughMmap) {
   EXPECT_EQ(errno, ENODEV);
 }
 
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
+
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
+
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
+
+// Passthrough FUSE server that dynamically registers a fresh passthrough handle on every
+// `FUSE_OPEN`, so multiple `open()` / `execve()` calls on the same node each receive passthrough.
+class DynamicPassthroughServer : public PassthroughMmapServer {
+ public:
+  void SetBackingFd(std::shared_ptr<Node> node, int fd) {
+    std::scoped_lock guard(backing_mu_);
+    if (fd < 0) {
+      backing_fds_.erase(node);
+    } else {
+      backing_fds_[std::move(node)] = fd;
+    }
+  }
+
+  void SetRawPassthroughId(std::shared_ptr<Node> node, uint32_t passthrough_id) {
+    std::scoped_lock guard(backing_mu_);
+    if (passthrough_id == 0) {
+      raw_passthrough_ids_.erase(node);
+    } else {
+      raw_passthrough_ids_[std::move(node)] = passthrough_id;
+    }
+  }
+
+  void SetCreateBackingFd(int fd) {
+    std::scoped_lock guard(backing_mu_);
+    create_backing_fd_ = fd;
+  }
+
+  uint32_t last_passthrough_id() const {
+    return last_passthrough_id_.load(std::memory_order_acquire);
+  }
+
+  int fsyncdir_count() const { return fsyncdir_count_.load(std::memory_order_acquire); }
+
+  testing::AssertionResult HandleCreate(const std::shared_ptr<Node>& dir_node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_create_in* create_in,
+                                        const char* name) override {
+    const std::shared_ptr dir = std::dynamic_pointer_cast<Directory>(dir_node);
+    if (!dir) {
+      return WriteDataFreeResponse(in_header, -ENOTDIR);
+    }
+
+    std::shared_ptr<File> node = fs().AddFileAt(dir, std::string(name));
+
+    struct response {
+      fuse_entry_out entry_out;
+      fuse_open_out open_out;
+    } response = {};
+    node->PopulateEntry(response.entry_out);
+    response.open_out.fh = GetNextFileHandle();
+
+    int backing_fd = -1;
+    {
+      std::scoped_lock guard(backing_mu_);
+      backing_fd = create_backing_fd_;
+    }
+    if (backing_fd >= 0) {
+      if (auto early = RegisterPassthrough(in_header, backing_fd, &response.open_out)) {
+        return *early;
+      }
+    }
+    return WriteStructResponse(in_header, response);
+  }
+
+  testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
+                                      const struct fuse_in_header& in_header,
+                                      const struct fuse_open_in* open_in) override {
+    struct fuse_open_out open_out = {};
+    open_out.fh = GetNextFileHandle();
+    int backing_fd = -1;
+    uint32_t raw_passthrough_id = 0;
+    {
+      std::scoped_lock guard(backing_mu_);
+      if (auto it = raw_passthrough_ids_.find(node); it != raw_passthrough_ids_.end()) {
+        raw_passthrough_id = it->second;
+      } else if (auto bit = backing_fds_.find(node); bit != backing_fds_.end()) {
+        backing_fd = bit->second;
+      }
+    }
+    if (raw_passthrough_id != 0) {
+      open_out.padding = raw_passthrough_id;
+    } else if (backing_fd >= 0) {
+      if (auto early = RegisterPassthrough(in_header, backing_fd, &open_out)) {
+        return *early;
+      }
+    }
+    return WriteStructResponse(in_header, open_out);
+  }
+
+  testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_fsync_in* fsync_in) override {
+    if (in_header.opcode == FUSE_FSYNCDIR) {
+      fsyncdir_count_.fetch_add(1, std::memory_order_release);
+      return WriteAckResponse(in_header);
+    }
+    return PassthroughMmapServer::HandleFsync(node, in_header, fsync_in);
+  }
+
+ private:
+  // Registers `backing_fd` via `FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2`, populating `open_out->padding`
+  // and `last_passthrough_id_`. Returns `std::nullopt` on success, or an early `AssertionResult`
+  // to return directly from the FUSE handler.
+  std::optional<testing::AssertionResult> RegisterPassthrough(
+      const struct fuse_in_header& in_header, int backing_fd, struct fuse_open_out* open_out) {
+    int passthrough_id = ioctl(fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &backing_fd);
+    if (passthrough_id < 0) {
+      return WriteDataFreeResponse(in_header, -errno);
+    }
+    if (passthrough_id == 0) {
+      if (testing::AssertionResult err = WriteDataFreeResponse(in_header, -EIO); !err) {
+        return err;
+      }
+      return testing::AssertionFailure()
+             << "FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2 unexpectedly returned 0";
+    }
+    open_out->padding = static_cast<uint32_t>(passthrough_id);
+    last_passthrough_id_.store(open_out->padding, std::memory_order_release);
+    return std::nullopt;
+  }
+
+  std::mutex backing_mu_;
+  std::unordered_map<std::shared_ptr<Node>, int> backing_fds_ __TA_GUARDED(backing_mu_);
+  std::unordered_map<std::shared_ptr<Node>, uint32_t> raw_passthrough_ids_
+      __TA_GUARDED(backing_mu_);
+  int create_backing_fd_ __TA_GUARDED(backing_mu_) = -1;
+  std::atomic<uint32_t> last_passthrough_id_{0};
+  std::atomic<int> fsyncdir_count_{0};
+};
+
+namespace {
+
+fbl::unique_fd CreateFuseTestMemfd(const char* name, unsigned int flags, size_t size) {
+  int fd = test_helper::MemFdCreate(name, flags);
+  if (fd < 0) {
+    return fbl::unique_fd();
+  }
+  fbl::unique_fd result(fd);
+  if (size > 0 && ftruncate(result.get(), static_cast<off_t>(size)) != 0) {
+    return fbl::unique_fd();
+  }
+  return result;
+}
+
+std::optional<test_helper::MemoryMappingExt> FindSmapsEntry(void* addr) {
+  std::string smaps;
+  if (!files::ReadFileToString("/proc/self/smaps", &smaps)) {
+    return std::nullopt;
+  }
+  return test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps);
+}
+
+auto WithReadImpliesExec() {
+  int orig_pers = personality(0xffffffff);
+  EXPECT_THAT(orig_pers, SyscallSucceeds());
+  if (orig_pers != -1) {
+    EXPECT_THAT(personality(static_cast<unsigned long>(orig_pers) | READ_IMPLIES_EXEC),
+                SyscallSucceeds());
+  }
+  return fit::defer([orig_pers] {
+    if (orig_pers != -1) {
+      EXPECT_THAT(personality(static_cast<unsigned long>(orig_pers)), SyscallSucceeds());
+    }
+  });
+}
+
+void ExpectNoExecMmap(int fd, size_t page_size, std::string_view expected_pathname) {
+  for (int flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    EXPECT_THAT(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_EXEC, flags, fd, 0),
+        SyscallResultIsErrno(EPERM));
+
+    auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, flags, fd, 0));
+    auto smaps = FindSmapsEntry(mapped.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_EQ(smaps->pathname, expected_pathname);
+    EXPECT_FALSE(smaps->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(mapped.mapping(), page_size, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
+  }
+  {
+    auto restore_pers = WithReadImpliesExec();
+    auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, fd, 0));
+    auto smaps = FindSmapsEntry(mapped.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_EQ(smaps->pathname, expected_pathname);
+    EXPECT_EQ(smaps->perms, "r--s");
+    EXPECT_FALSE(smaps->ContainsFlag("me"));
+  }
+}
+
+struct MountedTmpfsBacking {
+  test_helper::ScopedTempDir dir;
+  test_helper::ScopedMount mount;
+  fbl::unique_fd fd;
+};
+
+void CreateMountedTmpfsBacking(unsigned long mount_flags, size_t size, MountedTmpfsBacking* out) {
+  out->mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", out->dir.path(), "tmpfs", mount_flags));
+  std::string file_path = out->dir.path() + "/file";
+  fbl::unique_fd rw_fd(open(file_path.c_str(), O_CREAT | O_RDWR, 0755));
+  ASSERT_TRUE(rw_fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(ftruncate(rw_fd.get(), static_cast<off_t>(size)), SyscallSucceeds());
+  out->fd.reset(open(file_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(out->fd.is_valid()) << strerror(errno);
+}
+
+void CreateMountedTmpfsBacking(unsigned long mount_flags, std::string_view contents,
+                               MountedTmpfsBacking* out) {
+  out->mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", out->dir.path(), "tmpfs", mount_flags));
+  std::string file_path = out->dir.path() + "/file";
+  ASSERT_TRUE(files::WriteFile(file_path, contents.data(), contents.size()));
+  ASSERT_THAT(chmod(file_path.c_str(), 0755), SyscallSucceeds());
+  out->fd.reset(open(file_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(out->fd.is_valid()) << strerror(errno);
+}
+
+void ExpectExecveFails(const std::string& path, int expected_errno) {
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+    char* const argv[] = {const_cast<char*>(path.c_str()), nullptr};
+    char* const envp[] = {nullptr};
+    EXPECT_THAT(execve(path.c_str(), argv, envp), SyscallFailsWithErrno(expected_errno));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+}  // namespace
+
+TEST_F(FuseServerTest, PassthroughMemfdSealWrite) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> pt_file;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    pt_file = s.fs().AddFileAtRoot("sealed_write");
+    ASSERT_TRUE(pt_file);
+    pt_file->SetSize(page_size);
+    pt_file->SetPermissions(0666);
+  });
+  if (!server) {
+    return;
+  }
+
+  fbl::unique_fd memfd = CreateFuseTestMemfd("fuse_seal_write", MFD_ALLOW_SEALING, page_size);
+  ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+  const char kInitial[] = "sealed-content";
+  ASSERT_THAT(pwrite(memfd.get(), kInitial, sizeof(kInitial), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kInitial))));
+  ASSERT_THAT(fcntl(memfd.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+  server->SetBackingFd(pt_file, memfd.get());
+
+  std::string pt_path = GetMountDir() + "/sealed_write";
+  fbl::unique_fd rw_fd(open(pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(rw_fd.is_valid()) << strerror(errno);
+
+  // `F_SEAL_WRITE` must reject `write(2)` and writable shared mappings through an `O_RDWR` FUSE fd.
+  const char kWriteByte = 'Z';
+  EXPECT_THAT(write(rw_fd.get(), &kWriteByte, 1), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            rw_fd.get(), 0),
+              SyscallResultIsErrno(EPERM));
+
+  // `F_SEAL_WRITE` must also reject read-only `MAP_SHARED` mappings through an `O_RDWR` FUSE fd
+  // (matching direct `memfd` semantics in Starnix).
+  {
+    auto ro_shared =
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, rw_fd.get(), 0);
+    if (test_helper::IsStarnix() || ro_shared.is_error()) {
+      EXPECT_THAT(ro_shared, SyscallResultIsErrno(EPERM));
+    } else {
+      EXPECT_THAT(mprotect(ro_shared->mapping(), page_size, PROT_READ | PROT_WRITE),
+                  SyscallFailsWithErrno(EACCES));
+    }
+  }
+
+  // `MAP_PRIVATE` copy-on-write mapping still succeeds and does not mutate the sealed memfd.
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, rw_fd.get(), 0));
+  EXPECT_STREQ(priv.as<const char>(), kInitial);
+  priv.as<char>()[0] = 'X';
+  char backing_buf[sizeof(kInitial)] = {};
+  ASSERT_THAT(pread(memfd.get(), backing_buf, sizeof(backing_buf), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(backing_buf))));
+  EXPECT_STREQ(backing_buf, kInitial);
+
+  // Opening the FUSE file `O_RDONLY` allows a non-upgradable `PROT_READ | MAP_SHARED` mapping
+  // even when the backing `memfd` is `O_RDWR` and `F_SEAL_WRITE`-sealed.
+  fbl::unique_fd ro_fd(open(pt_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            ro_fd.get(), 0),
+              SyscallResultIsErrno(EACCES));
+
+  auto ro_fd_shared = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, ro_fd.get(), 0));
+  EXPECT_STREQ(ro_fd_shared.as<const char>(), kInitial);
+  EXPECT_THAT(mprotect(ro_fd_shared.mapping(), page_size, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+
+  auto smaps = FindSmapsEntry(ro_fd_shared.mapping());
+  ASSERT_TRUE(smaps.has_value());
+  EXPECT_EQ(smaps->pathname, pt_path);
+  EXPECT_FALSE(smaps->ContainsFlag("mw"));
+  EXPECT_FALSE(smaps->ContainsFlag("sh"));
+}
+
+TEST_F(FuseServerTest, PassthroughMemfdSealFutureWrite) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> pt_file;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    pt_file = s.fs().AddFileAtRoot("sealed_future_write");
+    ASSERT_TRUE(pt_file);
+    pt_file->SetSize(page_size);
+    pt_file->SetPermissions(0666);
+  });
+  if (!server) {
+    return;
+  }
+
+  fbl::unique_fd memfd =
+      CreateFuseTestMemfd("fuse_seal_future_write", MFD_ALLOW_SEALING, page_size);
+  ASSERT_TRUE(memfd.is_valid()) << strerror(errno);
+  const char kInitial[] = "future-write-sealed";
+  ASSERT_THAT(pwrite(memfd.get(), kInitial, sizeof(kInitial), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(kInitial))));
+  ASSERT_THAT(fcntl(memfd.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE), SyscallSucceeds());
+  server->SetBackingFd(pt_file, memfd.get());
+
+  std::string pt_path = GetMountDir() + "/sealed_future_write";
+  fbl::unique_fd rw_fd(open(pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(rw_fd.is_valid()) << strerror(errno);
+
+  // `F_SEAL_FUTURE_WRITE` rejects `write(2)` and `PROT_WRITE | MAP_SHARED` with `EPERM`.
+  const char kWriteByte = 'Z';
+  EXPECT_THAT(write(rw_fd.get(), &kWriteByte, 1), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            rw_fd.get(), 0),
+              SyscallResultIsErrno(EPERM));
+
+  // `F_SEAL_FUTURE_WRITE` allows `PROT_READ | MAP_SHARED`, omits `mw` in smaps, and rejects
+  // `mprotect(PROT_WRITE)` with `EACCES`.
+  auto ro_shared = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, rw_fd.get(), 0));
+  EXPECT_STREQ(ro_shared.as<const char>(), kInitial);
+
+  auto smaps = FindSmapsEntry(ro_shared.mapping());
+  ASSERT_TRUE(smaps.has_value());
+  EXPECT_EQ(smaps->pathname, pt_path);
+  EXPECT_FALSE(smaps->ContainsFlag("mw"));
+  EXPECT_TRUE(smaps->ContainsFlag("sh"));
+  EXPECT_TRUE(smaps->ContainsFlag("ms"));
+
+  EXPECT_THAT(mprotect(ro_shared.mapping(), page_size, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(fcntl(memfd.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+}
+
+TEST_F(FuseServerTest, PassthroughMemfdWriteMappingBlocksSealWrite) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> rw_node;
+  std::shared_ptr<File> upgrade_node;
+  std::shared_ptr<File> ro_node;
+  std::shared_ptr<File> exec_seal_node;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    rw_node = s.fs().AddFileAtRoot("unsealed_rw");
+    upgrade_node = s.fs().AddFileAtRoot("unsealed_upgrade");
+    ro_node = s.fs().AddFileAtRoot("unsealed_ro");
+    exec_seal_node = s.fs().AddFileAtRoot("unsealed_exec_seal");
+    for (const auto& n : {rw_node, upgrade_node, ro_node, exec_seal_node}) {
+      ASSERT_TRUE(n);
+      n->SetSize(page_size);
+      n->SetPermissions(0666);
+    }
+  });
+  if (!server) {
+    return;
+  }
+
+  // 1. Active `PROT_READ | PROT_WRITE, MAP_SHARED` through FUSE passthrough blocks
+  // `F_ADD_SEALS(F_SEAL_WRITE)` with `EBUSY` until `munmap`.
+  fbl::unique_fd memfd_rw = CreateFuseTestMemfd("fuse_busy_rw", MFD_ALLOW_SEALING, page_size);
+  ASSERT_TRUE(memfd_rw.is_valid()) << strerror(errno);
+  server->SetBackingFd(rw_node, memfd_rw.get());
+
+  fbl::unique_fd fuse_rw_fd(open((GetMountDir() + "/unsealed_rw").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_rw_fd.is_valid()) << strerror(errno);
+  auto rw_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fuse_rw_fd.get(), 0));
+  EXPECT_THAT(fcntl(memfd_rw.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallFailsWithErrno(EBUSY));
+  memcpy(rw_map.mapping(), "mutated", 8);
+  rw_map.Unmap();
+  ASSERT_THAT(fcntl(memfd_rw.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+
+  char buf[8] = {};
+  ASSERT_THAT(pread(memfd_rw.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+  EXPECT_STREQ(buf, "mutated");
+
+  // 2. Active `PROT_READ, MAP_SHARED` on an `O_RDWR` FUSE passthrough fd is upgradable via
+  // `mprotect(PROT_WRITE)`, so it also blocks `F_SEAL_WRITE` with `EBUSY` until `munmap`, while
+  // allowing `F_SEAL_FUTURE_WRITE` and subsequent `mprotect(PROT_WRITE)` on the pre-seal mapping.
+  fbl::unique_fd memfd_up = CreateFuseTestMemfd("fuse_busy_up", MFD_ALLOW_SEALING, page_size);
+  ASSERT_TRUE(memfd_up.is_valid()) << strerror(errno);
+  server->SetBackingFd(upgrade_node, memfd_up.get());
+
+  fbl::unique_fd fuse_up_fd(open((GetMountDir() + "/unsealed_upgrade").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_up_fd.is_valid()) << strerror(errno);
+  auto up_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ, MAP_SHARED, fuse_up_fd.get(), 0));
+  EXPECT_THAT(fcntl(memfd_up.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallFailsWithErrno(EBUSY));
+  ASSERT_THAT(fcntl(memfd_up.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE), SyscallSucceeds());
+  ASSERT_THAT(mprotect(up_map.mapping(), page_size, PROT_READ | PROT_WRITE), SyscallSucceeds());
+  memcpy(up_map.mapping(), "upgrade", 8);
+  up_map.Unmap();
+  ASSERT_THAT(fcntl(memfd_up.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+
+  memset(buf, 0, sizeof(buf));
+  ASSERT_THAT(pread(memfd_up.get(), buf, sizeof(buf), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+  EXPECT_STREQ(buf, "upgrade");
+
+  // 3. Active `PROT_READ, MAP_SHARED` on an `O_RDONLY` FUSE passthrough fd cannot be upgraded to
+  // writable and must NOT block `F_SEAL_WRITE`.
+  fbl::unique_fd memfd_ro = CreateFuseTestMemfd("fuse_ro_seal", MFD_ALLOW_SEALING, page_size);
+  ASSERT_TRUE(memfd_ro.is_valid()) << strerror(errno);
+  server->SetBackingFd(ro_node, memfd_ro.get());
+
+  fbl::unique_fd fuse_ro_fd(open((GetMountDir() + "/unsealed_ro").c_str(), O_RDONLY));
+  ASSERT_TRUE(fuse_ro_fd.is_valid()) << strerror(errno);
+  auto ro_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ, MAP_SHARED, fuse_ro_fd.get(), 0));
+  EXPECT_THAT(mprotect(ro_map.mapping(), page_size, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(fcntl(memfd_ro.get(), F_ADD_SEALS, F_SEAL_WRITE), SyscallSucceeds());
+
+  // 4. `F_ADD_SEALS(F_SEAL_EXEC)` on an executable backing memfd implies `F_SEAL_WRITE`, so an
+  // active writable FUSE passthrough mapping blocks it with `EBUSY` until `munmap`, after which
+  // passthrough `write(2)` and `MAP_SHARED | PROT_WRITE` fail with `EPERM`.
+  fbl::unique_fd memfd_exec =
+      CreateFuseTestMemfd("fuse_busy_exec", MFD_EXEC | MFD_ALLOW_SEALING, page_size);
+  if (!memfd_exec.is_valid() && errno == EINVAL && !test_helper::IsStarnix()) {
+    memfd_exec = CreateFuseTestMemfd("fuse_busy_exec", MFD_ALLOW_SEALING, page_size);
+  }
+  ASSERT_TRUE(memfd_exec.is_valid()) << strerror(errno);
+  server->SetBackingFd(exec_seal_node, memfd_exec.get());
+
+  fbl::unique_fd fuse_exec_fd(open((GetMountDir() + "/unsealed_exec_seal").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_exec_fd.is_valid()) << strerror(errno);
+  auto exec_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fuse_exec_fd.get(), 0));
+  int seal_res = fcntl(memfd_exec.get(), F_ADD_SEALS, F_SEAL_EXEC);
+  const int seal_errno = errno;
+  if (seal_res != -1 || seal_errno != EINVAL || test_helper::IsStarnix()) {
+    EXPECT_EQ(seal_res, -1);
+    EXPECT_EQ(seal_errno, EBUSY) << strerror(seal_errno);
+    exec_map.Unmap();
+    ASSERT_THAT(fcntl(memfd_exec.get(), F_ADD_SEALS, F_SEAL_EXEC), SyscallSucceeds());
+
+    const char kWriteByte = 'Z';
+    EXPECT_THAT(write(fuse_exec_fd.get(), &kWriteByte, 1), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                              MAP_SHARED, fuse_exec_fd.get(), 0),
+                SyscallResultIsErrno(EPERM));
+  }
+}
+
+TEST_F(FuseServerTest, PassthroughMmapOpenFlagCombinations) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> ro_back_node;
+  std::shared_ptr<File> wo_back_node;
+  std::shared_ptr<File> closed_back_node;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    ro_back_node = s.fs().AddFileAtRoot("ro_backing");
+    wo_back_node = s.fs().AddFileAtRoot("wo_backing");
+    closed_back_node = s.fs().AddFileAtRoot("closed_backing");
+    for (const auto& n : {ro_back_node, wo_back_node, closed_back_node}) {
+      ASSERT_TRUE(n);
+      n->SetSize(page_size);
+      n->SetPermissions(0666);
+    }
+  });
+  if (!server) {
+    return;
+  }
+
+  test_helper::ScopedTempDir backing_dir;
+  std::string backing_path = backing_dir.path() + "/backing";
+  {
+    fbl::unique_fd init_fd(open(backing_path.c_str(), O_CREAT | O_RDWR, 0666));
+    ASSERT_TRUE(init_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(ftruncate(init_fd.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+    ASSERT_THAT(pwrite(init_fd.get(), "backing", 8, 0), SyscallSucceedsWithValue(8));
+  }
+
+  // 1. `O_RDWR` FUSE fd backed by an `O_RDONLY` backing fd.
+  fbl::unique_fd ro_backing_fd(open(backing_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(ro_backing_fd.is_valid()) << strerror(errno);
+  server->SetBackingFd(ro_back_node, ro_backing_fd.get());
+
+  fbl::unique_fd fuse_rw_over_ro(open((GetMountDir() + "/ro_backing").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_rw_over_ro.is_valid()) << strerror(errno);
+  char read_buf[8] = {};
+  EXPECT_THAT(read(fuse_rw_over_ro.get(), read_buf, sizeof(read_buf)), SyscallSucceedsWithValue(8));
+  EXPECT_STREQ(read_buf, "backing");
+  EXPECT_THAT(write(fuse_rw_over_ro.get(), "nope", 4), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            fuse_rw_over_ro.get(), 0),
+              SyscallResultIsErrno(EACCES));
+
+  auto ro_shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ, MAP_SHARED, fuse_rw_over_ro.get(), 0));
+  EXPECT_STREQ(ro_shared.as<const char>(), "backing");
+  EXPECT_THAT(mprotect(ro_shared.mapping(), page_size, PROT_READ | PROT_WRITE),
+              SyscallFailsWithErrno(EACCES));
+  auto smaps = FindSmapsEntry(ro_shared.mapping());
+  ASSERT_TRUE(smaps.has_value());
+  EXPECT_FALSE(smaps->ContainsFlag("mw"));
+
+  auto priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fuse_rw_over_ro.get(), 0));
+  priv.as<char>()[0] = 'Z';
+  char check_buf[8] = {};
+  ASSERT_THAT(pread(ro_backing_fd.get(), check_buf, sizeof(check_buf), 0),
+              SyscallSucceedsWithValue(8));
+  EXPECT_STREQ(check_buf, "backing");
+
+  // 2. `O_RDWR` FUSE fd backed by an `O_WRONLY` backing fd fails `read` with `EBADF` and `mmap`
+  // with `EACCES`, while allowing `write`.
+  fbl::unique_fd wo_backing_fd(open(backing_path.c_str(), O_WRONLY));
+  ASSERT_TRUE(wo_backing_fd.is_valid()) << strerror(errno);
+  server->SetBackingFd(wo_back_node, wo_backing_fd.get());
+
+  fbl::unique_fd fuse_rw_over_wo(open((GetMountDir() + "/wo_backing").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_rw_over_wo.is_valid()) << strerror(errno);
+  EXPECT_THAT(read(fuse_rw_over_wo.get(), read_buf, sizeof(read_buf)),
+              SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(write(fuse_rw_over_wo.get(), "written", 8), SyscallSucceedsWithValue(8));
+  memset(check_buf, 0, sizeof(check_buf));
+  ASSERT_THAT(pread(ro_backing_fd.get(), check_buf, sizeof(check_buf), 0),
+              SyscallSucceedsWithValue(8));
+  EXPECT_STREQ(check_buf, "written");
+  for (int prot : {PROT_NONE, PROT_READ, PROT_WRITE}) {
+    SCOPED_TRACE(prot);
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, prot, MAP_SHARED,
+                                              fuse_rw_over_wo.get(), 0),
+                SyscallResultIsErrno(EACCES));
+  }
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_PRIVATE,
+                                            fuse_rw_over_wo.get(), 0),
+              SyscallResultIsErrno(EACCES));
+
+  // 3. Backing fd closed before `mmap` (weak passthrough handle expired) fails with `ENODEV`.
+  fbl::unique_fd transient_backing(open(backing_path.c_str(), O_RDWR));
+  ASSERT_TRUE(transient_backing.is_valid()) << strerror(errno);
+  server->SetBackingFd(closed_back_node, transient_backing.get());
+  auto clear_closed_backing = fit::defer([&] { server->SetBackingFd(closed_back_node, -1); });
+
+  const uint32_t prev_closed_pt_id = server->last_passthrough_id();
+  fbl::unique_fd fuse_closed_backing(open((GetMountDir() + "/closed_backing").c_str(), O_RDWR));
+  ASSERT_TRUE(fuse_closed_backing.is_valid()) << strerror(errno);
+  ASSERT_NE(server->last_passthrough_id(), prev_closed_pt_id);
+  {
+    auto active_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ, MAP_SHARED, fuse_closed_backing.get(), 0));
+    EXPECT_STREQ(active_map.as<const char>(), "written");
+  }
+  clear_closed_backing.call();
+  transient_backing.reset();
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                            fuse_closed_backing.get(), 0),
+              SyscallResultIsErrno(ENODEV));
+}
+
+TEST_F(FuseServerTest, PassthroughExecAndBackingNoExecChecks) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::string exe_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/exe", &exe_contents));
+
+  std::shared_ptr<File> mount_noexec_node;
+  std::shared_ptr<File> remount_noexec_node;
+  std::shared_ptr<File> mount_exec_node;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    mount_noexec_node = s.fs().AddFileAtRoot("mount_noexec");
+    remount_noexec_node = s.fs().AddFileAtRoot("remount_noexec");
+    mount_exec_node = s.fs().AddFileAtRoot("mount_exec");
+    for (const auto& n : {mount_noexec_node, remount_noexec_node, mount_exec_node}) {
+      ASSERT_TRUE(n);
+      n->SetSize(page_size);
+      n->SetPermissions(0755);
+    }
+    mount_noexec_node->SetSize(exe_contents.size());
+  });
+  if (!server) {
+    return;
+  }
+
+  // 1. Backing file on an `MS_NOEXEC` tmpfs mount exposed through an exec-allowed FUSE mount.
+  MountedTmpfsBacking noexec_backing;
+  ASSERT_NO_FATAL_FAILURE(CreateMountedTmpfsBacking(MS_NOEXEC, exe_contents, &noexec_backing));
+  server->SetBackingFd(mount_noexec_node, noexec_backing.fd.get());
+
+  std::string mount_noexec_fuse_path = GetMountDir() + "/mount_noexec";
+  fbl::unique_fd mount_noexec_fd(open(mount_noexec_fuse_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(mount_noexec_fd.is_valid()) << strerror(errno);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectNoExecMmap(mount_noexec_fd.get(), page_size, mount_noexec_fuse_path));
+  mount_noexec_fd.reset();
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveFails(mount_noexec_fuse_path, EACCES));
+
+  // 2. Backing file on an exec-allowed tmpfs mount remounted `MS_REMOUNT | MS_NOEXEC`:
+  // pre-remount `PROT_READ | PROT_EXEC` mappings preserve `me` and `mprotect(PROT_READ)` ->
+  // `mprotect(PROT_READ | PROT_EXEC)` across the remount, while fresh post-remount `PROT_READ`
+  // mappings omit `me` and reject `mprotect(PROT_READ | PROT_EXEC)` with `EACCES`, and fresh
+  // `mmap(PROT_READ | PROT_EXEC)` fails with `EPERM`.
+  MountedTmpfsBacking remount_backing;
+  ASSERT_NO_FATAL_FAILURE(CreateMountedTmpfsBacking(0, page_size, &remount_backing));
+  server->SetBackingFd(remount_noexec_node, remount_backing.fd.get());
+
+  fbl::unique_fd remount_fd(open((GetMountDir() + "/remount_noexec").c_str(), O_RDONLY));
+  ASSERT_TRUE(remount_fd.is_valid()) << strerror(errno);
+  auto pre_shared_exec = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_SHARED, remount_fd.get(), 0));
+  auto pre_private_exec = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, remount_fd.get(), 0));
+  for (const auto& [label, addr] : {std::pair{"MAP_SHARED", pre_shared_exec.mapping()},
+                                    std::pair{"MAP_PRIVATE", pre_private_exec.mapping()}}) {
+    SCOPED_TRACE(label);
+    auto smaps = FindSmapsEntry(addr);
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+  }
+  ASSERT_THAT(
+      mount(nullptr, remount_backing.dir.path().c_str(), nullptr, MS_REMOUNT | MS_NOEXEC, nullptr),
+      SyscallSucceeds());
+  for (const auto& [label, addr] : {std::pair{"MAP_SHARED", pre_shared_exec.mapping()},
+                                    std::pair{"MAP_PRIVATE", pre_private_exec.mapping()}}) {
+    SCOPED_TRACE(label);
+    auto smaps = FindSmapsEntry(addr);
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+    ASSERT_THAT(mprotect(addr, page_size, PROT_READ), SyscallSucceeds());
+    smaps = FindSmapsEntry(addr);
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+    ASSERT_THAT(mprotect(addr, page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+  }
+  for (int flags : {MAP_SHARED, MAP_PRIVATE}) {
+    SCOPED_TRACE(flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+    auto fresh_ro = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, flags, remount_fd.get(), 0));
+    auto smaps = FindSmapsEntry(fresh_ro.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_FALSE(smaps->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(fresh_ro.mapping(), page_size, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_EXEC, flags,
+                                              remount_fd.get(), 0),
+                SyscallResultIsErrno(EPERM));
+  }
+
+  // 3. Positive control: backing file on an exec-allowed tmpfs mount exposed through an
+  // exec-allowed FUSE mount supports `PROT_EXEC`, `mprotect(PROT_EXEC)`, and `READ_IMPLIES_EXEC`.
+  MountedTmpfsBacking exec_backing;
+  ASSERT_NO_FATAL_FAILURE(CreateMountedTmpfsBacking(0, page_size, &exec_backing));
+  server->SetBackingFd(mount_exec_node, exec_backing.fd.get());
+
+  fbl::unique_fd mount_exec_fd(open((GetMountDir() + "/mount_exec").c_str(), O_RDONLY));
+  ASSERT_TRUE(mount_exec_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_EXEC, MAP_SHARED,
+                                            mount_exec_fd.get(), 0),
+              SyscallResultIsOk());
+  {
+    auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ, MAP_SHARED, mount_exec_fd.get(), 0));
+    auto smaps = FindSmapsEntry(mapped.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(mapped.mapping(), page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+  }
+  {
+    auto restore_pers = WithReadImpliesExec();
+    auto mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ, MAP_SHARED, mount_exec_fd.get(), 0));
+    auto smaps = FindSmapsEntry(mapped.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_EQ(smaps->perms, "r-xs");
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+  }
+}
+
+TEST_F(FuseServerTest, PassthroughNoExecFuseMount) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::string exe_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/exe", &exe_contents));
+
+  std::shared_ptr<File> pt_file;
+  // Mount FUSE itself with `MS_NOEXEC` while the backing file is executable.
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>(
+      [&](auto& s) {
+        pt_file = s.fs().AddFileAtRoot("exec_backing");
+        ASSERT_TRUE(pt_file);
+        pt_file->SetSize(exe_contents.size());
+        pt_file->SetPermissions(0755);
+      },
+      MS_NOEXEC);
+  if (!server) {
+    return;
+  }
+
+  MountedTmpfsBacking exec_backing;
+  ASSERT_NO_FATAL_FAILURE(CreateMountedTmpfsBacking(0, exe_contents, &exec_backing));
+  server->SetBackingFd(pt_file, exec_backing.fd.get());
+
+  std::string pt_path = GetMountDir() + "/exec_backing";
+  fbl::unique_fd fd(open(pt_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  ASSERT_NO_FATAL_FAILURE(ExpectNoExecMmap(fd.get(), page_size, pt_path));
+  fd.reset();
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveFails(pt_path, EACCES));
+}
+
+TEST_F(FuseServerTest, PassthroughClosedBackingPreservesActiveExecMapping) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> pt_file;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    pt_file = s.fs().AddFileAtRoot("active_exec");
+    ASSERT_TRUE(pt_file);
+    pt_file->SetSize(page_size);
+    pt_file->SetPermissions(0755);
+  });
+  if (!server) {
+    return;
+  }
+
+  fbl::unique_fd backing_fd = CreateFuseTestMemfd("fuse_active_exec", MFD_EXEC, page_size);
+  if (!backing_fd.is_valid() && errno == EINVAL && !test_helper::IsStarnix()) {
+    backing_fd = CreateFuseTestMemfd("fuse_active_exec", 0, page_size);
+  }
+  ASSERT_TRUE(backing_fd.is_valid()) << strerror(errno);
+  server->SetBackingFd(pt_file, backing_fd.get());
+
+  std::string pt_path = GetMountDir() + "/active_exec";
+  fbl::unique_fd fuse_fd(open(pt_path.c_str(), O_RDONLY));
+  ASSERT_TRUE(fuse_fd.is_valid()) << strerror(errno);
+
+  auto exec_priv = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fuse_fd.get(), 0));
+  auto exec_shared = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_EXEC, MAP_SHARED, fuse_fd.get(), 0));
+  auto ro_priv = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_PRIVATE, fuse_fd.get(), 0));
+
+  // Close the daemon's backing fd after creating the mappings.
+  server->SetBackingFd(pt_file, -1);
+  backing_fd.reset();
+
+  // Active executable mappings must keep `me` in `/proc/self/smaps` and allow toggling
+  // `mprotect(PROT_READ)` -> `mprotect(PROT_READ | PROT_EXEC)`.
+  for (const auto& [label, addr] : {std::pair{"MAP_PRIVATE", exec_priv.mapping()},
+                                    std::pair{"MAP_SHARED", exec_shared.mapping()}}) {
+    SCOPED_TRACE(label);
+    auto smaps = FindSmapsEntry(addr);
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+
+    ASSERT_THAT(mprotect(addr, page_size, PROT_READ), SyscallSucceeds());
+    smaps = FindSmapsEntry(addr);
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_TRUE(smaps->ContainsFlag("me"));
+
+    EXPECT_THAT(mprotect(addr, page_size, PROT_READ | PROT_EXEC), SyscallSucceeds());
+  }
+
+  // A non-executable mapping whose backing fd expired cannot upgrade to `PROT_EXEC`.
+  {
+    auto smaps = FindSmapsEntry(ro_priv.mapping());
+    ASSERT_TRUE(smaps.has_value());
+    EXPECT_FALSE(smaps->ContainsFlag("me"));
+    EXPECT_THAT(mprotect(ro_priv.mapping(), page_size, PROT_READ | PROT_EXEC),
+                SyscallFailsWithErrno(EACCES));
+  }
+}
+
+TEST_F(FuseServerTest, PassthroughRejectsUnsupportedBackingFds) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  std::shared_ptr<File> pt_file;
+  std::shared_ptr<File> plain_file;
+  std::shared_ptr<Directory> pt_dir;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    pt_file = s.fs().AddFileAtRoot("pt_file");
+    plain_file = s.fs().AddFileAtRoot("plain_file");
+    pt_dir = s.fs().AddDirAtRoot("pt_dir");
+    ASSERT_TRUE(pt_dir);
+    for (const auto& n : {pt_file, plain_file}) {
+      ASSERT_TRUE(n);
+      n->SetSize(page_size);
+      n->SetPermissions(0666);
+    }
+  });
+  if (!server) {
+    return;
+  }
+
+  fbl::unique_fd backing_fd = CreateFuseTestMemfd("fuse_nested_base", 0, page_size);
+  ASSERT_TRUE(backing_fd.is_valid()) << strerror(errno);
+  server->SetBackingFd(pt_file, backing_fd.get());
+
+  fbl::unique_fd pt_fuse_fd(open((GetMountDir() + "/pt_file").c_str(), O_RDWR));
+  ASSERT_TRUE(pt_fuse_fd.is_valid()) << strerror(errno);
+  fbl::unique_fd plain_fuse_fd(open((GetMountDir() + "/plain_file").c_str(), O_RDWR));
+  ASSERT_TRUE(plain_fuse_fd.is_valid()) << strerror(errno);
+
+  // A FUSE daemon returning a valid regular-file `passthrough_fh` on `FUSE_OPENDIR` must not
+  // attach passthrough to the directory fd (so `mmap()` fails with `ENODEV` and `fsync()` still
+  // reaches `FUSE_FSYNCDIR`) and must remove the registration entry so it cannot be reused on a
+  // subsequent regular-file open.
+  {
+    server->SetBackingFd(pt_dir, backing_fd.get());
+    auto clear_dir_backing = fit::defer([&] { server->SetBackingFd(pt_dir, -1); });
+    const uint32_t prev_passthrough_id = server->last_passthrough_id();
+    fbl::unique_fd pt_dir_fd(open((GetMountDir() + "/pt_dir").c_str(), O_RDONLY | O_DIRECTORY));
+    ASSERT_TRUE(pt_dir_fd.is_valid()) << strerror(errno);
+    const uint32_t dir_passthrough_id = server->last_passthrough_id();
+    ASSERT_NE(dir_passthrough_id, 0u);
+    ASSERT_NE(dir_passthrough_id, prev_passthrough_id);
+
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                              pt_dir_fd.get(), 0),
+                SyscallResultIsErrno(ENODEV));
+
+    int fsyncdir_before = server->fsyncdir_count();
+    ASSERT_THAT(fsync(pt_dir_fd.get()), SyscallSucceeds());
+    EXPECT_EQ(server->fsyncdir_count(), fsyncdir_before + 1);
+
+    server->SetRawPassthroughId(plain_file, dir_passthrough_id);
+    auto clear_raw_id = fit::defer([&] { server->SetRawPassthroughId(plain_file, 0); });
+    fbl::unique_fd reused_fd(open((GetMountDir() + "/plain_file").c_str(), O_RDWR));
+    ASSERT_TRUE(reused_fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                              reused_fd.get(), 0),
+                SyscallResultIsErrno(ENODEV));
+  }
+
+  // A FUSE daemon returning a valid regular-file `passthrough_fh` on `FUSE_CREATE` must also have
+  // its registration entry drained by `FuseNode::mknod()` (since Starnix releases the handle
+  // returned by `FUSE_CREATE` without constructing a `FuseFileObject`), so it cannot be reused on
+  // a subsequent regular-file open.
+  {
+    server->SetCreateBackingFd(backing_fd.get());
+    auto clear_create_backing = fit::defer([&] { server->SetCreateBackingFd(-1); });
+    const uint32_t prev_passthrough_id = server->last_passthrough_id();
+    fbl::unique_fd created_fd(
+        open((GetMountDir() + "/created_pt_file").c_str(), O_CREAT | O_EXCL | O_RDWR, 0666));
+    ASSERT_TRUE(created_fd.is_valid()) << strerror(errno);
+    const uint32_t create_passthrough_id = server->last_passthrough_id();
+    ASSERT_NE(create_passthrough_id, 0u);
+    ASSERT_NE(create_passthrough_id, prev_passthrough_id);
+
+    server->SetRawPassthroughId(plain_file, create_passthrough_id);
+    auto clear_raw_id = fit::defer([&] { server->SetRawPassthroughId(plain_file, 0); });
+    fbl::unique_fd reused_fd(open((GetMountDir() + "/plain_file").c_str(), O_RDWR));
+    ASSERT_TRUE(reused_fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED,
+                                              reused_fd.get(), 0),
+                SyscallResultIsErrno(ENODEV));
+  }
+
+  auto expect_rejected = [&](const char* label, int fd) {
+    SCOPED_TRACE(label);
+    EXPECT_THAT(ioctl(server->fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &fd),
+                SyscallFailsWithErrno(EINVAL));
+  };
+
+  // Nested FUSE files (passthrough and non-passthrough) and `/dev/fuse`.
+  expect_rejected("nested_passthrough_fuse", pt_fuse_fd.get());
+  expect_rejected("nested_plain_fuse", plain_fuse_fd.get());
+  expect_rejected("dev_fuse", server->fuse_fd().get());
+
+  // Non-regular files: pipe, directory, and block device (`/dev/loopN`).
+  test_helper::ScopedPipe pipe;
+  expect_rejected("pipe", pipe.ReadSide().get());
+
+  {
+    test_helper::ScopedTempDir temp_dir;
+    {
+      fbl::unique_fd dir_fd(open(temp_dir.path().c_str(), O_RDONLY | O_DIRECTORY));
+      ASSERT_TRUE(dir_fd.is_valid()) << strerror(errno);
+      expect_rejected("directory", dir_fd.get());
+    }
+
+    // `O_PATH` fd is rejected with `EBADF` before inspecting the backing file.
+    {
+      std::string opath_file = temp_dir.path() + "/opath_file";
+      ASSERT_TRUE(files::WriteFile(opath_file, "opath"));
+      fbl::unique_fd path_fd(open(opath_file.c_str(), O_PATH));
+      ASSERT_TRUE(path_fd.is_valid()) << strerror(errno);
+      int raw_path_fd = path_fd.get();
+      EXPECT_THAT(ioctl(server->fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &raw_path_fd),
+                  SyscallFailsWithErrno(EBADF));
+    }
+  }
+
+  {
+    auto loop_dev = test_helper::ScopedLoopDevice::Create(backing_fd.get());
+    if (loop_dev.is_ok()) {
+      fbl::unique_fd loop_fd(open(loop_dev->path().c_str(), O_RDWR));
+      ASSERT_TRUE(loop_fd.is_valid()) << strerror(errno);
+      expect_rejected("loop_device", loop_fd.get());
+    } else if (test_helper::IsStarnix() ||
+               (loop_dev.error_value() != EACCES && loop_dev.error_value() != ENOENT &&
+                loop_dev.error_value() != EPERM)) {
+      ADD_FAILURE() << "ScopedLoopDevice::Create failed: " << strerror(loop_dev.error_value());
+    }
+  }
+
+  // Stacked filesystem (`overlay`): regular file with `stack_depth() > 0`.
+  {
+    test_helper::ScopedTempDir overlay_base_dir;
+    auto base_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("tmpfs", overlay_base_dir.path(), "tmpfs"));
+    std::string lower_dir = overlay_base_dir.path() + "/lower";
+    std::string upper_dir = overlay_base_dir.path() + "/upper";
+    std::string work_dir = overlay_base_dir.path() + "/work";
+    std::string merged_dir = overlay_base_dir.path() + "/merged";
+    ASSERT_THAT(mkdir(lower_dir.c_str(), 0700), SyscallSucceeds());
+    ASSERT_THAT(mkdir(upper_dir.c_str(), 0700), SyscallSucceeds());
+    ASSERT_THAT(mkdir(work_dir.c_str(), 0700), SyscallSucceeds());
+    ASSERT_THAT(mkdir(merged_dir.c_str(), 0700), SyscallSucceeds());
+    ASSERT_TRUE(files::WriteFile(lower_dir + "/stacked_file", "stacked"));
+
+    std::string overlay_opts =
+        fxl::StringPrintf("lowerdir=%s,upperdir=%s,workdir=%s", lower_dir.c_str(),
+                          upper_dir.c_str(), work_dir.c_str());
+    auto overlay_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("overlay", merged_dir, "overlay", 0, overlay_opts.c_str()));
+
+    fbl::unique_fd overlay_fd(open((merged_dir + "/stacked_file").c_str(), O_RDONLY));
+    ASSERT_TRUE(overlay_fd.is_valid()) << strerror(errno);
+    expect_rejected("overlayfs", overlay_fd.get());
+  }
+
+  // Non-seekable regular file (`tracefs`'s `trace_marker`): `S_ISREG` is true while
+  // `is_seekable()` is false (`lseek` fails with `ESPIPE`).
+  {
+    test_helper::ScopedTempDir tracefs_dir;
+    auto tracefs_mount = test_helper::ScopedMount::Mount("tracefs", tracefs_dir.path(), "tracefs",
+                                                         MS_NODEV, nullptr);
+    if (tracefs_mount.is_ok()) {
+      fbl::unique_fd trace_marker_fd(
+          open((tracefs_dir.path() + "/trace_marker").c_str(), O_WRONLY));
+      ASSERT_TRUE(trace_marker_fd.is_valid()) << strerror(errno);
+      struct stat st = {};
+      ASSERT_THAT(fstat(trace_marker_fd.get(), &st), SyscallSucceeds());
+      ASSERT_TRUE(S_ISREG(st.st_mode));
+      ASSERT_THAT(lseek(trace_marker_fd.get(), 0, SEEK_CUR), SyscallFailsWithErrno(ESPIPE));
+      expect_rejected("trace_marker", trace_marker_fd.get());
+    } else if (test_helper::IsStarnix()) {
+      ADD_FAILURE() << "Mount tracefs failed: " << strerror(tracefs_mount.error_value());
+    }
+  }
+
+  // Seekless regular file (`/proc/kmsg`): `S_ISREG` and `is_seekable()` are true while
+  // `has_persistent_offsets()` is false.
+  {
+    fbl::unique_fd kmsg_fd(open("/proc/kmsg", O_RDONLY | O_NONBLOCK));
+    if (kmsg_fd.is_valid()) {
+      struct stat st = {};
+      ASSERT_THAT(fstat(kmsg_fd.get(), &st), SyscallSucceeds());
+      ASSERT_TRUE(S_ISREG(st.st_mode));
+      ASSERT_THAT(lseek(kmsg_fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+      expect_rejected("proc_kmsg", kmsg_fd.get());
+    } else if (test_helper::IsStarnix()) {
+      ADD_FAILURE() << "open(/proc/kmsg) failed: " << strerror(errno);
+    }
+  }
+
+  // Regular pseudo-file (`/proc/self/attr/current`): `S_ISREG`, `is_seekable()`, and
+  // `has_persistent_offsets()` are true while `writes_update_seek_offset()` is false.
+  {
+    fbl::unique_fd attr_fd(open("/proc/self/attr/current", O_RDONLY));
+    if (attr_fd.is_valid()) {
+      struct stat st = {};
+      ASSERT_THAT(fstat(attr_fd.get(), &st), SyscallSucceeds());
+      ASSERT_TRUE(S_ISREG(st.st_mode));
+      ASSERT_THAT(lseek(attr_fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+      expect_rejected("proc_attr_current", attr_fd.get());
+    } else if (test_helper::IsStarnix()) {
+      ADD_FAILURE() << "open(/proc/self/attr/current) failed: " << strerror(errno);
+    }
+  }
+}
+
+TEST_F(FuseServerTest, PassthroughExecWriteGuardEtxtbsy) {
+  std::string exe_contents;
+  ASSERT_TRUE(files::ReadFileToString("/proc/self/exe", &exe_contents));
+
+  std::shared_ptr<File> pt_file;
+  auto server = CreateAndMountPassthrough<DynamicPassthroughServer>([&](auto& s) {
+    pt_file = s.fs().AddFileAtRoot("exe_copy");
+    ASSERT_TRUE(pt_file);
+    pt_file->SetSize(exe_contents.size());
+    pt_file->SetPermissions(0755);
+  });
+  if (!server) {
+    return;
+  }
+
+  test_helper::ScopedTempDir exec_dir;
+  auto exec_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", exec_dir.path(), "tmpfs"));
+
+  std::string backing_path = exec_dir.path() + "/exe_copy";
+  ASSERT_TRUE(files::WriteFile(backing_path, exe_contents));
+  ASSERT_THAT(chmod(backing_path.c_str(), 0755), SyscallSucceeds());
+
+  std::string pt_path = GetMountDir() + "/exe_copy";
+
+  // 1. Holding the backing file open for writing must cause `execve` via FUSE passthrough to fail
+  // with `ETXTBSY`.
+  {
+    fbl::unique_fd backing_ro(open(backing_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(backing_ro.is_valid()) << strerror(errno);
+    server->SetBackingFd(pt_file, backing_ro.get());
+    auto clear_backing = fit::defer([&] { server->SetBackingFd(pt_file, -1); });
+
+    fbl::unique_fd backing_rw(open(backing_path.c_str(), O_RDWR));
+    ASSERT_TRUE(backing_rw.is_valid()) << strerror(errno);
+
+    ASSERT_NO_FATAL_FAILURE(ExpectExecveFails(pt_path, ETXTBSY));
+  }
+
+  // 2. An active `MAP_SHARED | PROT_WRITE` mapping through FUSE passthrough must hold a write
+  // mapping guard on the backing file even after both the FUSE fd and backing `O_RDWR` fd are
+  // closed, causing `execve` on the backing file to fail with `ETXTBSY` until `munmap`.
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  test_helper::ScopedMMap mapped;
+  {
+    fbl::unique_fd backing_rw(open(backing_path.c_str(), O_RDWR));
+    ASSERT_TRUE(backing_rw.is_valid()) << strerror(errno);
+    server->SetBackingFd(pt_file, backing_rw.get());
+    auto clear_backing = fit::defer([&] { server->SetBackingFd(pt_file, -1); });
+
+    fbl::unique_fd pt_fd(open(pt_path.c_str(), O_RDWR));
+    ASSERT_TRUE(pt_fd.is_valid()) << strerror(errno);
+    mapped = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, pt_fd.get(), 0));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectExecveFails(backing_path, ETXTBSY));
+
+  mapped.Unmap();
+
+  // Once unmapped, executing the backing binary succeeds (stopped at post-execve `SIGTRAP`).
+  {
+    test_helper::ForkHelper helper;
+    helper.OnlyWaitForForkedChildren();
+    helper.KillChildrenOnDestroy();
+    pid_t child = helper.RunInForkedProcess([&] {
+      ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+      char* const argv[] = {const_cast<char*>(backing_path.c_str()), nullptr};
+      char* const envp[] = {nullptr};
+      execve(backing_path.c_str(), argv, envp);
+      FAIL() << "execve unexpectedly failed: " << strerror(errno);
+    });
+    ASSERT_GT(child, 0);
+
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(child, &status, 0)), SyscallSucceedsWithValue(child));
+    ASSERT_TRUE(WIFSTOPPED(status)) << "status=" << status;
+    EXPECT_EQ(WSTOPSIG(status), SIGTRAP);
+  }
+
+  // 3. `execve(pt_path)` on a long-lived backing fd opened before its mount is remounted
+  // `MS_NOEXEC` must detect the remount dynamically and fail with `EACCES`.
+  {
+    fbl::unique_fd backing_ro(open(backing_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(backing_ro.is_valid()) << strerror(errno);
+    server->SetBackingFd(pt_file, backing_ro.get());
+    auto clear_backing = fit::defer([&] { server->SetBackingFd(pt_file, -1); });
+
+    ASSERT_THAT(mount(nullptr, exec_dir.path().c_str(), nullptr, MS_REMOUNT | MS_NOEXEC, nullptr),
+                SyscallSucceeds());
+
+    ASSERT_NO_FATAL_FAILURE(ExpectExecveFails(pt_path, EACCES));
+  }
+}
+
 TEST_F(FuseServerTest, LookupUpdatesExistingNodeAttributes) {
   auto server = std::make_shared<CountingFuseServer>(0, 0);
   FileSystem& fs = server->fs();
@@ -4903,4 +6203,1362 @@ TEST_F(FuseServerTest, NotifyInvalInodeInvalidatesCachedAttributes) {
   };
   EXPECT_THAT(HANDLE_EINTR(write(server->fuse_fd().get(), &short_msg, sizeof(short_msg))),
               SyscallFailsWithErrno(EINVAL));
+}
+
+namespace {
+
+// Starnix and Linux >= 6.18 keep bad FUSE inodes hashed while open descriptors remain, so path
+// lookups fail with `EIO` until those descriptors close. Older Linux kernels (such as Machina's
+// 6.6.13 guest) unhash bad inodes on transition, so path lookups allocate a fresh healthy inode
+// while existing open descriptors still return `EIO`.
+bool RequiresHashedBadInode() {
+  return test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(6, 18);
+}
+
+class MutatingGetAttrServer : public FuseServer {
+ public:
+  void SetNextGetAttrMode(uint32_t mode) {
+    std::scoped_lock guard(mtx_);
+    next_getattr_mode_ = mode;
+  }
+
+  void SetNextOpenFlags(uint32_t open_flags) {
+    std::scoped_lock guard(mtx_);
+    next_open_flags_ = open_flags;
+  }
+
+  void SetLseekEnosys(bool enosys) { lseek_enosys_.store(enosys, std::memory_order_relaxed); }
+
+  uint64_t NonRootGetAttrCount() const { return getattr_count_.load(std::memory_order_relaxed); }
+  uint64_t LookupCount() const { return lookup_count_.load(std::memory_order_relaxed); }
+  uint64_t OpenCount() const { return open_count_.load(std::memory_order_relaxed); }
+  uint64_t ReadCount() const { return read_count_.load(std::memory_order_relaxed); }
+  uint64_t WriteCount() const { return write_count_.load(std::memory_order_relaxed); }
+  uint64_t SetAttrCount() const { return setattr_count_.load(std::memory_order_relaxed); }
+  uint64_t XAttrCount() const { return xattr_count_.load(std::memory_order_relaxed); }
+  uint64_t FallocateCount() const { return fallocate_count_.load(std::memory_order_relaxed); }
+  uint64_t LseekCount() const { return lseek_count_.load(std::memory_order_relaxed); }
+  uint64_t PollCount() const { return poll_count_.load(std::memory_order_relaxed); }
+  uint64_t LinkCount() const { return link_count_.load(std::memory_order_relaxed); }
+  uint64_t ReadlinkCount() const { return readlink_count_.load(std::memory_order_relaxed); }
+  uint64_t FlushCount() const { return flush_count_.load(std::memory_order_relaxed); }
+
+ protected:
+  testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& dir_node,
+                                        const struct fuse_in_header& in_header,
+                                        const char* name) override {
+    lookup_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleLookup(dir_node, in_header, name);
+  }
+
+  testing::AssertionResult HandleOpen(const std::shared_ptr<Node>& node,
+                                      const struct fuse_in_header& in_header,
+                                      const struct fuse_open_in* open_in) override {
+    open_count_.fetch_add(1, std::memory_order_relaxed);
+    std::optional<uint32_t> open_flags;
+    {
+      std::scoped_lock guard(mtx_);
+      open_flags = next_open_flags_;
+      next_open_flags_.reset();
+    }
+    if (open_flags.has_value()) {
+      struct fuse_open_out open_out = {
+          .fh = GetNextFileHandle(),
+          .open_flags = *open_flags,
+      };
+      return WriteStructResponse(in_header, open_out);
+    }
+    return FuseServer::HandleOpen(node, in_header, open_in);
+  }
+
+  testing::AssertionResult HandleFlush(const std::shared_ptr<Node>& node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_flush_in* flush_in) override {
+    flush_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleFlush(node, in_header, flush_in);
+  }
+
+  testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_getattr_in* getattr_in) override {
+    if (in_header.nodeid == FUSE_ROOT_ID) {
+      return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+    getattr_count_.fetch_add(1, std::memory_order_relaxed);
+    fuse_attr_out attr_out = {};
+    node->PopulateAttr(attr_out);
+    {
+      std::scoped_lock guard(mtx_);
+      if (next_getattr_mode_.has_value()) {
+        attr_out.attr.mode = *next_getattr_mode_;
+        next_getattr_mode_.reset();
+      }
+    }
+    return WriteStructResponse(in_header, attr_out);
+  }
+
+  testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_setattr_in* setattr_in) override {
+    setattr_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleSetAttr(node, in_header, setattr_in);
+  }
+
+  testing::AssertionResult HandleXAttr(const std::shared_ptr<Node>& node,
+                                       const struct fuse_in_header& in_header) override {
+    xattr_count_.fetch_add(1, std::memory_order_relaxed);
+    return WriteDataFreeResponse(in_header, -ENODATA);
+  }
+
+  testing::AssertionResult HandleFallocate(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_fallocate_in* fallocate_in) override {
+    fallocate_count_.fetch_add(1, std::memory_order_relaxed);
+    return WriteAckResponse(in_header);
+  }
+
+  testing::AssertionResult HandleLseek(const std::shared_ptr<Node>& node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_lseek_in* lseek_in) override {
+    lseek_count_.fetch_add(1, std::memory_order_relaxed);
+    if (lseek_enosys_.load(std::memory_order_relaxed)) {
+      return WriteDataFreeResponse(in_header, -ENOSYS);
+    }
+    fuse_attr_out attr_out = {};
+    node->PopulateAttr(attr_out);
+    if (lseek_in->offset >= attr_out.attr.size) {
+      return WriteDataFreeResponse(in_header, -ENXIO);
+    }
+    fuse_lseek_out lseek_out = {
+        .offset = lseek_in->whence == SEEK_HOLE ? attr_out.attr.size : lseek_in->offset,
+    };
+    return WriteStructResponse(in_header, lseek_out);
+  }
+
+  testing::AssertionResult HandlePoll(const std::shared_ptr<Node>& node,
+                                      const struct fuse_in_header& in_header,
+                                      const struct fuse_poll_in* poll_in) override {
+    poll_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandlePoll(node, in_header, poll_in);
+  }
+
+  testing::AssertionResult HandleLink(const std::shared_ptr<Node>& dir_node,
+                                      const struct fuse_in_header& in_header,
+                                      const struct fuse_link_in* link_in,
+                                      const char* name) override {
+    link_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleLink(dir_node, in_header, link_in, name);
+  }
+
+  testing::AssertionResult HandleReadlink(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header) override {
+    readlink_count_.fetch_add(1, std::memory_order_relaxed);
+    return FuseServer::HandleReadlink(node, in_header);
+  }
+
+ private:
+  testing::AssertionResult HandleRead(std::shared_ptr<Node> node,
+                                      const struct fuse_in_header& in_header,
+                                      const struct fuse_read_in* read_in) override {
+    read_count_.fetch_add(1, std::memory_order_relaxed);
+    return WriteDataResponse(in_header, "hello", 5);
+  }
+
+  testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                       const struct fuse_in_header& in_header,
+                                       const struct fuse_write_in* write_in,
+                                       const void* buffer) override {
+    write_count_.fetch_add(1, std::memory_order_relaxed);
+    fuse_write_out write_out = {.size = write_in->size};
+    return WriteStructResponse(in_header, write_out);
+  }
+
+  std::mutex mtx_;
+  std::optional<uint32_t> next_getattr_mode_ __TA_GUARDED(mtx_);
+  std::optional<uint32_t> next_open_flags_ __TA_GUARDED(mtx_);
+  std::atomic_bool lseek_enosys_ = false;
+  std::atomic_uint64_t getattr_count_ = 0;
+  std::atomic_uint64_t lookup_count_ = 0;
+  std::atomic_uint64_t open_count_ = 0;
+  std::atomic_uint64_t read_count_ = 0;
+  std::atomic_uint64_t write_count_ = 0;
+  std::atomic_uint64_t setattr_count_ = 0;
+  std::atomic_uint64_t xattr_count_ = 0;
+  std::atomic_uint64_t fallocate_count_ = 0;
+  std::atomic_uint64_t lseek_count_ = 0;
+  std::atomic_uint64_t poll_count_ = 0;
+  std::atomic_uint64_t link_count_ = 0;
+  std::atomic_uint64_t readlink_count_ = 0;
+  std::atomic_uint64_t flush_count_ = 0;
+};
+
+}  // namespace
+
+TEST_F(FuseServerTest, GetAttrModeTypeChangeMarksInodeBad) {
+  auto server = std::make_shared<MutatingGetAttrServer>();
+  server->fs().RootDir()->SetAttrValidDuration(60);
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetPermissions(0644);
+  file->SetSize(5);
+  file->SetEntryValidDuration(60);
+  file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string path = GetMountDir() + "/file";
+  fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+  fbl::unique_fd append_fd(open(path.c_str(), O_RDWR | O_APPEND));
+  ASSERT_TRUE(append_fd.is_valid()) << strerror(errno);
+  server->SetNextOpenFlags(FOPEN_DIRECT_IO);
+  fbl::unique_fd direct_fd(open(path.c_str(), O_RDWR));
+  ASSERT_TRUE(direct_fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  uint64_t getattr_before_bad = server->NonRootGetAttrCount();
+  EXPECT_GE(getattr_before_bad, 1u);
+
+  // Returning a different S_IFMT from FUSE_GETATTR must fail with EIO and mark the inode bad.
+  server->SetNextGetAttrMode(S_IFIFO | 0644);
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  uint64_t getattr_after_bad = server->NonRootGetAttrCount();
+  EXPECT_EQ(getattr_after_bad, getattr_before_bad + 1);
+
+  // Subsequent operations on the bad inode must fail with EIO without hitting the server, even
+  // though the server would now reply with S_IFREG again.
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_bad);
+
+  struct statx stx = {};
+  EXPECT_THAT(
+      syscall(SYS_statx, fd.get(), "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &stx),
+      SyscallFailsWithErrno(EIO));
+
+  char buf[16] = {};
+  EXPECT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->ReadCount(), 0u);
+  EXPECT_THAT(write(fd.get(), "x", 1), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(write(fd.get(), "", 0), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->WriteCount(), 0u);
+  EXPECT_THAT(fchmod(fd.get(), 0600), SyscallFailsWithErrno(EIO));
+  // No-op setattr calls (same cached mode or unchanged owner/group) must also fail with EIO.
+  EXPECT_THAT(fchmod(fd.get(), 0644), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fchown(fd.get(), -1, -1), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(ftruncate(fd.get(), 1), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->SetAttrCount(), 0u);
+  EXPECT_THAT(fsync(fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fdatasync(fd.get()), SyscallFailsWithErrno(EIO));
+  struct termios termios = {};
+  EXPECT_THAT(ioctl(fd.get(), TCGETS, &termios), SyscallFailsWithErrno(EIO));
+
+  // Unsupported `mmap(2)` (`MAP_SHARED` with `FOPEN_DIRECT_IO` on Linux, or non-passthrough FUSE
+  // on Starnix) must return `ENODEV` rather than `EIO` even when the inode is bad.
+  EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            direct_fd.get(), 0),
+              SyscallResultIsErrno(ENODEV));
+
+  // Extended attribute operations on a bad inode must fail with EIO without hitting the server.
+  EXPECT_THAT(fgetxattr(fd.get(), "user.foo", buf, sizeof(buf)), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fsetxattr(fd.get(), "user.foo", "bar", 3, 0), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(flistxattr(fd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fremovexattr(fd.get(), "user.foo"), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->XAttrCount(), 0u);
+
+  // Starnix rejects `fallocate(2)` on a bad FUSE inode with `EIO` without hitting the server,
+  // consistent with `read`, `write`, `truncate`, `fsync`, and xattrs; Linux still forwards
+  // `FUSE_FALLOCATE`.
+  if (test_helper::IsStarnix()) {
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 1), SyscallFailsWithErrno(EIO));
+    EXPECT_EQ(server->FallocateCount(), 0u);
+  } else {
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 1), SyscallSucceeds());
+    EXPECT_EQ(server->FallocateCount(), 1u);
+  }
+  EXPECT_EQ(server->XAttrCount(), 0u);
+
+  // `O_APPEND` writes (both non-empty and 0-byte writes) must fail immediately with EIO without
+  // issuing `FUSE_GETATTR` or `FUSE_WRITE`.
+  EXPECT_THAT(write(append_fd.get(), "x", 1), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(write(append_fd.get(), "", 0), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->WriteCount(), 0u);
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_bad);
+
+  // On Linux, `poll(2)` on a bad FUSE inode still sends `FUSE_POLL`; when the server replies
+  // `-ENOSYS`, Linux reports `POLLIN | POLLOUT`.
+  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN | POLLOUT, .revents = 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN | POLLOUT);
+  EXPECT_EQ(server->PollCount(), 1u);
+  // On Linux, `lseek(2)` with `SEEK_SET`/`SEEK_CUR` succeeds on a bad FUSE inode, `SEEK_DATA` and
+  // `SEEK_HOLE` forward `FUSE_LSEEK`, and `SEEK_END` refreshes size via `FUSE_GETATTR` (failing
+  // with `EIO` only when the refreshed attributes are invalid or have a mismatched `S_IFMT`, while
+  // keeping the inode bad).
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE), SyscallSucceedsWithValue(5));
+  EXPECT_THAT(lseek(fd.get(), 5, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
+  EXPECT_EQ(server->LseekCount(), 3u);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(5));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_bad + 1);
+  server->SetNextGetAttrMode(S_IFIFO | 0644);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_END), SyscallFailsWithErrno(EIO));
+  uint64_t getattr_after_seek = server->NonRootGetAttrCount();
+  EXPECT_EQ(getattr_after_seek, getattr_after_bad + 2);
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_seek);
+
+  // When `FUSE_LSEEK` returns `-ENOSYS`, `SEEK_DATA` and `SEEK_HOLE` fall back to refreshing
+  // size via `FUSE_GETATTR`, returning offsets on a valid `S_IFREG` reply and failing with `EIO`
+  // on a mismatched `S_IFIFO` reply (while keeping the inode bad).
+  server->SetLseekEnosys(true);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE), SyscallSucceedsWithValue(5));
+  EXPECT_EQ(server->LseekCount(), 4u);
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_seek + 2);
+  server->SetNextGetAttrMode(S_IFIFO | 0644);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA), SyscallFailsWithErrno(EIO));
+  server->SetNextGetAttrMode(S_IFIFO | 0644);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE), SyscallFailsWithErrno(EIO));
+  getattr_after_seek = server->NonRootGetAttrCount();
+  EXPECT_EQ(getattr_after_seek, getattr_after_bad + 6);
+  EXPECT_EQ(server->LseekCount(), 4u);
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_seek);
+
+  // Path-based lookup bypasses entry_valid when the cached inode is bad, and returns EIO on
+  // Starnix and newer Linux kernels while an open fd pins the bad inode and the server reports
+  // the same (nodeid, generation, S_IFMT). Older Linux kernels unhash the bad inode, so path
+  // lookups allocate a fresh healthy inode while open descriptors continue returning EIO.
+  uint64_t lookups_before_path_stat = server->LookupCount();
+  int path_stat_res = fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+  int path_stat_errno = errno;
+  bool path_lookup_stayed_bad = false;
+  if (RequiresHashedBadInode()) {
+    EXPECT_EQ(path_stat_res, -1);
+    EXPECT_EQ(path_stat_errno, EIO);
+    path_lookup_stayed_bad = true;
+  } else if (path_stat_res == -1) {
+    EXPECT_EQ(path_stat_errno, EIO);
+    path_lookup_stayed_bad = true;
+  } else {
+    EXPECT_EQ(path_stat_res, 0) << strerror(path_stat_errno);
+    EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  }
+  EXPECT_GT(server->LookupCount(), lookups_before_path_stat);
+  if (path_lookup_stayed_bad) {
+    EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_seek);
+    EXPECT_THAT(open(path.c_str(), O_RDONLY), SyscallFailsWithErrno(EIO));
+    // `O_ACCMODE` (3) skips read/write permission checks so `open` reaches `create_file_ops`.
+    EXPECT_THAT(open(path.c_str(), O_ACCMODE), SyscallFailsWithErrno(EIO));
+    EXPECT_EQ(server->OpenCount(), 3u);
+  } else {
+    EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_seek + 1);
+    fbl::unique_fd reopened_ro(open(path.c_str(), O_RDONLY));
+    EXPECT_TRUE(reopened_ro.is_valid()) << strerror(errno);
+    fbl::unique_fd reopened_accmode(open(path.c_str(), O_ACCMODE));
+    EXPECT_TRUE(reopened_accmode.is_valid()) << strerror(errno);
+    EXPECT_EQ(server->OpenCount(), 5u);
+    EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  }
+
+  // `link(2)` against a bad target inode still forwards `FUSE_LINK` when the destination
+  // directory is healthy.
+  std::string hardlink_path = GetMountDir() + "/bad_target_link";
+  EXPECT_THAT(link(path.c_str(), hardlink_path.c_str()), SyscallSucceeds());
+  EXPECT_EQ(server->LinkCount(), 1u);
+  if (path_lookup_stayed_bad) {
+    EXPECT_THAT(fstatat(AT_FDCWD, hardlink_path.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+                SyscallFailsWithErrno(EIO));
+  } else {
+    EXPECT_THAT(fstatat(AT_FDCWD, hardlink_path.c_str(), &st, AT_SYMLINK_NOFOLLOW),
+                SyscallSucceeds());
+    EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  }
+  EXPECT_THAT(unlink(hardlink_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  // Closing all open fds allows path lookups to evict the unreferenced bad inode and recover with
+  // a healthy inode without bumping generation. Closing bad fds must not send `FUSE_FLUSH`.
+  uint64_t flush_before_bad_close = server->FlushCount();
+  if (path_lookup_stayed_bad) {
+    EXPECT_EQ(flush_before_bad_close, 0u);
+  }
+  fd.reset();
+  append_fd.reset();
+  direct_fd.reset();
+  EXPECT_EQ(server->FlushCount(), flush_before_bad_close);
+  ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  fbl::unique_fd recovered_fd(open(path.c_str(), O_RDONLY));
+  ASSERT_TRUE(recovered_fd.is_valid()) << strerror(errno);
+
+  // Re-poisoning the recovered healthy inode via `lseek(SEEK_END)` marks it bad so a follow-up
+  // `fstat` fails with `EIO` without issuing another `FUSE_GETATTR`; bumping generation then
+  // replaces the cached entry with a fresh healthy node while `recovered_fd` remains bad.
+  server->SetNextGetAttrMode(S_IFIFO | 0644);
+  uint64_t getattr_before_recovered_seek = server->NonRootGetAttrCount();
+  EXPECT_THAT(lseek(recovered_fd.get(), 0, SEEK_END), SyscallFailsWithErrno(EIO));
+  uint64_t getattr_after_recovered_seek = server->NonRootGetAttrCount();
+  EXPECT_EQ(getattr_after_recovered_seek, getattr_before_recovered_seek + 1);
+  EXPECT_THAT(fstat(recovered_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after_recovered_seek);
+  file->IncrementGeneration();
+  ASSERT_THAT(fstatat(AT_FDCWD, path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+  EXPECT_THAT(fstat(recovered_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  recovered_fd.reset();
+  EXPECT_EQ(server->FlushCount(), flush_before_bad_close);
+}
+
+TEST_F(FuseServerTest, BadSymlinkReadlinkReturnsEio) {
+  auto server = std::make_shared<MutatingGetAttrServer>();
+  server->fs().RootDir()->SetAttrValidDuration(60);
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  constexpr std::string_view kTarget = "target_path";
+  std::shared_ptr<Symlink> sym = server->fs().AddSymlinkAtRoot("sym", std::string(kTarget));
+  sym->SetPermissions(0777);
+  sym->SetEntryValidDuration(60);
+  sym->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  // Bad symlink `readlinkat(sym_fd, ...)` must fail with EIO without sending `FUSE_READLINK`.
+  // Path-based `readlink` also returns EIO when bad inodes remain hashed.
+  std::string sym_path = GetMountDir() + "/sym";
+  fbl::unique_fd sym_fd(open(sym_path.c_str(), O_PATH | O_NOFOLLOW));
+  ASSERT_TRUE(sym_fd.is_valid()) << strerror(errno);
+  struct stat st = {};
+  ASSERT_THAT(lstat(sym_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, static_cast<off_t>(kTarget.size()));
+  server->SetNextGetAttrMode(S_IFREG | 0644);
+  EXPECT_THAT(fstat(sym_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  char buf[32] = {};
+  ssize_t path_readlink_len = readlink(sym_path.c_str(), buf, sizeof(buf));
+  int path_readlink_errno = errno;
+  if (RequiresHashedBadInode()) {
+    EXPECT_EQ(path_readlink_len, -1);
+    EXPECT_EQ(path_readlink_errno, EIO);
+    EXPECT_EQ(server->ReadlinkCount(), 0u);
+  } else if (path_readlink_len == -1) {
+    EXPECT_EQ(path_readlink_errno, EIO);
+    EXPECT_EQ(server->ReadlinkCount(), 0u);
+  } else {
+    EXPECT_EQ(path_readlink_len, static_cast<ssize_t>(kTarget.size()));
+    EXPECT_EQ(std::string_view(buf, static_cast<size_t>(path_readlink_len)), kTarget);
+    EXPECT_EQ(server->ReadlinkCount(), 1u);
+  }
+  uint64_t readlinks_before_fd = server->ReadlinkCount();
+  EXPECT_THAT(readlinkat(sym_fd.get(), "", buf, sizeof(buf)), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->ReadlinkCount(), readlinks_before_fd);
+}
+
+TEST_F(FuseServerTest, GetAttrSizeOverflowMarksInodeBad) {
+  class SizeOverflowGetAttrServer : public FuseServer {
+   public:
+    void TriggerSizeOverflow() { overflow_next_.store(true, std::memory_order_relaxed); }
+    uint64_t NonRootGetAttrCount() const { return getattr_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid == FUSE_ROOT_ID) {
+        return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+      }
+      getattr_count_.fetch_add(1, std::memory_order_relaxed);
+      fuse_attr_out attr_out = {};
+      node->PopulateAttr(attr_out);
+      if (overflow_next_.exchange(false, std::memory_order_relaxed)) {
+        attr_out.attr.size = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1;
+      }
+      return WriteStructResponse(in_header, attr_out);
+    }
+
+   private:
+    std::atomic_bool overflow_next_ = false;
+    std::atomic_uint64_t getattr_count_ = 0;
+  };
+
+  auto server = std::make_shared<SizeOverflowGetAttrServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetSize(5);
+  file->SetEntryValidDuration(60);
+  file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd fd(open((GetMountDir() + "/file").c_str(), O_RDONLY));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 5);
+  uint64_t getattr_before = server->NonRootGetAttrCount();
+
+  server->TriggerSizeOverflow();
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  uint64_t getattr_after = server->NonRootGetAttrCount();
+  EXPECT_EQ(getattr_after, getattr_before + 1);
+
+  EXPECT_THAT(fstat(fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->NonRootGetAttrCount(), getattr_after);
+
+  struct statx stx = {};
+  EXPECT_THAT(
+      syscall(SYS_statx, fd.get(), "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &stx),
+      SyscallFailsWithErrno(EIO));
+}
+
+TEST_F(FuseServerTest, SetAttrModeTypeChangeMarksInodeBad) {
+  class BadSetAttrServer : public FuseServer {
+   public:
+    uint64_t SetAttrCount() const { return setattr_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleSetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_setattr_in* setattr_in) override {
+      setattr_count_.fetch_add(1, std::memory_order_relaxed);
+      fuse_attr_out attr_out = {};
+      node->PopulateAttr(attr_out);
+      if ((setattr_in->valid & FATTR_SIZE) != 0) {
+        attr_out.attr.size = setattr_in->size;
+      }
+      attr_out.attr.mode = S_IFIFO | 0600;
+      return WriteStructResponse(in_header, attr_out);
+    }
+
+   private:
+    std::atomic_uint64_t setattr_count_ = 0;
+  };
+
+  auto server = std::make_shared<BadSetAttrServer>();
+  std::shared_ptr<File> chmod_file = server->fs().AddFileAtRoot("chmod_file");
+  chmod_file->SetPermissions(0644);
+  chmod_file->SetEntryValidDuration(60);
+  chmod_file->SetAttrValidDuration(60);
+
+  std::shared_ptr<File> trunc_file = server->fs().AddFileAtRoot("trunc_file");
+  trunc_file->SetPermissions(0644);
+  trunc_file->SetSize(20);
+  trunc_file->SetEntryValidDuration(60);
+  trunc_file->SetAttrValidDuration(60);
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd chmod_fd(open((GetMountDir() + "/chmod_file").c_str(), O_RDWR));
+  ASSERT_TRUE(chmod_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(fchmod(chmod_fd.get(), 0600), SyscallFailsWithErrno(EIO));
+  struct stat st = {};
+  EXPECT_THAT(fstat(chmod_fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  fbl::unique_fd trunc_fd(open((GetMountDir() + "/trunc_file").c_str(), O_RDWR));
+  ASSERT_TRUE(trunc_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(ftruncate(trunc_fd.get(), 10), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fstat(trunc_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  uint64_t setattr_after_trunc = server->SetAttrCount();
+  EXPECT_EQ(setattr_after_trunc, 2u);
+  // Cached size must remain untouched, and a follow-up `ftruncate` (after `HAS_NO_PRIVILEGES` was
+  // already cached by the first `ftruncate`) must fail with `EIO` without sending `FUSE_SETATTR`.
+  EXPECT_THAT(lseek(trunc_fd.get(), 0, SEEK_END), SyscallSucceedsWithValue(20));
+  EXPECT_THAT(ftruncate(trunc_fd.get(), 10), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->SetAttrCount(), setattr_after_trunc);
+}
+
+TEST_F(FuseServerTest, LookupAndRevalidateModeTypeChangeReplaceInode) {
+  class TypeChangingLookupServer : public FuseServer {
+   public:
+    void SetOverrideMode(const std::string& name, uint32_t mode) {
+      std::scoped_lock guard(mtx_);
+      override_modes_[name] = mode;
+    }
+
+   protected:
+    testing::AssertionResult HandleLookup(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      fuse_entry_out entry_out = {};
+      if (!HandleLookupInner(dir_node, in_header, name, entry_out)) {
+        return testing::AssertionSuccess();
+      }
+      {
+        std::scoped_lock guard(mtx_);
+        auto it = override_modes_.find(name);
+        if (it != override_modes_.end()) {
+          entry_out.attr.mode = it->second;
+        }
+      }
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+   private:
+    std::mutex mtx_;
+    std::unordered_map<std::string, uint32_t> override_modes_ __TA_GUARDED(mtx_);
+  };
+
+  auto server = std::make_shared<TypeChangingLookupServer>();
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  server->fs().RootDir()->SetAttrValidDuration(60);
+
+  // Hardlink case: two names share the same nodeid and generation, but the second lookup reports
+  // a different S_IFMT.
+  std::shared_ptr<File> link_file = server->fs().AddFileAtRoot("link1");
+  link_file->SetPermissions(0644);
+  link_file->SetEntryValidDuration(60);
+  link_file->SetAttrValidDuration(60);
+  server->fs().RootDir()->AddChild("link2", link_file);
+
+  // Revalidate case: entry_valid == 0 forces dentry revalidation on the second path walk.
+  std::shared_ptr<File> reval_file = server->fs().AddFileAtRoot("reval");
+  reval_file->SetPermissions(0644);
+  reval_file->SetEntryValidDuration(0);
+  reval_file->SetAttrValidDuration(60);
+
+  // Generation-change case: bumping generation while keeping S_IFMT unchanged must replace the
+  // inode and mark the previously open inode bad on lookup/revalidation.
+  std::shared_ptr<File> gen_file = server->fs().AddFileAtRoot("gen_reval");
+  gen_file->SetPermissions(0644);
+  gen_file->SetEntryValidDuration(0);
+  gen_file->SetAttrValidDuration(60);
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd link1_fd(open((GetMountDir() + "/link1").c_str(), O_RDONLY));
+  ASSERT_TRUE(link1_fd.is_valid()) << strerror(errno);
+
+  server->SetOverrideMode("link2", S_IFIFO | 0644);
+  struct stat st = {};
+  ASSERT_THAT(fstatat(AT_FDCWD, (GetMountDir() + "/link2").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFIFO | 0644));
+  EXPECT_THAT(fstat(link1_fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  fbl::unique_fd reval_fd(open((GetMountDir() + "/reval").c_str(), O_RDONLY));
+  ASSERT_TRUE(reval_fd.is_valid()) << strerror(errno);
+
+  server->SetOverrideMode("reval", S_IFDIR | 0755);
+  ASSERT_THAT(fstatat(AT_FDCWD, (GetMountDir() + "/reval").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFDIR | 0755));
+  EXPECT_THAT(fstat(reval_fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  fbl::unique_fd gen_fd(open((GetMountDir() + "/gen_reval").c_str(), O_RDONLY));
+  ASSERT_TRUE(gen_fd.is_valid()) << strerror(errno);
+  ASSERT_THAT(fstat(gen_fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+
+  gen_file->IncrementGeneration();
+  gen_file->SetPermissions(0600);
+  ASSERT_THAT(fstatat(AT_FDCWD, (GetMountDir() + "/gen_reval").c_str(), &st, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0600));
+  EXPECT_THAT(fstat(gen_fd.get(), &st), SyscallFailsWithErrno(EIO));
+}
+
+TEST_F(FuseServerTest, BadDirectoryOperationsReturnEio) {
+  class MutatingDirGetAttrServer : public MutatingGetAttrServer {
+   public:
+    uint64_t MkdirCount() const { return mkdir_count_.load(std::memory_order_relaxed); }
+    uint64_t UnlinkCount() const { return unlink_count_.load(std::memory_order_relaxed); }
+    uint64_t RenameCount() const { return rename_count_.load(std::memory_order_relaxed); }
+    uint64_t ReaddirCount() const { return readdir_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleMkdir(const std::shared_ptr<Node>& dir_node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_mkdir_in* mkdir_in,
+                                         const char* name) override {
+      mkdir_count_.fetch_add(1, std::memory_order_relaxed);
+      return MutatingGetAttrServer::HandleMkdir(dir_node, in_header, mkdir_in, name);
+    }
+
+    testing::AssertionResult HandleUnlink(const std::shared_ptr<Node>& dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const char* name) override {
+      unlink_count_.fetch_add(1, std::memory_order_relaxed);
+      return MutatingGetAttrServer::HandleUnlink(dir_node, in_header, name);
+    }
+
+    testing::AssertionResult HandleRename(const std::shared_ptr<Node>& source_dir_node,
+                                          const struct fuse_in_header& in_header,
+                                          const struct fuse_rename2_in* rename_in, const char* name,
+                                          const char* target_name) override {
+      rename_count_.fetch_add(1, std::memory_order_relaxed);
+      return MutatingGetAttrServer::HandleRename(source_dir_node, in_header, rename_in, name,
+                                                 target_name);
+    }
+
+    testing::AssertionResult HandleReaddir(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_read_in* read_in) override {
+      readdir_count_.fetch_add(1, std::memory_order_relaxed);
+      return MutatingGetAttrServer::HandleReaddir(node, in_header, read_in);
+    }
+
+   private:
+    std::atomic_uint64_t mkdir_count_ = 0;
+    std::atomic_uint64_t unlink_count_ = 0;
+    std::atomic_uint64_t rename_count_ = 0;
+    std::atomic_uint64_t readdir_count_ = 0;
+  };
+
+  auto server = std::make_shared<MutatingDirGetAttrServer>();
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  server->fs().RootDir()->SetAttrValidDuration(60);
+  std::shared_ptr<Directory> dir = server->fs().AddDirAtRoot("dir");
+  dir->SetPermissions(0755);
+  dir->SetEntryValidDuration(60);
+  dir->SetAttrValidDuration(0);
+  std::shared_ptr<File> child = server->fs().AddFileAt(dir, "child");
+  child->SetPermissions(0644);
+  child->SetEntryValidDuration(60);
+  child->SetAttrValidDuration(60);
+  std::shared_ptr<File> root_file = server->fs().AddFileAtRoot("root_file");
+  root_file->SetPermissions(0644);
+  root_file->SetEntryValidDuration(60);
+  root_file->SetAttrValidDuration(60);
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd root_fd(open(GetMountDir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(root_fd.is_valid()) << strerror(errno);
+  fbl::unique_fd dir_fd(open((GetMountDir() + "/dir").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(dir_fd.is_valid()) << strerror(errno);
+
+  // Cache `child` and `root_file` before marking `dir` bad so subsequent mutating directory
+  // operations exercise the bad-directory checks rather than lookup-only paths.
+  struct stat st = {};
+  ASSERT_THAT(fstatat(dir_fd.get(), "child", &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  ASSERT_THAT(fstatat(root_fd.get(), "root_file", &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  ASSERT_THAT(fstat(dir_fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFDIR | 0755));
+
+  server->SetNextGetAttrMode(S_IFREG | 0644);
+  EXPECT_THAT(fstat(dir_fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  char read_buf[16];
+  EXPECT_THAT(read(dir_fd.get(), read_buf, sizeof(read_buf)), SyscallFailsWithErrno(EISDIR));
+
+  struct pollfd pfd = {.fd = dir_fd.get(), .events = POLLIN | POLLOUT, .revents = 0};
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN | POLLOUT);
+  EXPECT_EQ(server->PollCount(), 0u);
+
+  char dirent_buf[4096];
+  EXPECT_THAT(syscall(SYS_getdents64, dir_fd.get(), dirent_buf, sizeof(dirent_buf)),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->ReaddirCount(), 0u);
+  struct termios termios = {};
+  EXPECT_THAT(ioctl(dir_fd.get(), TCGETS, &termios), SyscallFailsWithErrno(EIO));
+
+  // Mutating operations on a bad directory (including rename with bad `new_parent`) must fail with
+  // EIO without sending requests to the daemon.
+  EXPECT_THAT(mkdirat(dir_fd.get(), "sub", 0755), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(unlinkat(dir_fd.get(), "child", 0), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(renameat(root_fd.get(), "root_file", dir_fd.get(), "moved"),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(renameat(dir_fd.get(), "child", root_fd.get(), "moved_out"),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(linkat(root_fd.get(), "root_file", dir_fd.get(), "linked", 0),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->MkdirCount(), 0u);
+  EXPECT_EQ(server->UnlinkCount(), 0u);
+  EXPECT_EQ(server->RenameCount(), 0u);
+  EXPECT_EQ(server->LinkCount(), 0u);
+
+  // A path lookup touching the bad directory revalidates and evicts its cached directory entry and
+  // cached child `dir/child`, but must not mark the open directory dead (which would turn
+  // subsequent `getdents64` into `ENOENT` instead of `EIO`).
+  std::string dir_path = GetMountDir() + "/dir";
+  int dir_stat_res = fstatat(AT_FDCWD, dir_path.c_str(), &st, AT_SYMLINK_NOFOLLOW);
+  int dir_stat_errno = errno;
+  if (RequiresHashedBadInode()) {
+    EXPECT_EQ(dir_stat_res, -1);
+    EXPECT_EQ(dir_stat_errno, EIO);
+  } else if (dir_stat_res == -1) {
+    EXPECT_EQ(dir_stat_errno, EIO);
+  } else {
+    EXPECT_EQ(dir_stat_res, 0) << strerror(dir_stat_errno);
+    EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFDIR | 0755));
+  }
+  EXPECT_THAT(syscall(SYS_getdents64, dir_fd.get(), dirent_buf, sizeof(dirent_buf)),
+              SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->ReaddirCount(), 0u);
+
+  // Closing `dir_fd` drops the last reference to the bad directory inode (`dir/child` was already
+  // evicted during the earlier revalidation), so subsequent lookups recover cleanly.
+  dir_fd.reset();
+  ASSERT_THAT(fstatat(AT_FDCWD, dir_path.c_str(), &st, AT_SYMLINK_NOFOLLOW), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFDIR | 0755));
+  fbl::unique_fd recovered_dir_fd(open(dir_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(recovered_dir_fd.is_valid()) << strerror(errno);
+  EXPECT_THAT(syscall(SYS_getdents64, recovered_dir_fd.get(), dirent_buf, sizeof(dirent_buf)),
+              SyscallSucceeds());
+  ASSERT_THAT(fstatat(recovered_dir_fd.get(), "child", &st, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+}
+
+TEST_F(FuseServerTest, BadRootInodeStillAllowsFstatfs) {
+  class BadRootGetAttrServer : public FuseServer {
+   public:
+    void MutateNextRootGetAttr() { mutate_root_.store(true, std::memory_order_relaxed); }
+    uint64_t RootGetAttrCount() const {
+      return root_getattr_count_.load(std::memory_order_relaxed);
+    }
+    uint64_t StatfsCount() const { return statfs_count_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid == FUSE_ROOT_ID) {
+        root_getattr_count_.fetch_add(1, std::memory_order_relaxed);
+        fuse_attr_out attr_out = {};
+        node->PopulateAttr(attr_out);
+        if (mutate_root_.exchange(false, std::memory_order_relaxed)) {
+          attr_out.attr.mode = S_IFREG | 0644;
+        }
+        return WriteStructResponse(in_header, attr_out);
+      }
+      return FuseServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+
+    testing::AssertionResult HandleStatfs(const std::shared_ptr<Node>& node,
+                                          const struct fuse_in_header& in_header) override {
+      statfs_count_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleStatfs(node, in_header);
+    }
+
+   private:
+    std::atomic_bool mutate_root_ = false;
+    std::atomic_uint64_t root_getattr_count_ = 0;
+    std::atomic_uint64_t statfs_count_ = 0;
+  };
+
+  auto server = std::make_shared<BadRootGetAttrServer>();
+  server->fs().RootDir()->SetPermissions(0755);
+  server->fs().RootDir()->SetAttrValidDuration(0);
+  server->fs().RootDir()->SetEntryValidDuration(60);
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("file");
+  file->SetPermissions(0644);
+  file->SetEntryValidDuration(60);
+  file->SetAttrValidDuration(60);
+
+  ASSERT_TRUE(Mount(server));
+
+  fbl::unique_fd root_fd(open(GetMountDir().c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(root_fd.is_valid()) << strerror(errno);
+  fbl::unique_fd file_fd(open((GetMountDir() + "/file").c_str(), O_RDONLY));
+  ASSERT_TRUE(file_fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  server->MutateNextRootGetAttr();
+  EXPECT_THAT(fstat(root_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  uint64_t getattr_after_bad = server->RootGetAttrCount();
+  EXPECT_THAT(fstat(root_fd.get(), &st), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(server->RootGetAttrCount(), getattr_after_bad);
+
+  struct statfs sfs = {};
+  ASSERT_THAT(fstatfs(root_fd.get(), &sfs), SyscallSucceeds());
+  EXPECT_EQ(static_cast<uint64_t>(sfs.f_type), static_cast<uint64_t>(FUSE_SUPER_MAGIC));
+  EXPECT_EQ(sfs.f_bsize, 4096);
+  ASSERT_THAT(fstatfs(file_fd.get(), &sfs), SyscallSucceeds());
+  EXPECT_EQ(static_cast<uint64_t>(sfs.f_type), static_cast<uint64_t>(FUSE_SUPER_MAGIC));
+  EXPECT_EQ(server->StatfsCount(), 2u);
+}
+
+TEST_F(FuseServerTest, InvalidLinkReplyDoesNotPoisonTarget) {
+  class BadLinkReplyServer : public FuseServer {
+   public:
+    void SetReplyMode(uint32_t mode) { reply_mode_.store(mode, std::memory_order_relaxed); }
+    void SetReplySize(uint64_t size) { reply_size_.store(size, std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleLink(const std::shared_ptr<Node>& dir_node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_link_in* link_in,
+                                        const char* name) override {
+      auto target_node = fs().Lookup(link_in->oldnodeid);
+      if (!target_node) {
+        return WriteDataFreeResponse(in_header, -ENOENT);
+      }
+      fuse_entry_out entry_out = {};
+      target_node->PopulateEntry(entry_out);
+      entry_out.attr.mode = reply_mode_.load(std::memory_order_relaxed);
+      entry_out.attr.size = reply_size_.load(std::memory_order_relaxed);
+      return WriteStructResponse(in_header, entry_out);
+    }
+
+   private:
+    std::atomic_uint32_t reply_mode_ = static_cast<uint32_t>(S_IFIFO) | 0644u;
+    std::atomic_uint64_t reply_size_ = 5;
+  };
+
+  auto server = std::make_shared<BadLinkReplyServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("target");
+  file->SetPermissions(0644);
+  file->SetSize(5);
+  file->SetEntryValidDuration(60);
+  file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+
+  std::string target_path = GetMountDir() + "/target";
+  fbl::unique_fd fd(open(target_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+
+  // Mismatched S_IFMT in FUSE_LINK reply must fail with EIO without marking the target inode bad.
+  server->SetReplyMode(static_cast<uint32_t>(S_IFIFO) | 0644u);
+  server->SetReplySize(5);
+  EXPECT_THAT(link(target_path.c_str(), (GetMountDir() + "/bad_type_link").c_str()),
+              SyscallFailsWithErrno(EIO));
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+
+  // Invalid size (> INT64_MAX) in FUSE_LINK reply must also fail with EIO without poisoning target.
+  server->SetReplyMode(static_cast<uint32_t>(S_IFREG) | 0644u);
+  server->SetReplySize(static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1);
+  EXPECT_THAT(link(target_path.c_str(), (GetMountDir() + "/bad_size_link").c_str()),
+              SyscallFailsWithErrno(EIO));
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode, static_cast<mode_t>(S_IFREG | 0644));
+}
+
+TEST_F(FuseServerTest, PassthroughBadInode) {
+  class PassthroughBadInodeServer : public PassthroughMmapServer {
+   public:
+    void SetNextGetAttrMode(uint32_t mode) {
+      std::scoped_lock guard(attr_mtx_);
+      next_getattr_mode_ = mode;
+    }
+
+   protected:
+    testing::AssertionResult HandleGetAttr(const std::shared_ptr<Node>& node,
+                                           const struct fuse_in_header& in_header,
+                                           const struct fuse_getattr_in* getattr_in) override {
+      if (in_header.nodeid != FUSE_ROOT_ID) {
+        std::optional<uint32_t> override_mode;
+        {
+          std::scoped_lock guard(attr_mtx_);
+          override_mode = next_getattr_mode_;
+          next_getattr_mode_.reset();
+        }
+        if (override_mode.has_value()) {
+          fuse_attr_out attr_out = {};
+          node->PopulateAttr(attr_out);
+          attr_out.attr.mode = *override_mode;
+          return WriteStructResponse(in_header, attr_out);
+        }
+      }
+      return PassthroughMmapServer::HandleGetAttr(node, in_header, getattr_in);
+    }
+
+   private:
+    std::mutex attr_mtx_;
+    std::optional<uint32_t> next_getattr_mode_ __TA_GUARDED(attr_mtx_);
+  };
+
+  auto server = std::make_shared<PassthroughBadInodeServer>();
+  std::shared_ptr<File> pt_file = server->fs().AddFileAtRoot("passthrough_file");
+  ASSERT_TRUE(pt_file);
+  pt_file->SetSize(4096);
+  pt_file->SetPermissions(0666);
+  pt_file->SetAttrValidDuration(0);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+  if (!server->kernel_supports_passthrough()) {
+    ASSERT_FALSE(test_helper::IsStarnix());
+    GTEST_SKIP() << "FUSE passthrough is not supported by the kernel";
+  }
+
+  test_helper::ScopedTempFD backing_fd;
+  ASSERT_TRUE(backing_fd.is_valid());
+
+  ASSERT_THAT(ftruncate(backing_fd.fd(), 4096), SyscallSucceeds());
+  const char test_data[] = "FUSE Passthrough Bad Inode Data";
+  ASSERT_THAT(pwrite(backing_fd.fd(), test_data, sizeof(test_data), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(test_data))));
+
+  int backing_fd_raw = backing_fd.fd();
+  int passthrough_id =
+      ioctl(server->fuse_fd().get(), FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2, &backing_fd_raw);
+  ASSERT_THAT(passthrough_id, SyscallSucceedsWithValue(testing::Gt(0)));
+  server->SetPassthrough(pt_file, static_cast<uint32_t>(passthrough_id));
+
+  std::string pt_path = GetMountDir() + "/passthrough_file";
+  fbl::unique_fd pt_client_fd(open(pt_path.c_str(), O_RDWR));
+  ASSERT_TRUE(pt_client_fd.is_valid()) << strerror(errno);
+
+  // Sanity-check healthy passthrough read and write before marking the inode bad. The healthy
+  // write also caches `HAS_NO_PRIVILEGES`, ensuring the post-bad `write` below reaches
+  // `FuseFileObject::write`'s `is_bad` guard rather than failing earlier in privilege clearing.
+  char read_buf[64] = {};
+  ASSERT_THAT(pread(pt_client_fd.get(), read_buf, sizeof(test_data), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(test_data))));
+  EXPECT_STREQ(read_buf, test_data);
+  ASSERT_THAT(pwrite(pt_client_fd.get(), test_data, sizeof(test_data), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(test_data))));
+
+  // Mark the passthrough inode bad via a mismatched S_IFMT in FUSE_GETATTR.
+  struct stat st = {};
+  server->SetNextGetAttrMode(S_IFIFO | 0666);
+  EXPECT_THAT(fstat(pt_client_fd.get(), &st), SyscallFailsWithErrno(EIO));
+
+  // Once marked bad, passthrough read, write, fsync, and fdatasync must fail with EIO without
+  // delegating to the backing file.
+  EXPECT_THAT(read(pt_client_fd.get(), read_buf, sizeof(read_buf)), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(write(pt_client_fd.get(), "X", 1), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fsync(pt_client_fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fdatasync(pt_client_fd.get()), SyscallFailsWithErrno(EIO));
+
+  memset(read_buf, 0, sizeof(read_buf));
+  ASSERT_THAT(pread(backing_fd.fd(), read_buf, sizeof(test_data), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(test_data))));
+  EXPECT_STREQ(read_buf, test_data);
+
+  // `mmap(2)` on a bad passthrough FUSE inode still delegates to the backing file.
+  auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, pt_client_fd.get(), 0));
+  EXPECT_STREQ(mapping.as<const char>(), test_data);
+
+  const char modified_data[] = "Modified Bad Passthrough Mmap!";
+  memcpy(mapping.mapping(), modified_data, sizeof(modified_data));
+  ASSERT_THAT(msync(mapping.mapping(), 4096, MS_SYNC), SyscallSucceeds());
+  mapping.Unmap();
+
+  memset(read_buf, 0, sizeof(read_buf));
+  ASSERT_THAT(pread(backing_fd.fd(), read_buf, sizeof(modified_data), 0),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(modified_data))));
+  EXPECT_STREQ(read_buf, modified_data);
+}
+
+TEST_F(FuseServerTest, WriteEnforcesOSyncAndODSync) {
+  class SyncTrackingServer : public FuseServer {
+   public:
+    void SetFsyncError(int err) { fsync_error_.store(err, std::memory_order_relaxed); }
+
+    std::vector<uint32_t> TakeFsyncFlags() {
+      std::lock_guard guard(fsync_mtx_);
+      std::vector<uint32_t> result;
+      result.swap(fsync_flags_);
+      return result;
+    }
+
+   protected:
+    testing::AssertionResult HandleRead(std::shared_ptr<Node> node,
+                                        const struct fuse_in_header& in_header,
+                                        const struct fuse_read_in* read_in) override {
+      std::string data(read_in->size, 'a');
+      return WriteDataResponse(in_header, data.data(), data.size());
+    }
+
+    testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_write_in* write_in,
+                                         const void* buffer) override {
+      max_size_ = std::max(max_size_, static_cast<size_t>(write_in->offset) + write_in->size);
+      node->SetSize(max_size_);
+
+      fuse_write_out write_out = {
+          .size = write_in->size,
+      };
+      return WriteStructResponse(in_header, write_out);
+    }
+
+    testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_fsync_in* fsync_in) override {
+      {
+        std::lock_guard guard(fsync_mtx_);
+        fsync_flags_.push_back(fsync_in->fsync_flags);
+      }
+      int err = fsync_error_.load(std::memory_order_relaxed);
+      return WriteDataFreeResponse(in_header, err == 0 ? 0 : -err);
+    }
+
+   private:
+    size_t max_size_ = 0;
+    std::mutex fsync_mtx_;
+    std::vector<uint32_t> fsync_flags_;
+    std::atomic_int fsync_error_ = 0;
+  };
+
+  auto server = std::make_shared<SyncTrackingServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("sync_file");
+  ASSERT_TRUE(file);
+  file->SetPermissions(0666);
+
+  constexpr char kPayload[] = "hello";
+  constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+  std::shared_ptr<File> copy_src_file = server->fs().AddFileAtRoot("copy_src");
+  ASSERT_TRUE(copy_src_file);
+  copy_src_file->SetPermissions(0666);
+  copy_src_file->SetSize(kPayloadLen);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path = GetMountDir() + "/sync_file";
+  const std::string copy_src_path = GetMountDir() + "/copy_src";
+
+  // O_SYNC sends FUSE_FSYNC with fsync_flags == 0 for write, pwrite, writev, and skips 0-byte
+  // writes.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, 0), 0);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+
+    EXPECT_EQ(pwrite(fd.get(), kPayload, kPayloadLen, 0), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+
+    struct iovec iov[] = {
+        {.iov_base = const_cast<char*>("ab"), .iov_len = 2},
+        {.iov_base = const_cast<char*>("cd"), .iov_len = 2},
+    };
+    EXPECT_EQ(writev(fd.get(), iov, std::size(iov)), 4);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // O_DSYNC sends FUSE_FSYNC with FUSE_FSYNC_FDATASYNC for write, pwrite, writev, and skips
+  // 0-byte writes.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_DSYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, 0), 0);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+
+    EXPECT_EQ(pwrite(fd.get(), kPayload, kPayloadLen, 0), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+
+    struct iovec iov[] = {
+        {.iov_base = const_cast<char*>("ef"), .iov_len = 2},
+        {.iov_base = const_cast<char*>("gh"), .iov_len = 2},
+    };
+    EXPECT_EQ(writev(fd.get(), iov, std::size(iov)), 4);
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+  }
+
+  // Bare __O_SYNC (without O_DSYNC) is normalized to full O_SYNC.
+  {
+    constexpr int kBareOSync = O_SYNC & ~O_DSYNC;
+    ASSERT_NE(kBareOSync, 0);
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | kBareOSync));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    int fl = fcntl(fd.get(), F_GETFL);
+    ASSERT_NE(fl, -1) << strerror(errno);
+    EXPECT_EQ(fl & O_SYNC, O_SYNC);
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // Plain writes without O_SYNC or O_DSYNC do not send FUSE_FSYNC.
+  {
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::IsEmpty());
+  }
+
+  // Multi-page sendfile to an O_SYNC file sends a single FUSE_FSYNC at the end rather than one
+  // per page.
+  {
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
+    const size_t copy_size = page_size * 2;
+    test_helper::ScopedTempFD src_file;
+    ASSERT_TRUE(src_file);
+    std::vector<char> src_data(copy_size, 'x');
+    ASSERT_EQ(write(src_file.fd(), src_data.data(), src_data.size()),
+              static_cast<ssize_t>(src_data.size()));
+    ASSERT_EQ(lseek(src_file.fd(), 0, SEEK_SET), 0);
+
+    fbl::unique_fd dst_fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(dst_fd.is_valid()) << strerror(errno);
+    EXPECT_EQ(sendfile(dst_fd.get(), src_file.fd(), nullptr, copy_size),
+              static_cast<ssize_t>(copy_size));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+  }
+
+  // EIO from FUSE_FSYNC propagates to write(), splice(), sendfile(), and copy_file_range(), and
+  // suppresses IN_MODIFY.
+  {
+    fbl::unique_fd inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+    ASSERT_TRUE(inotify_fd.is_valid()) << strerror(errno);
+    ASSERT_GE(inotify_add_watch(inotify_fd.get(), path.c_str(), IN_MODIFY), 0) << strerror(errno);
+
+    fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_SYNC));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    server->SetFsyncError(EIO);
+    ASSERT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+    EXPECT_THAT(write(fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+
+    {
+      fbl::unique_fd dsync_fd(open(path.c_str(), O_RDWR | O_DSYNC));
+      ASSERT_TRUE(dsync_fd.is_valid()) << strerror(errno);
+      ASSERT_EQ(lseek(dsync_fd.get(), 0, SEEK_CUR), 0);
+      EXPECT_THAT(write(dsync_fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+      EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(FUSE_FSYNC_FDATASYNC));
+      EXPECT_EQ(lseek(dsync_fd.get(), 0, SEEK_CUR), 0);
+    }
+
+    {
+      fbl::unique_fd append_fd(open(path.c_str(), O_RDWR | O_APPEND | O_SYNC));
+      ASSERT_TRUE(append_fd.is_valid()) << strerror(errno);
+      ASSERT_EQ(lseek(append_fd.get(), 0, SEEK_CUR), 0);
+      EXPECT_THAT(write(append_fd.get(), kPayload, kPayloadLen), SyscallFailsWithErrno(EIO));
+      EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+      EXPECT_EQ(lseek(append_fd.get(), 0, SEEK_CUR), 0);
+    }
+
+    char event_buf[256];
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    test_helper::ScopedPipe pipe;
+    ASSERT_EQ(write(pipe.WriteSide().get(), kPayload, kPayloadLen),
+              static_cast<ssize_t>(kPayloadLen));
+
+    EXPECT_THAT(splice(pipe.ReadSide().get(), nullptr, fd.get(), nullptr, kPayloadLen, 0),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    test_helper::ScopedTempFD sendfile_src;
+    ASSERT_TRUE(sendfile_src);
+    ASSERT_EQ(write(sendfile_src.fd(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    off_t off_in = 0;
+    EXPECT_THAT(sendfile(fd.get(), sendfile_src.fd(), &off_in, kPayloadLen),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(off_in, 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    fbl::unique_fd copy_src_fd(open(copy_src_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(copy_src_fd.is_valid()) << strerror(errno);
+    off_t copy_off_in = 0;
+    off_t copy_off_out = 0;
+    EXPECT_THAT(syscall(__NR_copy_file_range, copy_src_fd.get(), &copy_off_in, fd.get(),
+                        &copy_off_out, kPayloadLen, 0),
+                SyscallFailsWithErrno(EIO));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(copy_off_in, 0);
+    EXPECT_EQ(copy_off_out, 0);
+    EXPECT_THAT(read(inotify_fd.get(), event_buf, sizeof(event_buf)),
+                SyscallFailsWithErrno(EAGAIN));
+
+    server->SetFsyncError(0);
+    EXPECT_EQ(write(fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    ssize_t event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    struct inotify_event event = {};
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+
+    EXPECT_EQ(syscall(__NR_copy_file_range, copy_src_fd.get(), &copy_off_in, fd.get(),
+                      &copy_off_out, kPayloadLen, 0),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(copy_off_in, static_cast<off_t>(kPayloadLen));
+    EXPECT_EQ(copy_off_out, static_cast<off_t>(kPayloadLen));
+    event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+
+    const off_t offset_before_splice = lseek(fd.get(), 0, SEEK_CUR);
+    ASSERT_GE(offset_before_splice, 0) << strerror(errno);
+    ASSERT_EQ(write(pipe.WriteSide().get(), kPayload, kPayloadLen),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_EQ(splice(pipe.ReadSide().get(), nullptr, fd.get(), nullptr, kPayloadLen, 0),
+              static_cast<ssize_t>(kPayloadLen));
+    EXPECT_THAT(server->TakeFsyncFlags(), testing::ElementsAre(0u));
+    EXPECT_EQ(lseek(fd.get(), 0, SEEK_CUR), offset_before_splice + static_cast<off_t>(kPayloadLen));
+    event_len = read(inotify_fd.get(), event_buf, sizeof(event_buf));
+    ASSERT_GE(event_len, static_cast<ssize_t>(sizeof(struct inotify_event))) << strerror(errno);
+    memcpy(&event, event_buf, sizeof(event));
+    EXPECT_NE(event.mask & IN_MODIFY, 0u);
+  }
+}
+
+TEST_F(FuseServerTest, WriteOSyncAndODSyncIgnoresFsyncEnosys) {
+  class EnosysFsyncServer : public FuseServer {
+   public:
+    int fsync_calls() const { return fsync_calls_.load(std::memory_order_relaxed); }
+
+   protected:
+    testing::AssertionResult HandleFsync(const std::shared_ptr<Node>& node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_fsync_in* fsync_in) override {
+      fsync_calls_.fetch_add(1, std::memory_order_relaxed);
+      return FuseServer::HandleFsync(node, in_header, fsync_in);
+    }
+
+   private:
+    testing::AssertionResult HandleWrite(std::shared_ptr<Node> node,
+                                         const struct fuse_in_header& in_header,
+                                         const struct fuse_write_in* write_in,
+                                         const void* buffer) override {
+      max_size_ = std::max(max_size_, static_cast<size_t>(write_in->offset) + write_in->size);
+      node->SetSize(max_size_);
+      fuse_write_out write_out = {
+          .size = write_in->size,
+      };
+      return WriteStructResponse(in_header, write_out);
+    }
+
+    size_t max_size_ = 0;
+    std::atomic_int fsync_calls_ = 0;
+  };
+
+  auto server = std::make_shared<EnosysFsyncServer>();
+  std::shared_ptr<File> file = server->fs().AddFileAtRoot("sync_enosys_file");
+  ASSERT_TRUE(file);
+  file->SetPermissions(0666);
+
+  ASSERT_TRUE(Mount(server));
+  server->WaitForInit();
+
+  const std::string path = GetMountDir() + "/sync_enosys_file";
+  constexpr char kPayload[] = "hello";
+  constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+
+  fbl::unique_fd sync_fd(open(path.c_str(), O_RDWR | O_SYNC));
+  ASSERT_TRUE(sync_fd.is_valid()) << strerror(errno);
+  EXPECT_EQ(write(sync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
+
+  // Subsequent O_SYNC / O_DSYNC writes succeed and skip FUSE_FSYNC once ENOSYS is cached.
+  EXPECT_EQ(write(sync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
+
+  fbl::unique_fd dsync_fd(open(path.c_str(), O_RDWR | O_DSYNC));
+  ASSERT_TRUE(dsync_fd.is_valid()) << strerror(errno);
+  EXPECT_EQ(write(dsync_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+  EXPECT_EQ(server->fsync_calls(), 1);
 }

@@ -57,7 +57,7 @@ rustc_staticlib("beads_rust_example_staticlib") {
 rustc_cdylib("beads_rust_example_cdylib") {
   crate_name = "beads_rust_example_cdylib"
   edition = "2024"
-  source_root = "src/lib.rs"
-  sources = [ "src/lib.rs" ]
+  source_root = "src/cdylib.rs"
+  sources = [ "src/cdylib.rs" ]
   deps = [ ":beads_rust_example_lib" ]
 }

@@ -6,92 +6,9 @@ assert(target_cpu == "arm64", "The aml-g12-tdm driver is only valid on arm64.")
 
 import("//build/bazel/bazel_fuchsia_test_package.gni")
 import("//build/bazel/drivers/bazel_driver_package.gni")
-import("//build/bazel/wrappers.gni")
-import("//build/bind/bind.gni")
 import("//build/drivers.gni")
-import("//build/toolchain/variant_tags.gni")
 
 # TDM driver.
-fuchsia_driver_dml("aml-g12-tdm-dml") {
-  dml = "meta/aml-g12-tdm.dml"
-  driver_name = "aml-g12-tdm"
-}
-
-fuchsia_driver_dml("aml-g12-tdm-dai-dml") {
-  dml = "meta/aml-g12-tdm-dai.dml"
-  driver_name = "aml-g12-tdm-dai"
-}
-
-driver_bind_rules("aml-g12-tdm-bind") {
-  dml_label = ":aml-g12-tdm-dml"
-  bind_output = "aml-g12-tdm.bindbc"
-  deps = [ "//src/devices/bind/fuchsia" ]
-}
-
-source_set("aml-tdm-config-device") {
-  sources = [
-    "aml-tdm-config-device.cc",
-    "aml-tdm-config-device.h",
-  ]
-  public_deps = [
-    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
-    "//src/devices/lib/amlogic",
-  ]
-}
-
-source_set("aml-g12-tdm-source") {
-  configs += [
-    "//build/config:all_source",
-    "//build/config/fuchsia:enable_zircon_asserts",
-  ]
-  sources = [
-    "audio-stream.cc",
-    "audio-stream.h",
-  ]
-  deps = [
-    "//sdk/lib/driver/mmio/cpp",
-    "//sdk/lib/memory_barriers",
-    "//src/devices/lib/driver",
-    "//src/media/audio/drivers/lib/audio-proto-utils",
-    "//src/media/audio/lib/simple-codec",
-    "//zircon/system/ulib/inspect",
-    "//zircon/system/ulib/pretty",
-    "//zircon/system/ulib/sync",
-  ]
-  public_deps = [
-    ":aml-tdm-config-device",
-    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
-    "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
-    "//sdk/lib/driver/platform-device/cpp",
-    "//src/lib/ddk",
-    "//src/lib/ddktl",
-    "//src/media/audio/drivers/lib/audio-driver-proto",
-    "//src/media/audio/lib/simple-audio-stream",
-    "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/fzl",
-    "//zircon/system/ulib/zx",
-  ]
-}
-
-fuchsia_cc_driver("aml-g12-tdm-driver") {
-  legacy = true
-  output_name = "aml-g12-tdm"
-  deps = [
-    ":aml-g12-tdm-bind",
-    ":aml-g12-tdm-source",
-  ]
-
-  # TODO(https://fxbug.dev/42176699): This target uses mutable tables which are deprecated,
-  # rather than builders.
-  configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
-}
-
-fuchsia_driver_component("aml-g12-tdm") {
-  component_name = "aml-g12-tdm"
-  deps = [ ":aml-g12-tdm-driver" ]
-  dml_label = ":aml-g12-tdm-dml"
-}
-
 fuchsia_driver_package("aml-g12-tdm-package") {
   package_name = "aml-g12-tdm"
   export_to_bazel = true
@@ -99,62 +16,6 @@ fuchsia_driver_package("aml-g12-tdm-package") {
 }
 
 # DAI driver.
-driver_bind_rules("aml-g12-tdm-dai-bind") {
-  dml_label = ":aml-g12-tdm-dai-dml"
-  bind_output = "aml-g12-tdm-dai.bindbc"
-  deps = [ "//src/devices/bind/fuchsia" ]
-}
-
-source_set("aml-g12-tdm-dai-source") {
-  configs += [
-    "//build/config:all_source",
-    "//build/config/fuchsia:enable_zircon_asserts",
-  ]
-  sources = [
-    "dai.cc",
-    "dai.h",
-  ]
-  deps = [
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/driver/mmio/cpp",
-    "//sdk/lib/driver/platform-device/cpp",
-    "//sdk/lib/fit-promise",
-    "//sdk/lib/memory_barriers",
-    "//src/devices/lib/amlogic",
-    "//src/devices/lib/driver",
-    "//zircon/system/ulib/fbl",
-  ]
-  public_deps = [
-    ":aml-tdm-config-device",
-    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
-    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//src/lib/ddk",
-    "//src/lib/ddktl",
-    "//zircon/system/ulib/fzl",
-    "//zircon/system/ulib/zx",
-
-    # TODO(andresoportus): Remove dependency on TLS (maybe done by C++ bindings
-    # unification).
-    "//sdk/lib/async-loop:async-loop-default",
-  ]
-}
-
-fuchsia_cc_driver("aml-g12-tdm-dai-driver") {
-  legacy = true
-  output_name = "aml-g12-tdm-dai"
-  deps = [
-    ":aml-g12-tdm-dai-bind",
-    ":aml-g12-tdm-dai-source",
-  ]
-}
-
-fuchsia_driver_component("aml-g12-tdm-dai") {
-  component_name = "aml-g12-tdm-dai"
-  deps = [ ":aml-g12-tdm-dai-driver" ]
-  dml_label = ":aml-g12-tdm-dai-dml"
-}
-
 fuchsia_driver_package("aml-g12-tdm-dai-package") {
   package_name = "aml-g12-tdm-dai"
   export_to_bazel = true
@@ -174,20 +35,6 @@ bazel_driver_package("aml-g12-composite-bazel-package") {
     "composite-server.h",
     "meta/aml-g12-composite.dml",
   ]
-}
-
-# The composite driver component is built by Bazel from
-# meta/aml-g12-composite.dml via `dml_outputs`. This GN target drives GN bind
-# rules and manifest compilation.
-fuchsia_driver_dml("aml-g12-composite-dml") {
-  dml = "meta/aml-g12-composite.dml"
-  driver_name = "aml-g12-composite"
-}
-
-driver_bind_rules("aml-g12-composite-bind") {
-  dml_label = ":aml-g12-composite-dml"
-  bind_output = "aml-g12-composite.bindbc"
-  deps = [ "//src/devices/bind/fuchsia" ]
 }
 
 bazel_fuchsia_test_package("aml-g12-composite-test") {
@@ -210,7 +57,182 @@ group("tests") {
   deps = [
     ":aml-g12-composite-dml_manifest",
     ":aml-g12-composite-test",
-    "test:dai-test-package",
-    "test:stream-test-package",
+  ]
+}
+
+## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
+#
+#  ________  _________  ________  ________
+# |\   ____\|\___   ___\\   __  \|\   __  \
+# \ \  \___|\|___ \  \_\ \  \|\  \ \  \|\  \
+#  \ \_____  \   \ \  \ \ \  \\\  \ \   ____\
+#   \|____|\  \   \ \  \ \ \  \\\  \ \  \___|
+#     ____\_\  \   \ \__\ \ \_______\ \__\
+#    |\_________\   \|__|  \|_______|\|__|
+#    \|_________|
+#
+#
+# AUTO-GENERATED - DO NOT EDIT
+#
+# The targets below are auto-generated based on the targets defined in the
+# BUILD.bazel file from the same directory. If you made changes to targets in
+# Bazel, instead of editing this file manually, run:
+#
+#   > fx bazel2gn
+#
+# Please do NOT edit this file directly. Instead, edit the BUILD.bazel file and
+# rerun bazel2gn.
+
+import("//build/tools/bazel2gn/bazel_migration.gni")
+
+fuchsia_driver_dml("aml-g12-composite-dml") {
+  dml = "meta/aml-g12-composite.dml"
+  driver_name = "aml-g12-composite"
+}
+
+driver_bind_rules("aml-g12-composite-bind") {
+  bind_output = "aml-g12-composite.bindbc"
+  dml_label = ":aml-g12-composite-dml"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+fuchsia_driver_dml("aml-g12-tdm-dml") {
+  dml = "meta/aml-g12-tdm.dml"
+  driver_name = "aml-g12-tdm"
+}
+
+fuchsia_driver_dml("aml-g12-tdm-dai-dml") {
+  dml = "meta/aml-g12-tdm-dai.dml"
+  driver_name = "aml-g12-tdm-dai"
+}
+
+driver_bind_rules("aml-g12-tdm-bind") {
+  bind_output = "aml-g12-tdm.bindbc"
+  dml_label = ":aml-g12-tdm-dml"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+source_set("aml-tdm-config-device") {
+  sources = [ "aml-tdm-config-device.cc" ]
+  public = [ "aml-tdm-config-device.h" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+    "//src/devices/lib/amlogic",
+  ]
+}
+
+source_set("aml-g12-tdm-source") {
+  sources = [ "audio-stream.cc" ]
+  public = [ "audio-stream.h" ]
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  deps = [
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/memory_barriers",
+    "//src/devices/lib/driver",
+    "//src/media/audio/drivers/lib/audio-proto-utils",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/pretty",
+    "//zircon/system/ulib/sync",
+  ]
+  visibility = [
+    ":*",
+    "//src/media/audio/drivers/aml-g12-tdm/test:*",
+  ]
+  public_deps = [
+    ":aml-tdm-config-device",
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+    "//sdk/fidl/fuchsia.hardware.gpio:fuchsia.hardware.gpio_cpp",
+    "//sdk/lib/driver/platform-device/cpp",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
+    "//src/media/audio/drivers/lib/audio-driver-proto",
+    "//src/media/audio/lib/simple-audio-stream",
+    "//src/media/audio/lib/simple-codec",
+    "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_cc_driver("aml-g12-tdm-driver") {
+  configs += [ "//build/cpp:fidl-wire-deprecated-mutable-tables" ]
+  output_name = "aml-g12-tdm"
+  deps = [ ":aml-g12-tdm-source" ]
+  legacy = true
+}
+
+fuchsia_driver_component("aml-g12-tdm") {
+  dml_label = ":aml-g12-tdm-dml"
+  visibility = [
+    ":*",
+    "//build/bazel/rules/drivers:*",
+    "//src/media/audio/drivers:*",
+    "//vendor/google/*",
+  ]
+  deps = [
+    ":aml-g12-tdm-bind",
+    ":aml-g12-tdm-driver",
+  ]
+}
+
+driver_bind_rules("aml-g12-tdm-dai-bind") {
+  bind_output = "aml-g12-tdm-dai.bindbc"
+  dml_label = ":aml-g12-tdm-dai-dml"
+  deps = [ "//src/devices/bind/fuchsia" ]
+}
+
+source_set("aml-g12-tdm-dai-source") {
+  sources = [ "dai.cc" ]
+  public = [ "dai.h" ]
+  configs += [
+    "//build/config:all_source",
+    "//build/config/fuchsia:enable_zircon_asserts",
+  ]
+  deps = [
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/memory_barriers",
+    "//src/devices/lib/amlogic",
+    "//src/devices/lib/driver",
+    "//zircon/system/ulib/fbl",
+  ]
+  visibility = [
+    ":*",
+    "//src/media/audio/drivers/aml-g12-tdm/test:*",
+  ]
+  public_deps = [
+    ":aml-tdm-config-device",
+    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_cpp",
+    "//sdk/fidl/fuchsia.hardware.audio:fuchsia.hardware.audio_hlcpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/platform-device/cpp",
+    "//src/lib/ddk",
+    "//src/lib/ddktl",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
+fuchsia_cc_driver("aml-g12-tdm-dai-driver") {
+  output_name = "aml-g12-tdm-dai"
+  deps = [ ":aml-g12-tdm-dai-source" ]
+  legacy = true
+}
+
+fuchsia_driver_component("aml-g12-tdm-dai") {
+  dml_label = ":aml-g12-tdm-dai-dml"
+  visibility = [
+    ":*",
+    "//src/media/audio/drivers:*",
+    "//vendor/google/*",
+  ]
+  deps = [
+    ":aml-g12-tdm-dai-bind",
+    ":aml-g12-tdm-dai-driver",
   ]
 }

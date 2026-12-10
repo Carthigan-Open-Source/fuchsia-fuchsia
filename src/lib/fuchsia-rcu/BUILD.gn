@@ -118,6 +118,7 @@ rustc_library("fuchsia-rcu-traits") {
   deps += [
     "//third_party/rust_crates:bstr",
     "//third_party/rust_crates:lock_api",
+    "//third_party/rust_crates:rapidhash",
   ]
   if (is_fuchsia) {
     deps += [ "//sdk/rust/zx" ]
@@ -133,6 +134,7 @@ if (is_host) {
     deps += [
       "//third_party/rust_crates:bstr",
       "//third_party/rust_crates:lock_api",
+      "//third_party/rust_crates:rapidhash",
     ]
     if (is_fuchsia) {
       deps += [ "//sdk/rust/zx" ]

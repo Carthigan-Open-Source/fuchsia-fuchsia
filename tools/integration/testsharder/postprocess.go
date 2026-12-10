@@ -217,7 +217,7 @@ func SplitOutMultipliers(
 					multShard := *shard
 					multShard.Name = fmt.Sprintf("%s-(%d)", shard.Name, i)
 					multShard.Tests = []Test{test}
-					multShard.TimeoutSecs = int(computeShardTimeout(subshard{targetDuration, multShard.Tests, getTargetStartupDuration(shard.Env)}).Seconds())
+					multShard.TimeoutSecs = int(computeShardTimeout(subshard{duration: targetDuration, tests: multShard.Tests, targetStartupDuration: getTargetStartupDuration(shard.Env)}).Seconds())
 					shards = append(shards, &multShard)
 				}
 			}
@@ -236,7 +236,7 @@ func SplitOutMultipliers(
 			multShard := *shard
 			multShard.Name = prefix + shard.Name
 			multShard.Tests = multipliedTests
-			newShards := shardByTime(&multShard, testDurations, numNewShards)
+			newShards := shardByTime(&multShard, testDurations, numNewShards, 0, 0)
 
 			for _, newShard := range newShards {
 				// Give priority to the tests that had a total_runs specified and
@@ -297,7 +297,7 @@ func SplitOutMultipliers(
 					newShard.Tests[idx] = test
 					fillUpTestIdxs = fillUpTestIdxs[:i]
 				}
-				newShard.TimeoutSecs = max(newShard.TimeoutSecs, int(computeShardTimeout(subshard{targetDuration, newShard.Tests, getTargetStartupDuration(newShard.Env)}).Seconds()))
+				newShard.TimeoutSecs = max(newShard.TimeoutSecs, int(computeShardTimeout(subshard{duration: targetDuration, tests: newShard.Tests, targetStartupDuration: getTargetStartupDuration(newShard.Env)}).Seconds()))
 			}
 			shards = append(shards, newShards...)
 		}
@@ -489,6 +489,10 @@ func divRoundUp(a, b int) int {
 // Each resulting shard will have a TimeoutSecs field populated dynamically
 // based on the expected total runtime of its tests. The caller can choose to
 // respect and enforce this timeout, or ignore it.
+//
+// When partitionSeed != 0, test durations are perturbed with random jitter of
+// up to +/- jitterPercent% (expected in [0, 100]) when balancing subshards,
+// while TimeoutSecs is still computed from the unjittered durations.
 func WithTargetDuration(
 	shards []*Shard,
 	targetDuration time.Duration,
@@ -496,6 +500,8 @@ func WithTargetDuration(
 	maxShardSize,
 	maxShardsPerEnvironment int,
 	testDurations TestDurationsMap,
+	partitionSeed uint64,
+	jitterPercent int,
 ) ([]*Shard, time.Duration) {
 	if targetDuration <= 0 && targetTestCount <= 0 && maxShardSize <= 0 {
 		return shards, targetDuration
@@ -609,20 +615,25 @@ func WithTargetDuration(
 		}
 		numNewShards = min(numNewShards, maxShardsPerEnvironment)
 
-		newShards := shardByTime(shard, testDurations, numNewShards)
+		newShards := shardByTime(shard, testDurations, numNewShards, partitionSeed, jitterPercent)
 		output = append(output, newShards...)
 	}
 	return output, targetDuration
 }
 
 type subshard struct {
-	duration              time.Duration
+	// duration is the sum of the unjittered expected test durations, used later
+	// by computeShardTimeout.
+	duration time.Duration
+	// effectiveDuration is the sum of the jittered test durations, used by
+	// subshardHeap when balancing shards.
+	effectiveDuration     time.Duration
 	tests                 []Test
 	targetStartupDuration time.Duration
 }
 
-// A subshardHeap is a min heap of subshards, using subshard duration as the key
-// to sort by.
+// A subshardHeap is a min heap of subshards, using subshard effectiveDuration
+// as the key to sort by.
 // It implements heap.Interface.
 type subshardHeap []subshard
 
@@ -631,8 +642,8 @@ func (h subshardHeap) Len() int {
 }
 
 func (h subshardHeap) Less(i, j int) bool {
-	if h[i].duration != h[j].duration {
-		return h[i].duration < h[j].duration
+	if h[i].effectiveDuration != h[j].effectiveDuration {
+		return h[i].effectiveDuration < h[j].effectiveDuration
 	}
 	// All durations being equal, fall back to comparing test counts. This
 	// ensures that even if all expected durations are zero (which generally
@@ -678,11 +689,27 @@ func getTargetStartupDuration(shardEnv build.Environment) time.Duration {
 // expected duration so far.
 //
 // Within each returned shard, tests will be sorted pseudo-randomly.
-func shardByTime(shard *Shard, testDurations TestDurationsMap, numNewShards int) []*Shard {
+func shardByTime(shard *Shard, testDurations TestDurationsMap, numNewShards int, partitionSeed uint64, jitterPercent int) []*Shard {
+	// Map from test name to its "effective duration", meaning the test duration
+	// after jitter has been applied (in order to randomize partitioning).
+	effectiveDurations := make(map[string]time.Duration, len(shard.Tests))
+	for _, test := range shard.Tests {
+		effectiveDuration := testDurations.Get(test).MedianDuration
+		if partitionSeed != 0 {
+			// Mix the main seed with a hash of the shard name and test name so that
+			// each test has a deterministic jitter factor for this seed.
+			testSeed := int64(partitionSeed) ^ int64(hash(shard.Name)) ^ int64(hash(test.Name))
+			r := rand.New(rand.NewSource(testSeed))
+			jitter := (r.Float64()*2 - 1) * (float64(jitterPercent) / 100.0)
+			effectiveDuration = time.Duration(float64(effectiveDuration) * (1.0 + jitter))
+		}
+		effectiveDurations[test.Name] = effectiveDuration
+	}
+
 	sort.Slice(shard.Tests, func(index1, index2 int) bool {
 		test1, test2 := shard.Tests[index1], shard.Tests[index2]
-		duration1 := testDurations.Get(test1).MedianDuration
-		duration2 := testDurations.Get(test2).MedianDuration
+		duration1 := effectiveDurations[test1.Name]
+		duration2 := effectiveDurations[test2.Name]
 		if duration1 == duration2 {
 			// Sort by name for tests of equal duration to ensure deterministic
 			// ordering.
@@ -724,7 +751,9 @@ func shardByTime(shard *Shard, testDurations TestDurationsMap, numNewShards int)
 			// Assign this test to the subshard with the lowest total expected
 			// duration at this iteration of the for loop.
 			ss := heap.Pop(&h).(subshard)
-			ss.duration += testDurations.Get(test).MedianDuration * time.Duration(testCopy.minRequiredRuns())
+			runsDuration := time.Duration(testCopy.minRequiredRuns())
+			ss.duration += testDurations.Get(test).MedianDuration * runsDuration
+			ss.effectiveDuration += effectiveDurations[test.Name] * runsDuration
 			ss.tests = append(ss.tests, testCopy)
 			heap.Push(&h, ss)
 		}

@@ -64,8 +64,7 @@ rustc_library("starnix_sync") {
   ]
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
-    "//src/starnix/kernel/runner:*",
+    "//src/starnix/kernel/*",
     "//src/starnix/lib/*",
     "//src/starnix/modules/*",
     "//src/starnix/psi_provider:*",

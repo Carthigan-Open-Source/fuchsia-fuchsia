@@ -6,9 +6,9 @@ use crate::security;
 use crate::task::CurrentTask;
 use crate::vfs::{
     CheckAccessReason, DirectoryMode, FileHandle, FileObject, FileSystemHandle,
-    FileSystemRenameToken, FsLockDepType, FsNode, FsNodeHandle, FsNodeInfo, FsNodeLinkBehavior,
-    FsStr, FsString, FscryptNodePolicy, LookupVec, MountInfo, Mounts, NamespaceNode, PathBuilder,
-    UnlinkKind, inotify_hook, path,
+    FileSystemRenameToken, FsLockDepType, FsNode, FsNodeAttrFlags, FsNodeHandle, FsNodeInfo,
+    FsNodeLinkBehavior, FsStr, FsString, FscryptNodePolicy, LookupVec, MountInfo, Mounts,
+    NamespaceNode, PathBuilder, UnlinkKind, inotify_hook, path,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -332,7 +332,7 @@ impl DirEntry {
             return Ok(());
         }
 
-        self.node.update_attributes(current_task, /* force = */ false, |info| {
+        self.node.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             if info.uid != current_task.current_creds().fsuid {
                 security::check_task_capable(current_task, CAP_FOWNER)?;
             }

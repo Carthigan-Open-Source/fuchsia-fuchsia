@@ -89,10 +89,6 @@ fuchsia_unittest_package("virtio_balloon_unittests") {
   package_name = "virtio_balloon_unittests-gn"
   component_name = "virtio_balloon_unittests"
   deps = [ ":virtio_balloon_bin_test" ]
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }
 
 fuchsia_component_manifest("virtio_balloon_manifest") {

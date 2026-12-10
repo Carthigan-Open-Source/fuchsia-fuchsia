@@ -97,5 +97,4 @@ fx_unittest_package(
     name = "test",
     package_name = "lib-hid-input-report-test",
     unit_tests = [":lib-hid-input-report-test"],
-    visibility = ["//src/ui/input/lib:__pkg__"],
 )

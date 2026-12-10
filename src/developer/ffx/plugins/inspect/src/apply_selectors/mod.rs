@@ -175,4 +175,59 @@ realm1/realm2/session5/account_manager:root/listeners:active";
             &screen_output
         );
     }
+
+    #[fuchsia::test]
+    fn apply_selectors_sanitizes_inspect_control_characters() {
+        let selectors = "evil_comp:root:*";
+        let mut selector_file =
+            NamedTempFile::new().expect("Unable to create tempfile for testing.");
+        selector_file
+            .write_all(selectors.as_bytes())
+            .expect("Unable to write selectors to tempfile.");
+
+        // Include C0 escapes, DEL, and 8-bit C1 controls (which serde_json leaves unescaped).
+        let raw_json = serde_json::json!([
+            {
+                "data_source": "Inspect",
+                "metadata": {
+                    "name": "tree\u{009b}2J",
+                    "component_url": "fuchsia-pkg://fuchsia.com/evil#meta/evil.cm",
+                    "timestamp": 0
+                },
+                "moniker": "evil_comp",
+                "payload": {
+                    "root": {
+                        "csi\u{009b}31m": "val\x1b[2J\x1b]52;c;YWJj\x07\x7f\u{009d}0;pwn\u{009c}"
+                    }
+                },
+                "version": 1
+            }
+        ]);
+        let data: Vec<InspectData> =
+            serde_json::from_value(raw_json).expect("Unable to parse Inspect Data.");
+
+        let fake_terminal = FakeTerminal::new(120, 30);
+        let mut screen = Screen::new(
+            fake_terminal.clone(),
+            filter_data_to_lines(selector_file.path(), &data, None)
+                .expect("Unable to filter hierarchy."),
+        );
+        screen.refresh_screen_and_flush();
+
+        let screen_output = fake_terminal.screen_without_help_footer();
+        for c in screen_output.chars() {
+            if c == '\n' {
+                continue;
+            }
+            assert!(
+                !c.is_control(),
+                "found raw control character {c:?} (U+{:04X}) in apply-selectors output:\n{screen_output}",
+                c as u32
+            );
+        }
+        assert!(screen_output.contains("\\u{9b}2J"));
+        assert!(screen_output.contains("\\u{9b}31m"));
+        assert!(screen_output.contains("\\u{7f}"));
+        assert!(screen_output.contains("\\u{9d}0;pwn\\u{9c}"));
+    }
 }

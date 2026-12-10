@@ -32,5 +32,17 @@
             to: "self/toolbox",
             target_availability: "unknown",
         },
+        {
+            config: [
+                "fuchsia.bluetooth.snoop.LogSizeHardKib",
+                "fuchsia.bluetooth.snoop.LogSizeSoftKib",
+                "fuchsia.bluetooth.snoop.LogTimeSeconds",
+                "fuchsia.bluetooth.snoop.MaxDeviceCount",
+                "fuchsia.bluetooth.snoop.TruncatePayload",
+            ],
+            from: "void",
+            to: "#bt-snoop",
+            availability: "optional",
+        },
     ],
 }

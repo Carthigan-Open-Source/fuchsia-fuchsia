@@ -81,7 +81,7 @@ class AsyncLazyReady:
                     self._ready = success
                     self._making_ready = False
 
-            cls.make_ready = wrapped_make_ready  # type: ignore[method-assign]
+            setattr(cls, "make_ready", wrapped_make_ready)
 
 
 def ensure_ready(
@@ -89,7 +89,7 @@ def ensure_ready(
 ) -> Callable[P, Coroutine[Any, Any, T]]:
     @functools.wraps(method)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
-        self: AsyncLazyReady = args[0]  # type: ignore[assignment]
+        self = args[0]
         assert isinstance(self, AsyncLazyReady)
         # Avoid re-entering make_ready() if a subclass make_ready() calls an @ensure_ready method.
         if not self._ready and not getattr(

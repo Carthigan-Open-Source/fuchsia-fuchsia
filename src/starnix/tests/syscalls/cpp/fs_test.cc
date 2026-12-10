@@ -32,6 +32,7 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <thread>
@@ -39,6 +40,7 @@
 #include <utility>
 #include <vector>
 
+#include <fbl/unique_fd.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -783,6 +785,54 @@ TEST_F(CapDacTest, NonOwnerCanWriteFileWithDacOverride) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+TEST_F(CapDacTest, CapDacReadSearchDoesNotPartiallySatisfyCombinedFileAccess) {
+  // Write-only file for non-owner: granted is WRITE, missing READ.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0002), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    fbl::unique_fd rd_fd(open(test_file_.c_str(), O_RDONLY));
+    EXPECT_THAT(rd_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd wr_fd(open(test_file_.c_str(), O_WRONLY));
+    EXPECT_THAT(wr_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd rw_fd(open(test_file_.c_str(), O_RDWR));
+    EXPECT_THAT(rw_fd.get(), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Execute-only file for non-owner: granted is EXEC, missing READ.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0001), SyscallSucceeds());
+
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), X_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Write-only directory for non-owner: granted is WRITE, missing READ.
+  ASSERT_THAT(chmod(test_folder_.c_str(), 0002), SyscallSucceeds());
+
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), R_OK | W_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 class AccessTest : public ::testing::Test {
  protected:
   void SetUp() {
@@ -1497,6 +1547,246 @@ TEST_P(FsMountTest, OwnerChownChecksOwnerAgainstFsUid) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Runs `fn` in a forked child switched to `(uid, gid)` with only `effective_caps` raised in the
+// effective capability set (or all capabilities dropped when empty).
+template <typename Fn>
+void RunAsUserWithCaps(test_helper::ForkHelper &helper, uid_t uid, gid_t gid,
+                       const std::vector<int> &effective_caps, Fn &&fn) {
+  helper.RunInForkedProcess([uid, gid, effective_caps, fn = std::forward<Fn>(fn)]() mutable {
+    ASSERT_TRUE(
+        test_helper::SwitchToUnprivilegedUser(uid, gid, /*keep_caps=*/!effective_caps.empty()));
+    if (effective_caps.empty()) {
+      test_helper::DropAllCapabilities();
+    } else {
+      for (int cap : effective_caps) {
+        test_helper::SetCapabilityEffective(cap);
+      }
+    }
+    for (int cap : {CAP_CHOWN, CAP_FOWNER, CAP_FSETID}) {
+      const bool expected =
+          std::find(effective_caps.begin(), effective_caps.end(), cap) != effective_caps.end();
+      ASSERT_EQ(test_helper::HasCapabilityEffective(cap), expected);
+    }
+    fn();
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+void ExpectFileStat(const std::string &path, uid_t expected_uid, gid_t expected_gid,
+                    mode_t mode_mask, mode_t expected_mode_bits) {
+  struct stat file_stat{};
+  ASSERT_THAT(stat(path.c_str(), &file_stat), SyscallSucceeds());
+  EXPECT_EQ(file_stat.st_uid, expected_uid);
+  EXPECT_EQ(file_stat.st_gid, expected_gid);
+  EXPECT_EQ(file_stat.st_mode & mode_mask, expected_mode_bits);
+}
+
+// The owner of a file may pass the file's existing GID to `chown()` even when not a member of that
+// group, while changing to another group they do not belong to still fails with `EPERM`.
+TEST_P(FsMountTest, OwnerChownExistingGroupWithoutMembershipSucceeds) {
+  std::string user1_file = files::JoinPath(mount_path_, "user1_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), S_IRWXU));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+  ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser2Gid), SyscallSucceeds());
+  ASSERT_THAT(chmod(user1_file.c_str(), S_ISUID | S_IRWXU), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  RunAsUserWithCaps(helper, kUser1Uid, kUser1Gid, {}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kUser2Gid), SyscallSucceeds());
+    EXPECT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser2Gid), SyscallSucceeds());
+    EXPECT_THAT(chown(user1_file.c_str(), -1, kOwnerGid), SyscallFailsWithErrno(EPERM));
+  });
+
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser1Uid, kUser2Gid, S_ISUID, 0U));
+}
+
+// Clearing `S_ISUID` or `S_ISGID` (with `S_IXGRP`) during `chown()` requires either file ownership
+// or `CAP_FOWNER`, not `CAP_CHOWN`.
+TEST_P(FsMountTest, ChownSuidFileCapabilityRequirements) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+       !test_helper::HasCapability(CAP_CHOWN) || !test_helper::HasCapability(CAP_FOWNER))) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, CAP_CHOWN, and CAP_FOWNER";
+  }
+
+  std::string user1_file = files::JoinPath(mount_path_, "user1_suid_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+  auto reset_file = [&](mode_t mode) {
+    ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(chmod(user1_file.c_str(), mode), SyscallSucceeds());
+  };
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  constexpr mode_t kSidMask = S_ISUID | S_ISGID;
+  const mode_t kSidModes[] = {
+      static_cast<mode_t>(S_ISUID | S_IRWXU),
+      static_cast<mode_t>(S_ISGID | S_IRWXU | S_IXGRP),
+  };
+
+  // Non-owner with only `CAP_CHOWN` cannot `chown()` a SUID/SGID file, even with `(-1, -1)` or
+  // when changing ownership to themselves.
+  for (const mode_t sid_mode : kSidModes) {
+    SCOPED_TRACE(fxl::StringPrintf("Mode: %o", sid_mode));
+    ASSERT_NO_FATAL_FAILURE(reset_file(sid_mode));
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_CHOWN}, [user1_file] {
+      EXPECT_THAT(chown(user1_file.c_str(), -1, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), -1, kUser2Gid), SyscallFailsWithErrno(EPERM));
+    });
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectFileStat(user1_file, kUser1Uid, kUser1Gid, kSidMask, sid_mode & kSidMask));
+  }
+
+  // Non-owner with only `CAP_FOWNER` fails when specifying an explicit UID (requires `CAP_CHOWN`),
+  // but succeeds on `chown(-1, -1)` and clears `S_ISUID` / `S_ISGID`.
+  for (const mode_t sid_mode : kSidModes) {
+    SCOPED_TRACE(fxl::StringPrintf("Mode: %o", sid_mode));
+    ASSERT_NO_FATAL_FAILURE(reset_file(sid_mode));
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_FOWNER}, [user1_file] {
+      EXPECT_THAT(chown(user1_file.c_str(), kUser1Uid, -1), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(chown(user1_file.c_str(), -1, -1), SyscallSucceeds());
+    });
+    ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser1Uid, kUser1Gid, kSidMask, 0U));
+  }
+
+  // Non-owner with both `CAP_CHOWN` and `CAP_FOWNER` can change ownership and clear `S_ISUID`.
+  ASSERT_NO_FATAL_FAILURE(reset_file(S_ISUID | S_IRWXU));
+  RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, {CAP_CHOWN, CAP_FOWNER}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallSucceeds());
+  });
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser2Uid, kUser1Gid, S_ISUID, 0U));
+
+  // File owner with only `CAP_CHOWN` (no `CAP_FOWNER`) can change ownership and clear `S_ISUID`.
+  ASSERT_NO_FATAL_FAILURE(reset_file(S_ISUID | S_IRWXU));
+  RunAsUserWithCaps(helper, kUser1Uid, kUser1Gid, {CAP_CHOWN}, [user1_file] {
+    EXPECT_THAT(chown(user1_file.c_str(), kUser2Uid, -1), SyscallSucceeds());
+  });
+  ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, kUser2Uid, kUser1Gid, S_ISUID, 0U));
+}
+
+// `S_ISGID` without `S_IXGRP` indicates mandatory locking rather than set-group-ID: non-owner
+// `chown()` still requires `CAP_FOWNER`, and `S_ISGID` is only preserved if the caller is in the
+// file's original group or holds `CAP_FSETID`.
+TEST_P(FsMountTest, ChownMandatoryLockingSgidCapabilityRequirements) {
+  if (!test_helper::IsStarnix() &&
+      (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+       !test_helper::HasCapability(CAP_CHOWN) || !test_helper::HasCapability(CAP_FOWNER) ||
+       !test_helper::HasCapability(CAP_FSETID))) {
+    GTEST_SKIP() << "Requires CAP_SETUID, CAP_SETGID, CAP_CHOWN, CAP_FOWNER, and CAP_FSETID";
+  }
+
+  std::string user1_file = files::JoinPath(mount_path_, "user1_mandatory_lock_file");
+  fbl::unique_fd fd(creat(user1_file.c_str(), 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+  fd.reset();
+  auto cleanup = fit::defer([&] { unlink(user1_file.c_str()); });
+
+  struct TestCase {
+    const char *name;
+    std::vector<int> caps;
+    uid_t target_uid;
+    gid_t target_gid;
+    int expected_errno;
+    uid_t expected_uid;
+    gid_t expected_gid;
+    bool expect_sgid_preserved;
+  };
+
+  constexpr mode_t kMandatoryLockMode = S_ISGID | S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+  const std::vector<TestCase> kCases = {
+      {
+          .name = "non_owner_no_caps",
+          .caps = {},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = EPERM,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          .name = "non_owner_cap_chown_only",
+          .caps = {CAP_CHOWN},
+          .target_uid = kUser2Uid,
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = EPERM,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          .name = "non_owner_cap_fowner_only",
+          .caps = {CAP_FOWNER},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = false,
+      },
+      {
+          .name = "non_owner_cap_fowner_and_fsetid",
+          .caps = {CAP_FOWNER, CAP_FSETID},
+          .target_uid = static_cast<uid_t>(-1),
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser1Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+      {
+          // Clears `S_ISGID` even when changing the file's group to the caller's own GID.
+          .name = "non_owner_cap_chown_and_fowner_to_own_gid",
+          .caps = {CAP_CHOWN, CAP_FOWNER},
+          .target_uid = kUser2Uid,
+          .target_gid = kUser2Gid,
+          .expected_errno = 0,
+          .expected_uid = kUser2Uid,
+          .expected_gid = kUser2Gid,
+          .expect_sgid_preserved = false,
+      },
+      {
+          .name = "non_owner_cap_chown_fowner_fsetid",
+          .caps = {CAP_CHOWN, CAP_FOWNER, CAP_FSETID},
+          .target_uid = kUser2Uid,
+          .target_gid = static_cast<gid_t>(-1),
+          .expected_errno = 0,
+          .expected_uid = kUser2Uid,
+          .expected_gid = kUser1Gid,
+          .expect_sgid_preserved = true,
+      },
+  };
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+
+  for (const TestCase &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_THAT(chown(user1_file.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+    ASSERT_THAT(chmod(user1_file.c_str(), kMandatoryLockMode), SyscallSucceeds());
+
+    RunAsUserWithCaps(helper, kUser2Uid, kUser2Gid, tc.caps, [user1_file, &tc] {
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(chown(user1_file.c_str(), tc.target_uid, tc.target_gid), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(chown(user1_file.c_str(), tc.target_uid, tc.target_gid),
+                    SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+
+    ASSERT_NO_FATAL_FAILURE(ExpectFileStat(user1_file, tc.expected_uid, tc.expected_gid, S_ISGID,
+                                           tc.expect_sgid_preserved ? S_ISGID : 0U));
+  }
+}
+
 TEST_P(FsMountTest, ChownOnSUIDFileDropsSUIDBit) {
   std::string user1_file = files::JoinPath(mount_path_, "user1_file");
   close(SAFE_SYSCALL(creat(user1_file.c_str(), 0)));
@@ -1561,28 +1851,11 @@ TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
-  auto wait_for_ctime_tick = [](const struct timespec &prev) {
-    struct timespec now{};
-    for (int i = 0; i < 1000; ++i) {
-      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
-      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
-        return;
-      }
-      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
-      struct timespec rem{};
-      while (nanosleep(&req, &rem) == -1) {
-        ASSERT_EQ(errno, EINTR);
-        req = rem;
-      }
-    }
-    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
-  };
-
   struct stat prev{};
   ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
 
   auto expect_ctime_advances = [&](auto op) {
-    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(op(), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
@@ -1614,23 +1887,6 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
-  auto wait_for_ctime_tick = [](const struct timespec &prev) {
-    struct timespec now{};
-    for (int i = 0; i < 1000; ++i) {
-      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
-      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
-        return;
-      }
-      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
-      struct timespec rem{};
-      while (nanosleep(&req, &rem) == -1) {
-        ASSERT_EQ(errno, EINTR);
-        req = rem;
-      }
-    }
-    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
-  };
-
   const struct timespec explicit_both[2] = {
       {.tv_sec = 2000, .tv_nsec = 0},
       {.tv_sec = 3000, .tv_nsec = 0},
@@ -1646,7 +1902,7 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
       {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 3000, .tv_nsec = 0}},
   };
   for (const auto &times : repeated_cases) {
-    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), times, 0), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
@@ -1660,7 +1916,7 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
       {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
       {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
   };
-  ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
   ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), omit_both, 0), SyscallSucceeds());
   struct stat after{};
   ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
@@ -2121,13 +2377,214 @@ TEST_F(OtmpfileTest, TmpFileFailWithRdOnlyAccessMode) {
 }
 
 TEST_F(OtmpfileTest, TmpFileWithOCreatShouldFail) {
-  tmpfile_fd_ = fbl::unique_fd(open(test_folder_.c_str(), O_RDWR | O_CREAT | O_TMPFILE));
+  tmpfile_fd_ = fbl::unique_fd(open(test_folder_.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
   int saved_errno = errno;
   ASSERT_FALSE(tmpfile_fd_.is_valid());
   EXPECT_EQ(saved_errno, EINVAL)
       << "open() with O_TMPFILE and O_CREAT are not compatible. Should fail with EINVAL:"
       << std::strerror(saved_errno);
+
+  std::string nonexistent = test_folder_ + "/nonexistent";
+  fbl::unique_fd nonexistent_fd(open(nonexistent.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
+  EXPECT_THAT(nonexistent_fd.get(), SyscallFailsWithErrno(EINVAL));
 }
+
+class OtmpfileAccessTest : public ::testing::Test {
+ protected:
+  static constexpr uid_t kUnprivUid = 1;
+  static constexpr gid_t kUnprivGid = 1;
+  static constexpr char kPayload[] = "starnix_tmpfile_payload";
+  static constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+
+  void SetUp() override {
+    if (!test_helper::IsStarnix() &&
+        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+         !test_helper::HasCapability(CAP_CHOWN))) {
+      GTEST_SKIP() << "Need CAP_SETUID, CAP_SETGID, and CAP_CHOWN";
+    }
+    const char *dir = getenv("MUTABLE_STORAGE");
+    std::string base = dir == nullptr ? "/tmp" : std::string(dir);
+    parent_dir_.emplace(base);
+    ASSERT_FALSE(parent_dir_->path().empty());
+    // Ensure the unprivileged child can traverse the parent temp directory.
+    ASSERT_THAT(chmod(parent_dir_->path().c_str(), 0755), SyscallSucceeds());
+  }
+
+  void TearDown() override {
+    for (const std::string &dir : subdirs_) {
+      chown(dir.c_str(), geteuid(), getegid());
+      chmod(dir.c_str(), 0700);
+    }
+    parent_dir_.reset();
+  }
+
+  std::string MakeSubdir(const std::string &name, mode_t mode) {
+    std::string path = parent_dir_->path() + "/" + name;
+    if (mkdir(path.c_str(), 0700) == 0) {
+      subdirs_.push_back(path);
+    } else {
+      ADD_FAILURE() << "mkdir(" << path << ") failed: " << std::strerror(errno);
+      return {};
+    }
+    EXPECT_THAT(chmod(path.c_str(), mode), SyscallSucceeds());
+    EXPECT_THAT(chown(path.c_str(), kUnprivUid, kUnprivGid), SyscallSucceeds());
+    return path;
+  }
+
+  static void DropToUnprivileged() {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivUid, kUnprivGid));
+    test_helper::DropAllCapabilities();
+    ASSERT_FALSE(test_helper::HasCapability(CAP_DAC_OVERRIDE));
+    ASSERT_FALSE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+    ASSERT_FALSE(test_helper::HasCapability(CAP_FOWNER));
+  }
+
+  template <typename F>
+  static void RunUnprivileged(F &&body) {
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([body = std::forward<F>(body)] {
+      ASSERT_NO_FATAL_FAILURE(DropToUnprivileged());
+      umask(0);
+      body();
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+
+  template <typename F>
+  static void RunUnprivilegedWithCap(int keep_cap, int drop_cap, F &&body) {
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([keep_cap, drop_cap, body = std::forward<F>(body)] {
+      ASSERT_TRUE(
+          test_helper::SwitchToUnprivilegedUser(kUnprivUid, kUnprivGid, /*keep_caps=*/true));
+      test_helper::UnsetCapability(drop_cap);
+      test_helper::SetCapabilityEffective(keep_cap);
+      ASSERT_FALSE(test_helper::HasCapability(drop_cap));
+      ASSERT_TRUE(test_helper::HasCapability(keep_cap));
+      umask(0);
+      body();
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+
+  static void VerifyTmpfileMetadata(int fd, mode_t expected_mode, uid_t expected_uid) {
+    struct stat st = {};
+    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_mode & 0777, expected_mode);
+    EXPECT_EQ(st.st_uid, expected_uid);
+  }
+
+  static void VerifyReadWriteRoundTrip(int fd) {
+    ASSERT_THAT(write(fd, kPayload, kPayloadLen),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+    char buf[sizeof(kPayload)] = {};
+    ASSERT_THAT(pread(fd, buf, kPayloadLen, 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+    EXPECT_EQ(std::memcmp(buf, kPayload, kPayloadLen), 0);
+  }
+
+  std::optional<test_helper::ScopedTempDir> parent_dir_;
+  std::vector<std::string> subdirs_;
+};
+
+TEST_F(OtmpfileAccessTest, CreateRequiresWriteAndSearch) {
+  struct TestCase {
+    const char *name;
+    mode_t mode;
+    int expected_errno;
+  };
+  constexpr TestCase kCases[] = {
+      {"wx", 0300, 0},
+      {"rx", 0500, EACCES},
+      {"wonly", 0200, EACCES},
+  };
+
+  for (const TestCase &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    std::string target = MakeSubdir(tc.name, tc.mode);
+    ASSERT_FALSE(target.empty());
+    RunUnprivileged([&] {
+      fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(fd.get(), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+  }
+}
+
+TEST_F(OtmpfileAccessTest, CreateInWriteOnlyDirWithCapDacReadSearchFailsWithEacces) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapability(CAP_DAC_READ_SEARCH)) {
+    GTEST_SKIP() << "Need CAP_DAC_READ_SEARCH";
+  }
+  std::string target = MakeSubdir("wonly_cap_read_search", 0200);
+  ASSERT_FALSE(target.empty());
+  RunUnprivilegedWithCap(CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE, [&] {
+    fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  });
+}
+
+TEST_F(OtmpfileAccessTest, CreateInWriteOnlyDirWithCapDacOverrideSucceeds) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapability(CAP_DAC_OVERRIDE)) {
+    GTEST_SKIP() << "Need CAP_DAC_OVERRIDE";
+  }
+  std::string target = MakeSubdir("wonly_cap_override", 0200);
+  ASSERT_FALSE(target.empty());
+  RunUnprivilegedWithCap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [&] {
+    fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  });
+}
+
+struct OtmpfileCreateModeCase {
+  const char *name;
+  int flags;
+  mode_t mode;
+  mode_t mask = 0;
+};
+
+class OtmpfileCreateModeTest : public OtmpfileAccessTest,
+                               public ::testing::WithParamInterface<OtmpfileCreateModeCase> {};
+
+TEST_P(OtmpfileCreateModeTest, Succeeds) {
+  const auto &param = GetParam();
+  std::string target = MakeSubdir("rwx", 0700);
+  ASSERT_FALSE(target.empty());
+  RunUnprivileged([&] {
+    umask(param.mask);
+    fbl::unique_fd fd(open(target.c_str(), param.flags, param.mode));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(VerifyTmpfileMetadata(fd.get(), param.mode & ~param.mask, kUnprivUid));
+    if ((param.flags & O_ACCMODE) == O_WRONLY) {
+      EXPECT_THAT(write(fd.get(), kPayload, kPayloadLen),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+      char byte = 0;
+      EXPECT_THAT(pread(fd.get(), &byte, 1, 0), SyscallFailsWithErrno(EBADF));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(VerifyReadWriteRoundTrip(fd.get()));
+    }
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OtmpfileCreateModeTests, OtmpfileCreateModeTest,
+    ::testing::Values(
+        OtmpfileCreateModeCase{"WriteOnlyWithWriteOnlyMode", O_TMPFILE | O_WRONLY, 0200},
+        OtmpfileCreateModeCase{"ReadWriteWithReadOnlyMode", O_TMPFILE | O_RDWR, 0400},
+        OtmpfileCreateModeCase{"ReadWriteWithWriteOnlyMode", O_TMPFILE | O_RDWR, 0200},
+        OtmpfileCreateModeCase{"ReadWriteWithZeroMode", O_TMPFILE | O_RDWR, 0000},
+        OtmpfileCreateModeCase{"WriteOnlyWithZeroMode", O_TMPFILE | O_WRONLY, 0000},
+        OtmpfileCreateModeCase{"WriteOnlyWithReadOnlyMode", O_TMPFILE | O_WRONLY, 0400},
+        OtmpfileCreateModeCase{"ExclReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_EXCL, 0000},
+        OtmpfileCreateModeCase{"AppendReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_APPEND, 0000},
+        OtmpfileCreateModeCase{"TruncReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_TRUNC, 0000},
+        OtmpfileCreateModeCase{"ReadWriteWithUmask0222", O_TMPFILE | O_RDWR, 0600, 0222},
+        OtmpfileCreateModeCase{"ReadWriteWithUmask0777", O_TMPFILE | O_RDWR, 0600, 0777}),
+    [](const ::testing::TestParamInfo<OtmpfileCreateModeCase> &info) { return info.param.name; });
 
 TEST(LinkTest, FileLinkCount) {
   // Create a temporary directory, store its absolute path and chdir to it.

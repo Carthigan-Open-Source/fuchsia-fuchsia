@@ -41,11 +41,13 @@ if (is_fuchsia) {
     deps = [
       "//sdk/lib/fdio",
       "//src/devices/testing/fake-object",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/zircon-internal",
       "//zircon/system/ulib/zx",
     ]
     includes = [ "include" ]
     visibility = [ "//*" ]
+    public_deps = [ "//zircon/system/public" ]
     sdk = "static"
   }
 }

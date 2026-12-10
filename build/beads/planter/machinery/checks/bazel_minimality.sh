@@ -5560,7 +5560,7 @@ for rel_path, full_path in bazel_files:
                         if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                             c_deps.add(sub.value)
                 elif (
-                    r_id in ("fx_packaged_binary", "fx_unittest_component")
+                    r_id in ("fx_bootfs_test", "fx_packaged_binary", "fx_unittest_component")
                     and kw.arg == "binary"
                     and isinstance(kw.value, ast.Constant)
                     and isinstance(kw.value.value, str)
@@ -6809,6 +6809,7 @@ for rel_path, full_path in bazel_files:
         "cc_test",
         "exports_files",
         "filegroup",
+        "fx_bootfs_test",
         "fx_package",
         "fx_packaged_binary",
         "fx_test",

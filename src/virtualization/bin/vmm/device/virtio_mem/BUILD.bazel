@@ -57,7 +57,6 @@ fx_unittest_package(
     name = "virtio_mem_unittests",
     max_log_severity = "ERROR",
     unit_tests = [":virtio_mem_bin_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )
 
 fx_packaged_binary(

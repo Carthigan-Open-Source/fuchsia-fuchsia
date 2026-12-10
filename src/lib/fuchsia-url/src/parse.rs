@@ -151,7 +151,7 @@ impl<'de> Deserialize<'de> for PackageVariant {
         let value = String::deserialize(deserializer)?;
         value
             .try_into()
-            .map_err(|e| serde::de::Error::custom(format!("invalid package variant {}", e)))
+            .map_err(|e| serde::de::Error::custom(format!("invalid package variant: {}", e)))
     }
 }
 
@@ -365,6 +365,6 @@ mod test_package_variant {
     fn deserialize_rejects_invalid() {
         let msg =
             serde_json::from_str::<PackageVariant>("\"pack!age-variant\"").unwrap_err().to_string();
-        assert!(msg.contains("invalid package variant"), r#"Bad error message: "{}""#, msg);
+        assert!(msg.contains("invalid package variant: "), r#"Bad error message: "{}""#, msg);
     }
 }

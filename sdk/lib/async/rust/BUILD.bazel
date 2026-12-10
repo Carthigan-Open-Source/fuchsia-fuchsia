@@ -43,10 +43,6 @@ rustc_test(
     crate = ":rust",
     # Match the original GN output_name ("libasync_lib_test").
     crate_name = "libasync_lib_test",
-    # In GN, //sdk/lib/driver/runtime/rust/env transitively provides
-    # //src/devices/bin/driver_runtime via link_deps; in Bazel it uses the
-    # system-provided stub //src/devices/lib/driver:driver_runtime.
-    # @bazel2gn:skip
     link_deps = ["//src/devices/bin/driver_runtime"],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     tags = ["manual"],

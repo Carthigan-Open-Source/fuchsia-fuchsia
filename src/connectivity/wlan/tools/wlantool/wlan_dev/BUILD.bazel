@@ -53,5 +53,4 @@ rustc_test(
 fx_unittest_package(
     name = "wlantool-tests",
     unit_tests = [":wlan-dev_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

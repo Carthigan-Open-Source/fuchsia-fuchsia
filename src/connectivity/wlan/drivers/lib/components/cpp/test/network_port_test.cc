@@ -236,6 +236,31 @@ TEST_F(NetworkPortTest, RemovePortByUser) {
   remove_port_completed.Wait();
 }
 
+TEST_F(NetworkPortTest, RemovePortDuplicate) {
+  constexpr uint8_t kPortId = 13;
+  NetworkPort& port = CreatePort(kPortId);
+
+  ASSERT_OK(InitPort(port));
+
+  // PortRemoved should NOT be called for a user initiated port removal.
+  EXPECT_CALL(port_ifc_, PortRemoved).Times(0);
+  libsync::Completion remove_port_completed;
+  libsync::Completion duplicate_remove_completed;
+  async::PostTask(fdf_dispatcher_get_async_dispatcher(dispatcher_), [&]() {
+    port.RemovePort([&](zx_status_t status) {
+      EXPECT_OK(status);
+      remove_port_completed.Signal();
+    });
+    // The removal above cannot complete until this task returns, so this request must be rejected.
+    port.RemovePort([&](zx_status_t status) {
+      EXPECT_EQ(status, ZX_ERR_ALREADY_EXISTS);
+      duplicate_remove_completed.Signal();
+    });
+  });
+  remove_port_completed.Wait();
+  duplicate_remove_completed.Wait();
+}
+
 TEST_F(NetworkPortTest, RemovePortByNetdev) {
   constexpr uint8_t kPortId = 13;
   NetworkPort& port = CreatePort(kPortId);

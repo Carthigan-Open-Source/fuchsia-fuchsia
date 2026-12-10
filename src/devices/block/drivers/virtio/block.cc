@@ -634,31 +634,7 @@ zx::result<> BlockDevice::SubmitBlockServerRequest(const block_server::Request& 
   txn->operation = request.operation;
   txn->vmo = request.vmo;
 
-  // A flush operation should complete after any in-flight transactions, so wait for all
-  // pending txns to complete before submitting a flush txn. This is necessary because a virtio
-  // block device may service requests in any order.
-  if (type == VIRTIO_BLK_T_FLUSH) {
-    if (zx::result result = FlushPendingTxns(); result.is_error()) {
-      fbl::AutoLock lock(&txn_lock_);
-      std::lock_guard lock2(ring_lock_);
-      FreeRequestContext(*context);
-      return result.take_error();
-    }
-  }
-
-  if (zx::result result = QueueTxn(txn, std::move(*context)); result.is_error()) {
-    return result.take_error();
-  }
-
-  // A flush operation should complete before any subsequent transactions. So, we wait
-  // for all pending transactions (including the flush) to complete before continuing.
-  // We don't need to check the result of this second FlushPendingTxns because the actual
-  // status is captured in the completion path (CompleteTxn).
-  if (type == VIRTIO_BLK_T_FLUSH) {
-    [[maybe_unused]] zx::result result = FlushPendingTxns();
-  }
-
-  return zx::ok();
+  return QueueTxn(txn, std::move(*context));
 }
 
 BlockDevice::RequestContext::RequestContext(BlockDevice::RequestContext&& other) {
@@ -805,17 +781,6 @@ void BlockDevice::WatchdogThread() {
       }
     }
   }
-}
-
-zx::result<> BlockDevice::FlushPendingTxns() {
-  fbl::AutoLock lock(&txn_lock_);
-  while (!shutdown_ && !list_is_empty(&pending_txn_list_)) {
-    txn_cond_.Wait(&txn_lock_);
-  }
-  if (shutdown_) {
-    return zx::error(ZX_ERR_IO_NOT_PRESENT);
-  }
-  return zx::ok();
 }
 
 void BlockDevice::CleanUpPendingTxns() {

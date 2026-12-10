@@ -1,0 +1,16 @@
+Name: walkdir
+URL: https://github.com/BurntSushi/walkdir
+Version: 2.5.1
+Revision: c00aa730c3e58ebe9677052c5f123f80d53fc9ff
+Security Critical: yes
+
+License: Dual_Unlicense_MIT, MIT, Unlicense
+License File: COPYING
+License File: LICENSE-MIT
+License File: UNLICENSE
+
+Description:
+  Recursively walk a directory.
+
+  Dual-licensed under Unlicense OR MIT; placed in ask2patch/ per Google's
+  upstream patching policy.

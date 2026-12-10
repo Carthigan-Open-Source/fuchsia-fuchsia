@@ -35,9 +35,9 @@ In Fuchsia, LTO/ThinLTO can be enabled in two ways:
      in `--@fuchsia_rules_common//build_flags:enabled_features` (`"lto"` for
      full LTO, or `"thinlto"` for ThinLTO, spelled without an underscore so it
      does not trigger upstream Bazel's `"thin_lto"` distributed LTO indexing
-     paths). `feature_flag()` derives `//build/bazel/config/variant_features/lto:true`
+     paths). `feature_flag()` derives `//build/bazel/config/variant_features:lto_true`
      when `"thinlto"` or `"cfi"` is active, alongside
-     `//build/bazel/config/variant_features/thinlto:true`.
+     `//build/bazel/config/variant_features:thinlto_true`.
 
 2. **Compilation Optimization Modes (`optimize`)**:
    - Global or per-toolchain `optimize` settings in `//build/config/BUILD.gn`
@@ -278,3 +278,9 @@ dependencies) avoid default LTO/ThinLTO for three reasons:
      `apply_rust_non_lto_optimize_swap()` (`//build/bazel_sdk/fuchsia_rules_common/build_flags/toolchain.bzl`)
      on `proc-macro` and `exec` targets *after* `disable_build_flags` has already pruned
      disabled defaults (see `//build/bazel_sdk/fuchsia_rules_common/build_flags/README.md`).
+3. **Variant-feature opt-out on `rustc_proc_macro`**:
+   `rustc_proc_macro()` (`//build/bazel/rules/rust/rustc_proc_macro.bzl`) also unconditionally
+   applies a Starlark transition with `exclude_toolchain_tags = ["lto"]` and
+   `disable_instrumentation = True`, stripping variant `--features` (`lto`, `thinlto`, and
+   sanitizers/coverage) across the proc-macro and its dependency subtree even when `select_variant`
+   enables them globally.

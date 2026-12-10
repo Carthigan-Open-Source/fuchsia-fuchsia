@@ -9,6 +9,7 @@ use crate::peer::calls::{Call, CallAction};
 use crate::peer::gain_control::Gain;
 use crate::peer::indicators::{AgIndicators, HfIndicator};
 use crate::peer::procedure::ProcedureMarker;
+use crate::peer::procedure::codec_connection_setup::Initiator as CodecSetupInitiator;
 use crate::peer::procedure::hold::CallHoldAction;
 use crate::peer::update::AgUpdate;
 use bt_hfp::dtmf::Code as DtmfCode;
@@ -84,6 +85,7 @@ pub enum SlcRequest {
 
     /// Setup the SCO connection, as requested by the CodecConnectionSetup
     SynchronousConnectionSetup {
+        initiator: CodecSetupInitiator,
         response: Box<dyn FnOnce(Result<(), ()>) -> AgUpdate>,
     },
 

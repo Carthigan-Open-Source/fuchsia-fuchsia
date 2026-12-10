@@ -9,10 +9,11 @@
 
 ## usage:
 ##  fx rbe auth [options...]
-##      Verify authentication to RBE services through reclient and bazel.
+##      Verify RBE connectivity, worker pools, and authentication (when enabled)
+##      end-to-end through bazel and reclient.
 ##      Options:
 ##        -f,--force: Always request a fresh authentication token.
-##        -p,--profile <name>: Force-load specific profile for authentication testing.
+##        -p,--profile <name>: Force-load specific profile for testing.
 ##        --no-rs,--no-resultstore: Test Bazel RBE without uploading build events to ResultStore.
 ##        All other unknown options are forwarded to 'gcloud auth application-default login'.
 ##      Testing tips:
@@ -45,8 +46,10 @@
 ##      Ensure credentials for using remote build services is valid,
 ##      and prompt the user to re-auth if deemed necessary.
 ##
-##  fx rbe diagnose
+##  fx rbe diagnose [options...]
 ##      Diagnose connection and latency issues with RBE/BES services.
+##      Options:
+##        -p,--profile <name>: Diagnose endpoints and auth for a specific RBE profile.
 ##
 ##  fx rbe version
 ##      Reports re-client version.

@@ -46,7 +46,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_repository_register_test",
     crate = ":ffx_target_repository_register",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/client",
         "//src/lib/fdomain/local",

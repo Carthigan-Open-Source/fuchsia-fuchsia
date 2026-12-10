@@ -204,6 +204,51 @@ class UfsTest : public ::testing::Test {
   void SetUp() override;
   void TearDown() override;
 
+  using HealthCheckResult = fit::result<fuchsia_driver_framework::HealthCheckError,
+                                        fuchsia_driver_framework::HealthCheckResponse>;
+  HealthCheckResult RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest request) {
+    std::optional<HealthCheckResult> result;
+    dut_->HealthCheck(request, [&](HealthCheckResult res) { result = std::move(res); });
+    ZX_ASSERT(result.has_value());
+    return std::move(*result);
+  }
+
+  static std::optional<bool> GetHealthDiagBool(
+      const fuchsia_driver_framework::HealthCheckResponse& resp, std::string_view key) {
+    if (!resp.diagnostics().has_value())
+      return std::nullopt;
+    for (const auto& item : resp.diagnostics().value()) {
+      if (item.key() == key && item.value().bool_value().has_value()) {
+        return item.value().bool_value().value();
+      }
+    }
+    return std::nullopt;
+  }
+
+  static std::optional<uint64_t> GetHealthDiagUint(
+      const fuchsia_driver_framework::HealthCheckResponse& resp, std::string_view key) {
+    if (!resp.diagnostics().has_value())
+      return std::nullopt;
+    for (const auto& item : resp.diagnostics().value()) {
+      if (item.key() == key && item.value().uint_value().has_value()) {
+        return item.value().uint_value().value();
+      }
+    }
+    return std::nullopt;
+  }
+
+  static const fuchsia_driver_framework::HealthCondition* FindHealthCondition(
+      const fuchsia_driver_framework::HealthCheckResponse& resp, std::string_view reason_code) {
+    if (!resp.conditions().has_value())
+      return nullptr;
+    for (const auto& cond : resp.conditions().value()) {
+      if (cond.reason_code() == reason_code) {
+        return &cond;
+      }
+    }
+    return nullptr;
+  }
+
   void InitMockDevice();
   void StartDriver(bool supply_power_framework = false);
   // Stops the driver if it started, shuts down its dispatchers and destroys it, and then resets
@@ -220,6 +265,11 @@ class UfsTest : public ::testing::Test {
   zx_status_t EnableController();
 
   // Helper functions for accessing private functions.
+  void ClearControllerFaults() { dut_->ClearControllerFaults(); }
+  std::mutex& GetPowerLock() TA_NO_THREAD_SAFETY_ANALYSIS {
+    return dut_->GetDeviceManager().power_lock_;
+  }
+
   zx::result<> TransferFillDescriptorAndSendRequest(uint8_t slot, DataDirection ddir,
                                                     uint16_t resp_offset, uint16_t resp_len,
                                                     uint16_t prdt_offset,

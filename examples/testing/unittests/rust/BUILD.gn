@@ -46,9 +46,4 @@ fuchsia_unittest_package("reverser_rust_unittest") {
   package_name = "reverser_rust_unittest-gn"
   component_name = "reverser_rust_unittest"
   deps = [ ":reverser_crate_test" ]
-  visibility = [
-    ":*",
-    "//examples:*",
-    "//examples/assembly/test_product_bundle:*",
-  ]
 }

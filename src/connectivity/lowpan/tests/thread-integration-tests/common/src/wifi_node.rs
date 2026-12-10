@@ -49,9 +49,7 @@ impl<'a> WifiNode<'a> {
     /// Waits until the node has an IPv6 address beyond link-local on its WLAN interface, and
     /// returns it: see [`realm::wait_for_routable_address`].
     pub async fn wait_for_routable_address(&self) -> Ipv6Addr {
-        realm::wait_for_routable_address(&self.realm, WLAN_INTERFACE_NAME)
-            .await
-            .unwrap_or_else(|e| panic!("waiting for {:?}'s routable address: {e:?}", self.name()))
+        realm::wait_for_routable_address(&self.realm, WLAN_INTERFACE_NAME).await
     }
 }
 

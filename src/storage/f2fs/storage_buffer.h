@@ -7,6 +7,7 @@
 
 #include <condition_variable>
 
+#include "src/storage/f2fs/common.h"
 #include "src/storage/f2fs/layout.h"
 #include "src/storage/lib/buffer/vmo_buffer.h"
 

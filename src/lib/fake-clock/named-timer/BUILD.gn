@@ -94,5 +94,4 @@ fuchsia_unittest_package("named-timer-test") {
   package_name = "named-timer-test-gn"
   component_name = "named-timer-test"
   deps = [ ":named-timer_test" ]
-  visibility = [ ":*" ]
 }

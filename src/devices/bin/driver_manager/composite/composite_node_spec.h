@@ -6,8 +6,11 @@
 #define SRC_DEVICES_BIN_DRIVER_MANAGER_COMPOSITE_COMPOSITE_NODE_SPEC_H_
 
 #include <fidl/fuchsia.driver.development/cpp/wire.h>
-#include <fidl/fuchsia.driver.index/cpp/fidl.h>
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <lib/inspect/cpp/inspector.h>
+#include <lib/stdcompat/span.h>
+
+#include <unordered_map>
 
 #include "src/devices/bin/driver_manager/composite/parent_set_collector.h"
 #include "src/devices/bin/driver_manager/resource.h"
@@ -43,8 +46,18 @@ class CompositeNodeSpec {
       fuchsia_driver_framework::wire::CompositeParent composite_parent,
       const ResourceWkPtr& resource);
 
+  std::vector<uint32_t> MatchParentSpecs(
+      const std::unordered_map<std::string_view,
+                               const fuchsia_driver_framework::NodePropertyValue*>& prop_map) const;
+
   virtual fuchsia_driver_development::wire::CompositeNodeInfo GetCompositeInfo(
       fidl::AnyArena& arena) const;
+
+  fuchsia_driver_framework::CompositeInfo GetCompositeSpecInfo() const;
+
+  // Same as GetCompositeSpecInfo, but with empty ParentSpec2 placeholders so callers that only
+  // need the spec name, parent count, and matched driver avoid copying bind rules and properties.
+  fuchsia_driver_framework::CompositeInfo GetStrippedCompositeSpecInfo() const;
 
   void RecordInspect(inspect::Node& spec_inspect_node) const;
 
@@ -56,14 +69,29 @@ class CompositeNodeSpec {
     return parent_specs_;
   }
 
+  const std::optional<fuchsia_driver_framework::CompositeDriverMatch>& matched_driver() const {
+    return matched_driver_;
+  }
+
+  std::optional<std::string_view> MatchedDriverUrl() const;
+
   const std::string& name() const { return name_; }
   const std::string& driver_host_name_for_colocation() const {
     return driver_host_name_for_colocation_;
   }
 
+  bool HasSameDefinition(const CompositeNodeSpec& other) const {
+    return name_ == other.name_ &&
+           driver_host_name_for_colocation_ == other.driver_host_name_for_colocation_ &&
+           parent_specs_ == other.parent_specs_;
+  }
+
   std::optional<NodeWkPtr> completed_composite_node() const {
     return parent_set_collector_.completed_composite_node();
   }
+
+  void SetMatchedDriver(
+      std::optional<fuchsia_driver_framework::CompositeDriverMatch> matched_driver);
 
   // Exposed for testing.
   virtual const std::vector<std::optional<ResourceWkPtr>>& GetParentResources() const {
@@ -91,17 +119,22 @@ class CompositeNodeSpec {
 
   ParentSetCollector parent_set_collector_;
 
-  std::string driver_url_;
-
   async_dispatcher_t* const dispatcher_;
   NodeManager* node_manager_;
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parent_specs_;
 
-  // Store our composite_info for easy responses to GetCompositeInfo.
-  // This is set the first time |BindParentImpl| is called.
-  std::optional<fuchsia_driver_framework::CompositeInfo> composite_info_ = std::nullopt;
+  std::optional<fuchsia_driver_framework::CompositeDriverMatch> matched_driver_ = std::nullopt;
 };
+
+bool MatchParentSpecWithPropertyMap(
+    const std::unordered_map<std::string_view, const fuchsia_driver_framework::NodePropertyValue*>&
+        prop_map,
+    const fuchsia_driver_framework::ParentSpec2& parent_spec);
+
+std::optional<
+    std::unordered_map<std::string_view, const fuchsia_driver_framework::NodePropertyValue*>>
+BuildNodePropertyMap(cpp20::span<const fuchsia_driver_framework::NodeProperty2> props);
 
 }  // namespace driver_manager
 

@@ -231,12 +231,15 @@ _TEST_CFG = {
 
 
 class ConfigureRemotetoolTests(unittest.TestCase):
-    @mock.patch.object(rbe_profile, "load")
-    def test_configure(self, mock_load: mock.Mock) -> None:
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_configure_explicit_custom_cfg_overrides_service(
+        self, mock_load: mock.Mock
+    ) -> None:
         mock_load.return_value = rbe_profile.fake(
-            rbe_instance="projects/test-project/instances/default",
+            rbe_service="grpc://localhost:50051",
+            rbe_instance="main",
             remote_exec_root=Path("/test/root"),
-            auth_type="fake-auth",
+            auth_type="none",
         )
         with mock.patch.object(Path, "is_file", return_value=True):
             with mock.patch.object(
@@ -249,7 +252,69 @@ class ConfigureRemotetoolTests(unittest.TestCase):
             tool.config,
             {
                 "service": "test-service:443",
-                "instance": "projects/test-project/instances/default",
+                "instance": "main",
+            },
+        )
+
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_configure_prioritizes_profile_over_default_reproxy_cfg(
+        self, mock_load: mock.Mock
+    ) -> None:
+        mock_load.return_value = rbe_profile.fake(
+            rbe_service="grpcs://my-rbe.example.com:8980",
+            cas_service="grpcs://my-cas.example.com:8981",
+            tls_ca_cert="/etc/ssl/certs/my-ca.pem",
+            tls_server_name="rbe.internal.example.com",
+            rbe_instance="main",
+            auth_type="none",
+        )
+        # Both _REPROXY_CFG and equivalent un-normalized paths resolve to the
+        # fallback config and must not override the profile's rbe_service.
+        unnormalized_default = (
+            remotetool._REPROXY_CFG.parent / "." / remotetool._REPROXY_CFG.name
+        )
+        for default_cfg in (remotetool._REPROXY_CFG, unnormalized_default):
+            tool = remotetool.configure(default_cfg, env={})
+            self.assertEqual(
+                tool.config,
+                {
+                    "service": "my-rbe.example.com:8980",
+                    "cas_service": "my-cas.example.com:8981",
+                    "instance": "main",
+                    "tls_ca_cert": "/etc/ssl/certs/my-ca.pem",
+                    "tls_server_name": "rbe.internal.example.com",
+                },
+            )
+        custom_env = {"CUSTOM_ENV": "1"}
+        with mock.patch.object(
+            cl_utils,
+            "subprocess_call",
+            autospec=True,
+            return_value=cl_utils.SubprocessResult(0),
+        ) as mock_call:
+            tool.run(args=["--operation", "show_action"], env=custom_env)
+        cmd = mock_call.call_args.args[0]
+        self.assertIn("--cas_service=my-cas.example.com:8981", cmd)
+        self.assertIn("--tls_ca_cert=/etc/ssl/certs/my-ca.pem", cmd)
+        self.assertIn("--tls_server_name=rbe.internal.example.com", cmd)
+        self.assertEqual(mock_call.call_args.kwargs["env"], custom_env)
+
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_configure_plaintext_grpc_profile_sets_service_no_security(
+        self, mock_load: mock.Mock
+    ) -> None:
+        mock_load.return_value = rbe_profile.fake(
+            rbe_service="grpc://localhost:50051",
+            rbe_instance="main",
+            auth_type="none",
+        )
+        tool = remotetool.configure(remotetool._REPROXY_CFG, env={})
+        self.assertEqual(
+            tool.config,
+            {
+                "service": "localhost:50051",
+                "instance": "main",
+                "service_no_security": "true",
             },
         )
 
@@ -379,10 +444,19 @@ class RemotetoolRunTests(unittest.TestCase):
         self, mock_call: mock.Mock, mock_probe: mock.Mock
     ) -> None:
         self._resolve_auth_patcher.stop()
-        tool = remotetool.RemoteTool(reproxy_cfg=_TEST_CFG, auth_type="none")
+        tool = remotetool.RemoteTool(
+            reproxy_cfg={
+                "service": "localhost:50051",
+                "instance": "main",
+                "service_no_security": "true",
+            },
+            auth_type="none",
+        )
         tool.run(args=["--operation", "show_action"], env={})
         mock_probe.assert_not_called()
         cmd = mock_call.call_args.args[0]
+        self.assertIn("--service=localhost:50051", cmd)
+        self.assertIn("--service_no_security=true", cmd)
         self.assertIn("--service_no_auth=true", cmd)
         self.assertIn("--use_application_default_credentials=false", cmd)
         self.assertIn("--use_gce_credentials=false", cmd)

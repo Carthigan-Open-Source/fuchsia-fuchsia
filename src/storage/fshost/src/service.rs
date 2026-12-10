@@ -23,20 +23,22 @@ use std::sync::Arc;
 use vfs::service;
 
 pub enum FshostShutdownResponder {
-    Lifecycle(
-        // TODO(https://fxbug.dev/333319162): Implement me.
-        #[allow(dead_code)] LifecycleRequestStream,
-    ),
+    /// Holds the `LifecycleRequestStream` open until shutdown is complete; dropping it closes the
+    /// channel to signal to component manager that fshost is ready to terminate.
+    Lifecycle(LifecycleRequestStream),
     Crash(&'static str),
 }
 
 impl FshostShutdownResponder {
-    pub fn close(self) -> Result<(), fidl::Error> {
+    pub fn close(self) {
         match self {
-            FshostShutdownResponder::Lifecycle(_) => {}
+            FshostShutdownResponder::Lifecycle(stream) => {
+                // Dropping the stream closes the Lifecycle channel, signaling that shutdown is
+                // complete.
+                drop(stream);
+            }
             FshostShutdownResponder::Crash(_) => {}
         }
-        Ok(())
     }
 }
 
@@ -56,7 +58,11 @@ async fn check_main_starnix_volume(
             multi_vol_fs
                 .check_volume(
                     volume_name,
-                    CheckOptions { crypt: Some(crypt), ..CheckOptions::default() },
+                    CheckOptions {
+                        crypt: Some(crypt),
+                        repair_warnings: Some(true),
+                        ..CheckOptions::default()
+                    },
                 )
                 .await
                 .map_err(|err| {
@@ -397,4 +403,127 @@ pub fn handle_lifecycle_requests(
         .detach();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_test_config;
+    use crate::device::{Device, RegisteredDevices};
+    use crate::environment::{Filesystem, PartitionInfo};
+    use async_trait::async_trait;
+    use fidl::endpoints::create_endpoints;
+    use fidl_fuchsia_fs_startup::{VolumeRequest, VolumeRequestStream};
+    use fs_management::filesystem::ServingMultiVolumeFilesystem;
+    use fuchsia_sync::Mutex as SyncMutex;
+    use vfs::execution_scope::ExecutionScope;
+
+    struct FakeContainerEnv {
+        container: ServingMultiVolumeFilesystem,
+    }
+
+    #[async_trait]
+    impl Environment for FakeContainerEnv {
+        async fn launch_and_enumerate_gpt_component(
+            &mut self,
+            _device: &mut dyn Device,
+        ) -> Result<(Filesystem, Vec<PartitionInfo>), Error> {
+            unreachable!()
+        }
+        fn register_system_gpt(
+            &mut self,
+            _device: &dyn Device,
+            _gpt: Filesystem,
+        ) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn partition_manager_exposed_dir(&mut self) -> Result<fio::DirectoryProxy, Error> {
+            unreachable!()
+        }
+        async fn mount_fxblob(&mut self, _device: &mut dyn Device) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn mount_fvm(&mut self, _device: &mut dyn Device) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn mount_blob_volume(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn mount_data_volume(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn shred_data_online(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn shutdown(&mut self) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn registered_devices(&self) -> &Arc<RegisteredDevices> {
+            unreachable!()
+        }
+        fn get_container(&mut self) -> Option<&mut ServingMultiVolumeFilesystem> {
+            Some(&mut self.container)
+        }
+        fn register_filesystem(&mut self, _filesystem: Filesystem) {
+            unreachable!()
+        }
+        fn publish_device(&mut self, _device: &mut dyn Device, _name: &str) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn publish_device_to_debug_block(
+            &mut self,
+            _device: &dyn Device,
+            _name: &str,
+        ) -> Result<(), Error> {
+            unreachable!()
+        }
+        async fn provision_fxfs(&mut self, _device: &mut dyn Device) -> Result<(), Error> {
+            unreachable!()
+        }
+        fn report_corruption(&self, _format: &str, _error: &Error) {
+            unreachable!()
+        }
+    }
+
+    #[fuchsia::test]
+    async fn check_starnix_volume_sets_repair_warnings() {
+        let received_options = Arc::new(SyncMutex::new(None));
+        let received_clone = received_options.clone();
+        let exposed_dir = vfs::pseudo_directory! {
+            "volumes" => vfs::pseudo_directory! {
+                "android" => vfs::service::host(move |mut stream: VolumeRequestStream| {
+                    let received = received_clone.clone();
+                    async move {
+                        while let Ok(Some(request)) = stream.try_next().await {
+                            match request {
+                                VolumeRequest::Check { options, responder } => {
+                                    *received.lock() =
+                                        Some((options.crypt.is_some(), options.repair_warnings));
+                                    let _ = responder.send(Ok(()));
+                                }
+                                other => panic!("unexpected VolumeRequest: {other:?}"),
+                            }
+                        }
+                    }
+                }),
+            },
+        };
+        let scope = ExecutionScope::new();
+        let exposed_dir_proxy = vfs::directory::serve_read_only(exposed_dir, scope.clone());
+        let env: Arc<Mutex<dyn Environment>> = Arc::new(Mutex::new(FakeContainerEnv {
+            container: ServingMultiVolumeFilesystem::from_exposed_dir(exposed_dir_proxy),
+        }));
+        let config = fshost_config::Config {
+            check_filesystems: true,
+            starnix_volume_name: "android".to_string(),
+            ..default_test_config()
+        };
+        let (crypt_client, _crypt_server) = create_endpoints::<ffxfs::CryptMarker>();
+
+        check_starnix_volume(&env, &config, crypt_client)
+            .await
+            .expect("check_starnix_volume failed");
+        assert_eq!(*received_options.lock(), Some((true, Some(true))));
+        scope.shutdown();
+    }
 }

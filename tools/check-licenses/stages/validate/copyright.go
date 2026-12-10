@@ -75,7 +75,7 @@ var CommentPrefixes = map[string]string{
 	".c": "//", ".cc": "//", ".cpp": "//", ".h": "//", ".hh": "//", ".hpp": "//",
 	".inc": "//", ".go": "//", ".rs": "//", ".dart": "//", ".java": "//", ".js": "//",
 	".kt": "//", ".m": "//", ".cml": "//", ".fidl": "//", ".d": "//", ".dat": "//",
-	".ts": "//", ".tsx": "//", ".css": "//", ".proto": "//", ".S": "//",
+	".ts": "//", ".tsx": "//", ".css": "//", ".proto": "//", ".s": "//",
 	// Script/Config-style comments
 	".py": "#", ".sh": "#", ".bash": "#", ".zsh": "#", ".pl": "#", ".rb": "#",
 	".gn": "#", ".gni": "#", ".gyp": "#", ".gypi": "#",

@@ -10,11 +10,17 @@
 #include <lib/driver/testing/cpp/scoped_global_logger.h>
 #include <lib/fit/defer.h>
 #include <lib/sync/completion.h>
+#include <zircon/status.h>
+#include <zircon/syscalls.h>
+#include <zircon/time.h>
 
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <latch>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <fbl/auto_lock.h>
@@ -433,7 +439,7 @@ constexpr uint8_t kTestRxEpAddr = fidl::ToUnderlying(fdescriptor::EndpointDirect
 constexpr uint8_t kTestTxEpAddr = fidl::ToUnderlying(fdescriptor::EndpointDirection::kOut) | 0x03;
 constexpr uint16_t kTestMtu = 32768;
 
-std::vector<uint8_t> BuildCommDescriptors() {
+std::vector<uint8_t> BuildCommDescriptors(uint16_t mtu = kTestMtu) {
   std::vector<uint8_t> buffer;
   auto append = [&buffer](const auto& desc) {
     const auto* bytes = reinterpret_cast<const uint8_t*>(&desc);
@@ -467,7 +473,7 @@ std::vector<uint8_t> BuildCommDescriptors() {
       .bDescriptorSubType = fidl::ToUnderlying(fdescriptor::CdcDescriptorSubtype::kEthernet),
       .iMACAddress = 1,
       .bmEthernetStatistics = 0,
-      .wMaxSegmentSize = kTestMtu,
+      .wMaxSegmentSize = mtu,
       .wNumberMCFilters = 0,
       .bNumberPowerFilters = 0,
   };
@@ -542,8 +548,8 @@ std::vector<uint8_t> BuildDataDescriptors() {
   return buffer;
 }
 
-std::vector<uint8_t> BuildValidCdcEcmDescriptors() {
-  std::vector<uint8_t> buffer = BuildCommDescriptors();
+std::vector<uint8_t> BuildValidCdcEcmDescriptors(uint16_t mtu = kTestMtu) {
+  std::vector<uint8_t> buffer = BuildCommDescriptors(mtu);
   std::vector<uint8_t> data = BuildDataDescriptors();
   buffer.insert(buffer.end(), data.begin(), data.end());
   return buffer;
@@ -615,6 +621,36 @@ class FakeUsbParentServer {
   uint16_t last_packet_filter() const {
     fbl::AutoLock lock(&mutex_);
     return last_packet_filter_;
+  }
+
+  size_t control_out_count() const {
+    fbl::AutoLock lock(&mutex_);
+    return control_out_count_;
+  }
+
+  size_t set_interface_count() const {
+    fbl::AutoLock lock(&mutex_);
+    return set_interface_count_;
+  }
+
+  std::optional<zx_instant_mono_t> LastQueueTime(uint8_t ep_addr) const {
+    fbl::AutoLock lock(&mutex_);
+    if (ep_addr == kTestRxEpAddr) {
+      return last_rx_queue_time_;
+    }
+    if (ep_addr == kTestTxEpAddr) {
+      return last_tx_queue_time_;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<bool> FrontSendZlp(uint8_t ep_addr) const {
+    fbl::AutoLock lock(&mutex_);
+    const auto& q = QueueForLocked(ep_addr);
+    if (q.empty()) {
+      return std::nullopt;
+    }
+    return q.front().req->header.send_zlp;
   }
 
   void set_control_out_status(zx_status_t status) {
@@ -720,6 +756,7 @@ class FakeUsbParentServer {
                                    size_t write_size) {
     auto* self = static_cast<FakeUsbParentServer*>(ctx);
     fbl::AutoLock lock(&self->mutex_);
+    self->control_out_count_++;
     if (self->control_out_status_ != ZX_OK) {
       return self->control_out_status_;
     }
@@ -730,6 +767,9 @@ class FakeUsbParentServer {
   }
 
   static zx_status_t UsbSetInterface(void* ctx, uint8_t interface_number, uint8_t alt_setting) {
+    auto* self = static_cast<FakeUsbParentServer*>(ctx);
+    fbl::AutoLock lock(&self->mutex_);
+    self->set_interface_count_++;
     return ZX_OK;
   }
 
@@ -741,6 +781,12 @@ class FakeUsbParentServer {
     std::optional<zx_status_t> inline_status;
     {
       fbl::AutoLock lock(&self->mutex_);
+      const zx_instant_mono_t queued_at = zx_clock_get_monotonic();
+      if (usb_request->header.ep_address == kTestRxEpAddr) {
+        self->last_rx_queue_time_ = queued_at;
+      } else if (usb_request->header.ep_address == kTestTxEpAddr) {
+        self->last_tx_queue_time_ = queued_at;
+      }
       inline_status = self->inline_completion_status_;
       if (!inline_status.has_value()) {
         auto& queue = self->QueueForLocked(usb_request->header.ep_address);
@@ -839,6 +885,10 @@ class FakeUsbParentServer {
   size_t rx_reset_count_ __TA_GUARDED(mutex_) = 0;
   size_t tx_reset_count_ __TA_GUARDED(mutex_) = 0;
   uint16_t last_packet_filter_ __TA_GUARDED(mutex_) = 0;
+  size_t control_out_count_ __TA_GUARDED(mutex_) = 0;
+  size_t set_interface_count_ __TA_GUARDED(mutex_) = 0;
+  std::optional<zx_instant_mono_t> last_rx_queue_time_ __TA_GUARDED(mutex_);
+  std::optional<zx_instant_mono_t> last_tx_queue_time_ __TA_GUARDED(mutex_);
   zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
   // When set, UsbRequestQueue() completes each request with this status before returning.
   std::optional<zx_status_t> inline_completion_status_ __TA_GUARDED(mutex_);
@@ -866,6 +916,30 @@ class UsbCdcEcmFixtureConfig final {
   using DriverType = usb_cdc_ecm::UsbCdcEcm;
   using EnvironmentType = UsbCdcEcmTestEnvironment;
 };
+
+// Callers must wrap in ASSERT_NO_FATAL_FAILURE.
+void SendNetworkConnectionNotification(
+    fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig>& driver_test, bool online) {
+  std::optional<QueuedUsbRequest> int_req;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    int_req = env.usb_server().PopRequest(kTestIntEpAddr);
+  });
+  ASSERT_TRUE(int_req.has_value());
+  usb_cdc_notification_t notif = {
+      .bmRequestType = kClassInterfaceIn,
+      .bNotification = fidl::ToUnderlying(fdescriptor::CdcNotification::kNetworkConnection),
+      .wValue = static_cast<uint16_t>(online ? 1 : 0),
+      .wIndex = 0,
+      .wLength = 0,
+  };
+  const ssize_t copied = usb_request_copy_to(int_req->req, &notif, sizeof(notif), 0);
+  if (std::cmp_not_equal(copied, sizeof(notif))) {
+    usb_request_complete(int_req->req, ZX_ERR_CANCELED, 0, &int_req->cb);
+    FAIL() << "usb_request_copy_to returned " << copied;
+  }
+  usb_request_complete(int_req->req, ZX_OK, sizeof(notif), &int_req->cb);
+  driver_test.runtime().RunUntilIdle();
+}
 
 class UsbCdcEcmDriverTest : public ::testing::Test {
  public:
@@ -935,6 +1009,11 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
     return req;
   }
 
+  // Callers must wrap in ASSERT_NO_FATAL_FAILURE.
+  void SendNetworkConnection(bool online) {
+    SendNetworkConnectionNotification(driver_test_, online);
+  }
+
  protected:
   bool driver_started_ = false;
 
@@ -953,15 +1032,14 @@ TEST_F(UsbCdcEcmDriverTest, InterruptHandlingAndStopCancellation) {
     ASSERT_TRUE(int_req.has_value());
 
     usb_cdc_speed_change_notification_t packet = {
-        .notification =
-            {
-                .bmRequestType = kClassInterfaceIn,
-                .bNotification =
-                    fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
-                .wValue = 0,
-                .wIndex = 0,
-                .wLength = 8,
-            },
+        .notification = {
+            .bmRequestType = kClassInterfaceIn,
+            .bNotification =
+                fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
+            .wValue = 0,
+            .wIndex = 0,
+            .wLength = 8,
+        },
         .downlink_br = 987'654'321u,
         .uplink_br = 123'456'789u,
     };
@@ -976,25 +1054,11 @@ TEST_F(UsbCdcEcmDriverTest, InterruptHandlingAndStopCancellation) {
   ASSERT_EQ(QueuedCount(kTestIntEpAddr), 1u);
 
   // Deliver a NETWORK_CONNECTION (online) notification to queue RX requests.
-  {
-    auto int_req = PopRequest(kTestIntEpAddr);
-    ASSERT_TRUE(int_req.has_value());
-
-    usb_cdc_notification_t notif = {
-        .bmRequestType = kClassInterfaceIn,
-        .bNotification = fidl::ToUnderlying(fdescriptor::CdcNotification::kNetworkConnection),
-        .wValue = 1,
-        .wIndex = 0,
-        .wLength = 0,
-    };
-    ASSERT_EQ(usb_request_copy_to(int_req->req, &notif, sizeof(notif), 0),
-              static_cast<ssize_t>(sizeof(notif)));
-    usb_request_complete(int_req->req, ZX_OK, sizeof(notif), &int_req->cb);
-  }
-  driver_test().runtime().RunUntilIdle();
+  // At kTestMtu == kMaxTxBufferSize (32768), the RX pool holds (1500 * 2048) / 32768 == 93.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
 
   const size_t initial_rx_queued = QueuedCount(kTestRxEpAddr);
-  ASSERT_GT(initial_rx_queued, 0u);
+  ASSERT_EQ(initial_rx_queued, 93u);
   ASSERT_EQ(QueuedCount(kTestIntEpAddr), 1u);
 
   // Completing an RX request with ZX_ERR_CANCELED must return it to the pool without requeueing.
@@ -1122,6 +1186,7 @@ TEST_F(UsbCdcEcmDriverTest, QueueTxAndStopDrainsPendingTxQueue) {
     usb_request_complete(tx_req->req, ZX_ERR_IO_REFUSED, 0, &tx_req->cb);
   }
   EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 1u);
+  EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 0u);
   ASSERT_TRUE(tx_status2.has_value());
   EXPECT_OK(tx_status2.value());
   EXPECT_FALSE(tx_status3.has_value());
@@ -1129,10 +1194,12 @@ TEST_F(UsbCdcEcmDriverTest, QueueTxAndStopDrainsPendingTxQueue) {
   ASSERT_EQ(QueuedCount(kTestTxEpAddr), 1u);
 
   // Completing the second USB TX request with ZX_ERR_IO_INVALID resets the TX endpoint, increases
-  // tx_endpoint_delay_, and pops/sends frame 3.
+  // tx_endpoint_delay_, and pops/sends frame 3 after the 10 usec backoff delay.
+  zx_instant_mono_t before_drain = 0;
   {
     auto tx_req = PopRequest(kTestTxEpAddr);
     ASSERT_TRUE(tx_req.has_value());
+    before_drain = zx_clock_get_monotonic();
     usb_request_complete(tx_req->req, ZX_ERR_IO_INVALID, 0, &tx_req->cb);
   }
   EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 2u);
@@ -1140,6 +1207,12 @@ TEST_F(UsbCdcEcmDriverTest, QueueTxAndStopDrainsPendingTxQueue) {
   EXPECT_OK(tx_status3.value());
   EXPECT_FALSE(reentrant_tx_status.has_value());
   ASSERT_EQ(QueuedCount(kTestTxEpAddr), 1u);
+  std::optional<zx_instant_mono_t> drained_at;
+  driver_test().RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    drained_at = env.usb_server().LastQueueTime(kTestTxEpAddr);
+  });
+  ASSERT_TRUE(drained_at.has_value());
+  EXPECT_GE(*drained_at - before_drain, ZX_USEC(10));
 
   // EthernetImplStop() must drain the remaining re-entrantly queued frame with ZX_ERR_UNAVAILABLE.
   drv->EthernetImplStop();
@@ -1216,15 +1289,14 @@ TEST_F(UsbCdcEcmDriverTest, InterruptTaskErrorRecoveryAndNotificationEdgeCases) 
     auto int_req = PopRequest(kTestIntEpAddr);
     ASSERT_TRUE(int_req.has_value());
     usb_cdc_speed_change_notification_t bad_speed = {
-        .notification =
-            {
-                .bmRequestType = kClassInterfaceIn,
-                .bNotification =
-                    fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
-                .wValue = 0,
-                .wIndex = 0,
-                .wLength = test_case.w_length,
-            },
+        .notification = {
+            .bmRequestType = kClassInterfaceIn,
+            .bNotification =
+                fidl::ToUnderlying(fdescriptor::CdcNotification::kConnectionSpeedChange),
+            .wValue = 0,
+            .wIndex = 0,
+            .wLength = test_case.w_length,
+        },
         .downlink_br = 987'654'321u,
         .uplink_br = 123'456'789u,
     };
@@ -1312,15 +1384,13 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
   } ifc_state;
 
   ethernet_ifc_protocol_ops_t ifc_ops = {
-      .status =
-          [](void* ctx, uint32_t status) {
-            static_cast<IfcState*>(ctx)->status_history.push_back(status);
-          },
-      .recv =
-          [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
-            static_cast<IfcState*>(ctx)->received_frames.emplace_back(data_buffer,
-                                                                      data_buffer + data_size);
-          },
+      .status = [](void* ctx, uint32_t status) {
+        static_cast<IfcState*>(ctx)->status_history.push_back(status);
+      },
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
+        static_cast<IfcState*>(ctx)->received_frames.emplace_back(data_buffer,
+                                                                  data_buffer + data_size);
+      },
   };
   ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = &ifc_state};
   ASSERT_OK(drv->EthernetImplStart(&ifc));
@@ -1329,30 +1399,14 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
   EXPECT_EQ(ifc_state.status_history.back(), 0u);
 
   // Transition online via NETWORK_CONNECTION notification.
-  auto send_network_connection = [&](uint16_t value) {
-    auto int_req = PopRequest(kTestIntEpAddr);
-    ASSERT_TRUE(int_req.has_value());
-    usb_cdc_notification_t notif = {
-        .bmRequestType = kClassInterfaceIn,
-        .bNotification = fidl::ToUnderlying(fdescriptor::CdcNotification::kNetworkConnection),
-        .wValue = value,
-        .wIndex = 0,
-        .wLength = 0,
-    };
-    ASSERT_EQ(usb_request_copy_to(int_req->req, &notif, sizeof(notif), 0),
-              static_cast<ssize_t>(sizeof(notif)));
-    usb_request_complete(int_req->req, ZX_OK, sizeof(notif), &int_req->cb);
-    driver_test().runtime().RunUntilIdle();
-  };
-
-  send_network_connection(1);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
   ASSERT_EQ(ifc_state.status_history.size(), 2u);
   EXPECT_EQ(ifc_state.status_history.back(), ETHERNET_STATUS_ONLINE);
   const size_t rx_queued = QueuedCount(kTestRxEpAddr);
   ASSERT_GT(rx_queued, 0u);
 
   // Duplicate online notification is a no-op.
-  send_network_connection(1);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
   EXPECT_EQ(ifc_state.status_history.size(), 2u);
 
   // Re-binding EthernetImpl while already online immediately reports ETHERNET_STATUS_ONLINE.
@@ -1367,6 +1421,7 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
     ASSERT_TRUE(rx_req.has_value());
     usb_request_complete(rx_req->req, ZX_ERR_IO_REFUSED, 0, &rx_req->cb);
     EXPECT_EQ(ResetEndpointCount(kTestRxEpAddr), 1u);
+    EXPECT_EQ(drv->rx_endpoint_delay_for_testing(), 0u);
     EXPECT_EQ(QueuedCount(kTestRxEpAddr), rx_queued);
   }
   {
@@ -1374,6 +1429,7 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
     ASSERT_TRUE(rx_req.has_value());
     usb_request_complete(rx_req->req, ZX_ERR_IO_INVALID, 0, &rx_req->cb);
     EXPECT_EQ(ResetEndpointCount(kTestRxEpAddr), 2u);
+    EXPECT_EQ(drv->rx_endpoint_delay_for_testing(), 10u);
     EXPECT_EQ(QueuedCount(kTestRxEpAddr), rx_queued);
   }
   {
@@ -1381,6 +1437,7 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
     ASSERT_TRUE(rx_req.has_value());
     usb_request_complete(rx_req->req, ZX_ERR_IO, 0, &rx_req->cb);
     EXPECT_EQ(ResetEndpointCount(kTestRxEpAddr), 2u);
+    EXPECT_EQ(drv->rx_endpoint_delay_for_testing(), 10u);
     EXPECT_EQ(QueuedCount(kTestRxEpAddr), rx_queued);
   }
   {
@@ -1404,10 +1461,10 @@ TEST_F(UsbCdcEcmDriverTest, EthernetIfcRxTxCompletionAndPacketFilterPaths) {
 
   // Transition offline via NETWORK_CONNECTION (wValue = 0), and verify duplicate offline is a
   // no-op.
-  send_network_connection(0);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
   ASSERT_EQ(ifc_state.status_history.size(), 4u);
   EXPECT_EQ(ifc_state.status_history.back(), 0u);
-  send_network_connection(0);
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(false));
   EXPECT_EQ(ifc_state.status_history.size(), 4u);
 }
 
@@ -1422,33 +1479,18 @@ TEST_F(UsbCdcEcmDriverTest, StopWaitsForInFlightUsbReadComplete) {
 
   ethernet_ifc_protocol_ops_t ifc_ops = {
       .status = [](void* ctx, uint32_t status) {},
-      .recv =
-          [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
-            auto* state = static_cast<BlockingRecvState*>(ctx);
-            sync_completion_signal(&state->entered);
-            sync_completion_wait(&state->allow_exit, ZX_TIME_INFINITE);
-            state->exited.store(true, std::memory_order_release);
-          },
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {
+        auto* state = static_cast<BlockingRecvState*>(ctx);
+        sync_completion_signal(&state->entered);
+        sync_completion_wait(&state->allow_exit, ZX_TIME_INFINITE);
+        state->exited.store(true, std::memory_order_release);
+      },
   };
   ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = &recv_state};
   ASSERT_OK(drv->EthernetImplStart(&ifc));
 
   // Go online so RX requests are queued.
-  {
-    auto int_req = PopRequest(kTestIntEpAddr);
-    ASSERT_TRUE(int_req.has_value());
-    usb_cdc_notification_t notif = {
-        .bmRequestType = kClassInterfaceIn,
-        .bNotification = fidl::ToUnderlying(fdescriptor::CdcNotification::kNetworkConnection),
-        .wValue = 1,
-        .wIndex = 0,
-        .wLength = 0,
-    };
-    ASSERT_EQ(usb_request_copy_to(int_req->req, &notif, sizeof(notif), 0),
-              static_cast<ssize_t>(sizeof(notif)));
-    usb_request_complete(int_req->req, ZX_OK, sizeof(notif), &int_req->cb);
-  }
-  driver_test().runtime().RunUntilIdle();
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
   ASSERT_GT(QueuedCount(kTestRxEpAddr), 0u);
 
   auto rx_req = PopRequest(kTestRxEpAddr);
@@ -1554,6 +1596,297 @@ TEST(UsbCdcEcmStartTest, StartWithoutIadClaimsAdditionalDataInterfaces) {
   driver_test.RunInEnvironmentTypeContext(
       [&](UsbCdcEcmTestEnvironment& env) { claimed = env.usb_server().claimed_interface_count(); });
   EXPECT_EQ(claimed, 1u);
+  ASSERT_OK(driver_test.StopDriver().status_value());
+}
+
+TEST(UsbCdcEcmStartTest, StartFailsWithInvalidMtu) {
+  struct InvalidMtuCase {
+    uint16_t mtu;
+    zx_status_t expected_status;
+  };
+  for (const InvalidMtuCase& test_case : {
+           InvalidMtuCase{.mtu = 0, .expected_status = ZX_ERR_NOT_SUPPORTED},
+           InvalidMtuCase{
+               .mtu = 32769 /* kMaxTxBufferSize + 1 */,
+               .expected_status = ZX_ERR_NO_MEMORY,
+           },
+       }) {
+    SCOPED_TRACE(::testing::Message() << "mtu=" << test_case.mtu);
+    fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig> driver_test;
+
+    driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(test_case.mtu));
+    });
+
+    zx::result<> start_result = driver_test.StartDriver();
+    if (start_result.is_ok()) {
+      EXPECT_OK(driver_test.StopDriver().status_value());
+    }
+    EXPECT_STATUS(start_result.status_value(), test_case.expected_status);
+
+    size_t control_out_count = 0;
+    size_t set_interface_count = 0;
+    driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      control_out_count = env.usb_server().control_out_count();
+      set_interface_count = env.usb_server().set_interface_count();
+    });
+    EXPECT_EQ(control_out_count, 0u);
+    EXPECT_EQ(set_interface_count, 0u);
+  }
+}
+
+TEST(UsbCdcEcmStartTest, StartCapsRequestCountsForSmallMtu) {
+  fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig> driver_test;
+
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(/*mtu=*/1));
+  });
+
+  ASSERT_OK(driver_test.StartDriver().status_value());
+  auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
+
+  // Verify the TX pool is capped at 64 requests (the 65th queues as pending).
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test.driver();
+  ethernet_info_t info = {};
+  ASSERT_OK(drv->EthernetImplQuery(0, &info));
+  ASSERT_GE(info.netbuf_size, sizeof(ethernet_netbuf_t));
+  EXPECT_EQ(info.mtu, 1u);
+  ethernet_ifc_protocol_ops_t ifc_ops = {
+      .status = [](void* ctx, uint32_t status) {},
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {},
+  };
+  ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = nullptr};
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+
+  constexpr size_t kExpectedMaxTxRequests = 64;
+  constexpr size_t kExpectedMaxRxRequests = 2048;
+  uint8_t payload[1] = {0x42};
+  std::vector<std::vector<uint8_t>> bufs(kExpectedMaxTxRequests + 1);
+  std::vector<std::optional<zx_status_t>> statuses(kExpectedMaxTxRequests + 1);
+  auto stop_eth = fit::defer([&] { drv->EthernetImplStop(); });
+  auto tx_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t* netbuf) {
+    *static_cast<std::optional<zx_status_t>*>(cookie) = status;
+  };
+  for (size_t i = 0; i < bufs.size(); ++i) {
+    bufs[i].assign(info.netbuf_size, 0);
+    auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(bufs[i].data());
+    netbuf->data_buffer = payload;
+    netbuf->data_size = sizeof(payload);
+    drv->EthernetImplQueueTx(0, netbuf, tx_cb, &statuses[i]);
+  }
+  size_t tx_queued = 0;
+  std::optional<bool> tx_send_zlp;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    tx_queued = env.usb_server().QueuedCount(kTestTxEpAddr);
+    tx_send_zlp = env.usb_server().FrontSendZlp(kTestTxEpAddr);
+  });
+  EXPECT_EQ(tx_queued, kExpectedMaxTxRequests);
+  EXPECT_EQ(tx_send_zlp, true);
+  const std::optional<zx_status_t> last_queued_status = statuses[kExpectedMaxTxRequests - 1];
+  ASSERT_TRUE(last_queued_status.has_value());
+  EXPECT_OK(last_queued_status.value());
+  EXPECT_FALSE(statuses[kExpectedMaxTxRequests].has_value());
+  stop_eth.call();
+  const std::optional<zx_status_t> pending_status = statuses[kExpectedMaxTxRequests];
+  ASSERT_TRUE(pending_status.has_value());
+  EXPECT_STATUS(pending_status.value(), ZX_ERR_UNAVAILABLE);
+
+  // Transition online and verify the RX pool is capped at 2048 requests.
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnectionNotification(driver_test, true));
+
+  size_t rx_queued = 0;
+  std::optional<bool> rx_send_zlp;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    rx_queued = env.usb_server().QueuedCount(kTestRxEpAddr);
+    rx_send_zlp = env.usb_server().FrontSendZlp(kTestRxEpAddr);
+  });
+  EXPECT_EQ(rx_queued, kExpectedMaxRxRequests);
+  EXPECT_EQ(rx_send_zlp, false);
+
+  stop_driver.cancel();
+  ASSERT_OK(driver_test.StopDriver().status_value());
+}
+
+constexpr size_t kFirstConcurrentDelayBatchPerThread = 4;
+constexpr size_t kSecondConcurrentDelayBatchPerThread = 2;
+constexpr size_t kDelaySteppingRequestCount =
+    1 + 1 + (2 * kFirstConcurrentDelayBatchPerThread) + (2 * kSecondConcurrentDelayBatchPerThread);
+
+// Exercises non-incrementing ZX_OK, sequential stepping, concurrent
+// compare-exchange stepping below and across the 100 usec cap, and clamping on
+// RX or TX completions. Callers must wrap in ASSERT_NO_FATAL_FAILURE.
+template <typename PopFn, typename DelayFn>
+void VerifyConcurrentDelaySteppingAndCap(PopFn&& pop_request, DelayFn&& get_delay) {
+  // Healthy ZX_OK completions must leave the endpoint delay at 0.
+  {
+    auto req = pop_request();
+    ASSERT_TRUE(req.has_value());
+    usb_request_complete(req->req, ZX_OK, 0, &req->cb);
+    EXPECT_EQ(get_delay(), 0u);
+  }
+
+  // The first ZX_ERR_IO_INVALID steps the endpoint delay by 10 usec.
+  {
+    auto req = pop_request();
+    ASSERT_TRUE(req.has_value());
+    usb_request_complete(req->req, ZX_ERR_IO_INVALID, 0, &req->cb);
+    EXPECT_EQ(get_delay(), 10u);
+  }
+
+  auto run_concurrent_invalid_batch = [&](size_t per_thread) {
+    std::vector<QueuedUsbRequest> batch_a;
+    std::vector<QueuedUsbRequest> batch_b;
+    auto cancel_uncompleted = fit::defer([&] {
+      for (auto& req : batch_a) {
+        usb_request_complete(req.req, ZX_ERR_CANCELED, 0, &req.cb);
+      }
+      for (auto& req : batch_b) {
+        usb_request_complete(req.req, ZX_ERR_CANCELED, 0, &req.cb);
+      }
+    });
+    for (size_t i = 0; i < per_thread; ++i) {
+      auto a = pop_request();
+      ASSERT_TRUE(a.has_value());
+      batch_a.push_back(*a);
+      auto b = pop_request();
+      ASSERT_TRUE(b.has_value());
+      batch_b.push_back(*b);
+    }
+    cancel_uncompleted.cancel();
+
+    std::latch start_gate(2);
+    auto run_batch = [&](std::vector<QueuedUsbRequest>& batch) {
+      start_gate.arrive_and_wait();
+      for (auto& req : batch) {
+        usb_request_complete(req.req, ZX_ERR_IO_INVALID, 0, &req.cb);
+      }
+    };
+    std::thread t1(run_batch, std::ref(batch_a));
+    std::thread t2(run_batch, std::ref(batch_b));
+    t1.join();
+    t2.join();
+  };
+
+  // Run 4 + 4 concurrent completions below the 100 usec cap (10 + 8 * 10 = 90)
+  // behind a start gate to exercise compare-exchange updates under contention.
+  ASSERT_NO_FATAL_FAILURE(run_concurrent_invalid_batch(kFirstConcurrentDelayBatchPerThread));
+  EXPECT_EQ(get_delay(), 90u);
+
+  // Run 2 + 2 concurrent completions starting at 90 usec to exercise clamping
+  // at the 100 usec cap under contention without overshooting.
+  ASSERT_NO_FATAL_FAILURE(run_concurrent_invalid_batch(kSecondConcurrentDelayBatchPerThread));
+  EXPECT_EQ(get_delay(), 100u);
+}
+
+TEST_F(UsbCdcEcmDriverTest, UsbReadCompleteInvalidIncrementsAndCapsRxDelay) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  EXPECT_EQ(drv->rx_endpoint_delay_for_testing(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(SendNetworkConnection(true));
+  ASSERT_GE(QueuedCount(kTestRxEpAddr), kDelaySteppingRequestCount);
+
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyConcurrentDelaySteppingAndCap([&] { return PopRequest(kTestRxEpAddr); },
+                                          [&] { return drv->rx_endpoint_delay_for_testing(); }));
+
+  // Verify the capped 100 usec RX delay runs before UsbReadComplete() requeues
+  // on both the ZX_ERR_IO_INVALID early-return path and normal ZX_OK completions.
+  for (zx_status_t status : {ZX_ERR_IO_INVALID, ZX_OK}) {
+    SCOPED_TRACE(zx_status_get_string(status));
+    auto req = PopRequest(kTestRxEpAddr);
+    ASSERT_TRUE(req.has_value());
+    const size_t rx_queued_before = QueuedCount(kTestRxEpAddr);
+    const zx_instant_mono_t before = zx_clock_get_monotonic();
+    usb_request_complete(req->req, status, 0, &req->cb);
+    EXPECT_EQ(drv->rx_endpoint_delay_for_testing(), 100u);
+    ASSERT_EQ(QueuedCount(kTestRxEpAddr), rx_queued_before + 1);
+    std::optional<zx_instant_mono_t> requeued_at;
+    driver_test().RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      requeued_at = env.usb_server().LastQueueTime(kTestRxEpAddr);
+    });
+    ASSERT_TRUE(requeued_at.has_value());
+    EXPECT_GE(*requeued_at - before, ZX_USEC(100));
+  }
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteInvalidIncrementsAndCapsTxDelay) {
+  fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig> driver_test;
+
+  // Use a 1500-byte MTU so tx_request_pool_ holds 21 USB TX requests, enabling
+  // concurrent UsbWriteComplete() completions across two threads.
+  constexpr uint16_t kStandardMtu = 1500;
+  driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+    env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(kStandardMtu));
+  });
+  ASSERT_OK(driver_test.StartDriver().status_value());
+  auto stop_driver = fit::defer([&] { EXPECT_OK(driver_test.StopDriver().status_value()); });
+
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test.driver();
+  EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 0u);
+
+  ethernet_info_t info = {};
+  ASSERT_OK(drv->EthernetImplQuery(0, &info));
+  ASSERT_GE(info.netbuf_size, sizeof(ethernet_netbuf_t));
+
+  ethernet_ifc_protocol_ops_t ifc_ops = {
+      .status = [](void* ctx, uint32_t status) {},
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {},
+  };
+  ethernet_ifc_protocol_t ifc = {.ops = &ifc_ops, .ctx = nullptr};
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+
+  uint8_t payload[16] = {0x01, 0x02, 0x03, 0x04};
+  std::vector<uint8_t> buf;
+  std::optional<zx_status_t> tx_status;
+  auto stop_eth = fit::defer([&] { drv->EthernetImplStop(); });
+  auto tx_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t* netbuf) {
+    *static_cast<std::optional<zx_status_t>*>(cookie) = status;
+  };
+  for (size_t i = 0; i < kDelaySteppingRequestCount; ++i) {
+    buf.assign(info.netbuf_size, 0);
+    auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(buf.data());
+    netbuf->data_buffer = payload;
+    netbuf->data_size = sizeof(payload);
+    tx_status.reset();
+    drv->EthernetImplQueueTx(0, netbuf, tx_cb, &tx_status);
+    ASSERT_TRUE(tx_status.has_value());
+    EXPECT_OK(tx_status.value());
+  }
+
+  ASSERT_NO_FATAL_FAILURE(VerifyConcurrentDelaySteppingAndCap(
+      [&] {
+        std::optional<QueuedUsbRequest> req;
+        driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+          req = env.usb_server().PopRequest(kTestTxEpAddr);
+        });
+        return req;
+      },
+      [&] { return drv->tx_endpoint_delay_for_testing(); }));
+
+  // Verify SendLocked() applies the capped 100 usec TX delay before queueing.
+  {
+    buf.assign(info.netbuf_size, 0);
+    auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(buf.data());
+    netbuf->data_buffer = payload;
+    netbuf->data_size = sizeof(payload);
+    tx_status.reset();
+    const zx_instant_mono_t before = zx_clock_get_monotonic();
+    drv->EthernetImplQueueTx(0, netbuf, tx_cb, &tx_status);
+    ASSERT_TRUE(tx_status.has_value());
+    EXPECT_OK(tx_status.value());
+    size_t tx_queued = 0;
+    std::optional<zx_instant_mono_t> queued_at;
+    driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      tx_queued = env.usb_server().QueuedCount(kTestTxEpAddr);
+      queued_at = env.usb_server().LastQueueTime(kTestTxEpAddr);
+    });
+    ASSERT_EQ(tx_queued, 1u);
+    ASSERT_TRUE(queued_at.has_value());
+    EXPECT_GE(*queued_at - before, ZX_USEC(100));
+  }
+
+  stop_eth.call();
+  stop_driver.cancel();
   ASSERT_OK(driver_test.StopDriver().status_value());
 }
 

@@ -101,7 +101,7 @@ When tasked with implementing or updating a port:
    - Read compiler diagnostics and address all errors and Clippy warnings.
    - Run relevant tests (`fx test`, `fx core-tests`, or `fx run-boot-test`). If any files under
      `//zircon/kernel` are modified, run the full `core-tests` suite. Follow the "Kernel boot
-     tests" section of `//AGENTS.md` when running QEMU boot tests so that they cannot stall or
+     tests" section of `//zircon/AGENTS.md` when running QEMU boot tests so that they cannot stall or
      hang. When builds and tests finish, run `./scripts/fx bazel shutdown` to release open file
      descriptors held by the Bazel server.
    - Manually wrap any comments (`//`, `///`), string literals, or macro bodies exceeding 100

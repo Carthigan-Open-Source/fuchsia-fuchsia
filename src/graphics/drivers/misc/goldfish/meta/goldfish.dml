@@ -12,6 +12,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.goldfish.pipe.Service" },
+        { devfs_class: "goldfish-pipe" },
     ],
     use: [
         {

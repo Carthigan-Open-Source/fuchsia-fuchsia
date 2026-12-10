@@ -471,6 +471,7 @@ mod tests {
         rtt_estimator.sample(
             rtt,
             rtt_sampler.samples_per_round_trip(&effective_mss, congestion_control.flight_size()),
+            now,
         );
 
         let send = Send(SendInner {

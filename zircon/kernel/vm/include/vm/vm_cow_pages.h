@@ -8,38 +8,24 @@
 #define ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_
 
 #include <assert.h>
-#include <lib/page/size.h>
 #include <lib/zircon-internal/thread_annotations.h>
-#include <lib/zx/result.h>
 #include <stdint.h>
 #include <zircon/types.h>
 
-#include <fbl/array.h>
-#include <fbl/canary.h>
 #include <fbl/enum_bits.h>
-#include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
+#include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/ffi.h>
 #include <kernel/mutex.h>
-#include <ktl/utility.h>
-#include <vm/continuous_attribution_tracker.h>
+#include <ktl/type_traits.h>
 #include <vm/page_source.h>
-#include <vm/physical_page_borrowing_config.h>
-#include <vm/pmm.h>
-#include <vm/pmm_node.h>
-#include <vm/stream_size_manager.h>
 #include <vm/vm.h>
-#include <vm/vm_aspace.h>
-#include <vm/vm_constants.h>
 #include <vm/vm_object.h>
-#include <vm/vm_page_list.h>
 
-// Forward declare these so VmCowPages helpers can accept references.
-class BatchPQRemove;
+// Forward declare this so VmCowPages helpers can accept pointers.
 class VmObjectPaged;
-class DiscardableVmoTracker;
 
 enum class VmCowPagesOptions : uint32_t {
   // Externally-usable flags:
@@ -58,14 +44,11 @@ enum class VmCowPagesOptions : uint32_t {
   // to/from contiguous while not pinned.
   kCannotDecommitZeroPages = (1u << 2),
 
-  // Internal-only flags:
-  kHidden = (1u << 3),
-
-  kInternalOnlyMask = kHidden,
+  // Bit 3 is reserved for a flag that is internal to the implementation (vm_cow_pages/mod.rs).
 };
 FBL_ENABLE_ENUM_BITS(VmCowPagesOptions)
 
-// The Rust `VmCowRange` in vm_cow_pages.rs is a `#[repr(C)]` layout-compatible mirror
+// The Rust `VmCowRange` in vm_cow_pages/mod.rs is a `#[repr(C)]` layout-compatible mirror
 // of this struct. Do not change its size or layout without updating both sides.
 struct VmCowRange {
   uint64_t offset;
@@ -73,66 +56,20 @@ struct VmCowRange {
 
   constexpr VmCowRange() : offset(0), len(0) {}
   constexpr VmCowRange(uint64_t offset, uint64_t len) : offset(offset), len(len) {}
-
-  bool is_empty() const { return len == 0; }
-  bool is_page_aligned() const { return IsPageRounded(offset) && IsPageRounded(len); }
-
-  VmCowRange TrimmedFromStart(uint64_t amount) const {
-    return VmCowRange(offset + amount, len - amount);
-  }
-  // Returns the minimal range that covers both |this| and |other|. If these ranges are disjoint
-  // then the returned range will be larger than combined length of |this| and |other| in order to
-  // span both using a single range.
-  VmCowRange Cover(VmCowRange other) const {
-    if (is_empty()) {
-      return other;
-    }
-    if (other.is_empty()) {
-      return *this;
-    }
-    const uint64_t start = ktl::min(offset, other.offset);
-    const uint64_t end = ktl::max(offset + len, other.offset + other.len);
-    return VmCowRange(start, end - start);
-  }
-  bool IsBoundedBy(uint64_t max) const;
 };
 
-enum class PageSourceType : uint8_t {
-  // The VmCowPages is not directly backed by a page_source().
-  Anonymous = 0,
-  // The VmCowPages is directly backed by a contiguous page source. That has the following
-  // implications:
-  // * The direct page source provides specific physical pages.
-  // * The direct page source (possibly with the help of the VmCowPages) provides zeroed pages.
-  Contiguous,
-  // The VmCowPages is directly backed by a user pager. That has the following implications:
-  // * The direct page source is responsible for freeing the page content.
-  // * The VmCowPages must implement dirty tracking.
-  UserPager,
-};
+class VmCowPages;
 
-#if EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-using AttributionTracker = ContinuousAttributionTracker;
-#else   // EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
-using AttributionTracker = StubContinuousAttributionTracker;
-#endif  // EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED
+// Size and alignment of the lock of the Rust `VmCowPages` (vm_cow_pages/mod.rs), which C++ uses
+// as `Lock<CriticalMutex>`. Rust asserts both values.
+constexpr size_t kVmCowPagesLockSize = sizeof(Lock<CriticalMutex>);
+constexpr size_t kVmCowPagesLockAlign = alignof(Lock<CriticalMutex>);
 
-class ScopedPageFreedList;
-
-extern "C" void cpp_vm_cow_pages_free(VmCowPages* cow);
-extern "C" void* cpp_vm_cow_pages_state(VmCowPages* cow);
-extern "C" __PURE DiscardableVmoTracker* cpp_vm_cow_pages_discardable_tracker(
-    const VmCowPages* cow);
-extern "C" void cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
-                                                                  uint64_t len,
-                                                                  VmObject::RangeChangeOp op);
-extern "C" void cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
-extern "C" void rust_scoped_page_freed_list_init(ScopedPageFreedList* list);
-extern "C" void rust_scoped_page_freed_list_destroy(ScopedPageFreedList* list);
-extern "C" void rust_scoped_page_freed_list_free_pages(ScopedPageFreedList* list,
-                                                       const VmCowPages* cow_pages);
-extern "C" VmPageDoublyLinkedList* rust_scoped_page_freed_list_list(ScopedPageFreedList* list);
-extern "C" FreeLoanedPagesHolder* rust_scoped_page_freed_list_flph(ScopedPageFreedList* list);
+// Size and alignment of the reference count at the start of the Rust `VmCowPages`
+// (vm_cow_pages/mod.rs), which C++ uses as `fbl::RefCountedUpgradeable<VmCowPages>`. Rust asserts
+// both values.
+constexpr size_t kVmCowPagesRefCountedSize = sizeof(fbl::RefCountedUpgradeable<VmCowPages>);
+constexpr size_t kVmCowPagesRefCountedAlign = alignof(fbl::RefCountedUpgradeable<VmCowPages>);
 
 // Implements a copy-on-write hierarchy of pages in a VmPageList.
 // VmCowPages have a life cycle where they start in an Init state to allow them to have
@@ -142,88 +79,28 @@ extern "C" FreeLoanedPagesHolder* rust_scoped_page_freed_list_flph(ScopedPageFre
 // explicitly transitioned to the Dead state prior to being destructed. The explicit transition
 // ensures that a VmCowPages does not own any pages whilst in its destructor, and hence while the
 // object is unreachable due to having a ref count of 0.
-class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
+//
+// The VmCowPages is implemented in Rust (vm_cow_pages/mod.rs). This class is the C++ view of it:
+// C++ only uses the reference count at its start directly, and reaches everything else through the
+// methods below.
+class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages>,
+                         public fbl::Recyclable<VmCowPages> {
  public:
-  static zx_status_t Create(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
-                            ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker,
-                            fbl::RefPtr<VmCowPages>* cow_pages);
-
-  static zx_status_t CreateExternal(fbl::RefPtr<PageSource> src, VmCowPagesOptions options,
-                                    uint64_t size, fbl::RefPtr<VmCowPages>* cow_pages);
-
-  // Define the lock retrieval functions differently depending on whether we should be returning a
-  // local lock instance, or the common one in the hierarchy_state_ptr. Due to the TA_RET_CAP
-  // statements we cannot perform |if constexpr| or equivalent indirection in the function body, and
-  // must have two completely different function definitions.
-  // In the absence of a local lock it is assumed, and enforced in vm_object_lock.h, that there is a
-  // shared lock in the hierarchy state. If there is both a local and a shared lock then the local
-  // lock is to be used for the improved lock tracking.
-  Lock<CriticalMutex>* lock() const TA_RET_CAP(lock_) { return &lock_; }
-  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(lock_) { return lock_; }
+  Lock<CriticalMutex>* lock() const;
+  Lock<CriticalMutex>& lock_ref() const TA_RET_CAP(lock()) { return *lock(); }
 
   uint64_t lock_order() const;
 
-  // Similar to LockedPtr, but holds a RefPtr instead of a raw pointer.
-  class LockedRefPtr {
-   public:
-    LockedRefPtr() = default;
-    ~LockedRefPtr() { release(); }
-    LockedRefPtr(LockedRefPtr&& l) = default;
-    explicit LockedRefPtr(const fbl::RefPtr<VmCowPages>& object)
-        : LockedRefPtr(object, object->lock_order()) {}
-    LockedRefPtr(fbl::RefPtr<VmCowPages> object, uint64_t lock_order)
-        : ptr_(ktl::move(object)),
-          lock_(Guard<CriticalMutex>(AssertOrderedLock, ptr_->lock(), lock_order).take()) {}
-    ktl::pair<fbl::RefPtr<VmCowPages>, Guard<CriticalMutex>::Adoptable> take() {
-      return {ktl::move(ptr_), ktl::move(lock_)};
-    }
-
-    VmCowPages& locked() const TA_ASSERT(locked().lock()) { return *ptr_; }
-
-    fbl::RefPtr<VmCowPages>&& release() {
-      if (ptr_) {
-        Guard<CriticalMutex> guard{AdoptLock, ptr_->lock(), ktl::move(lock_)};
-      }
-      return ktl::move(ptr_);
-    }
-
-    VmCowPages* get() const { return ptr_.get(); }
-    VmCowPages& operator*() const { return *ptr_; }
-    VmCowPages* operator->() const { return get(); }
-
-    explicit operator bool() const { return !!ptr_; }
-    LockedRefPtr& operator=(LockedRefPtr&& other) {
-      release();
-      ptr_ = ktl::move(other.ptr_);
-      lock_ = ktl::move(other.lock_);
-      return *this;
-    }
-
-   private:
-    fbl::RefPtr<VmCowPages> ptr_;
-    Guard<CriticalMutex>::Adoptable lock_;
-  };
   class DeferredOps;
-
-  // Creates a copy-on-write clone with the desired parameters. This can fail due to various
-  // internal states not being correct.
-  zx::result<LockedRefPtr> CreateCloneLocked(SnapshotType type, bool require_unidirectional,
-                                             VmCowRange range, DeferredOps& ops) TA_REQ(lock());
-
-  // VmCowPages are initially created in the Init state and need to be transitioned to Alive prior
-  // to being used. This is exposed for VmObjectPaged to call after ensuring that creation is
-  // successful, i.e. after it can guarantee that it will transition this cow pages to Dead prior to
-  // it being destroyed.
-  void TransitionToAliveLocked() TA_REQ(lock());
 
   // Returns the size in bytes of this cow pages range. This will always be a multiple of the page
   // size.
   uint64_t size_locked() const TA_REQ(lock());
 
   // TODO(https://github.com/rust-lang/rust/issues/163911): The options()-derived predicates below
-  // (through node_has_parent_content_markers()) are deliberately C++ inlines over options() rather
-  // than forwarders to Rust: rustc currently omits `zeroext` on `extern "C"` bool returns on
-  // x86-64, so a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true.
+  // (through can_root_source_evict()) are deliberately C++ inlines over options() rather than
+  // forwarders to Rust: rustc currently omits `zeroext` on `extern "C"` bool returns on x86-64, so
+  // a bit-0 flag test can reach C++ with bits 1..7 of %al set and read as true.
 
   // Returns whether this cow pages node is ultimately backed by a user pager to fulfill initial
   // content, and not zero pages.  Contiguous VMOs have page_source_ set, but are not pager backed
@@ -235,820 +112,31 @@ class VmCowPages final : public fbl::RefCountedUpgradeable<VmCowPages> {
     return !!(options() & VmCowPagesOptions::kUserPagerBackedRoot);
   }
 
-  // Returns whether the root of the cow pages hierarchy has non-null page_source_.
-  bool root_has_page_source() const { return !!(options() & VmCowPagesOptions::kPageSourceRoot); }
-
-  // Helper function for CowPage cloning methods. Returns any options that should be passed down to
-  // the child.
-  VmCowPagesOptions inheritable_options() const {
-    return VmCowPagesOptions::kNone | (options() & (VmCowPagesOptions::kUserPagerBackedRoot |
-                                                    VmCowPagesOptions::kPageSourceRoot));
-  }
-
-  bool is_root_source_preserving_page_content() const {
-    return !!(options() & VmCowPagesOptions::kUserPagerBackedRoot);
-  }
-
-  bool is_parent_hidden_locked() const TA_REQ(lock());
-
   bool has_no_children_locked() const TA_REQ(lock());
 
-  bool is_discardable() const { return !!discardable_tracker_; }
-
-  bool can_root_source_evict() const {
-    bool result = is_root_source_preserving_page_content();
-    DEBUG_ASSERT(result == is_root_source_user_pager_backed());
-    return result;
-  }
-
-  // can_borrow() returns true if the VmCowPages is capable of borrowing pages, but whether
-  // the VmCowPages should actually borrow pages also depends on a borrowing-site-specific flag that
-  // the caller is responsible for checking (in addition to checking can_borrow()).  Only if
-  // both are true should the caller actually borrow at the caller's specific potential borrowing
-  // site.
-  // Aside from the general borrowing in the PhysicalPageBorrowingConfig being turned on and
-  // off, the ability to borrow is constant over the lifetime of the VmCowPages.
-  bool can_borrow() const;
-
-  // Returns whether this cow pages node is dirty tracked.
-  bool is_dirty_tracked() const;
-
-  // If true this node, and all nodes in this hierarchy, are using parent content markers to
-  // indicate when a leaf node may need to walk up the tree to find content.
-  //
-  // When parent content markers are in use an empty page list slot in a leaf node means that there
-  // is *no* visible parent content above, and the parent hierarchy does not have to be searched.
-  //
-  // For memory efficiency, and because it would be redundant, parent content markers are never
-  // placed in the hidden nodes, only leaf nodes.
-  //
-  // The presence of a parent content marker in a leaf node indicates that there *might* be content
-  // in a parent node and that a tree walk *must* be performed to search for it. The reason for
-  // spurious parent content markers is that zero page deduplication could happen on hidden nodes,
-  // which could remove the content, but leave the parent content markers in the leaf nodes.
-  // Spurious parent content markers can persist in VMOs when they lose their parent. Spurious
-  // parent content markers are redundant and could be cleaned up.
-  //
-  // Use of parent content markers is just the inverse of having a page source, since if there is a
-  // page source we always have to go to it for content as the zero page cannot be assumed. Although
-  // some page sources do supply zero content (physical page provider for contiguous VMOs),
-  // optimizing this check for that is redundant since such page sources do not support
-  // copy-on-write, and so never have children to begin with.
-  bool tree_has_parent_content_markers() const { return !root_has_page_source(); }
-
-  // Indicates whether this node can have parent content markers placed in it. This is just checking
-  // if it is both a leaf node, and the tree overall can have parent content markers.
-  //
-  // Note that even if this is false, if |tree_has_parent_content_markers| is true then reasoning
-  // may need to be done about parent content markers.
-  bool node_has_parent_content_markers() const {
-    return !is_hidden() && tree_has_parent_content_markers();
-  }
-
-  // The modified state is only supported for root pager-backed VMOs, and will get queried (and
-  // possibly reset) on the next QueryPagerVmoStatsLocked() call. Although the modified state is
-  // only tracked for the root VMO.
-  void mark_modified_locked() TA_REQ(lock());
-
-  bool is_high_memory_priority_locked() const TA_REQ(lock());
-
-  // See description on |pinned_page_count_| for meaning.
-  uint64_t pinned_page_count_locked() const TA_REQ(lock());
-
-  // Sets the VmObjectPaged backlink for this copy-on-write node.
-  // Currently it is assumed that all nodes always have backlinks with the 1:1 hierarchy mapping,
-  // unless this is a hidden node.
-  void set_paged_backlink_locked(VmObjectPaged* ref) TA_REQ(lock()) { paged_ref_ = ref; }
-
-  VmObjectPaged* get_paged_backlink_locked() const TA_REQ(lock()) { return paged_ref_; }
-
-  // See VmObjectPaged::TakePages
-  //
-  // May return ZX_ERR_SHOULD_WAIT if the |page_request| is filled out and needs waiting on. In this
-  // case |taken_len| might be populated with a value less than |len|.
-  //
-  // |taken_len| is always filled with the amount of |len| that has been processed to allow for
-  // gradual progress of calls. Will always be equal to |len| if ZX_OK is returned. Similarly the
-  // |splice_offset| indicates the base offset in |pages| where the content should be inserted.
-  zx_status_t TakePages(VmCowRange range, uint64_t splice_offset, VmPageSpliceList* pages,
-                        uint64_t* taken_len, MultiPageRequest* page_request) TA_EXCL(lock());
-
-  // Pre-process a VmPageSpliceList for supply.
-  //
-  // If there is a page source, references are converted to pages. When allocating pages from
-  // references, ZX_ERR_SHOULD_WAIT can be returned which is managed by this function.
-  // TODO(sagebarred): handle InitializeVmPage from PhysicalPageProvider here.
-  zx_status_t ProcessPagesForSupply(VmPageSpliceList* pages) TA_EXCL(lock());
-
-  // See VmObjectPaged::SupplyPages
-  //
-  // Should never return ZX_ERR_SHOULD_WAIT, waiting on page requests is managed by
-  // ProcessPagesForSupply.
-  zx_status_t SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pages, SupplyOptions options,
-                                DeferredOps& deferred, MultiPageRequest* page_request)
-      TA_REQ(lock());
-
-  // See VmObjectPaged::DirtyPages. |page_request| is required to support delayed PMM allocations;
-  // if ZX_ERR_SHOULD_WAIT is returned the caller should wait on |page_request|. |alloc_list| will
-  // hold any pages that were allocated but not used in case of delayed PMM allocations, so that it
-  // can be reused across multiple successive calls whilst ensuring forward progress.
-  zx_status_t DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
-                         AnonymousPageRequest* page_request) TA_EXCL(lock());
-
-  // Tries to prepare the range [offset, offset + len) for writing by marking pages dirty or
-  // verifying that they are already dirty. It is possible for only some or none of the pages in the
-  // range to be dirtied at the end of this call. |dirty_len_out| will return the (page-aligned)
-  // length starting at |offset| that contains dirty pages, either already dirty before making the
-  // call or dirtied during the call. In other words, the range [offset, offset + dirty_len_out)
-  // will be dirty when this call returns, i.e. prepared for the write to proceed, where
-  // |dirty_len_out| <= |len|.
-  //
-  // If the specified range starts with pages that are not already dirty and need to request the
-  // page source before transitioning to dirty, a DIRTY page request will be forwarded to the page
-  // source. In this case |dirty_len_out| will be set to 0, ZX_ERR_SHOULD_WAIT will be returned and
-  // the caller should wait on |page_request|. If no page requests need to be generated, i.e. we
-  // could find some pages that are already dirty at the start of the range, or if the VMO does not
-  // require dirty transitions to be trapped, ZX_OK is returned.
-  //
-  // |offset| and |len| should be page-aligned.
-  zx_status_t PrepareForWriteLocked(VmCowRange range, LazyPageRequest* page_request,
-                                    uint64_t* dirty_len_out) TA_REQ(lock());
-
-  // Controls the type of VmPageOrMarker slot in |this| VmCowPages' page_list_ that can be
-  // overwritten by the Add[New]Page[s]Locked functions. It is the caller's responsibility to ensure
-  // that the previous content is dealt with correctly (e.g. any pages and compressed
-  // references are freed).
-  enum class CanOverwriteSlot : uint8_t {
-    // Only overwrite empty slots.
-    Empty,
-    // Can overwrite parent content markers (in addition to empty slots).
-    EmptyOrParent,
-    // Can overwrite zero page markers and zero intervals (in addition to empty slots and
-    // parent content markers).
-    ZeroMarkerOrInterval,
-    // Can overwrite pages and compressed references (in addition to empty slots, parent content
-    // markers, zero markers and intervals), i.e. can overwrite all VmPageOrMarker types.
-    PageOrRef,
-  };
-  // Adds an allocated page to this cow pages at the specified offset, can be optionally zeroed and
-  // any mappings invalidated. If an error is returned the caller retains ownership of |page|.
-  // Offset must be page aligned. Mappings being invalidated is controlled by |deferred| where if
-  // a nullptr is passed then no mappings, in this object or any child, will be invalidated. If
-  // |deferred| is non-null then mappings will be invalidated if necessary, both immediately in this
-  // object, and via |deferred| for the children.
-  //
-  // |overwrite| controls how the function handles pre-existing content at |offset|. If |overwrite|
-  // does not permit replacing the content, ZX_ERR_ALREADY_EXISTS will be returned. If a page is
-  // released from the page list as a result of overwriting, it is returned through |released_page|
-  // and the caller takes ownership of this page. If the |overwrite| action is such that a page
-  // cannot be released, it is valid for the caller to pass in nullptr for |released_page|.
-  zx_status_t AddNewPageLocked(uint64_t offset, vm_page_t* page, CanOverwriteSlot overwrite,
-                               VmPageOrMarker* released_page, bool zero, DeferredOps* deferred)
-      TA_REQ(lock());
-
-  // Adds a set of pages consecutively starting from the given offset. Regardless of the return
-  // result ownership of the pages is taken. Pages are assumed to be in the ALLOC state and can be
-  // optionally zeroed before inserting. start_offset must be page aligned.
-  //
-  // |overwrite| controls how the function handles pre-existing content in the range, however it is
-  // not valid to specify the |CanOverwriteSlot::PageOrRef| option, as any pages or compressed
-  // references that would get released as a consequence cannot be returned.
-  zx_status_t AddNewPagesLocked(uint64_t start_offset, VmPageDoublyLinkedList* pages,
-                                CanOverwriteSlot overwrite, bool zero, DeferredOps* deferred)
-      TA_REQ(lock());
-
-  // Attempts to commit a range of pages. This has three kinds of return status
-  //  ZX_OK => The whole range was successfully committed and |len| will be written to
-  //           |committed_len|
-  //  ZX_ERR_SHOULD_WAIT => A partial (potentially 0) range was committed (output in |committed_len|
-  //                        and the passed in |page_request| should be waited on before retrying
-  //                        the commit operation. The portion that was successfully committed does
-  //                        not need to retried.
-  //  * => Any other error, the number of pages committed is undefined.
-  // The |offset| and |len| are assumed to be page aligned and within the range of |size_|.
-  zx_status_t CommitRangeLocked(VmCowRange range, DeferredOps& deferred, uint64_t* committed_len,
-                                MultiPageRequest& page_request) TA_REQ(lock());
-
-  // Increases the pin count of the range of pages given by |offset| and |len|. The full range must
-  // already be committed and this either pins all pages in the range, or pins no pages and returns
-  // an error. The caller can assume that on success len / kPageSize pages were pinned.
-  // The |offset| and |len| are assumed to be page aligned and within the range of |size_|.
-  // All pages in the specified range are assumed to be non-loaned pages, so the caller is expected
-  // to replace any loaned pages beforehand if required.
-  zx_status_t PinRangeLocked(VmCowRange range) TA_REQ(lock());
-
-  // See VmObjectPaged::unpin
-  // An optional |DeferredOps| can be provided for the purposes of performing extra debugging
-  // checks, but otherwise has no functional requirement. The debug checks are optional as call
-  // sites may not be able to satisfy the locking requirements to construct a DeferredOps, and may
-  // know (due to be undoing a pin they themselves had started), that no checks need to be done.
-  void UnpinLocked(VmCowRange range, DeferredOps* deferred) TA_REQ(lock());
-
-  // If any pages in the specified range are loaned pages, replaces them with non-loaned pages
-  // (which requires providing a |page_request|). The specified range should be fully committed
-  // before calling this function. If a gap or a marker is encountered, or a loaned page cannot be
-  // replaced, returns early with ZX_ERR_BAD_STATE. If the replacement needs to wait on the PMM for
-  // allocation, returns ZX_ERR_SHOULD_WAIT, and the caller should wait on the |page_request|.
-  // |non_loaned_len| is set to the length (starting at |offset|) that contains only non-loaned
-  // pages. |offset| and |len| must be page-aligned.
-  zx_status_t ReplacePagesWithNonLoanedLocked(VmCowRange range, DeferredOps& deferred,
-                                              AnonymousPageRequest* page_request,
-                                              uint64_t* non_loaned_len) TA_REQ(lock());
-
-  void DumpLocked(uint depth, bool verbose) const TA_REQ(lock());
-
-  // Slow validation of the continuously tracked populated slots count.
-  //
-  // Returns true if the tracked populated slots count equals the number of pages, references, and
-  // parent content markers in the local page list.
-  //
-  // Panics if the populated slots feature is not enabled.
-  bool DebugValidateContinuousAttribution() const TA_REQ(lock());
-
-  // Walks all the descendants in a preorder traversal. Stops if func returns anything other than
-  // ZX_OK.
-  zx_status_t DebugForEachDescendant(
-      fit::inline_function<zx_status_t(VmCowPages* cow, uint depth)>);
-
-  using RangeChangeOp = VmObject::RangeChangeOp;
-  // Applies the specific operation to all mappings in the given range. The mappings for the current
-  // object are operated on immediately, with any children being operated on using |deferred|. If
-  // the caller knows that no |DeferredOps| is needed (e.g. the VMO has no children and is not pager
-  // backed) then a nullptr can be provided.
-  void RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op, DeferredOps* deferred)
-      TA_REQ(lock());
-
-  // Apply the specified operation to all mappings of |paged| in the given range. The provided
-  // |range| must be page aligned.
-  //
-  // |paged| is assumed to be one of the aliases for this |VmCowPages| node. |range| must be
-  // page-aligned.
-  //
-  // Differs from |RangeChangeUpdateLocked| in that this method does not apply the operation to
-  // copy-on-write children.
-  void RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range, RangeChangeOp op)
-      TA_REQ(lock());
-
-  bool DebugIsPage(uint64_t offset) const;
-  bool DebugIsMarker(uint64_t offset) const;
-  uint32_t DebugGetMarkerShareCount(uint64_t offset) const;
-  bool DebugIsParentContent(uint64_t offset) const;
-  bool DebugIsEmpty(uint64_t offset) const;
-  vm_page_t* DebugGetPage(uint64_t offset) const TA_EXCL(lock());
-
-  // Exposed for testing.
-  DiscardableVmoTracker* DebugGetDiscardableTracker() const { return discardable_tracker_.get(); }
-
-  bool DebugIsHighMemoryPriority() const TA_EXCL(lock());
-
-  // See DiscardableVmoTracker::DebugDiscardablePageCounts().
-  struct DiscardablePageCounts {
-    uint64_t locked;
-    uint64_t unlocked;
-  };
+  // Dumps this node and all of its descendants in a preorder traversal.
+  void DebugDumpTree() const TA_EXCL(lock());
 
   // Returns the parent of this cow pages, may be null. Generally the parent should never be
   // directly accessed externally, but this exposed specifically for tests.
   fbl::RefPtr<VmCowPages> DebugGetParent() const TA_EXCL(lock());
 
-  // Potentially transitions from Alive->Dead if the cow pages is unreachable (i.e. has no
-  // paged_ref_ and no children), iteratively transitioning any newly unreachable ancestors. Used by
-  // VmObjectPaged when it unlinks the paged_ref_, prior to dropping the RefPtr.
-  void MaybeDeadTransition();
-
-  // Helper to free |pages| to the PMM. This function will also try to invoke FreePages() on the
-  // backing page source if it supports it. Given the allowance of freeing pages from any object in
-  // the hierarchy, but the page source only being on the root, it is a requirement (and checked on
-  // clone creation), that if a page source is handling free then it may not have CoW children.
-  // There is also an equivalent assumption that if the page source is handling free, then the page
-  // source will be supplying all the pages and this object must never allocate directly from the
-  // PMM.
-  //
-  // Callers should avoid calling pmm_free() directly from inside VmCowPages, and instead should use
-  // this helper.
-  void FreePages(VmPageDoublyLinkedList* pages);
-
-  // Returns an appropriate PmmOptDelayReuse value for use when freeing pages from this object.
-  PmmOptDelayReuse should_delay_reuse_on_free() const;
-
-  // Test-only interface to get the current populated slots count.
-  //
-  // This method panics if the kernel is built without support for the functional continuous
-  // attribution tracker (EXPERIMENTAL_CONTINUOUS_PER_VMO_ATTRIBUTION_ENABLED).
-  uint32_t DebugGetPopulatedSlotsCount() const;
-
  private:
-  // private constructor (use Create...())
-  VmCowPages(VmCowPagesOptions options, uint32_t pmm_alloc_flags, uint64_t size,
-             fbl::RefPtr<PageSource> page_source,
-             ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker, uint64_t lock_order);
-
-  ~VmCowPages();
-
-  friend class fbl::RefPtr<VmCowPages>;
-  friend class LockedParentWalker;
-  friend void ::cpp_vm_cow_pages_free(VmCowPages*);
-  friend void* ::cpp_vm_cow_pages_state(VmCowPages* cow);
-  friend DiscardableVmoTracker* ::cpp_vm_cow_pages_discardable_tracker(const VmCowPages* cow);
-  friend void ::cpp_vm_cow_pages_range_change_update_cow_children(VmCowPages* cow, uint64_t offset,
-                                                                  uint64_t len,
-                                                                  VmObject::RangeChangeOp op);
-  friend void ::cpp_vm_cow_pages_resize_update_child_limits(VmCowPages* cow, uint64_t s);
+  VmCowPages() = delete;
+  ~VmCowPages() = delete;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmCowPages);
 
-  // Helper class for managing a locked VmCowPages referenced by a raw pointer. This helper makes it
-  // easy pass around references to locked objects while retaining as much static analysis support
-  // as possible.
-  // This class needs to be declared fully inline here so that VmCowPages methods can reference it
-  // and so that this can reference the |lock()| member of VmCowPages.
-  class LockedPtr {
-   public:
-    LockedPtr() = default;
-    ~LockedPtr() { release(); }
-    LockedPtr(LockedPtr&& other) : ptr_(other.ptr_), lock_(other.take_lock()) {}
-    explicit LockedPtr(VmCowPages* ptr) : LockedPtr(ptr, ptr->lock_order()) {}
-    LockedPtr(VmCowPages* ptr, uint64_t lock_order) TA_EXCL(ptr->lock())
-        : ptr_(ptr),
-          lock_(Guard<CriticalMutex>{AssertOrderedLock, ptr->lock(), lock_order}.take()) {}
-    // Take both the pointer and the lock, leaving the LockedPtr empty. Caller must take ownership
-    // of the returned lock and release it.
-    ktl::pair<VmCowPages*, Guard<CriticalMutex>::Adoptable> take() {
-      VmCowPages* ret = ptr_;
-      return {ret, take_lock()};
-    }
-    // Provide locked access to the underlying pointer. Must not be null.
-    VmCowPages& locked() const TA_ASSERT(locked().lock()) { return *ptr_; }
-    // Provide locked access toe the underlying pointer, or if the pointer is null locked access to
-    // the passed in object.
-    VmCowPages& locked_or(VmCowPages* self) const TA_REQ(self->lock())
-        TA_ASSERT(locked_or(self).lock()) {
-      if (ptr_) {
-        return *ptr_;
-      }
-      return *self;
-    }
-    const VmCowPages& locked_or(const VmCowPages* self) const TA_REQ(self->lock())
-        TA_ASSERT(locked_or(self).lock()) {
-      if (ptr_) {
-        return *ptr_;
-      }
-      return *self;
-    }
-    // Release the lock, returning the underlying pointer.
-    VmCowPages* release() {
-      VmCowPages* ret = ptr_;
-      if (ret) {
-        release_internal();
-      }
-      return ret;
-    }
+  friend class fbl::Recyclable<VmCowPages>;
+  void fbl_recycle();
 
-    explicit operator bool() const { return !!ptr_; }
-    VmCowPages* get() const { return ptr_; }
-    VmCowPages& operator*() const { return *ptr_; }
-    VmCowPages* operator->() const { return ptr_; }
-
-    LockedPtr& operator=(LockedPtr&& other) {
-      release();
-      auto [ptr, lock] = other.take();
-      // Whatever ptr and lock are they come from a LockedPtr that is assumed to be valid, and so
-      // assigning them into ourselves is assumed to valid and maintain our lock invariant.
-      ptr_ = ptr;
-      lock_ = ktl::move(lock);
-      return *this;
-    }
-
-   private:
-    // Helper for moving out the lock_ and clearing the ptr_ at the same time.
-    Guard<CriticalMutex>::Adoptable&& take_lock() {
-      ptr_ = nullptr;
-      return ktl::move(lock_);
-    }
-
-    void release_internal() {
-      Guard<CriticalMutex> guard{AdoptLock, ptr_->lock(), ktl::move(lock_)};
-      ptr_ = nullptr;
-    }
-    // Underlying object pointer and lock. The invariant that this class maintains is that if ptr_
-    // is null, then lock_ is invalid, otherwise if ptr_ is non-null then lock_ holds the adoptable
-    // lock acquisition of that object.
-    VmCowPages* ptr_ = nullptr;
-    Guard<CriticalMutex>::Adoptable lock_;
-  };
-
-  // Helper for determining whether the current node should perform a dead transition or not.
-  bool should_dead_transition_locked() const TA_REQ(lock()) {
-    return !paged_ref_ && children_list_len_locked() == 0 &&
-           life_cycle_locked() == LifeCycle::Alive;
-  }
-
-  // Fast path for transitioning a root VmCowPages (with no parent_) from Alive->Dead without
-  // allocating parent/sibling LockedPtrs or returning a deferred parent RefPtr.
-  void DeadTransitionRootLocked() TA_REQ(lock());
-
-  // Outlined slow paths for MaybeDeadTransition when |parent_| is non-null.
-  __NO_INLINE void MaybeDeadTransitionWithParent(Guard<CriticalMutex>::Adoptable adopt);
-  fbl::RefPtr<VmCowPages> MaybeDeadTransitionWithParentSingle(Guard<CriticalMutex>::Adoptable adopt,
-                                                              bool* out_retry);
-
-  // Transitions a child VmCowPages (with non-null |parent_|) from Alive->Dead, freeing pages and
-  // cleaning up state. Responsibility of the caller to validate that it is correct to be doing this
-  // transition. |parent| must be a locked pointer to |parent_| and |sibling| must be as documented
-  // in |RemoveChildLocked|. Returns its former |parent_| RefPtr, which the caller must check if a
-  // dead transition is needed and then release the RefPtr.
-  fbl::RefPtr<VmCowPages> DeadTransitionLocked(const LockedPtr& parent, const LockedPtr& sibling)
-      TA_REQ(lock());
-
-  // A hidden VmCowPages has no associated VMO.
-  bool is_hidden() const;
-
-  PageSourceType page_source_type() const;
-
-  // Returns whether or not performing a bidirectional clone would result in a valid tree structure.
-  // This does not perform checks on whether there are pinned pages, or if a bidirectional clone
-  // would semantically make sense. Additionally the target |parent| for the new node should be
-  // passed in, which may or may not be the same as |parent_locked()|.
-  bool can_bidirectional_clone_locked(const LockedPtr& parent) const TA_REQ(lock()) {
-    // If the immediate node has a page source of any kind then bidirectional cloning is not
-    // possible. A page source is otherwise permitted in the tree.
-    if (page_source()) {
-      return false;
-    }
-
-    // Children may not exist on the current node, as the bidirectional clone path cannot presently
-    // fix them up.
-    if (children_list_len_locked() != 0) {
-      return false;
-    }
-
-    // If there is a parent then either that parent is hidden, or the parent is the root of the
-    // tree. This forbids creating a bi-directional clone at the end of chain of unidirectional
-    // clones.
-    if (parent && parent.locked().parent_locked() && !parent->is_hidden()) {
-      return false;
-    }
-
-    return true;
-  }
-
-  // Returns whether or not performing a unidirectional clone would result in a valid tree
-  // structure. This does not mean that the a unidirectional clone would semantically make sense.
-  bool can_unidirectional_clone_locked() const TA_REQ(lock()) {
-    // Root must be pager-backed, otherwise we must always be doing a bidirectional clone.
-    if (!is_root_source_user_pager_backed()) {
-      return false;
-    }
-
-    // Any parent must not be hidden. This transitively ensures that there is a never a
-    // unidirectional clone anywhere below a hidden parent.
-    if (is_parent_hidden_locked()) {
-      return false;
-    }
-
-    return true;
-  }
-
-  // See |ForEveryOwnedHierarchyPageInRange|. Each entry given to `T` is a VmPageOrMarkerRef, which
-  // supports limited mutation.
-  template <typename T>
-  zx_status_t ForEveryOwnedMutableHierarchyPageInRangeLocked(T func, uint64_t offset, uint64_t size,
-                                                             const LockedPtr& parent)
-      TA_REQ(lock());
-
-  // See |ForEveryOwnedHierarchyPageInRange|. Each entry given to `T` is mutable and `T` may modify
-  // it or replace it with an empty entry.
-  template <typename T>
-  zx_status_t RemoveOwnedHierarchyPagesInRangeLocked(T func, uint64_t offset, uint64_t size,
-                                                     const LockedPtr& parent) TA_REQ(lock());
-
-  // Iterates a range within a visible node, invoking a callback for every `VmPageListEntry` the
-  // node owns (fully or partially) in that range.
-  //
-  // The callback is invoked at most once per each offset within the range, as the node can own at
-  // most one entry at each offset. Either:
-  //  * The node directly contains the first visible entry at the offset and thus fully owns it.
-  //  * A hidden parent contains the first visible entry at the offset and thus the node partially
-  //    owns it.
-  //  * A visible parent contains the first visible entry at the offset and thus that parent fully
-  //    owns it. This method doesn't evaluate such parents and skips the offset.
-  //  * There is no visible entry at the offset. This method skips the offset.
-  //
-  // Prefer using the non-static methods above over invoking this function directly.
-  //
-  // The caller provides:
-  //  * `self`: Node to begin the iteration from. It must be a visible node.
-  //  * `func`: Callback function invoked for each non-empty entry.
-  //  * `offset`: Offset relative to `self` to begin iterating at.
-  //  * `size`: Size of the range to iterate.
-  //  * `parent`: If the caller has locked the immediate parent, then it can pass it in here to
-  //              avoid double locking, otherwise if no parent or not locked a nullptr can be given.
-  //
-  // The type `S` must be implicitly convertible to a `VmCowPages` or a `const VmCowPages`.
-  // The type `P` is `const VmPageOrMarker` if `S` is const, otherwise it is `VmPageOrMarker`.
-  // The type `T` must be:
-  // `zx_status_t(P* p, const VmCowPages* owner, uint64_t self_offset, uint64_t owner_offset)`
-  //  The return value controls whether iteration continues:
-  //   * `ZX_ERR_NEXT`: Continue iteration or stop with `ZX_OK` if no more entries to iterate.
-  //   * `ZX_ERR_STOP`: Stop iteration immediately with `ZX_OK`.
-  //   * Any other code: Stop iteration immediately with that error code.
-  //
-  // Returns `ZX_OK` if no `func` invocations returned any errors, otherwise returns the error code
-  // from the failing `func` invocation.
-  template <typename P, typename S, typename T>
-  static zx_status_t ForEveryOwnedHierarchyPageInRange(S* self, T func, uint64_t offset,
-                                                       uint64_t size, const LockedPtr& parent)
-      TA_REQ(self->lock());
-
-  // Helper struct which encapsulates a parent node along with a range and limit relative to it.
-  struct ParentAndRange {
-    LockedPtr parent;
-    LockedPtr grandparent;
-    uint64_t parent_offset;
-    uint64_t parent_limit;
-    uint64_t size;
-  };
-
-  // Helper function for |CreateCloneLocked|.
-  //
-  // Walks the hierarchy from the |this| node to the root and finds the most distant node which
-  // could correctly be the parent for a new clone of this node.
-  //
-  // Computes a range and limit for the clone, relative to the final parent, such that the clone
-  // can't see any more of that parent than it could if it was a direct clone of `this` node.
-  //
-  // For correctness the parent is either:
-  //  * The last node encountered which satisfies `parent_must_be_hidden` if its true. The initial
-  //    `parent` node satisfies `parent_must_be_hidden` even though its visible, because it may be
-  //    converted to a hidden node by the caller.
-  //  * The first node encountered that has pages in the clone's range for it to snapshot.
-  //  * The root.
-  //
-  // The caller provides:
-  //  * `this`: Initial candidate parent node to begin the search from. It must be a visible node.
-  //             The new clone is logically a clone of it.
-  //  * `offset`: Offset of the clone relative to the initial parent.
-  //  * `size`: Size of the clone.
-  //  * `parent_must_be_hidden`: true iff the final parent must satisfy this constraint.
-  //
-  // Returns the actual node that should be used as the parent of the clone, and if that node has a
-  // parent also returns a locked reference to that node. By locking the parent of the target parent
-  // the caller ensures that any reasoning that made the target valid remains valid until the clone
-  // can be created. As a result it is only valid to create the clone if done so whilst continuously
-  // holding the returned locks.
-  ParentAndRange FindParentAndRangeForCloneLocked(uint64_t offset, uint64_t size,
-                                                  bool parent_must_be_hidden) TA_REQ(lock());
-
-  // Helper function for |CreateCloneLocked|.
-  //
-  // Performs a clone by creating a new hidden parent, under which both the clone and this node will
-  // hang. The range [|offset|,|offset| + |limit|) in this node become read-only and are
-  // copy-on-write with the child. Anything in the |parent| above |this| in that range are also
-  // copy-on-write with the child.
-  //
-  // If there is a parent_ then the passed in |parent| is a locked ptr to it.
-  // An |initial_page_list| may be passed in to populate the clone's page list with any parent
-  // content markers if needed. It is only moved from on success, leaving it intact for caller
-  // rollback on error. In this case, |initial_page_list_tracker| must be tracking the number of
-  // populated slots in |initial_page_list|.
-  zx::result<LockedRefPtr> CloneNewHiddenParentLocked(
-      uint64_t offset, uint64_t limit, uint64_t size, VmPageList& initial_page_list,
-      AttributionTracker&& initial_page_list_tracker, const LockedPtr& parent) TA_REQ(lock());
-
-  // Helper function for |CreateCloneLocked|.
-  //
-  // Performs a clone operation by hanging a new child under |this|.
-  // Unlike |CloneNewHiddenParentLocked|, items in the range [|offset|,|offset| + |limit|) do not
-  // become read-only, rather they remain writable by |this| and are copy-on-write in the child.
-  // Anything in the |parent| above |this| in that range are also copy-in-write with the child.
-  //
-  // If there is a parent_ then the passed in |parent| is a locked ptr to it.
-  // An |initial_page_list| may be passed in to populate the clone's page list with any parent
-  // content markers if needed. It is only moved from on success, leaving it intact for caller
-  // rollback on error. In this case, |initial_page_list_tracker| must be tracking the number of
-  // populated slots in |initial_page_list|.
-  zx::result<LockedRefPtr> CloneChildLocked(uint64_t offset, uint64_t limit, uint64_t size,
-                                            VmPageList& initial_page_list,
-                                            AttributionTracker&& initial_page_list_tracker,
-                                            const LockedPtr& parent) TA_REQ(lock());
-
-  // Release any pages this VMO can reference from the provided start offset till the end of the
-  // VMO. This releases both directly owned pages, as well as pages in hidden parents that may be
-  // considered owned by this VMO.
-  // If applicable this method will update the parent_limit_ to reflect that it has removed any
-  // reference to its parent range, and it can be assumed that upon return that
-  // |parent_limit_ <= start|.
-  // The caller is responsible for actually freeing the pages, which are returned in freed_list.
-  // If the caller has locked the immediate parent, then it can pass it in as |parent| to avoid
-  // double locking, otherwise if no parent or not locked a nullptr can be given.
-  void ReleaseOwnedPagesLocked(uint64_t start, const LockedPtr& parent,
-                               ScopedPageFreedList& freed_list) TA_REQ(lock()) {
-    ReleaseOwnedPagesRangeLocked(start, size_locked() - start, parent, freed_list);
-  }
-
-  // Fast path for releasing all owned pages of a root VmCowPages (with no parent_).
-  __ALWAYS_INLINE void ReleaseAllOwnedPagesRootLocked(ScopedPageFreedList& freed_list)
-      TA_REQ(lock());
-
-  // Similar to |ReleaseOwnedPagesLocked|, but only releases the specified range, and as such
-  // provides no guarantee on the value of |parent_limit_|, with respect to |offset|, requiring the
-  // caller to handle any issues with potential visibility into the parent range and content that
-  // should no longer be referenced. More specifically, whereupon the conclusion of
-  // |ReleaseOwnedPagesLocked| it can be assumed that |parent_limit_ <= start| it CANNOT be assumed
-  // that |parent_limit_ <= offset|.
-  void ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len, const LockedPtr& parent,
-                                    ScopedPageFreedList& freed_list) TA_REQ(lock());
-
-  // When cleaning up a hidden vmo, merges the hidden vmo's content (e.g. page list, view
-  // of the parent) into the remaining child.
-  // This can fail (return false) indicating content may have been partially merged. If this happens
-  // the two vmos are in a valid state and can continue being used, but the parent must be retained
-  // and cannot be deleted.
-  bool MergeContentWithChildLocked() TA_REQ(lock());
-
-  // Places a newly added, not yet pinned, page into the appropriate page queue.
-  void SetNotPinnedLocked(vm_page_t* page, uint64_t offset) TA_REQ(lock());
-
-  // Updates direct children's parent limits after a shrinking Resize drops lock().
-  // TODO(https://fxbug.dev/531878739): Remove once TreeWalkCursor is ported to Rust.
-  void ResizeUpdateChildLimits(uint64_t s) TA_EXCL(lock());
-
-  // Removes the specified child from this objects child list and performs any hierarchy
-  // updates that need to happen as a result. This does not modify the |parent_| member of the
-  // removed child and if this is not being called due to |removed| being destructed it is the
-  // callers responsibility to correct parent_.
-  // If |removed| has a sibling to its right (i.e. next in the child list) then |sibling| must
-  // be a locked pointer to it. The exception being if this is a hidden node with two children, in
-  // which case if |removed| is the right child then |sibling| should be set to the left child.
-  __NO_INLINE void RemoveChildLocked(VmCowPages* removed, const LockedPtr& sibling) TA_REQ(lock())
-      TA_REQ(removed->lock());
-
-  // Inserts a newly created VmCowPages into this hierarchy as a child of this VmCowPages.
-  // Initializes child members based on the passed in values that only have meaning when an object
-  // is a child. This updates the parent_ field in child to hold a refptr to |this|.
-  // TODO(https://fxbug.dev/531878739): Remove once clone creation is ported to Rust.
-  void AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t parent_limit) TA_REQ(lock())
-      TA_REQ(child->lock());
-
-  // TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
-  void ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) TA_REQ(lock())
-      TA_REQ(new_child->lock());
-
-  // TODO(https://fxbug.dev/531878739): Remove once child removal is ported to Rust.
-  void DropChildLocked(VmCowPages* c) TA_REQ(lock());
-
-  // The first child in the child list, or nullptr if there are no children.
-  // TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
-  VmCowPages* first_child_locked() const TA_REQ(lock());
-
-  // The child that follows |child|, which must be in the child list, or nullptr if |child| is the
-  // last one.
-  // TODO(https://fxbug.dev/531878739): Remove once the callers are ported to Rust.
-  VmCowPages* next_sibling_locked(const VmCowPages* child) const TA_REQ(lock());
-
-  // Applies the specific operation to all mappings in the given range against descendants/cow
-  // children. The operation is not applied for this object. Only the DeferredOps is expected to
-  // call this.
-  // Takes ownership, and will drop, the lock for this object as children are iterated.
-  static void RangeChangeUpdateCowChildren(LockedPtr self, VmCowRange range, RangeChangeOp op);
-
-  uint32_t pmm_alloc_flags() const;
   VmCowPagesOptions options() const;
-  void AssertCanary() const;
-  OpaqueStorage<kVmCowPagesStateSize, kVmCowPagesStateAlign> opaque_storage_;
-
-  mutable LOCK_DEP_INSTRUMENT(VmCowPages, CriticalMutex, lockdep::LockFlagsNestable) lock_;
-
-  // When acquiring multiple locks they must be acquired in order from lowest to highest. To support
-  // unidirectional clones, where nodes gain new children, and bidirectional clones, where nodes
-  // gain new parents, lock ordering is determined using the following scheme:
-  //  * A node with a page source, as it will always be the root, is given the highest order of
-  //    kLockOrderRoot.
-  //  * The first anonymous node in a chain is given the a lock order in the middle of
-  //    kLockOrderFirstAnon. This is nodes such as:
-  //    - Direct child of a root page source node.
-  //    - Direct Child of a hidden node.
-  //    - New anonymous root node.
-  //  * Children of visible anonymous nodes, i.e. unidirectional clones of a non-hidden non pager
-  //    backed node, take their parents lock order minus the kLockOrderDelta.
-  //  * Hidden nodes take either kLockOrderRoot, if they are becoming the root node, or their
-  //    parents lock order minus the kLockOrderDelta.
-  // The goal of this scheme is to provide room in the numbering for both unidirectional children
-  // to grow down at the bottom, and hidden nodes to grow down in the middle, without colliding. If
-  // children of hidden nodes did not start at kLockOrderFirstAnon, but instead just took a minimum
-  // lock order, then a collision would occur if:
-  //  1. A pager backed node is created that then has a hidden node below it, with two anonymous
-  //     leaf nodes below it.
-  //  2. A new clone is created from one of those leafs that can hang directly off the hidden node.
-  //  3. Both the original leaf nodes are closed, merging the remaining child with the hidden node.
-  //  4. A unidirectional clone is now created from what is now a unidirectional hierarchy.
-  // Here, space is needed to grow down, as we have effectively found a way to promote a leaf child
-  // of a hidden node to being part of a unidirectional clone chain.
-  //
-  // Having a non-contiguous numbering allows for using an alternate lock ordering scheme during
-  // clone construction and dead transitions. When creating new nodes since there are no other
-  // references the lock cannot be held and so we cannot deadlock. However we still need to provide
-  // a lock order to satisfy lockdep. Here the gaps created by kLockOrderDelta can be used as the
-  // order for these newly created nodes.
-  //
-  // During a dead transition we potentially need to hold locks of three nodes: the parent node and
-  // two of its children. Here the order is that the children must be acquired in list order, and
-  // then the parent. When acquiring the second child, since its lock order would be equal to the
-  // first child, the guaranteed gap between the first child and the parent lock order is used
-  // instead.
-  static constexpr uint64_t kLockOrderDelta = 3;
-  static constexpr uint64_t kLockOrderRoot = UINT64_MAX - kLockOrderDelta;
-  static constexpr uint64_t kLockOrderFirstAnon = UINT64_MAX / 2;
-
-  // Parent of this node (may be null). The reference itself is owned by the Rust state.
-  VmCowPages* parent_locked() const TA_REQ(lock());
-  fbl::RefPtr<VmCowPages> take_parent_locked() TA_REQ(lock());
-  void set_parent_locked(fbl::RefPtr<VmCowPages> parent) TA_REQ(lock());
-  // The page source, if any.
-  PageSource* page_source() const;
-
-  // To support iterating over a subtree a cursor object is used and installed in nodes as they are
-  // iterated. This ensures that if iteration races with any node destruction that the cursor can be
-  // used to perform fixups.
-  // Any cursors in these lists are processed (i.e. moved) during a dead transition, and so it is
-  // invalid to perform an iteration over a non-alive node / subtree. Equivalently the cursor itself
-  // relies on this fact to allow it to safely store raw pointer backlinks, knowing they will always
-  // be cleared in a dead transition prior to the pointer becoming invalid.
-  // Both the root (i.e. start and final termination point) and the current location of any cursor
-  // needs to be tracked, as these both need potential updates.
-  struct RootListTag {};
-  struct CurListTag {};
-  class TreeWalkCursor;
-  fbl::TaggedDoublyLinkedList<TreeWalkCursor*, RootListTag> root_cursor_list_ TA_GUARDED(lock());
-  fbl::TaggedDoublyLinkedList<TreeWalkCursor*, CurListTag> cur_cursor_list_ TA_GUARDED(lock());
-
-  VmPageList& page_list_locked() TA_REQ(lock());
-  const VmPageList& page_list_locked() const TA_REQ(lock());
-
-  AttributionTracker& continuous_attribution_tracker_locked() TA_REQ(lock());
-  const AttributionTracker& continuous_attribution_tracker_locked() const TA_REQ(lock());
-
-  // Reference back to a VmObjectPaged, which should be valid at all times after creation until the
-  // VmObjectPaged has been destroyed, unless this is a hidden node. We use this in places where we
-  // have access to the VmCowPages and need to look up the "owning" VmObjectPaged for some
-  // information, e.g. when deduping zero pages, for performing cache or mapping updates, for
-  // inserting references to the reference list.
-  //
-  // This is a raw pointer to avoid circular references, the VmObjectPaged destructor needs to
-  // update it.
-  VmObjectPaged* paged_ref_ TA_GUARDED(lock()) = nullptr;
-
-  // Non-null if this is a discardable VMO.
-  const ktl::unique_ptr<DiscardableVmoTracker> discardable_tracker_;
-
-  // Tracks the life cycle of the VmCowPages. The primary purpose of the life cycle is to create an
-  // invariant that by the time a VmCowPages destructor runs it does not contain any pages. This is
-  // achieved by requiring an explicit Dead transition that provides a point to perform cleanup.
-  // An Init state is introduced to allow for multi step creation that may fail.
-  enum class LifeCycle : uint8_t {
-    Init,
-    Alive,
-    Dying,
-    Dead,
-  };
-
-  uint64_t parent_offset_locked() const TA_REQ(lock());
-  void set_parent_offset_locked(uint64_t v) TA_REQ(lock());
-  uint64_t parent_limit_locked() const TA_REQ(lock());
-  void set_parent_limit_locked(uint64_t v) TA_REQ(lock());
-  uint64_t root_parent_offset_locked() const TA_REQ(lock());
-  void set_root_parent_offset_locked(uint64_t v) TA_REQ(lock());
-
-  uint32_t children_list_len_locked() const TA_REQ(lock());
-  uint32_t pending_child_range_updates_locked() const TA_REQ(lock());
-  int64_t high_priority_count_locked() const TA_REQ(lock());
-  bool pager_stats_modified_locked() const TA_REQ(lock());
-  void set_pager_stats_modified_locked(bool v) TA_REQ(lock());
-  LifeCycle life_cycle_locked() const TA_REQ(lock());
-  void set_life_cycle_locked(LifeCycle v) TA_REQ(lock());
-  bool ever_pinned() const;
-  bool ever_pinned_locked() const TA_REQ(lock());
-  void set_ever_pinned_locked(bool v) TA_REQ(lock());
 };
 
-class ScopedPageFreedList {
- public:
-  explicit ScopedPageFreedList() { rust_scoped_page_freed_list_init(this); }
-
-  ~ScopedPageFreedList() { rust_scoped_page_freed_list_destroy(this); }
-
-  ScopedPageFreedList(const ScopedPageFreedList&) = delete;
-  ScopedPageFreedList(ScopedPageFreedList&&) = delete;
-  ScopedPageFreedList& operator=(const ScopedPageFreedList&) = delete;
-  ScopedPageFreedList& operator=(ScopedPageFreedList&&) = delete;
-
-  void FreePages(VmCowPages* cow_pages) { rust_scoped_page_freed_list_free_pages(this, cow_pages); }
-  VmPageDoublyLinkedList* List() { return rust_scoped_page_freed_list_list(this); }
-  FreeLoanedPagesHolder& Flph() { return *rust_scoped_page_freed_list_flph(this); }
-
- private:
-  [[maybe_unused]] OpaqueStorage<40, 8> storage_{};
-};
+static_assert(ktl::is_standard_layout_v<VmCowPages>);
+static_assert(ktl::is_empty_v<fbl::Recyclable<VmCowPages>>);
+// The reference count is the only state of a VmCowPages that C++ lays out.
+static_assert(sizeof(VmCowPages) == kVmCowPagesRefCountedSize);
 
 // Helper object for finishing VmCowPages operations that must occur after the lock is dropped. This
 // is necessary due to some operations being externally locked. It is expected that this object is
@@ -1075,12 +163,6 @@ class VmCowPages::DeferredOps {
   DeferredOps& operator=(DeferredOps&&) = delete;
 
  private:
-  // Methods are private as they are only intended for use by the VmCowPages and not the external
-  // caller holding this object on their stack.
-  friend VmCowPages;
-
-  const VmCowPages* self() const;
-
 #if defined(LOCK_DEP_ENABLED_FEATURE_LEVEL) && LOCK_DEP_ENABLED_FEATURE_LEVEL >= 2
   [[maybe_unused]] OpaqueStorage<128, 8> storage_{};
 #else
@@ -1089,352 +171,36 @@ class VmCowPages::DeferredOps {
 };
 
 extern "C" {
-void rust_vm_cow_pages_state_init(void* storage, uint32_t pmm_alloc_flags, uint32_t options,
-                                  uint64_t size, PageSource* page_source, uint64_t lock_order);
-void rust_vm_cow_pages_destruct(void* storage);
-void rust_vm_cow_pages_assert_canary(const VmCowPages* cow);
-__PURE uint32_t rust_vm_cow_pages_pmm_alloc_flags(const VmCowPages* cow);
+void rust_vm_cow_pages_recycle(VmCowPages* cow);
+__PURE Lock<CriticalMutex>* rust_vm_cow_pages_lock(const VmCowPages* cow);
+void rust_vm_cow_pages_debug_dump_tree(const VmCowPages* cow);
 __PURE uint32_t rust_vm_cow_pages_options(const VmCowPages* cow);
 __PURE uint64_t rust_vm_cow_pages_size_locked(const VmCowPages* cow);
-__PURE uint64_t rust_vm_cow_pages_parent_offset_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_parent_offset_locked(const VmCowPages* cow, uint64_t v);
-__PURE uint64_t rust_vm_cow_pages_parent_limit_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_parent_limit_locked(const VmCowPages* cow, uint64_t v);
-__PURE uint64_t rust_vm_cow_pages_root_parent_offset_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_root_parent_offset_locked(const VmCowPages* cow, uint64_t v);
-VmPageList* rust_vm_cow_pages_page_list_locked(const VmCowPages* cow);
-AttributionTracker* rust_vm_cow_pages_continuous_attribution_tracker_locked(const VmCowPages* cow);
-__PURE uint32_t rust_vm_cow_pages_children_list_len_locked(const VmCowPages* cow);
-__PURE VmCowPages* rust_vm_cow_pages_first_child_locked(const VmCowPages* cow);
-__PURE VmCowPages* rust_vm_cow_pages_next_sibling_locked(const VmCowPages* cow,
-                                                         const VmCowPages* child);
-void rust_vm_cow_pages_add_child_locked(VmCowPages* cow, VmCowPages* child, uint64_t offset,
-                                        uint64_t parent_limit);
-void rust_vm_cow_pages_replace_child_locked(VmCowPages* cow, VmCowPages* old,
-                                            VmCowPages* new_child);
-void rust_vm_cow_pages_drop_child_locked(VmCowPages* cow, VmCowPages* child);
-uint32_t rust_vm_cow_pages_pending_child_range_updates_locked(const VmCowPages* cow);
-__PURE uint64_t rust_vm_cow_pages_pinned_page_count_locked(const VmCowPages* cow);
-__PURE int64_t rust_vm_cow_pages_high_priority_count_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_change_single_high_priority_count_locked(VmCowPages* cow, int64_t delta);
-__PURE bool rust_vm_cow_pages_pager_stats_modified_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_pager_stats_modified_locked(const VmCowPages* cow, bool v);
-// LifeCycle is a private member of VmCowPages, so it crosses the FFI boundary as its underlying
-// uint8_t; the private forwarders below cast to and from the enum.
-__PURE uint8_t rust_vm_cow_pages_life_cycle_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_life_cycle_locked(const VmCowPages* cow, uint8_t v);
-bool rust_vm_cow_pages_ever_pinned(const VmCowPages* cow);
-__PURE bool rust_vm_cow_pages_ever_pinned_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_set_ever_pinned_locked(const VmCowPages* cow, bool v);
-__PURE bool rust_vm_cow_pages_is_high_memory_priority_locked(const VmCowPages* cow);
 __PURE bool rust_vm_cow_pages_has_no_children_locked(const VmCowPages* cow);
-void rust_vm_cow_pages_transition_to_alive_locked(const VmCowPages* cow);
-__PURE bool rust_vm_cow_pages_is_hidden(const VmCowPages* cow);
-void rust_vm_cow_pages_set_not_pinned_locked(VmCowPages* cow, vm_page_t* page, uint64_t offset);
-bool rust_vm_cow_pages_debug_validate_continuous_attribution_locked(const VmCowPages* cow);
-bool rust_vm_cow_pages_debug_is_page(const VmCowPages* cow, uint64_t offset);
-bool rust_vm_cow_pages_debug_is_marker(const VmCowPages* cow, uint64_t offset);
-uint32_t rust_vm_cow_pages_debug_get_marker_share_count(const VmCowPages* cow, uint64_t offset);
-bool rust_vm_cow_pages_debug_is_parent_content(const VmCowPages* cow, uint64_t offset);
-bool rust_vm_cow_pages_debug_is_empty(const VmCowPages* cow, uint64_t offset);
-vm_page_t* rust_vm_cow_pages_debug_get_page(const VmCowPages* cow, uint64_t offset);
-bool rust_vm_cow_pages_debug_is_high_memory_priority(const VmCowPages* cow);
-uint32_t rust_vm_cow_pages_debug_get_populated_slots_count(const VmCowPages* cow);
-PmmOptDelayReuse rust_vm_cow_pages_should_delay_reuse_on_free(const VmCowPages* cow);
-void rust_vm_cow_pages_free_pages(VmCowPages* cow, VmPageDoublyLinkedList* pages);
-void rust_vm_cow_pages_initialize_vm_page(vm_page_t* page);
 void rust_vm_cow_pages_deferred_ops_init(VmCowPages::DeferredOps* ops, VmCowPages* cow);
 void rust_vm_cow_pages_deferred_ops_destroy(VmCowPages::DeferredOps* ops);
-__PURE const VmCowPages* rust_vm_cow_pages_deferred_ops_self(const VmCowPages::DeferredOps* ops);
-void rust_vm_cow_pages_range_change_update_locked(const VmCowPages* cow, VmCowRange range,
-                                                  VmObject::RangeChangeOp op,
-                                                  VmCowPages::DeferredOps* deferred);
-void rust_vm_cow_pages_range_change_update_mappings_locked(const VmCowPages* cow,
-                                                           VmObjectPaged* paged, VmCowRange range,
-                                                           VmObject::RangeChangeOp op);
-zx_status_t rust_vm_cow_pages_add_new_page_locked(VmCowPages* cow, uint64_t offset, vm_page_t* page,
-                                                  VmCowPages::CanOverwriteSlot overwrite,
-                                                  VmPageOrMarker* released_page, bool zero,
-                                                  VmCowPages::DeferredOps* deferred);
-zx_status_t rust_vm_cow_pages_add_new_pages_locked(VmCowPages* cow, uint64_t start_offset,
-                                                   VmPageDoublyLinkedList* pages,
-                                                   VmCowPages::CanOverwriteSlot overwrite,
-                                                   bool zero, VmCowPages::DeferredOps* deferred);
-zx_status_t rust_vm_cow_pages_prepare_for_write_locked(VmCowPages* cow, VmCowRange range,
-                                                       LazyPageRequest* page_request,
-                                                       uint64_t* dirty_len_out);
-zx_status_t rust_vm_cow_pages_pin_range_locked(VmCowPages* cow, VmCowRange range);
-void rust_vm_cow_pages_unpin_locked(VmCowPages* cow, VmCowRange range,
-                                    VmCowPages::DeferredOps* deferred);
 __PURE uint64_t rust_vm_cow_pages_lock_order(const VmCowPages* cow);
-__PURE VmCowPages* rust_vm_cow_pages_parent_locked(const VmCowPages* cow);
-VmCowPages* rust_vm_cow_pages_take_parent_locked(VmCowPages* cow);
-void rust_vm_cow_pages_set_parent_locked(VmCowPages* cow, VmCowPages* parent);
-__PURE bool rust_vm_cow_pages_is_parent_hidden_locked(const VmCowPages* cow);
-__PURE PageSource* rust_vm_cow_pages_page_source(const VmCowPages* cow);
-__PURE PageSourceType rust_vm_cow_pages_page_source_type(const VmCowPages* cow);
-__PURE bool rust_vm_cow_pages_can_borrow(const VmCowPages* cow);
-__PURE bool rust_vm_cow_pages_is_dirty_tracked(const VmCowPages* cow);
-void rust_vm_cow_pages_mark_modified_locked(VmCowPages* cow);
 VmCowPages* rust_vm_cow_pages_debug_get_parent(const VmCowPages* cow);
-void rust_vm_cow_pages_release_owned_pages_range_locked(VmCowPages* cow, uint64_t offset,
-                                                        uint64_t len, VmCowPages* parent,
-                                                        ScopedPageFreedList* freed_list);
-zx_status_t rust_vm_cow_pages_commit_range_locked(VmCowPages* cow, VmCowRange range,
-                                                  VmCowPages::DeferredOps* deferred,
-                                                  uint64_t* committed_len,
-                                                  MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_take_pages(VmCowPages* cow, VmCowRange range, uint64_t splice_offset,
-                                         VmPageSpliceList* pages, uint64_t* taken_len,
-                                         MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_process_pages_for_supply(VmCowPages* cow, VmPageSpliceList* pages);
-zx_status_t rust_vm_cow_pages_supply_pages_locked(VmCowPages* cow, VmCowRange range,
-                                                  VmPageSpliceList* pages, SupplyOptions options,
-                                                  VmCowPages::DeferredOps* deferred,
-                                                  MultiPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_dirty_pages(VmCowPages* cow, VmCowRange range,
-                                          VmPageDoublyLinkedList* alloc_list,
-                                          AnonymousPageRequest* page_request);
-zx_status_t rust_vm_cow_pages_replace_pages_with_non_loaned_locked(
-    VmCowPages* cow, VmCowRange range, VmCowPages::DeferredOps* deferred,
-    AnonymousPageRequest* page_request, uint64_t* non_loaned_len);
 }
 
-inline void VmCowPages::AssertCanary() const { rust_vm_cow_pages_assert_canary(this); }
-inline uint32_t VmCowPages::pmm_alloc_flags() const {
-  return rust_vm_cow_pages_pmm_alloc_flags(this);
-}
+inline void VmCowPages::fbl_recycle() { rust_vm_cow_pages_recycle(this); }
+inline Lock<CriticalMutex>* VmCowPages::lock() const { return rust_vm_cow_pages_lock(this); }
 inline VmCowPagesOptions VmCowPages::options() const {
   return static_cast<VmCowPagesOptions>(rust_vm_cow_pages_options(this));
 }
-
-inline uint32_t VmCowPages::children_list_len_locked() const {
-  return rust_vm_cow_pages_children_list_len_locked(this);
-}
-inline VmCowPages* VmCowPages::first_child_locked() const {
-  return rust_vm_cow_pages_first_child_locked(this);
-}
-inline VmCowPages* VmCowPages::next_sibling_locked(const VmCowPages* child) const {
-  return rust_vm_cow_pages_next_sibling_locked(this, child);
-}
-inline void VmCowPages::AddChildLocked(VmCowPages* child, uint64_t offset, uint64_t parent_limit) {
-  rust_vm_cow_pages_add_child_locked(this, child, offset, parent_limit);
-}
-inline void VmCowPages::ReplaceChildLocked(VmCowPages* old, VmCowPages* new_child) {
-  rust_vm_cow_pages_replace_child_locked(this, old, new_child);
-}
-inline void VmCowPages::DropChildLocked(VmCowPages* c) {
-  rust_vm_cow_pages_drop_child_locked(this, c);
-}
-inline uint32_t VmCowPages::pending_child_range_updates_locked() const {
-  return rust_vm_cow_pages_pending_child_range_updates_locked(this);
-}
+inline void VmCowPages::DebugDumpTree() const { rust_vm_cow_pages_debug_dump_tree(this); }
 inline uint64_t VmCowPages::size_locked() const { return rust_vm_cow_pages_size_locked(this); }
-inline uint64_t VmCowPages::parent_offset_locked() const {
-  return rust_vm_cow_pages_parent_offset_locked(this);
-}
-inline void VmCowPages::set_parent_offset_locked(uint64_t v) {
-  rust_vm_cow_pages_set_parent_offset_locked(this, v);
-}
-inline uint64_t VmCowPages::parent_limit_locked() const {
-  return rust_vm_cow_pages_parent_limit_locked(this);
-}
-inline void VmCowPages::set_parent_limit_locked(uint64_t v) {
-  rust_vm_cow_pages_set_parent_limit_locked(this, v);
-}
-inline uint64_t VmCowPages::root_parent_offset_locked() const {
-  return rust_vm_cow_pages_root_parent_offset_locked(this);
-}
-inline VmPageList& VmCowPages::page_list_locked() {
-  return *rust_vm_cow_pages_page_list_locked(this);
-}
-inline const VmPageList& VmCowPages::page_list_locked() const {
-  return *rust_vm_cow_pages_page_list_locked(this);
-}
-inline AttributionTracker& VmCowPages::continuous_attribution_tracker_locked() {
-  return *rust_vm_cow_pages_continuous_attribution_tracker_locked(this);
-}
-inline const AttributionTracker& VmCowPages::continuous_attribution_tracker_locked() const {
-  return *rust_vm_cow_pages_continuous_attribution_tracker_locked(this);
-}
-inline void VmCowPages::set_root_parent_offset_locked(uint64_t v) {
-  rust_vm_cow_pages_set_root_parent_offset_locked(this, v);
-}
-inline uint64_t VmCowPages::pinned_page_count_locked() const {
-  return rust_vm_cow_pages_pinned_page_count_locked(this);
-}
-inline int64_t VmCowPages::high_priority_count_locked() const {
-  return rust_vm_cow_pages_high_priority_count_locked(this);
-}
-inline bool VmCowPages::pager_stats_modified_locked() const {
-  return rust_vm_cow_pages_pager_stats_modified_locked(this);
-}
-inline void VmCowPages::set_pager_stats_modified_locked(bool v) {
-  rust_vm_cow_pages_set_pager_stats_modified_locked(this, v);
-}
-inline VmCowPages::LifeCycle VmCowPages::life_cycle_locked() const {
-  return static_cast<LifeCycle>(rust_vm_cow_pages_life_cycle_locked(this));
-}
-inline void VmCowPages::set_life_cycle_locked(LifeCycle v) {
-  rust_vm_cow_pages_set_life_cycle_locked(this, static_cast<uint8_t>(v));
-}
-inline bool VmCowPages::ever_pinned() const { return rust_vm_cow_pages_ever_pinned(this); }
-inline bool VmCowPages::ever_pinned_locked() const {
-  return rust_vm_cow_pages_ever_pinned_locked(this);
-}
-inline void VmCowPages::set_ever_pinned_locked(bool v) {
-  rust_vm_cow_pages_set_ever_pinned_locked(this, v);
-}
-inline void VmCowPages::TransitionToAliveLocked() {
-  rust_vm_cow_pages_transition_to_alive_locked(this);
-}
 inline bool VmCowPages::has_no_children_locked() const {
   return rust_vm_cow_pages_has_no_children_locked(this);
-}
-inline bool VmCowPages::is_high_memory_priority_locked() const {
-  return rust_vm_cow_pages_is_high_memory_priority_locked(this);
-}
-inline bool VmCowPages::is_hidden() const { return rust_vm_cow_pages_is_hidden(this); }
-inline void VmCowPages::SetNotPinnedLocked(vm_page_t* page, uint64_t offset) {
-  rust_vm_cow_pages_set_not_pinned_locked(this, page, offset);
-}
-inline bool VmCowPages::DebugValidateContinuousAttribution() const {
-  return rust_vm_cow_pages_debug_validate_continuous_attribution_locked(this);
-}
-inline bool VmCowPages::DebugIsPage(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_is_page(this, offset);
-}
-inline bool VmCowPages::DebugIsMarker(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_is_marker(this, offset);
-}
-inline uint32_t VmCowPages::DebugGetMarkerShareCount(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_get_marker_share_count(this, offset);
-}
-inline bool VmCowPages::DebugIsParentContent(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_is_parent_content(this, offset);
-}
-inline bool VmCowPages::DebugIsEmpty(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_is_empty(this, offset);
-}
-inline vm_page_t* VmCowPages::DebugGetPage(uint64_t offset) const {
-  return rust_vm_cow_pages_debug_get_page(this, offset);
-}
-inline bool VmCowPages::DebugIsHighMemoryPriority() const {
-  return rust_vm_cow_pages_debug_is_high_memory_priority(this);
-}
-inline uint32_t VmCowPages::DebugGetPopulatedSlotsCount() const {
-  return rust_vm_cow_pages_debug_get_populated_slots_count(this);
-}
-inline PmmOptDelayReuse VmCowPages::should_delay_reuse_on_free() const {
-  return rust_vm_cow_pages_should_delay_reuse_on_free(this);
-}
-inline void VmCowPages::FreePages(VmPageDoublyLinkedList* pages) {
-  rust_vm_cow_pages_free_pages(this, pages);
 }
 inline VmCowPages::DeferredOps::DeferredOps(VmCowPages* self) {
   DEBUG_ASSERT(self);
   rust_vm_cow_pages_deferred_ops_init(this, self);
 }
 inline VmCowPages::DeferredOps::~DeferredOps() { rust_vm_cow_pages_deferred_ops_destroy(this); }
-inline const VmCowPages* VmCowPages::DeferredOps::self() const {
-  return rust_vm_cow_pages_deferred_ops_self(this);
-}
-inline void VmCowPages::RangeChangeUpdateLocked(VmCowRange range, RangeChangeOp op,
-                                                DeferredOps* deferred) {
-  rust_vm_cow_pages_range_change_update_locked(this, range, op, deferred);
-}
-inline void VmCowPages::RangeChangeUpdateMappingsLocked(VmObjectPaged& paged, VmCowRange range,
-                                                        RangeChangeOp op) {
-  rust_vm_cow_pages_range_change_update_mappings_locked(this, &paged, range, op);
-}
-inline zx_status_t VmCowPages::AddNewPageLocked(uint64_t offset, vm_page_t* page,
-                                                CanOverwriteSlot overwrite,
-                                                VmPageOrMarker* released_page, bool zero,
-                                                DeferredOps* deferred) {
-  return rust_vm_cow_pages_add_new_page_locked(this, offset, page, overwrite, released_page, zero,
-                                               deferred);
-}
-inline zx_status_t VmCowPages::AddNewPagesLocked(uint64_t start_offset,
-                                                 VmPageDoublyLinkedList* pages,
-                                                 CanOverwriteSlot overwrite, bool zero,
-                                                 DeferredOps* deferred) {
-  return rust_vm_cow_pages_add_new_pages_locked(this, start_offset, pages, overwrite, zero,
-                                                deferred);
-}
-inline zx_status_t VmCowPages::PrepareForWriteLocked(VmCowRange range,
-                                                     LazyPageRequest* page_request,
-                                                     uint64_t* dirty_len_out) {
-  return rust_vm_cow_pages_prepare_for_write_locked(this, range, page_request, dirty_len_out);
-}
-inline zx_status_t VmCowPages::PinRangeLocked(VmCowRange range) {
-  return rust_vm_cow_pages_pin_range_locked(this, range);
-}
-inline void VmCowPages::UnpinLocked(VmCowRange range, DeferredOps* deferred) {
-  rust_vm_cow_pages_unpin_locked(this, range, deferred);
-}
 inline uint64_t VmCowPages::lock_order() const { return rust_vm_cow_pages_lock_order(this); }
-inline VmCowPages* VmCowPages::parent_locked() const {
-  return rust_vm_cow_pages_parent_locked(this);
-}
-inline fbl::RefPtr<VmCowPages> VmCowPages::take_parent_locked() {
-  return fbl::ImportFromRawPtr(rust_vm_cow_pages_take_parent_locked(this));
-}
-inline void VmCowPages::set_parent_locked(fbl::RefPtr<VmCowPages> parent) {
-  rust_vm_cow_pages_set_parent_locked(this, fbl::ExportToRawPtr(&parent));
-}
-inline bool VmCowPages::is_parent_hidden_locked() const {
-  return rust_vm_cow_pages_is_parent_hidden_locked(this);
-}
-inline PageSource* VmCowPages::page_source() const { return rust_vm_cow_pages_page_source(this); }
-inline PageSourceType VmCowPages::page_source_type() const {
-  return rust_vm_cow_pages_page_source_type(this);
-}
-inline bool VmCowPages::can_borrow() const { return rust_vm_cow_pages_can_borrow(this); }
-inline bool VmCowPages::is_dirty_tracked() const {
-  return rust_vm_cow_pages_is_dirty_tracked(this);
-}
-inline void VmCowPages::mark_modified_locked() { rust_vm_cow_pages_mark_modified_locked(this); }
 inline fbl::RefPtr<VmCowPages> VmCowPages::DebugGetParent() const {
   return fbl::ImportFromRawPtr(rust_vm_cow_pages_debug_get_parent(this));
-}
-inline void VmCowPages::ReleaseOwnedPagesRangeLocked(uint64_t offset, uint64_t len,
-                                                     const LockedPtr& parent,
-                                                     ScopedPageFreedList& freed_list) {
-  rust_vm_cow_pages_release_owned_pages_range_locked(this, offset, len, parent.get(), &freed_list);
-}
-inline zx_status_t VmCowPages::CommitRangeLocked(VmCowRange range, DeferredOps& deferred,
-                                                 uint64_t* committed_len,
-                                                 MultiPageRequest& page_request) {
-  return rust_vm_cow_pages_commit_range_locked(this, range, &deferred, committed_len,
-                                               &page_request);
-}
-inline zx_status_t VmCowPages::TakePages(VmCowRange range, uint64_t splice_offset,
-                                         VmPageSpliceList* pages, uint64_t* taken_len,
-                                         MultiPageRequest* page_request) {
-  DEBUG_ASSERT(page_request);
-  return rust_vm_cow_pages_take_pages(this, range, splice_offset, pages, taken_len, page_request);
-}
-inline zx_status_t VmCowPages::ProcessPagesForSupply(VmPageSpliceList* pages) {
-  return rust_vm_cow_pages_process_pages_for_supply(this, pages);
-}
-inline zx_status_t VmCowPages::SupplyPagesLocked(VmCowRange range, VmPageSpliceList* pages,
-                                                 SupplyOptions options, DeferredOps& deferred,
-                                                 MultiPageRequest* page_request) {
-  return rust_vm_cow_pages_supply_pages_locked(this, range, pages, options, &deferred,
-                                               page_request);
-}
-inline zx_status_t VmCowPages::DirtyPages(VmCowRange range, VmPageDoublyLinkedList* alloc_list,
-                                          AnonymousPageRequest* page_request) {
-  DEBUG_ASSERT(alloc_list);
-  DEBUG_ASSERT(page_request);
-  return rust_vm_cow_pages_dirty_pages(this, range, alloc_list, page_request);
-}
-inline zx_status_t VmCowPages::ReplacePagesWithNonLoanedLocked(VmCowRange range,
-                                                               DeferredOps& deferred,
-                                                               AnonymousPageRequest* page_request,
-                                                               uint64_t* non_loaned_len) {
-  return rust_vm_cow_pages_replace_pages_with_non_loaned_locked(this, range, &deferred,
-                                                                page_request, non_loaned_len);
 }
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_COW_PAGES_H_

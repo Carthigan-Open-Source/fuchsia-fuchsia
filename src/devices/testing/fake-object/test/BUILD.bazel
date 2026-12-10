@@ -26,8 +26,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fake-object-test",
     unit_tests = [":fake-object-test-bin"],
-    visibility = [
-        "//src/devices:__pkg__",
-        "//src/devices/testing/fake-object:__pkg__",
-    ],
 )

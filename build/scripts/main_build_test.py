@@ -124,6 +124,7 @@ class MainBuildTestBase(unittest.TestCase):
         self.rbe_load_patcher = mock.patch.object(
             rbe_profile,
             "load",
+            autospec=True,
             return_value=self._get_fake_rbe_profile(),
         )
         self.mock_rbe_load = self.rbe_load_patcher.start()
@@ -1222,86 +1223,71 @@ class FuchsiaBuildContextTest(MainBuildTestBase):
         finally:
             self.mock_resolve_creds = self.resolve_creds_patcher.start()
 
-    def test_rbe_quota_project_fallback_when_no_config(self) -> None:
-        """Verifies that rbe_quota_project falls back to empty string when config is missing."""
-        context = self.create_context()
+    def test_rbe_quota_project_empty_when_rbe_disabled(self) -> None:
+        """Verifies that rbe_quota_project is empty when RBE is disabled."""
+        context = self.create_context(rbe=False)
+        self.assertIsNone(context.rbe_instance)
         self.assertEqual(context.rbe_quota_project, "")
 
-    def test_rbe_quota_project_parses_reproxy_cfg(self) -> None:
-        """Verifies that rbe_quota_project dynamically parses the active reproxy config file."""
-        import tempfile
+    def test_rbe_quota_project_reads_rbe_profile(self) -> None:
+        """Verifies that rbe_instance and rbe_quota_project read from RbeProfile."""
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            rbe_instance="projects/custom-rbe-project/instances/default"
+        )
+        context = self.create_context(rbe=True)
+        self.assertEqual(
+            context.rbe_instance,
+            "projects/custom-rbe-project/instances/default",
+        )
+        self.assertEqual(context.rbe_quota_project, "custom-rbe-project")
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = pathlib.Path(temp_dir)
-            build_dir = temp_path / "build"
-            build_dir.mkdir()
+        # Non-GCP instance names have no GCP quota project.
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            rbe_instance="main", auth_type="none"
+        )
+        non_gcp_context = self.create_context(rbe=True)
+        self.assertEqual(non_gcp_context.rbe_instance, "main")
+        self.assertEqual(non_gcp_context.rbe_quota_project, "")
 
-            # Create a mock rbe_config.json
-            rbe_config = build_dir / "rbe_config.json"
-            rbe_config.write_text('[{"path": "reproxy.cfg"}]')
+    def test_resultstore_and_cas_instances_read_rs_profile(self) -> None:
+        """Verifies that resultstore/cas instances and quota project read from RsProfile."""
+        disabled_ctx = self.create_context(resultstore="none")
+        self.assertIsNone(disabled_ctx.resultstore_instance)
+        self.assertIsNone(disabled_ctx.cas_instance)
+        self.assertEqual(disabled_ctx.resultstore_quota_project, "")
 
-            # Create a mock reproxy.cfg specifying a custom project
-            reproxy_cfg = build_dir / "reproxy.cfg"
-            reproxy_cfg.write_text(
-                "service=remotebuildexecution.googleapis.com:443\n"
-                "instance=projects/custom-rbe-project/instances/default\n"
-            )
-
-            context = self.create_context(
-                build_dir=build_dir,
-                source_dir=temp_path,
-                rbe=True,
-            )
-            # Set the mocked read_json to return our config path entry
-            self.mock_read_json.return_value = [{"path": "reproxy.cfg"}]
-
-            # Monkeypatch rbe_config_json to point to our mock file
-            with mock.patch.object(
-                main_build.FuchsiaBuildContext,
-                "rbe_config_json",
-                new_callable=mock.PropertyMock,
-                return_value=rbe_config,
-            ):
-                self.assertEqual(
-                    context.rbe_quota_project, "custom-rbe-project"
-                )
-
-    def test_resultstore_quota_project_parses_cfg(self) -> None:
-        """Verifies that resultstore_quota_project dynamically parses the resultstore config file."""
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = pathlib.Path(temp_dir)
-
-            # Create the build/resultstore/fuchsia-resultstore.cfg structure
-            cfg_dir = temp_path / "build" / "resultstore"
-            cfg_dir.mkdir(parents=True)
-            rs_cfg = cfg_dir / "fuchsia-resultstore.cfg"
-            rs_cfg.write_text(
-                "rs_service=resultstore.googleapis.com:443\n"
-                "rs_instance=projects/custom-rs-project/instances/default\n"
-            )
-
-            context = self.create_context(
-                source_dir=temp_path, resultstore="all"
-            )
-            self.assertEqual(
-                context.resultstore_quota_project, "custom-rs-project"
-            )
+        self.mock_rs_load.return_value = rs_profile.fake(
+            rs_instance="projects/custom-rs-project/instances/default",
+            cas_instance="projects/custom-cas-project/instances/default",
+        )
+        context = self.create_context(resultstore="all")
+        self.assertEqual(
+            context.resultstore_instance,
+            "projects/custom-rs-project/instances/default",
+        )
+        self.assertEqual(
+            context.cas_instance,
+            "projects/custom-cas-project/instances/default",
+        )
+        self.assertEqual(context.resultstore_quota_project, "custom-rs-project")
 
     def test_rbe_quota_project_prioritizes_cli_override(self) -> None:
-        """Verifies that rbe_quota_project prioritizes the CLI config override over files on disk."""
+        """Verifies that rbe_quota_project prioritizes the CLI config override over profiles."""
         context = self.create_context(
             rbe_instance="projects/flag-rbe-project/instances/default"
         )
         self.assertEqual(context.rbe_quota_project, "flag-rbe-project")
 
     def test_resultstore_quota_project_prioritizes_cli_override(self) -> None:
-        """Verifies that resultstore_quota_project prioritizes the CLI config override over files."""
+        """Verifies that resultstore_quota_project prioritizes the CLI config override over profiles."""
         context = self.create_context(
-            resultstore_instance="projects/flag-rs-project/instances/default"
+            resultstore_instance="projects/flag-rs-project/instances/default",
+            cas_instance="projects/flag-cas-project/instances/default",
         )
         self.assertEqual(context.resultstore_quota_project, "flag-rs-project")
+        self.assertEqual(
+            context.cas_instance, "projects/flag-cas-project/instances/default"
+        )
 
     def test_auth_type_explicit_none(self) -> None:
         """Verifies that auth_mode 'none' resolves to AuthType.NONE for _detected_auth_type."""
@@ -1620,6 +1606,13 @@ class BuildInvocationTest(MainBuildTestBase):
             env["RBE_instance"], "projects/fake-rbe-instance/instances/default"
         )
         self.assertEqual(
+            env["RBE_service"], "remotebuildexecution.googleapis.com:443"
+        )
+        self.assertEqual(
+            env["FX_BUILD_INTERNAL_RBE_SERVICE"],
+            "grpcs://remotebuildexecution.googleapis.com:443",
+        )
+        self.assertEqual(
             env["RS_rs_instance"], "projects/fake-rs-instance/instances/default"
         )
         self.assertEqual(
@@ -1632,6 +1625,25 @@ class BuildInvocationTest(MainBuildTestBase):
         self.assertEqual(
             env["FX_BUILD_INTERNAL_RBE_WORKER_POOLS"],
             '{"default": "Pool=fake-default-pool", "large": "Pool=fake-large-pool"}',
+        )
+        self.assertNotIn("RBE_tls_ca_cert", env)
+
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            tls_ca_cert="certs/ca.pem"
+        )
+        self.mock_rs_load.return_value = rs_profile.fake(
+            tls_ca_cert="certs/rs-ca.pem"
+        )
+        tls_context = self.create_context(
+            source_dir=pathlib.Path("/fake/src"), rbe=True, resultstore="all"
+        )
+        self.assertEqual(
+            tls_context.build_service_env["RBE_tls_ca_cert"],
+            "/fake/src/certs/ca.pem",
+        )
+        self.assertEqual(
+            tls_context.build_service_env["RS_tls_ca_cert"],
+            "/fake/src/certs/rs-ca.pem",
         )
 
     def test_configured_env_rbe_profile_matches_caller(self) -> None:
@@ -1674,6 +1686,10 @@ class BuildInvocationTest(MainBuildTestBase):
                     )
 
     def test_build_service_env_custom_overrides(self) -> None:
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            rbe_instance="projects/custom-rbe/instances/default",
+            cas_service="grpcs://my-cas.example.com:8981",
+        )
         context = self.create_context(
             rbe=True,
             resultstore="all",
@@ -1694,26 +1710,13 @@ class BuildInvocationTest(MainBuildTestBase):
             env["RBE_instance"], "projects/custom-rbe/instances/default"
         )
         self.assertEqual(env["RBE_service"], "unix:///tmp/rbe.sock")
+        self.assertNotIn("RBE_cas_service", env)
+        self.assertEqual(
+            env["FX_BUILD_INTERNAL_RBE_SERVICE"],
+            "grpcs://remotebuildexecution.googleapis.com:443",
+        )
         self.assertEqual(env["RS_cas_service"], "unix:///tmp/rbe.sock")
         self.assertEqual(env["RS_rs_service"], "unix:///tmp/rs.sock")
-
-    def test_parse_cfg_text(self) -> None:
-        cfg_text = (
-            "\n"
-            "        # Comment line\n"
-            "        key1 = value1\n"
-            "        key2=value2\n"
-            "        # Another comment\n"
-            "        key3 =  value3" + "  \n"
-        )
-        parsed = main_build._parse_cfg_text(cfg_text)
-        self.assertEqual(
-            parsed, {"key1": "value1", "key2": "value2", "key3": "value3"}
-        )
-
-    def test_parse_cfg_file_missing_returns_empty(self) -> None:
-        non_existent = pathlib.Path("/nonexistent/file.cfg")
-        self.assertEqual(main_build._parse_cfg_file(non_existent), {})
 
     def test_get_build_env_no_forward_rs_variables_from_env(self) -> None:
         context = self.create_context()
@@ -2512,16 +2515,7 @@ class GcpInstanceNameTest(unittest.TestCase):
                 main_build.gcp_instance_name(invalid)
 
 
-class ParseCfgTest(unittest.TestCase):
-    def test_parse_cfg_text_empty(self) -> None:
-        self.assertEqual(main_build._parse_cfg_text(""), {})
-        self.assertEqual(main_build._parse_cfg_text("   \n# comment\n\n"), {})
-
-    def test_parse_cfg_text_valid(self) -> None:
-        cfg = "key=value\n# comment\n  another_key  =   another_value  \n"
-        expected = {"key": "value", "another_key": "another_value"}
-        self.assertEqual(main_build._parse_cfg_text(cfg), expected)
-
+class ExtractProjectIdTest(unittest.TestCase):
     def test_extract_project_id_from_instance(self) -> None:
         self.assertIsNone(main_build._extract_project_id_from_instance(""))
         self.assertIsNone(

@@ -8,8 +8,9 @@
 use super::{
     AttributeId, AttributeKeyV32, BytesAndNodes, CasefoldString, ChildValue, DirTypeV59,
     EncryptedCasefoldChild, EncryptedChild, EncryptionKeyV59, EncryptionKeysV59,
-    ExtendedAttributeValueV32, ExtentValueV38, FsverityMetadataV50, Item, ObjectAttributesV49,
-    ObjectKeyDataV63, ObjectKeyV63, ObjectKindV62, ObjectValueV65, ProjectId, ProjectPropertyV32,
+    ExtendedAttributeValueV32, ExtentValueV38, ExtentValueV65, FsverityMetadataV50, Item,
+    ObjectAttributesV49, ObjectKeyDataV63, ObjectKeyV63, ObjectKindV62, ObjectValueV66, ProjectId,
+    ProjectPropertyV32,
 };
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
 use fprint::TypeFingerprint;
@@ -128,6 +129,31 @@ impl From<EncryptionKeysV56> for EncryptionKeysV59 {
     }
 }
 
+#[derive(Migrate, Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
+#[migrate_to_version(ObjectValueV66)]
+#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
+pub enum ObjectValueV65 {
+    None,
+    Some,
+    Object { kind: ObjectKindV62, attributes: ObjectAttributesV49 },
+    Keys(EncryptionKeysV59),
+    Attribute { size: u64, has_overwrite_extents: bool },
+    Extent(ExtentValueV65),
+    Child(ChildValue),
+    Trim,
+    BytesAndNodes(BytesAndNodes),
+    ExtendedAttribute(ExtendedAttributeValueV32),
+    VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+}
+
+pub type ObjectItemV65 = Item<ObjectKeyV63, ObjectValueV65>;
+
+impl From<ObjectItemV65> for super::ObjectItemV66 {
+    fn from(item: ObjectItemV65) -> Self {
+        Self { key: item.key, value: item.value.into() }
+    }
+}
+
 #[derive(Migrate, Clone, Debug, PartialEq, Serialize, Deserialize, TypeFingerprint, Versioned)]
 #[migrate_to_version(ObjectValueV65)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
@@ -147,7 +173,7 @@ pub enum ObjectValueV62 {
 
 pub type ObjectItemV63 = Item<ObjectKeyV63, ObjectValueV62>;
 
-impl From<ObjectItemV63> for super::ObjectItemV65 {
+impl From<ObjectItemV63> for ObjectItemV65 {
     fn from(item: ObjectItemV63) -> Self {
         Self { key: item.key, value: item.value.into() }
     }

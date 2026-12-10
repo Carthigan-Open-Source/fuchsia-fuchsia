@@ -91,4 +91,8 @@ func TestGenerateCommand_DefaultLogLevel_NoMetricsFile(t *testing.T) {
 	if _, err := os.Stat(metricsFile); !os.IsNotExist(err) {
 		t.Errorf("Expected metrics.json to NOT be generated at %s for default log_level 1", metricsFile)
 	}
+	logFile := filepath.Join(outDir, "logs")
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Errorf("Expected logs file to NOT be generated at %s for default log_level 1", logFile)
+	}
 }

@@ -26,31 +26,9 @@ namespace {
 constexpr size_t kMaxSuspendRounds = 16;
 constexpr auto kThreadSuspendTimeout = std::chrono::seconds(30);
 
-template <typename T>
-zx::result<std::vector<T>> GetInfoVector(const zx::object_base& obj, zx_object_info_topic_t topic) {
-  size_t actual = 0;
-  size_t avail = 0;
-  zx_status_t status = zx_object_get_info(obj.get(), topic, nullptr, 0, &actual, &avail);
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  std::vector<T> out;
-  if (avail == 0) {
-    return zx::ok(std::move(out));
-  }
-  out.resize(avail);
-  status =
-      zx_object_get_info(obj.get(), topic, out.data(), out.size() * sizeof(T), &actual, &avail);
-  if (status != ZX_OK) {
-    return zx::error(status);
-  }
-  out.resize(actual);
-  return zx::ok(std::move(out));
-}
-
 // Reads the address space layout directly from a live zx::process without retaining caches.
 zx::result<AspaceLayout> ReadAspaceLayout(const zx::process& process) {
-  auto maps = GetInfoVector<zx_info_maps_t>(process, ZX_INFO_PROCESS_MAPS);
+  auto maps = zircon::GetInfoVector<zx_info_maps_t>(process, ZX_INFO_PROCESS_MAPS);
   if (maps.is_error()) {
     return maps.take_error();
   }
@@ -141,7 +119,7 @@ zx::result<ZxdumpSuspender> ZxdumpSuspender::SuspendJob(const zx::job& job) {
   std::vector<zx::process> suspended;
   bool converged = false;
   for (size_t round = 0; round < kMaxSuspendRounds; ++round) {
-    auto koids = GetInfoVector<zx_koid_t>(job, ZX_INFO_JOB_PROCESSES);
+    auto koids = zircon::GetInfoVector<zx_koid_t>(job, ZX_INFO_JOB_PROCESSES);
     if (koids.is_error()) {
       LOGS(Error) << "Cannot list the processes of job " << zircon::KoidForObject(job) << ": "
                   << zx_status_get_string(koids.status_value());

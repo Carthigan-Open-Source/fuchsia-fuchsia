@@ -92,11 +92,32 @@ class SocketReader {
     return record_count_;
   }
 
+  size_t kernel_object_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return kernel_object_count_;
+  }
+
+  size_t kernel_objects_missing_timestamp() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return kernel_objects_missing_timestamp_;
+  }
+
+  size_t parse_error_count() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return parse_error_count_;
+  }
+
  private:
   void ReadLoop() {
     auto record_consumer = [this](trace::Record record) {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (record.type() == trace::RecordType::kProfiler) {
+      if (record.type() == trace::RecordType::kKernelObject) {
+        kernel_object_count_++;
+        const auto& kobj = record.GetKernelObject();
+        if (!kobj.timestamp.has_value() || *kobj.timestamp == 0) {
+          kernel_objects_missing_timestamp_++;
+        }
+      } else if (record.type() == trace::RecordType::kProfiler) {
         const auto& profiler_record = record.GetProfiler();
         if (profiler_record.type() == trace::ProfilerRecordType::kBacktrace) {
           record_count_++;
@@ -127,7 +148,10 @@ class SocketReader {
       cv_.notify_all();
     };
 
-    trace::TraceReader reader(record_consumer, [](std::string_view) {});
+    trace::TraceReader reader(record_consumer, [this](std::string_view) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      parse_error_count_++;
+    });
     std::vector<uint8_t> buffer;
     size_t buffer_end = 0;
 
@@ -157,7 +181,10 @@ class SocketReader {
         buffer_end += actual;
         size_t words_in_chunk = buffer_end / sizeof(uint64_t);
         trace::Chunk chunk(reinterpret_cast<const uint64_t*>(buffer.data()), words_in_chunk);
-        reader.ReadRecords(chunk);
+        if (!reader.ReadRecords(chunk)) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          parse_error_count_++;
+        }
         size_t words_consumed = words_in_chunk - chunk.remaining_words();
         size_t bytes_consumed = words_consumed * sizeof(uint64_t);
         if (bytes_consumed > 0) {
@@ -180,8 +207,17 @@ class SocketReader {
   std::set<zx_koid_t> pids_;
   std::set<zx_koid_t> tids_;
   size_t record_count_ = 0;
+  size_t kernel_object_count_ = 0;
+  size_t kernel_objects_missing_timestamp_ = 0;
+  size_t parse_error_count_ = 0;
   bool closed_ = false;
 };
+
+void ExpectKernelObjectsTimestamped(SocketReader& reader) {
+  EXPECT_EQ(reader.parse_error_count(), size_t{0});
+  EXPECT_GT(reader.kernel_object_count(), size_t{0});
+  EXPECT_EQ(reader.kernel_objects_missing_timestamp(), size_t{0});
+}
 
 // Sample the callstack via frame pointer at 100hz.
 std::vector<fprofiler::SamplingConfig> default_sample_configs() {
@@ -334,6 +370,7 @@ TEST(ProfilerIntegrationTest, EndToEnd) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 }
@@ -387,6 +424,7 @@ TEST(ProfilerIntegrationTest, NewThreads) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -678,6 +716,7 @@ TEST(ProfilerIntegrationTest, LaunchedComponent) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 }
@@ -716,6 +755,7 @@ TEST(ProfilerIntegrationTest, ChildComponents) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -874,6 +914,7 @@ TEST(ProfilerIntegrationTest, ChildComponentsByMoniker) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -926,6 +967,7 @@ TEST(ProfilerIntegrationTest, DelayedConnectByMoniker) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -978,6 +1020,7 @@ TEST(ProfilerIntegrationTest, DelayedConnectByUrl) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -1030,6 +1073,7 @@ TEST(ProfilerIntegrationTest, DelayedConnectByUrlWithChildren) {
   ASSERT_TRUE(stop_response.is_ok());
   ASSERT_TRUE(stop_response.value().samples_collected().has_value());
   EXPECT_GT(stop_response.value().samples_collected().value(), size_t{10});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 
@@ -1239,6 +1283,7 @@ TEST(ProfilerIntegrationTest, StackSampling) {
 
   EXPECT_EQ(reader.tids().size(), size_t{1});
   EXPECT_EQ(reader.pids().size(), size_t{1});
+  ExpectKernelObjectsTimestamped(reader);
 
   ASSERT_TRUE(client->Reset().is_ok());
 }

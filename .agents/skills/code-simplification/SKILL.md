@@ -28,7 +28,9 @@ behavior rather than implementation details.
 - **Focus on the diff's blast radius**: Evaluate newly introduced or actively
   modified functions, types, and tests. Do not propose drive-by rewrites of
   untouched legacy code or verbatim-moved files, and do not propose refactors
-  that require sweeping edits across unrelated callers outside the change.
+  that require sweeping edits across unrelated callers outside the change. Small
+  mechanical updates to private callers or unit tests in the same file or a
+  paired test file are fine.
 - **Clarity beats brevity (no "code golf")**: Prefer explicit, readable control
   flow over dense one-liners, deeply chained combinators, or clever macros. If a
   helper or intermediate variable makes invariants clearer, keep it.

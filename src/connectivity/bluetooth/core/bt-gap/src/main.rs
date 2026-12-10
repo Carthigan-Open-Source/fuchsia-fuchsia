@@ -8,8 +8,7 @@ use anyhow::{Context as _, Error, format_err};
 use fidl::endpoints::{ControlHandle, DiscoverableProtocolMarker, ProtocolMarker};
 use fidl_fuchsia_bluetooth::Appearance;
 use fidl_fuchsia_bluetooth_bredr::ProfileMarker;
-use fidl_fuchsia_bluetooth_gatt::Server_Marker;
-use fidl_fuchsia_bluetooth_gatt2::{LocalServiceRequest, Server_Marker as Server_Marker2};
+use fidl_fuchsia_bluetooth_gatt2::{LocalServiceRequest, Server_Marker};
 use fidl_fuchsia_bluetooth_host::{ReceiverRequest, ReceiverRequestStream};
 use fidl_fuchsia_bluetooth_le::{CentralMarker, PeripheralMarker, PrivilegedPeripheralMarker};
 use fidl_fuchsia_device::NameProviderMarker;
@@ -63,13 +62,14 @@ async fn get_host_name() -> types::Result<String> {
 
 fn host_service_handler(
     dispatcher: &HostDispatcher,
+    scope: fasync::ScopeHandle,
     service_name: &'static str,
     service: HostService,
 ) -> impl FnMut(zx::Channel) -> Option<()> {
     let dispatcher = dispatcher.clone();
     move |chan| {
         info!("Connecting {} to Host Device", service_name);
-        fasync::Task::spawn(dispatcher.clone().request_host_service(chan, service)).detach();
+        let _ = scope.spawn(dispatcher.clone().request_host_service(chan, service));
         None
     }
 }
@@ -162,6 +162,7 @@ impl BtGap {
 
 /// Serve the FIDL protocols offered by bt-gap
 async fn serve_fidl(hd: HostDispatcher, inspect: fuchsia_inspect::Inspector) -> Result<(), Error> {
+    let scope = fasync::Scope::new_with_name("serve_fidl");
     let mut fs = ServiceFs::new();
 
     // serve bt-gap inspect VMO
@@ -172,27 +173,33 @@ async fn serve_fidl(hd: HostDispatcher, inspect: fuchsia_inspect::Inspector) -> 
         .dir("svc")
         .add_service_at(
             CentralMarker::PROTOCOL_NAME,
-            host_service_handler(&hd, CentralMarker::DEBUG_NAME, LeCentral),
+            host_service_handler(&hd, scope.to_handle(), CentralMarker::DEBUG_NAME, LeCentral),
         )
         .add_service_at(
             PeripheralMarker::PROTOCOL_NAME,
-            host_service_handler(&hd, PeripheralMarker::DEBUG_NAME, LePeripheral),
+            host_service_handler(
+                &hd,
+                scope.to_handle(),
+                PeripheralMarker::DEBUG_NAME,
+                LePeripheral,
+            ),
         )
         .add_service_at(
             PrivilegedPeripheralMarker::PROTOCOL_NAME,
-            host_service_handler(&hd, PeripheralMarker::DEBUG_NAME, LePrivilegedPeripheral),
+            host_service_handler(
+                &hd,
+                scope.to_handle(),
+                PeripheralMarker::DEBUG_NAME,
+                LePrivilegedPeripheral,
+            ),
         )
         .add_service_at(
             Server_Marker::PROTOCOL_NAME,
-            host_service_handler(&hd, Server_Marker::DEBUG_NAME, LeGatt),
-        )
-        .add_service_at(
-            Server_Marker2::PROTOCOL_NAME,
-            host_service_handler(&hd, Server_Marker2::DEBUG_NAME, LeGatt2),
+            host_service_handler(&hd, scope.to_handle(), Server_Marker::DEBUG_NAME, LeGatt2),
         )
         .add_service_at(
             ProfileMarker::PROTOCOL_NAME,
-            host_service_handler(&hd, ProfileMarker::PROTOCOL_NAME, Profile),
+            host_service_handler(&hd, scope.to_handle(), ProfileMarker::PROTOCOL_NAME, Profile),
         )
         // TODO(https://fxbug.dev/42088102) - according fuchsia.bluetooth.sys/bootstrap.fidl, the bootstrap service should
         // only be available before initialization, and only allow a single commit before becoming
@@ -202,61 +209,55 @@ async fn serve_fidl(hd: HostDispatcher, inspect: fuchsia_inspect::Inspector) -> 
         // we have a better solution.
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::bootstrap::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Bootstrap service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::access::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Access service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::configuration::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Configuration service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::host_watcher::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("HostWatcher service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::pairing::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Pairing service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 run_receiver_server(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Receiver service failed: {:?}", e)),
-            )
-            .detach();
+            );
         })
         .add_fidl_service(|request_stream| {
             let hd = hd.clone();
-            fasync::Task::spawn(
+            let _ = scope.spawn(
                 services::address_lookup::run(hd, request_stream)
                     .unwrap_or_else(|e| warn!("Address lookup service failed: {:?}", e)),
-            )
-            .detach();
+            );
         });
     let _ = fs.take_and_serve_directory_handle()?;
     fs.collect::<()>().await;
+    scope.cancel().await;
     Ok(())
 }

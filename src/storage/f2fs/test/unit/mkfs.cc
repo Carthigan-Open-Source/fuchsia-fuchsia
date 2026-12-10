@@ -19,19 +19,13 @@ const MkfsOptions default_option;
 
 void DoMkfs(std::unique_ptr<BcacheMapper> bcache, const MkfsOptions &options, bool expect_success,
             std::unique_ptr<BcacheMapper> *out) {
-  zx_status_t status = ZX_ERR_INVALID_ARGS;
-  zx::result<std::unique_ptr<BcacheMapper>> make_return;
-
-  if (status = ParseOptions(options); status == ZX_OK) {
-    make_return = Mkfs(options, std::move(bcache));
-    status = make_return.status_value();
-  }
+  zx::result<std::unique_ptr<BcacheMapper>> make_return = Mkfs(options, std::move(bcache));
 
   if (expect_success) {
-    ASSERT_EQ(status, ZX_OK);
+    ASSERT_EQ(make_return.status_value(), ZX_OK);
     *out = std::move(*make_return);
   } else {
-    ASSERT_NE(status, ZX_OK);
+    ASSERT_NE(make_return.status_value(), ZX_OK);
     *out = nullptr;
   }
 }
@@ -457,6 +451,36 @@ TEST(FormatFilesystemTest, LabelAsciiToUnicodeConversion) {
 
   AsciiToUnicode(label, out);
   ASSERT_EQ(out, target);
+}
+
+TEST(FormatFilesystemTest, NatAreaWithStaleData) {
+  // The device does not support trim, so mkfs does not discard the blocks that it does not write.
+  constexpr uint64_t kBlockCount = 2097152;  // 1GB
+  std::unique_ptr<BcacheMapper> bc;
+  FileTester::MkfsOnFakeDev(&bc, kBlockCount, kDefaultSectorSize, false);
+
+  auto superblock = LoadSuperblock(*bc);
+  ASSERT_TRUE(superblock.is_ok());
+  const block_t nat_blkaddr = LeToCpu((*superblock)->nat_blkaddr);
+  const uint32_t nat_segments = LeToCpu((*superblock)->segment_count_nat);
+  const uint32_t blocks_per_seg = 1U << LeToCpu((*superblock)->log_blocks_per_seg);
+  // NAT blocks are in the first segment of every two segments. It needs two pairs at least to
+  // have a pair that does not start at the segment following the previous pair.
+  ASSERT_GE(nat_segments, 4U);
+
+  // Fill the NAT area with data that is not zero, and format the device again.
+  BlockBuffer block;
+  std::memset(block.get(), 0x01, kBlockSize);
+  for (block_t i = 0; i < nat_segments * blocks_per_seg; ++i) {
+    ASSERT_EQ(bc->Writeblk(nat_blkaddr + i, block.get()), ZX_OK);
+  }
+  MkfsWorker mkfs(std::move(bc), MkfsOptions{});
+  auto ret = mkfs.DoMkfs();
+  ASSERT_TRUE(ret.is_ok());
+  bc = std::move(*ret);
+
+  // fsck reads every NAT block.
+  ASSERT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
 }
 
 TEST(FormatFilesystemTest, DeviceFailure) {

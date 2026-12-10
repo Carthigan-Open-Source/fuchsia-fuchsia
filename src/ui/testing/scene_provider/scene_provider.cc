@@ -4,51 +4,54 @@
 
 #include "src/ui/testing/scene_provider/scene_provider.h"
 
-#include <fuchsia/session/scene/cpp/fidl.h>
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <lib/ui/scenic/cpp/view_ref_pair.h>
-#include <lib/ui/scenic/cpp/view_token_pair.h>
-#include <zircon/status.h>
+#include <fidl/fuchsia.ui.observation.test/cpp/fidl.h>
+#include <fidl/fuchsia.ui.views/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
+#include <lib/syslog/cpp/macros.h>
 
-#include "sdk/lib/syslog/cpp/macros.h"
 #include "src/lib/fsl/handles/object_info.h"
 
 namespace ui_testing {
 
-void FakeViewController::Dismiss() { dismiss_(); }
+void FakeViewController::Dismiss(DismissCompleter::Sync& completer) { dismiss_(); }
 
-SceneProvider::SceneProvider(sys::ComponentContext* context) : context_(context) {
-  context_->svc()->Connect(scene_manager_.NewRequest());
+SceneProvider::SceneProvider(async_dispatcher_t* dispatcher,
+                             fidl::ClientEnd<fuchsia_io::Directory> svc)
+    : dispatcher_(dispatcher), svc_(std::move(svc)) {
+  auto scene_manager_connect = component::ConnectAt<fuchsia_session_scene::Manager>(svc_);
+  FX_CHECK(scene_manager_connect.is_ok()) << "Failed to connect to fuchsia.session.scene.Manager: "
+                                          << scene_manager_connect.status_string();
+  scene_manager_.Bind(std::move(*scene_manager_connect));
 }
 
-void SceneProvider::AttachClientView(
-    fuchsia::ui::test::scene::ControllerAttachClientViewRequest request,
-    AttachClientViewCallback callback) {
+void SceneProvider::AttachClientView(AttachClientViewRequest& request,
+                                     AttachClientViewCompleter::Sync& completer) {
   FX_LOGS(INFO) << "Attach client view";
 
-  fuchsia::ui::views::ViewRef client_view_ref;
+  FX_CHECK(request.view_provider().has_value()) << "Missing view provider";
 
-  fuchsia::session::scene::Manager_SetRootView_Result set_root_view_result;
-  zx_status_t status = scene_manager_->SetRootView(std::move(*request.mutable_view_provider()),
-                                                   &set_root_view_result);
-  FX_CHECK(status == ZX_OK) << "Failed to call SetRootView: " << zx_status_get_string(status);
-  FX_CHECK(set_root_view_result.is_response())
-      << "Failed to set root view: " << set_root_view_result.err();
-  client_view_ref = std::move(set_root_view_result.response().view_ref);
+  auto result = scene_manager_->SetRootView({std::move(*request.view_provider())});
+  FX_CHECK(result.is_ok()) << "Failed to set root view: " << result.error_value();
+  fuchsia_ui_views::ViewRef client_view_ref = std::move(result->view_ref());
 
   pending_presented_view_count_++;
   NotifyViewPresentationWatcher();
 
-  callback(fsl::GetKoid(client_view_ref.reference.get()));
+  completer.Reply(fsl::GetKoid(client_view_ref.reference().get()));
 }
 
-void SceneProvider::PresentClientView(
-    fuchsia::ui::test::scene::ControllerPresentClientViewRequest request) {
-  FX_CHECK(request.has_viewport_creation_token()) << "Missing viewport creation token";
+void SceneProvider::PresentClientView(PresentClientViewRequest& request,
+                                      PresentClientViewCompleter::Sync& completer) {
+  FX_CHECK(request.viewport_creation_token().has_value()) << "Missing viewport creation token";
 
-  fuchsia::session::scene::Manager_PresentRootView_Result present_root_view_result;
-  scene_manager_->PresentRootView(std::move(*request.mutable_viewport_creation_token()),
-                                  &present_root_view_result);
+  auto result = scene_manager_->PresentRootView({std::move(*request.viewport_creation_token())});
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "fuchsia.session.scene.Manager/PresentRootView error: "
+                   << result.error_value();
+    // Count the view even on error: `PresentClientView()` is one-way, so the
+    // caller learns of the failure only from this log.
+    // TODO(https://fxbug.dev/594834045): Decide whether to fail instead.
+  }
 
   FX_LOGS(INFO) << "Requested to present client view";
 
@@ -56,67 +59,69 @@ void SceneProvider::PresentClientView(
   NotifyViewPresentationWatcher();
 }
 
-void SceneProvider::RegisterViewTreeWatcher(
-    fidl::InterfaceRequest<fuchsia::ui::observation::geometry::ViewTreeWatcher> view_tree_watcher,
-    RegisterViewTreeWatcherCallback callback) {
+void SceneProvider::RegisterViewTreeWatcher(RegisterViewTreeWatcherRequest& request,
+                                            RegisterViewTreeWatcherCompleter::Sync& completer) {
   // Register the client's view tree watcher.
-  fuchsia::ui::observation::test::RegistrySyncPtr observer_registry;
-  context_->svc()->Connect<fuchsia::ui::observation::test::Registry>(
-      observer_registry.NewRequest());
-  observer_registry->RegisterGlobalViewTreeWatcher(std::move(view_tree_watcher));
+  auto observer_registry_connect =
+      component::ConnectAt<fuchsia_ui_observation_test::Registry>(svc_);
+  FX_CHECK(observer_registry_connect.is_ok())
+      << "Failed to connect to fuchsia.ui.observation.test.Registry: "
+      << observer_registry_connect.status_string();
+  fidl::SyncClient observer_registry(std::move(*observer_registry_connect));
+  auto result = observer_registry->RegisterGlobalViewTreeWatcher({std::move(request.watcher())});
+  if (result.is_error()) {
+    FX_LOGS(WARNING) << "Failed to register global view tree watcher: " << result.error_value();
+  }
 
-  callback();
+  completer.Reply();
 }
 
-void SceneProvider::WatchViewPresentation(WatchViewPresentationCallback callback) {
-  if (view_presentation_callback_ != nullptr) {
+void SceneProvider::WatchViewPresentation(WatchViewPresentationCompleter::Sync& completer) {
+  if (view_presentation_completer_.has_value()) {
     FX_LOGS(ERROR)
         << "Received a WatchViewPresentation request while a prior one was still pending. Ignoring the request.";
+    ignored_watch_completers_.push_back(completer.ToAsync());
     return;
   }
 
-  view_presentation_callback_ = std::move(callback);
+  view_presentation_completer_ = completer.ToAsync();
   NotifyViewPresentationWatcher();
 }
 
 void SceneProvider::NotifyViewPresentationWatcher() {
-  if (pending_presented_view_count_ == 0 || !view_presentation_callback_) {
+  if (pending_presented_view_count_ == 0 || !view_presentation_completer_.has_value()) {
     return;
   }
 
-  view_presentation_callback_();
-  view_presentation_callback_ = nullptr;
+  view_presentation_completer_->Reply();
+  view_presentation_completer_.reset();
   pending_presented_view_count_--;
 }
 
 // TODO(https://fxbug.dev/42064159): Refactor to accommodate Flatland + Geometry
 // Observation.
-void SceneProvider::PresentView(
-    fuchsia::element::ViewSpec view_spec,
-    fidl::InterfaceHandle<fuchsia::element::AnnotationController> annotation_controller,
-    fidl::InterfaceRequest<fuchsia::element::ViewController> view_controller,
-    PresentViewCallback callback) {
-  if (annotation_controller) {
-    annotation_controller_.Bind(std::move(annotation_controller));
+void SceneProvider::PresentView(PresentViewRequest& request,
+                                PresentViewCompleter::Sync& completer) {
+  if (request.annotation_controller().is_valid()) {
+    annotation_controller_ = fidl::Client<fuchsia_element::AnnotationController>(
+        std::move(request.annotation_controller()), dispatcher_);
   }
 
-  if (view_controller) {
-    fake_view_controller_.emplace(std::move(view_controller), [this] { this->DismissView(); });
+  if (request.view_controller_request().is_valid()) {
+    fake_view_controller_.emplace(dispatcher_, std::move(request.view_controller_request()),
+                                  [this] { this->DismissView(); });
   }
 
   // TODO(https://fxbug.dev/42057396): Register client's scoped view tree watcher, if
   // requested.
 
-  if (view_spec.has_viewport_creation_token()) {
-    fuchsia::session::scene::Manager_PresentRootView_Result set_root_view_result;
-    scene_manager_->PresentRootView(std::move(*view_spec.mutable_viewport_creation_token()),
-                                    &set_root_view_result);
-    if (set_root_view_result.is_err()) {
-      FX_LOGS(ERROR) << "fuchsia.session.scene.Manager/PresentRootView error:"
-                     << set_root_view_result.err();
-      fuchsia::element::GraphicalPresenter_PresentView_Result result;
-      result.set_err(fuchsia::element::PresentViewError::INVALID_ARGS);
-      callback(std::move(result));
+  if (request.view_spec().viewport_creation_token().has_value()) {
+    auto result = scene_manager_->PresentRootView(
+        {std::move(*request.view_spec().viewport_creation_token())});
+    if (result.is_error()) {
+      FX_LOGS(ERROR) << "fuchsia.session.scene.Manager/PresentRootView error: "
+                     << result.error_value();
+      completer.Reply(fit::error(fuchsia_element::PresentViewError::kInvalidArgs));
       return;
     }
   } else {
@@ -126,19 +131,18 @@ void SceneProvider::PresentView(
   pending_presented_view_count_++;
   NotifyViewPresentationWatcher();
 
-  fuchsia::element::GraphicalPresenter_PresentView_Result result;
-  result.set_response({});
-  callback(std::move(result));
+  completer.Reply(fit::ok());
 }
 
-fidl::InterfaceRequestHandler<fuchsia::ui::test::scene::Controller>
+fidl::ProtocolHandler<fuchsia_ui_test_scene::Controller>
 SceneProvider::GetSceneControllerHandler() {
-  return scene_controller_bindings_.GetHandler(this);
+  return scene_controller_bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure);
 }
 
-fidl::InterfaceRequestHandler<fuchsia::element::GraphicalPresenter>
+fidl::ProtocolHandler<fuchsia_element::GraphicalPresenter>
 SceneProvider::GetGraphicalPresenterHandler() {
-  return graphical_presenter_bindings_.GetHandler(this);
+  return graphical_presenter_bindings_.CreateHandler(this, dispatcher_,
+                                                     fidl::kIgnoreBindingClosure);
 }
 
 void SceneProvider::DismissView() {

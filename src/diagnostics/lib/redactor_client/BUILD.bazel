@@ -43,5 +43,4 @@ rustc_test(
 fx_unittest_package(
     name = "redactor-client-tests",
     unit_tests = [":redactor_client_test"],
-    visibility = ["//src/diagnostics:__subpackages__"],
 )

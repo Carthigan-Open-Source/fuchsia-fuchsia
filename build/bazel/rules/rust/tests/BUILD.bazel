@@ -8,6 +8,7 @@ load(":cdylib_with_hdrs_test.bzl", "cdylib_with_hdrs_test_suite")
 load(":clippy_test.bzl", "clippy_test_suite")
 load(":dylib_link_boundary_test.bzl", "dylib_link_boundary_test_suite")
 load(":staticlib_shared_link_deps_test.bzl", "staticlib_shared_link_deps_test_suite")
+load(":transition_test.bzl", "transition_test_suite")
 load(":unit_test_build_flags_test.bzl", "unit_test_build_flags_test_suite")
 
 package(default_applicable_licenses = ["//:license"])
@@ -26,6 +27,10 @@ dylib_link_boundary_test_suite(
 
 staticlib_shared_link_deps_test_suite(
     name = "staticlib_shared_link_deps_tests",
+)
+
+transition_test_suite(
+    name = "transition_tests",
 )
 
 unit_test_build_flags_test_suite(
@@ -68,6 +73,7 @@ test_suite(
         ":clippy_tests",
         ":dylib_link_boundary_tests",
         ":staticlib_shared_link_deps_tests",
+        ":transition_tests",
         ":unit_test_build_flags_tests",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],

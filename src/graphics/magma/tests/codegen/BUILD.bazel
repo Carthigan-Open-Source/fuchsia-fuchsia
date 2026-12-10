@@ -1,0 +1,166 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+package(default_applicable_licenses = ["//:license"])
+
+# The tests in this path are used for validating generated code, especially
+# for those files that are not otherwise automatically rebuilt.
+
+# GN's action() sets `deps`, `script`, `args`, and `inputs` directly instead of running a shell `cmd`.
+# @bazel2gn:raw_attribute:deps = [ "//src/graphics/lib/magma/include/magma:magma_header_gen" ]
+# @bazel2gn:raw_attribute:script = "verify_identical.sh"
+# @bazel2gn:raw_attribute:args = [ rebase_path("$root_gen_dir/src/graphics/lib/magma/include/magma/magma.h", root_build_dir), rebase_path("//sdk/lib/magma_client/include/lib/magma/magma.h", root_build_dir), rebase_path("$target_gen_dir/magma.h.compare_out", root_build_dir) ]
+# @bazel2gn:raw_attribute:inputs = [ "$root_gen_dir/src/graphics/lib/magma/include/magma/magma.h", "//sdk/lib/magma_client/include/lib/magma/magma.h" ]
+genrule(
+    name = "magma_header_compare",
+    testonly = True,
+    srcs = [
+        # GN tracks these via `deps` and `inputs` above; skip here so bazel2gn omits `sources`.
+        "//sdk/lib/magma_client:include/lib/magma/magma.h",  # @bazel2gn:skip
+        "//src/graphics/lib/magma/include/magma:magma.h",  # @bazel2gn:skip
+    ],
+    outs = [
+        # GN's action() requires outputs to reside under $target_gen_dir.
+        "magma.h.compare_out",  # @bazel2gn:path_overwrite:$target_gen_dir/magma.h.compare_out
+    ],
+    # Bazel runs the script via `cmd`; GN uses `script` and `args` (set via raw_attribute above).
+    cmd = "$(execpath :verify_identical.sh) $(execpath //src/graphics/lib/magma/include/magma:magma.h) $(execpath //sdk/lib/magma_client:include/lib/magma/magma.h) $@",  # @bazel2gn:skip
+    tools = [":verify_identical.sh"],
+)
+
+# Keep in sync with action_foreach("magma_ordinal_error_tests") in BUILD.gn.
+# LINT.IfChange(magma_ordinal_error_tests)
+# bazel2gn cannot represent GN action_foreach(); BUILD.gn keeps action_foreach("magma_ordinal_error_tests") above the sentinel.
+# @bazel2gn:skip
+genrule(
+    name = "magma_ordinal_error_test_magma_bad-next-free",
+    testonly = True,
+    srcs = [
+        "magma_bad-next-free.json",
+        "//src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py",
+    ],
+    outs = [
+        "magma_bad-next-free-exitcode",
+        "magma_bad-next-free.h",
+    ],
+    cmd = "$(execpath :call_expect_error.sh)" +
+          " $(execpath magma_bad-next-free-exitcode)" +
+          " $(execpath //src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py)" +
+          " $(execpath @prebuilt_python//:python3)" +
+          " fuchsia" +
+          " $(execpath magma_bad-next-free.json)" +
+          " $(execpath magma_bad-next-free.h)",
+    tools = [
+        ":call_expect_error.sh",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "magma_ordinal_error_test_magma_ordinal-collision",
+    testonly = True,
+    srcs = [
+        "magma_ordinal-collision.json",
+        "//src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py",
+    ],
+    outs = [
+        "magma_ordinal-collision-exitcode",
+        "magma_ordinal-collision.h",
+    ],
+    cmd = "$(execpath :call_expect_error.sh)" +
+          " $(execpath magma_ordinal-collision-exitcode)" +
+          " $(execpath //src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py)" +
+          " $(execpath @prebuilt_python//:python3)" +
+          " fuchsia" +
+          " $(execpath magma_ordinal-collision.json)" +
+          " $(execpath magma_ordinal-collision.h)",
+    tools = [
+        ":call_expect_error.sh",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# @bazel2gn:skip
+genrule(
+    name = "magma_ordinal_error_test_magma_ordinal-overflow",
+    testonly = True,
+    srcs = [
+        "magma_ordinal-overflow.json",
+        "//src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py",
+    ],
+    outs = [
+        "magma_ordinal-overflow-exitcode",
+        "magma_ordinal-overflow.h",
+    ],
+    cmd = "$(execpath :call_expect_error.sh)" +
+          " $(execpath magma_ordinal-overflow-exitcode)" +
+          " $(execpath //src/graphics/lib/magma/include/virtio:virtio_magma_h_gen.py)" +
+          " $(execpath @prebuilt_python//:python3)" +
+          " fuchsia" +
+          " $(execpath magma_ordinal-overflow.json)" +
+          " $(execpath magma_ordinal-overflow.h)",
+    tools = [
+        ":call_expect_error.sh",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+# LINT.ThenChange(BUILD.gn:magma_ordinal_error_tests)
+
+# GN's action() sets `script` and `args` directly instead of running a shell `cmd`.
+# @bazel2gn:raw_attribute:script = "//src/graphics/lib/magma/scripts/gen_icd_manifest.sh"
+# @bazel2gn:raw_attribute:args = [ "path/to/ICD/library.so", rebase_path(generated_icd_manifest_file, root_build_dir) ]
+genrule(
+    name = "icd_manifest",
+    testonly = True,
+    outs = [
+        # GN's action() requires outputs to reside under $target_gen_dir.
+        "test_manifest.json",  # @bazel2gn:path_overwrite:${target_gen_dir}/test_manifest.json
+    ],
+    # Bazel runs the script via `cmd`; GN uses `script` and `args` (set via raw_attribute above).
+    cmd = "$(execpath //src/graphics/lib/magma:scripts/gen_icd_manifest.sh) path/to/ICD/library.so $@",  # @bazel2gn:skip
+    tools = ["//src/graphics/lib/magma:scripts/gen_icd_manifest.sh"],
+)
+
+# GN's action() sets `script`, `args`, `inputs`, and `deps` directly instead of running a shell `cmd`.
+# @bazel2gn:raw_attribute:script = "//src/graphics/lib/magma/scripts/diff_json.py"
+# @bazel2gn:raw_attribute:args = [ rebase_path("vulkan_reference_icd_manifest.json", root_build_dir), rebase_path(generated_icd_manifest_file, root_build_dir), rebase_path("${target_gen_dir}/diff", root_build_dir) ]
+# @bazel2gn:raw_attribute:inputs = [ "vulkan_reference_icd_manifest.json", generated_icd_manifest_file ]
+# @bazel2gn:raw_attribute:deps = [ ":icd_manifest" ]
+genrule(
+    name = "icd_manifest_compare",
+    testonly = True,
+    srcs = [
+        "vulkan_reference_icd_manifest.json",  # @bazel2gn:skip
+        ":icd_manifest",  # @bazel2gn:skip
+    ],
+    outs = [
+        # GN's action() requires outputs to reside under $target_gen_dir.
+        "diff",  # @bazel2gn:path_overwrite:${target_gen_dir}/diff
+    ],
+    # Bazel runs the script with the hermetic prebuilt Python; GN uses `script` and `args` (set via raw_attribute above).
+    cmd = "$(execpath @prebuilt_python//:python3) $(execpath //src/graphics/lib/magma:scripts/diff_json.py) $(execpath vulkan_reference_icd_manifest.json) $(execpath :icd_manifest) $@",  # @bazel2gn:skip
+    tools = [
+        "//src/graphics/lib/magma:scripts/diff_json.py",
+        "@prebuilt_python//:python3",
+        "@prebuilt_python//:runtime_files",
+    ],
+)
+
+# GN keeps group("codegen") above the sentinel because it depends on action_foreach("magma_ordinal_error_tests").
+# @bazel2gn:skip
+filegroup(
+    name = "codegen",
+    testonly = True,
+    srcs = [
+        ":icd_manifest_compare",
+        ":magma_header_compare",
+        ":magma_ordinal_error_test_magma_bad-next-free",
+        ":magma_ordinal_error_test_magma_ordinal-collision",
+        ":magma_ordinal_error_test_magma_ordinal-overflow",
+    ],
+)

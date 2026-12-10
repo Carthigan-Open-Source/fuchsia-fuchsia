@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/subcommands"
 
+	"go.fuchsia.dev/fuchsia/tools/check-licenses/config"
 	"go.fuchsia.dev/fuchsia/tools/check-licenses/pipeline"
 	"go.fuchsia.dev/fuchsia/tools/check-licenses/stages/classify"
 )
@@ -50,12 +51,13 @@ func (c *ClassifyCommand) Execute(ctx context.Context, f *flag.FlagSet, _ ...int
 	}
 	absPath := filepath.Join(fuchsiaDir, targetFile)
 
-	// Initialize classifier
-	patternsDir := filepath.Join(fuchsiaDir, "tools", "check-licenses", "assets", "patterns")
-	// We don't filter extensions here since the user explicitly asked to classify this file.
+	// Initialize classifier using the same pattern directories as the full pipeline
+	// (including any present vendor overlay). We don't filter extensions here since
+	// the user explicitly asked to classify this file.
+	patternDirs := config.NewMasterConfig(fuchsiaDir).Classify.PatternDirs
 	classifier, err := classify.NewClassifier(classify.Config{
 		Threshold:   0.8,
-		PatternDirs: []string{patternsDir},
+		PatternDirs: patternDirs,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to initialize classifier: %v\n", err)

@@ -61,6 +61,7 @@ test("f2fs_unit") {
     "unit/roll_forward_recovery.cc",
     "unit/segment.cc",
     "unit/teardown.cc",
+    "unit/test_env.cc",
     "unit/timestamp.cc",
     "unit/unit_lib.cc",
     "unit/vnode.cc",
@@ -78,6 +79,7 @@ fuchsia_unittest_component("f2fs-unittest") {
 test("f2fs_gc_unit") {
   sources = [
     "unit/gc.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
   public = [ "unit/unit_lib.h" ]
@@ -106,6 +108,7 @@ fuchsia_unittest_component("f2fs-large-volume-unittest") {
 test("f2fs_slow_unit") {
   sources = [
     "unit/multithreading.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
   ]
   public = [ "unit/unit_lib.h" ]

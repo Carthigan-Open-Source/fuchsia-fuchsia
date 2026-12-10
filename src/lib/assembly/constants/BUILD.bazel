@@ -41,5 +41,4 @@ host_rustc_test(
     name = "constants_test",
     crate = ":constants",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
 )

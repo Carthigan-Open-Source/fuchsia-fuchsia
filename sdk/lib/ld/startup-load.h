@@ -45,7 +45,7 @@ using Dyn = Elf::Dyn;
 using Soname = elfldltl::Soname<>;
 using TlsDescGot = Elf::TlsDescGot<>;
 
-// StartupLoadModule::Load returns this.
+// StartupModuleBase::Load returns this.
 struct StartupLoadResult {
   // This is the number of DT_NEEDED entries seen.  Their strings can't be
   // decoded without a second elfldltl::DecodeDynamic scan since the first one
@@ -79,39 +79,40 @@ struct StartupPhdrAllocator {
   ScratchAllocator& scratch;
 };
 
-// StartupLoadModule is the LoadModule type used in the startup dynamic linker.
+// StartupModule is the LoadModule type used in the startup dynamic linker.
 // Its LoadInfo uses fixed storage bounded by kMaxSegments.  The Module is
 // allocated separately using the initial-exec allocator.
-
-using StartupLoadModuleBase = LoadModule<DecodedModuleInMemory<>>;
-
-template <class Loader>
-struct StartupLoadModule : public StartupLoadModuleBase,
-                           fbl::DoublyLinkedListable<StartupLoadModule<Loader>*> {
+//
+// The actual StartupModule class is defined by the OS-specific code using CRTP
+// from the StartupModuleBase template class.
+template <class StartupModule, class Loader>
+struct StartupModuleBase : public LoadModule<DecodedModuleInMemory<>>,
+                           fbl::DoublyLinkedListable<StartupModule*> {
  public:
   using List =
-      fbl::DoublyLinkedList<StartupLoadModule*, fbl::DefaultObjectTag, fbl::SizeOrder::Constant>;
+      fbl::DoublyLinkedList<StartupModule*, fbl::DefaultObjectTag, fbl::SizeOrder::Constant>;
   using PreloadedModulesList = std::pair<List, std::span<const Dyn>>;
 
   using NeededCountObserver = elfldltl::DynamicTagCountObserver<Elf, elfldltl::ElfDynTag::kNeeded>;
 
   using PreinitObserver = elfldltl::DynamicPreinitObserver<Elf>;
 
-  StartupLoadModule() = delete;
+  StartupModuleBase() = delete;
 
-  StartupLoadModule(StartupLoadModule&&) = default;
+  StartupModuleBase(StartupModuleBase&&) = default;
 
   template <typename... LoaderArgs>
-  explicit StartupLoadModule(const Soname& name, LoaderArgs&&... loader_args)
-      : StartupLoadModuleBase{name}, loader_{std::forward<LoaderArgs>(loader_args)...} {}
+  explicit StartupModuleBase(const Soname& name, LoaderArgs&&... loader_args)
+      : LoadModule<DecodedModuleInMemory<>>{name},
+        loader_{std::forward<LoaderArgs>(loader_args)...} {}
 
   // This uses the given scratch allocator to create a new module object.
   template <class Allocator, typename... LoaderArgs>
-  static StartupLoadModule* New(Diagnostics& diag, Allocator& allocator, const Soname& name,
-                                LoaderArgs&&... loader_args) {
+  static StartupModule* New(Diagnostics& diag, Allocator& allocator, const Soname& name,
+                            LoaderArgs&&... loader_args) {
     fbl::AllocChecker ac;
-    StartupLoadModule* module =
-        new (allocator, ac) StartupLoadModule{name, std::forward<LoaderArgs>(loader_args)...};
+    StartupModule* module =
+        new (allocator, ac) StartupModule{name, std::forward<LoaderArgs>(loader_args)...};
     CheckAlloc(diag, ac, "temporary module data structure");
     return module;
   }
@@ -208,7 +209,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
 
   List MakeList() {
     List list;
-    list.push_back(this);
+    list.push_back(static_cast<StartupModule*>(this));
     return list;
   }
 
@@ -217,12 +218,12 @@ struct StartupLoadModule : public StartupLoadModuleBase,
 
   template <
       typename ScratchAllocator, typename InitialExecAllocator,
-      PrefetchApi<Elf, Diagnostics, StartupLoadModule> Prefetch,
-      FetchApi<Elf, Diagnostics, StartupLoadModule, Loader, StartupPhdrAllocator<ScratchAllocator>>
+      PrefetchApi<Elf, Diagnostics, StartupModule> Prefetch,
+      FetchApi<Elf, Diagnostics, StartupModule, Loader, StartupPhdrAllocator<ScratchAllocator>>
           Fetch,
       typename... LoaderArgs>
   static void LinkModules(Diagnostics& diag, ScratchAllocator& scratch,
-                          InitialExecAllocator& initial_exec, StartupLoadModule* main_executable,
+                          InitialExecAllocator& initial_exec, StartupModule* main_executable,
                           Prefetch&& prefetch, Fetch&& fetch, StartupBootstrap& bootstrap,
                           size_t executable_needed_count, LoaderArgs&&... loader_args) {
     main_executable->decoded().module().symbols_visible = true;
@@ -275,7 +276,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
                                 LoaderArgs&&... loader_args) {
     List preloaded_modules;
     for (const auto& [module, dyn] : modules) {
-      StartupLoadModule* m = New(diag, allocator, module.soname, loader_args...);
+      StartupModule* m = New(diag, allocator, module.soname, loader_args...);
       m->Preload(diag, module, dyn);
       preloaded_modules.push_back(m);
     }
@@ -307,7 +308,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
 
   template <typename Allocator, typename... LoaderArgs>
   void EnqueueDeps(Diagnostics& diag, Allocator& allocator,
-                   PrefetchApi<Elf, Diagnostics, StartupLoadModule> auto&& prefetch, List& modules,
+                   PrefetchApi<Elf, Diagnostics, StartupModule> auto&& prefetch, List& modules,
                    List& preloaded_modules, size_t needed_count, LoaderArgs&&... loader_args) {
     auto handle_needed = [&](std::string_view soname_str) {
       assert(needed_count > 0);
@@ -329,8 +330,8 @@ struct StartupLoadModule : public StartupLoadModuleBase,
   template <typename ScratchAllocator>
   static void LoadDeps(Diagnostics& diag, ScratchAllocator& scratch, auto& initial_exec,
                        List& modules, List& preloaded_modules, size_t needed_count,
-                       PrefetchApi<Elf, Diagnostics, StartupLoadModule> auto&& prefetch,
-                       FetchApi<Elf, Diagnostics, StartupLoadModule, Loader,
+                       PrefetchApi<Elf, Diagnostics, StartupModule> auto&& prefetch,
+                       FetchApi<Elf, Diagnostics, StartupModule, Loader,
                                 StartupPhdrAllocator<ScratchAllocator>> auto&& fetch,
                        size_type& max_tls_modid, auto&&... loader_args) {
     // Note, this assumes that ModuleList iterators are not invalidated after
@@ -444,7 +445,7 @@ struct StartupLoadModule : public StartupLoadModuleBase,
       new_array(tls_modules);
       new_array(tls_offsets);
 
-      for (StartupLoadModule& module : modules) {
+      for (StartupModule& module : modules) {
         if (module.AssignStaticTls(mutable_abi.static_tls_layout)) {
           const size_t idx = module.tls_module_id() - 1;
           tls_modules[idx] = module.tls_module();

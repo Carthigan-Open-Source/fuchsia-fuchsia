@@ -77,6 +77,11 @@ impl<T> Queue<T> {
         waker.wake_by_ref();
     }
 
+    /// Get a reference to the first element in the queue.
+    fn front(&self) -> Option<&T> {
+        self.0.front()
+    }
+
     /// Get a mutable reference to the first element in the queue.
     fn front_mut(&mut self) -> Option<&mut T> {
         self.0.front_mut()
@@ -369,9 +374,10 @@ struct HandleState {
     write_queue: Queue<WriteOp>,
     /// List of outstanding `WaitForSignals` transactions.
     signal_waiters: Vec<SignalWaiter>,
-    /// Contains a waiter on this handle for IO reading and writing. Populated
-    /// whenever we need to block on IO to service a request.
-    io_waiter: Option<Pin<Box<OnSignals>>>,
+    /// Contains a waiter on this handle for IO reading and writing, paired with the
+    /// signal mask it is subscribed to. Populated whenever we need to block on IO
+    /// to service a request.
+    io_waiter: Option<(handle::Signals, Pin<Box<OnSignals>>)>,
 }
 
 impl HandleState {
@@ -421,54 +427,46 @@ impl HandleState {
         let write_signals = self.handle.write_signals();
 
         loop {
-            if let Some(signal_waiter) = self.io_waiter.as_mut() {
+            let mut waiter_pending_signals = None;
+            if let Some((watched_signals, signal_waiter)) = self.io_waiter.as_mut() {
                 if let Poll::Ready(sigs) = signal_waiter.poll_unpin(ctx) {
-                    if let Ok(sigs) = sigs {
-                        if sigs.intersects(read_signals) {
-                            self.process_read_queue(event_queue);
-                        }
-                        if sigs.intersects(write_signals) {
-                            self.process_write_queue(event_queue, ctx);
-                        }
-                    }
-                } else {
-                    let need_read = matches!(
-                        self.read_queue.front_mut(),
-                        Some(ReadOp::StreamingChannel(_, _) | ReadOp::StreamingSocket(_, _))
-                    );
-                    let need_write = matches!(
-                        self.write_queue.front_mut(),
-                        Some(WriteOp::SetDisposition(_, _, _))
-                    );
-
-                    self.process_read_queue(event_queue);
-                    self.process_write_queue(event_queue, ctx);
-
-                    if !(need_read || need_write) {
+                    self.io_waiter = None;
+                    if sigs.is_err() {
                         break;
                     }
+                } else {
+                    waiter_pending_signals = Some(*watched_signals);
                 }
             }
 
-            let subscribed_signals = if self.async_read_in_progress || !self.read_queue.is_empty() {
-                read_signals
-            } else {
-                handle::Signals::NONE
-            } | if !self.write_queue.is_empty() {
-                write_signals
-            } else {
-                handle::Signals::NONE
-            };
+            self.process_read_queue(event_queue);
+            self.process_write_queue(event_queue, ctx);
 
-            if !subscribed_signals.is_empty() {
-                self.io_waiter = Some(Box::pin(OnSignals::new(
-                    AnyHandleRef(Arc::clone(&self.handle)),
-                    subscribed_signals,
-                )));
-            } else {
+            let wait_for_read = self.async_read_in_progress || !self.read_queue.is_empty();
+            let wait_for_write = matches!(
+                self.write_queue.front(),
+                Some(WriteOp::Socket(_) | WriteOp::Channel(_, _, HandlesToWrite::AllReady(_)))
+            );
+            let subscribed_signals =
+                if wait_for_read { read_signals } else { handle::Signals::NONE }
+                    | if wait_for_write { write_signals } else { handle::Signals::NONE };
+
+            if subscribed_signals.is_empty() {
                 self.io_waiter = None;
                 break;
             }
+
+            if waiter_pending_signals == Some(subscribed_signals) {
+                break;
+            }
+
+            self.io_waiter = Some((
+                subscribed_signals,
+                Box::pin(OnSignals::new(
+                    AnyHandleRef(Arc::clone(&self.handle)),
+                    subscribed_signals,
+                )),
+            ));
         }
     }
 

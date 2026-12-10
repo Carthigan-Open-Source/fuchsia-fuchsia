@@ -271,7 +271,9 @@ Status HostService::Advertise(::grpc::ServerContext* context,
   }
 
   parameters.data() = std::move(data);
-  parameters.connectable() = request->connectable();
+  if (request->connectable()) {
+    parameters.connection_options() = fuchsia_bluetooth_le::ConnectionOptions();
+  }
 
   if (request->own_address_type() == pandora::OwnAddressType::RANDOM ||
       request->own_address_type() == pandora::OwnAddressType::RESOLVABLE_OR_RANDOM) {

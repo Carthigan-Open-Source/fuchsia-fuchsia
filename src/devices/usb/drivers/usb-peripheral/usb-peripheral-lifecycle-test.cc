@@ -2,9 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/async/cpp/task.h>
+#include <lib/component/incoming/cpp/service.h>
+#include <lib/fdio/directory.h>
 #include <lib/fit/defer.h>
 
 #include <atomic>
+#include <future>
 
 #include "src/devices/usb/drivers/usb-peripheral/usb-peripheral-test-harness.h"
 
@@ -474,6 +478,55 @@ TEST_F(UsbPeripheralReadyTest, GetConfigurationDescriptor) {
   EXPECT_EQ(intf_desc.b_interface_number, 0);
 }
 
+TEST_F(UsbPeripheralReadyTest, GetOtherSpeedConfigurationRewritesBulkToHighSpeed) {
+  // UsbPeripheralReadyTest configures two Bulk endpoints stored with wMaxPacketSize = 64.
+  // At Full-Speed, OTHER_SPEED_CONFIGURATION must rewrite both Bulk endpoints to 512 without
+  // mutating the stored CONFIGURATION descriptor.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+
+  constexpr size_t kEp0Offset =
+      sizeof(usb_configuration_descriptor_t) + sizeof(usb_interface_descriptor_t);
+  constexpr size_t kEp1Offset = kEp0Offset + sizeof(usb_endpoint_descriptor_t);
+  constexpr size_t kExpectedTotalLen = kEp1Offset + sizeof(usb_endpoint_descriptor_t);
+
+  fidl::Arena arena;
+  auto fetch_desc = [&](fdescriptor::DescriptorType desc_type, std::vector<uint8_t>* out) {
+    fdescriptor::wire::UsbSetup setup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(desc_type),
+        .w_index = 0,
+        .w_length = 256,
+    };
+    auto res = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_OK(res.value());
+    out->assign(res->value()->read.begin(), res->value()->read.end());
+  };
+
+  std::vector<uint8_t> other_desc;
+  ASSERT_NO_FATAL_FAILURE(
+      fetch_desc(fdescriptor::DescriptorType::kOtherSpeedConfiguration, &other_desc));
+  ASSERT_EQ(other_desc.size(), kExpectedTotalLen);
+  EXPECT_EQ(other_desc[1],
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kOtherSpeedConfiguration));
+  for (size_t offset : {kEp0Offset, kEp1Offset}) {
+    usb_endpoint_descriptor_t ep;
+    std::memcpy(&ep, other_desc.data() + offset, sizeof(ep));
+    EXPECT_EQ(le16toh(ep.w_max_packet_size), 512u);
+  }
+
+  std::vector<uint8_t> active_desc;
+  ASSERT_NO_FATAL_FAILURE(fetch_desc(fdescriptor::DescriptorType::kConfiguration, &active_desc));
+  ASSERT_EQ(active_desc.size(), kExpectedTotalLen);
+  EXPECT_EQ(active_desc[1], fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration));
+  for (size_t offset : {kEp0Offset, kEp1Offset}) {
+    usb_endpoint_descriptor_t ep;
+    std::memcpy(&ep, active_desc.data() + offset, sizeof(ep));
+    EXPECT_EQ(le16toh(ep.w_max_packet_size), 64u);
+  }
+}
+
 TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
   // Validates standard GET_DESCRIPTOR request for the Device Descriptor
   // (fdescriptor::DescriptorType::kDevice) per USB 2.0 Specification Section 9.4.3 & Section 9.6.1.
@@ -504,32 +557,276 @@ TEST_F(UsbPeripheralReadyTest, GetDeviceDescriptor) {
 }
 
 TEST_F(UsbPeripheralReadyTest, GetDeviceQualifierDescriptor) {
-  // Validates standard GET_DESCRIPTOR request for the Device Qualifier Descriptor
-  // (fdescriptor::DescriptorType::kDeviceQualifier) per USB 2.0 Specification Section 9.4.3 &
-  // Section 9.6.2. Validates qualifier header length, bcdUSB version, reserved byte setting, and
-  // available alternate-speed configuration count.
-  fdescriptor::wire::UsbSetup setup;
-  setup.bm_request_type = fdescriptor::kStandardDeviceRequestIn;
-  setup.b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor);
-  setup.w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier);
-  setup.w_index = 0;
-  setup.w_length = sizeof(usb_device_qualifier_descriptor_t);
-
+  // Validates standard GET_DESCRIPTOR(DEVICE_QUALIFIER) per USB 2.0 §9.4.3 / §9.6.2 and USB 3.2
+  // §9.2.6.6 / §9.4.3: speed gating, descriptor index and wIndex validation, bcdUSB >= 0x0200
+  // requirement, and descriptor header fields.
   fidl::Arena arena;
-  auto result = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+  auto make_get_qual = [](uint8_t desc_idx = 0, uint16_t w_index = 0,
+                          uint16_t w_length = sizeof(usb_device_qualifier_descriptor_t)) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier, desc_idx),
+        .w_index = w_index,
+        .w_length = w_length,
+    };
+  };
+  auto expect_not_supported = [&](fdescriptor::wire::UsbSetup setup) {
+    auto res = dci().buffer(arena)->Control(setup, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), ZX_ERR_NOT_SUPPORTED);
+  };
 
-  ASSERT_TRUE(result.ok()) << result.FormatDescription();
-  ASSERT_TRUE(result->is_ok());
+  for (auto invalid_speed : {
+           fdescriptor::UsbSpeed::kSuper,
+           fdescriptor::UsbSpeed::kEnhancedSuper,
+           fdescriptor::UsbSpeed::kLow,
+           fdescriptor::UsbSpeed::kUndefined,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(invalid_speed).status());
+    expect_not_supported(make_get_qual());
+  }
 
-  auto& desc = result->value()->read;
-  ASSERT_EQ(desc.size(), sizeof(usb_device_qualifier_descriptor_t));
-  EXPECT_EQ(desc[0], sizeof(usb_device_qualifier_descriptor_t));
-  EXPECT_EQ(desc[1], fdescriptor::DescriptorType::kDeviceQualifier);
-  usb_device_qualifier_descriptor_t qualifier;
-  std::memcpy(&qualifier, desc.data(), sizeof(qualifier));
-  EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_0);
-  EXPECT_EQ(qualifier.b_reserved, 0);
-  EXPECT_GE(qualifier.b_num_configurations, 1);
+  for (auto valid_speed : {
+           fdescriptor::UsbSpeed::kHigh,
+           fdescriptor::UsbSpeed::kFull,
+       }) {
+    ASSERT_OK(dci()->SetSpeed(valid_speed).status());
+
+    auto result = dci().buffer(arena)->Control(make_get_qual(), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(result.ok()) << result.FormatDescription();
+    ASSERT_TRUE(result->is_ok());
+
+    auto& desc = result->value()->read;
+    ASSERT_EQ(desc.size(), sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(desc[0], sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(desc[1], fdescriptor::DescriptorType::kDeviceQualifier);
+    usb_device_qualifier_descriptor_t qualifier;
+    std::memcpy(&qualifier, desc.data(), sizeof(qualifier));
+    EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_0);
+    EXPECT_EQ(qualifier.b_reserved, 0);
+    EXPECT_GE(qualifier.b_num_configurations, 1);
+
+    expect_not_supported(make_get_qual(/*desc_idx=*/1));
+    expect_not_supported(make_get_qual(/*desc_idx=*/0, /*w_index=*/1));
+  }
+
+  // USB 1.x devices (bcdUSB < 0x0200) must reject DEVICE_QUALIFIER per USB 2.0 §9.6.2.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kFull).status());
+  dut().RunInDriverContext([](UsbPeripheral& driver) { driver.SetBcdUsbForTesting(0x0110); });
+  expect_not_supported(make_get_qual());
+}
+
+TEST_F(ManagedUsbPeripheralTest, DeviceQualifierFieldsClampingAndTruncation) {
+  auto client = this->Client();
+  fidl::Arena arena;
+  auto make_qual_req = [](uint16_t w_length) {
+    return fdescriptor::wire::UsbSetup{
+        .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+        .w_value = usb_descriptor_w_value(fdescriptor::DescriptorType::kDeviceQualifier, 0),
+        .w_index = 0,
+        .w_length = w_length,
+    };
+  };
+
+  // Before SetConfiguration, device_desc_.b_length is 0. High-Speed DEVICE_QUALIFIER must return
+  // ZX_ERR_INTERNAL instead of failing the bcdUSB < USB_2_0 check with ZX_ERR_NOT_SUPPORTED.
+  ASSERT_OK(dci()->SetSpeed(fdescriptor::UsbSpeed::kHigh).status());
+  {
+    auto unset_res = dci().buffer(arena)->Control(
+        make_qual_req(sizeof(usb_device_qualifier_descriptor_t)), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(unset_res.ok()) << unset_res.FormatDescription();
+    ASSERT_TRUE(unset_res->is_error());
+    EXPECT_STATUS(unset_res->error_value(), ZX_ERR_INTERNAL);
+  }
+
+  fperipheral::wire::DeviceDescriptor dev_desc =
+      UsbPeripheralReadyTest::CreateTestDeviceDescriptor();
+  dev_desc.bcd_usb = htole16(USB_3_0);
+  dev_desc.b_device_class = 0xef;
+  dev_desc.b_device_sub_class = 0x02;
+  dev_desc.b_device_protocol = 0x01;
+  dev_desc.b_max_packet_size0 = 9;
+
+  auto configs = UsbPeripheralReadyTest::CreateTestFunctionDescriptors(arena);
+  auto set_desc_res = client->SetConfiguration(dev_desc, configs);
+  ASSERT_TRUE(set_desc_res.ok()) << set_desc_res.FormatDescription();
+  ASSERT_TRUE(set_desc_res->is_ok());
+
+  auto read_qualifier = [&](usb_device_qualifier_descriptor_t* out) {
+    auto res = dci().buffer(arena)->Control(
+        make_qual_req(sizeof(usb_device_qualifier_descriptor_t)), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_OK(res.value());
+    ASSERT_EQ(res->value()->read.size(), sizeof(usb_device_qualifier_descriptor_t));
+    std::memcpy(out, res->value()->read.data(), sizeof(*out));
+  };
+
+  // Full 10-byte read: clamps bcdUSB >= 0x0300 to 0x0210 and maps USB 3.x bMaxPacketSize0 (9 ->
+  // 64).
+  usb_device_qualifier_descriptor_t qualifier{};
+  ASSERT_NO_FATAL_FAILURE(read_qualifier(&qualifier));
+  EXPECT_EQ(qualifier.b_length, sizeof(usb_device_qualifier_descriptor_t));
+  EXPECT_EQ(qualifier.b_descriptor_type,
+            fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier));
+  EXPECT_EQ(le16toh(qualifier.bcd_usb), USB_2_1);
+  EXPECT_EQ(qualifier.b_device_class, 0xefu);
+  EXPECT_EQ(qualifier.b_device_sub_class, 0x02u);
+  EXPECT_EQ(qualifier.b_device_protocol, 0x01u);
+  EXPECT_EQ(qualifier.b_max_packet_size0, 64u);
+  EXPECT_EQ(qualifier.b_num_configurations, 1u);
+  EXPECT_EQ(qualifier.b_reserved, 0u);
+
+  // Verify bcdUSB preservation/clamping (USB 3.2 §9.2.6.6 / §9.6.1) and bMaxPacketSize0 mapping
+  // using ClearFunctions + SetConfiguration to vary the device descriptor.
+  struct ClampingCase {
+    fdescriptor::UsbSpeed speed;
+    uint16_t bcd_usb;
+    uint8_t input_mps0;
+    uint16_t expected_bcd_usb;
+    uint8_t expected_mps0;
+  };
+  constexpr ClampingCase kClampingCases[] = {
+      // bcdUSB preservation and >= USB_3_0 clamping.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0_1,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_0_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_1,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_3_0,
+          .input_mps0 = 64,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_3_1,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      // Valid Full-Speed bMaxPacketSize0 values preserved at High-Speed.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 8,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 8,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 16,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 16,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 32,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 32,
+      },
+      // Invalid High-Speed values (9 below USB_3_0, 0, 128) warn and clamp to 64.
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_1,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 0,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kHigh,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 128,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      // Full-Speed always reports 64 for the alternate High-Speed descriptor.
+      {
+          .speed = fdescriptor::UsbSpeed::kFull,
+          .bcd_usb = USB_2_0,
+          .input_mps0 = 8,
+          .expected_bcd_usb = USB_2_0,
+          .expected_mps0 = 64,
+      },
+      {
+          .speed = fdescriptor::UsbSpeed::kFull,
+          .bcd_usb = USB_3_0,
+          .input_mps0 = 9,
+          .expected_bcd_usb = USB_2_1,
+          .expected_mps0 = 64,
+      },
+  };
+  for (const auto& tc : kClampingCases) {
+    SCOPED_TRACE(testing::Message()
+                 << "speed=" << static_cast<unsigned>(fidl::ToUnderlying(tc.speed)) << " bcd_usb=0x"
+                 << std::hex << tc.bcd_usb << std::dec
+                 << " input_mps0=" << static_cast<unsigned>(tc.input_mps0));
+    auto clear_res = client->ClearFunctions();
+    ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+    dev_desc.bcd_usb = htole16(tc.bcd_usb);
+    dev_desc.b_max_packet_size0 = tc.input_mps0;
+    auto set_res = client->SetConfiguration(dev_desc, configs);
+    ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+    ASSERT_TRUE(set_res->is_ok());
+
+    ASSERT_OK(dci()->SetSpeed(tc.speed).status());
+    ASSERT_NO_FATAL_FAILURE(read_qualifier(&qualifier));
+    EXPECT_EQ(le16toh(qualifier.bcd_usb), tc.expected_bcd_usb);
+    EXPECT_EQ(qualifier.b_max_packet_size0, tc.expected_mps0);
+  }
+
+  // wLength > 10 clamps to 10 bytes, wLength == 0 returns 0 bytes without UB, and short wLength
+  // (4, 8) truncates cleanly.
+  auto over_res = dci().buffer(arena)->Control(make_qual_req(64), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(over_res.ok());
+  ASSERT_OK(over_res.value());
+  EXPECT_EQ(over_res->value()->read.size(), sizeof(usb_device_qualifier_descriptor_t));
+
+  auto zero_res = dci().buffer(arena)->Control(make_qual_req(0), fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(zero_res.ok());
+  ASSERT_OK(zero_res.value());
+  EXPECT_EQ(zero_res->value()->read.size(), 0u);
+
+  for (uint16_t short_len : {uint16_t{4}, uint16_t{8}}) {
+    SCOPED_TRACE(testing::Message() << "short_len=" << short_len);
+    auto short_res =
+        dci().buffer(arena)->Control(make_qual_req(short_len), fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(short_res.ok());
+    ASSERT_OK(short_res.value());
+    ASSERT_EQ(short_res->value()->read.size(), short_len);
+    EXPECT_EQ(short_res->value()->read[0], sizeof(usb_device_qualifier_descriptor_t));
+    EXPECT_EQ(short_res->value()->read[1],
+              fidl::ToUnderlying(fdescriptor::DescriptorType::kDeviceQualifier));
+  }
 }
 
 TEST_F(UnmanagedUsbPeripheralTest, ClearFunctionsWhenNoneAdded) {
@@ -1184,15 +1481,18 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, CheckAndStartControllerGuard) {
     EXPECT_EQ(peripheral.SnapshotState(), UsbPeripheral::DeviceState::kPeripheralReady);
   });
 
-  // Call CheckAndStartController again.
-  // This is to check for a very rare race condition where the function register calls occur in
-  // parallel and the peripheral has already started the controller.
-  // It's hard to simulate this race condition, so we just call CheckAndStartController again
-  // to be safe.
-  // This race condition would go away once we move to a single dispatcher.
+  // Call CheckAndStartController again to verify it is an idempotent no-op when the controller
+  // has already started (state is not kWaitForFunctionBind).
   this->dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
     // This should do nothing and return ZX_OK because state is not kWaitForFunctionBind.
-    EXPECT_OK(peripheral.CheckAndStartController());
+    bool called = false;
+    zx_status_t status = ZX_ERR_INTERNAL;
+    peripheral.CheckAndStartController([&](zx_status_t s) {
+      called = true;
+      status = s;
+    });
+    EXPECT_TRUE(called);
+    EXPECT_OK(status);
   });
 
   // Verify state is still kPeripheralReady.
@@ -1615,6 +1915,118 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, ConfiguredGetStatusTests) {
     EXPECT_EQ(res_get2->value()->read[0], 0);  // cleared
     EXPECT_EQ(res_get2->value()->read[1], 0);
   }
+
+  // 7. Malformed standard GET_STATUS (Device, Interface, Endpoint), SET_FEATURE, CLEAR_FEATURE,
+  // and unhandled standard endpoint requests must fail without forwarding to the function driver.
+  struct MalformedControlCase {
+    std::string_view label;
+    fdescriptor::wire::UsbSetup setup;
+    std::vector<uint8_t> write_data;
+    zx_status_t expected_err;
+  };
+  const uint8_t kGetStatus = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus);
+  const uint8_t kClearFeature = fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature);
+  const uint8_t kSetFeature = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature);
+  const uint8_t kSynchFrame = fidl::ToUnderlying(fdescriptor::StandardRequest::kSynchFrame);
+  const uint16_t kEpHalt = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt);
+
+  const std::vector<MalformedControlCase> kMalformedCases = {
+      {"Device GET_STATUS non-zero wValue",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 1, 0, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS non-zero wIndex",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 1, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS short wLength",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 0, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Device GET_STATUS long wLength",
+       {fdescriptor::kStandardDeviceRequestIn, kGetStatus, 0, 0, 3},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS non-zero wValue",
+       {kStandardInterfaceIn, kGetStatus, 1, 0, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS high wIndex byte",
+       {kStandardInterfaceIn, kGetStatus, 0, 0x0100, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Interface GET_STATUS invalid wLength",
+       {kStandardInterfaceIn, kGetStatus, 0, 0, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS high wIndex byte",
+       {kStandardEndpointIn, kGetStatus, 0, 0x0181, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS reserved ep_addr bits",
+       {kStandardEndpointIn, kGetStatus, 0, 0xA1, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS non-zero wValue",
+       {kStandardEndpointIn, kGetStatus, 1, 0x81, 2},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint GET_STATUS invalid wLength",
+       {kStandardEndpointIn, kGetStatus, 0, 0x81, 1},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) on EP0 OUT",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x00, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) on EP0 IN",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x80, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint SET_FEATURE(ENDPOINT_HALT) non-zero wLength",
+       {kStandardEndpointOut, kSetFeature, kEpHalt, 0x81, 1},
+       {0},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint SET_FEATURE invalid selector",
+       {kStandardEndpointOut, kSetFeature, 0xFF, 0x81, 0},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint CLEAR_FEATURE invalid selector",
+       {kStandardEndpointOut, kClearFeature, 0xFF, 0x81, 0},
+       {},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint CLEAR_FEATURE non-zero wLength",
+       {kStandardEndpointOut, kClearFeature, kEpHalt, 0x81, 1},
+       {0},
+       ZX_ERR_INVALID_ARGS},
+      {"Endpoint wrong-direction OUT GET_STATUS",
+       {kStandardEndpointOut, kGetStatus, 0, 0x81, 2},
+       {0, 0},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint wrong-direction IN SET_FEATURE",
+       {kStandardEndpointIn, kSetFeature, kEpHalt, 0x81, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint wrong-direction IN CLEAR_FEATURE",
+       {kStandardEndpointIn, kClearFeature, kEpHalt, 0x81, 0},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+      {"Endpoint unhandled standard SYNCH_FRAME",
+       {kStandardEndpointIn, kSynchFrame, 0, 0x81, 2},
+       {},
+       ZX_ERR_NOT_SUPPORTED},
+  };
+  for (const auto& tc : kMalformedCases) {
+    SCOPED_TRACE(tc.label);
+    std::vector<uint8_t> write_buf = tc.write_data;
+    fidl::Arena arena;
+    auto res =
+        dci().buffer(arena)->Control(tc.setup, fidl::VectorView<uint8_t>::FromExternal(write_buf));
+    ASSERT_TRUE(res.ok()) << res.FormatDescription();
+    ASSERT_TRUE(res->is_error());
+    EXPECT_STATUS(res->error_value(), tc.expected_err);
+  }
+  EXPECT_FALSE(function_clients->fakes[0]->control_called());
 }
 
 TEST_F(UnmanagedUsbPeripheralReadyTest, SetConfigurationClearsEndpointHalt) {
@@ -1832,6 +2244,54 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, SetInterfaceClearsEndpointHalt) {
     const auto& clear_stalls = env.dci().clear_stalls();
     EXPECT_NE(std::find(clear_stalls.begin(), clear_stalls.end(), 0x81), clear_stalls.end());
   });
+
+  // Verify SET_INTERFACE does not record a stall-cleared inspect event when the endpoint was not
+  // stalled.
+  const std::string clear_event = "endpoint 0x81 stall cleared";
+  const size_t clear_events_after_stalled = CountDciInspectEvents(clear_event);
+  EXPECT_EQ(clear_events_after_stalled, 1u);
+  {
+    fdescriptor::wire::UsbSetup set_iface = {
+        .bm_request_type = kStandardInterfaceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    auto res_iface = dci()->Control(set_iface, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_iface.ok()) << res_iface.FormatDescription();
+    ASSERT_TRUE(res_iface->is_ok());
+  }
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events_after_stalled);
+
+  // Verify SET_INTERFACE clears tracked halt state even when DCI EndpointClearStall fails.
+  {
+    auto stall_res = function_clients->clients[0]->EndpointSetStall(0x81);
+    ASSERT_TRUE(stall_res.ok()) << stall_res.FormatDescription();
+    ASSERT_OK(stall_res.value());
+  }
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(0x81, true, "re-stalled before failing clear"));
+  auto dci_cleanup = fit::defer([this]() {
+    this->dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(false); });
+  });
+  this->dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().fail_stall_.store(true); });
+  {
+    fdescriptor::wire::UsbSetup set_iface = {
+        .bm_request_type = kStandardInterfaceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 0,
+    };
+    auto res_iface = dci()->Control(set_iface, fidl::VectorView<uint8_t>());
+    ASSERT_TRUE(res_iface.ok()) << res_iface.FormatDescription();
+    ASSERT_TRUE(res_iface->is_ok());
+  }
+  dci_cleanup.call();
+  EXPECT_EQ(CountDciInspectEvents(clear_event), clear_events_after_stalled);
+  ASSERT_NO_FATAL_FAILURE(ExpectEndpointHalted(0x81, false, "cleared despite DCI failure"));
 }
 
 TEST_F(UnmanagedUsbPeripheralReadyTest, StartControllerFailsFromDci) {
@@ -3239,7 +3699,7 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
   ASSERT_TRUE(set_res->is_ok());
 
   // Simulate Dwc2::StopController() synchronously calling UsbDciInterface::SetConnected(false)
-  // while UsbPeripheral's main dispatcher is blocked inside dci_->StopController().
+  // while UsbPeripheral's async dci_->StopController() call is in flight on the single dispatcher.
   std::atomic<uint32_t> stop_set_connected_calls{0};
   auto on_stop_cleanup = fit::defer([&] {
     dut().RunInEnvironmentTypeContext(
@@ -3307,7 +3767,7 @@ TEST_F(UnmanagedUsbPeripheralReadyTest,
 
   std::atomic<bool> first_disconnect_finished{false};
   // Simulate Dwc2::StopController() synchronously calling UsbDciInterface::SetConnected(false)
-  // while UsbPeripheral's main dispatcher is blocked inside dci_->StopController().
+  // while UsbPeripheral's async dci_->StopController() call is in flight on the single dispatcher.
   std::atomic<uint32_t> stop_set_connected_calls{0};
   auto on_stop_cleanup = fit::defer([&] {
     dut().RunInEnvironmentTypeContext(
@@ -3984,6 +4444,1568 @@ TEST_F(UnmanagedUsbPeripheralReadyTest, FunctionRemovedEndpointRoutingNoShift) {
   ASSERT_TRUE(ctrl1_after.ok()) << ctrl1_after.FormatDescription();
   ASSERT_TRUE(ctrl1_after->is_error());
   EXPECT_EQ(ctrl1_after->error_value(), ZX_ERR_BAD_STATE);
+}
+
+// Verifies that when DCI delivers SetConnected(true) while async StartController() is in flight,
+// state transitions kStarting -> kHostConnected, and once StartController() succeeds state remains
+// kHostConnected (not overwritten with kPeripheralReady) and FunctionRegistered is emitted.
+TEST_F(UnmanagedUsbPeripheralReadyTest, SetConnectedTrueDuringInFlightStartControllerSuccess) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto fake_events = std::make_shared<FakeEvents>();
+  RegisterFakeEvents(fake_events);
+  auto events_cleanup = fit::defer([&] { fake_events->Unbind(); });
+
+  WaitForChildNode("function-000");
+  auto fn_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn_client_res);
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_function, fake_function_ep] = std::move(bind_res.value());
+  auto desc_res = CreateTestRawFunctionDescriptors(fn_client_res.value());
+  ASSERT_OK(desc_res);
+
+  std::mutex start_lock;
+  std::optional<FakeDevice::StartControllerCompleterAsync> held_start;
+  auto start_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+    });
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_start_controller_async(
+        [&](FakeDevice::StartControllerCompleterAsync completer) {
+          std::lock_guard lock(start_lock);
+          held_start.emplace(std::move(completer));
+        });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn_async(
+      fn_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool configure_completed = false;
+  zx_status_t configure_status = ZX_ERR_INTERNAL;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()),
+                  std::move(fake_function_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        configure_status = res->is_ok() ? ZX_OK : res->error_value();
+        configure_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(start_lock);
+    return held_start.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kStarting);
+  EXPECT_FALSE(configure_completed);
+  EXPECT_EQ(fake_events->registered_count(), 0u);
+
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+  EXPECT_FALSE(configure_completed);
+
+  {
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+      env.dci().set_controller_started(true);
+    });
+    to_reply->ReplySuccess();
+  }
+
+  dut().runtime().RunUntil([&] { return configure_completed; });
+  EXPECT_OK(configure_status);
+  fake_events->WaitUntilRegistered(dut().runtime(), 1);
+  EXPECT_EQ(fake_events->registered_count(), 1u);
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+  ExpectControllerStarted(true);
+}
+
+// Verifies that when SetConnected(true) transitions kStarting -> kHostConnected while
+// StartController() is in flight and StartController() subsequently fails, state cleanly rolls
+// back to kWaitForFunctionBind, Configure() returns the error, and a subsequent Configure() retry
+// succeeds.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       SetConnectedTrueDuringInFlightStartControllerFailureAndRetry) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto fake_events = std::make_shared<FakeEvents>();
+  RegisterFakeEvents(fake_events);
+  auto events_cleanup = fit::defer([&] { fake_events->Unbind(); });
+
+  WaitForChildNode("function-000");
+  auto fn_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn_client_res);
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_function, fake_function_ep] = std::move(bind_res.value());
+  auto desc_res = CreateTestRawFunctionDescriptors(fn_client_res.value());
+  ASSERT_OK(desc_res);
+
+  std::mutex start_lock;
+  std::optional<FakeDevice::StartControllerCompleterAsync> held_start;
+  auto start_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+    });
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_start_controller_async(
+        [&](FakeDevice::StartControllerCompleterAsync completer) {
+          std::lock_guard lock(start_lock);
+          held_start.emplace(std::move(completer));
+        });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn_async(
+      fn_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool configure_completed = false;
+  zx_status_t configure_status = ZX_OK;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()),
+                  std::move(fake_function_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        configure_status = res->is_ok() ? ZX_OK : res->error_value();
+        configure_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(start_lock);
+    return held_start.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kStarting);
+
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+
+  {
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+    });
+    to_reply->ReplyError(ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  dut().runtime().RunUntil([&] { return configure_completed; });
+  EXPECT_STATUS(configure_status, ZX_ERR_IO_NOT_PRESENT);
+  ExpectState(UsbPeripheral::DeviceState::kWaitForFunctionBind);
+  ExpectControllerStarted(false);
+  EXPECT_EQ(fake_events->registered_count(), 0u);
+  ASSERT_OK(fake_function->WaitUntilUnbound(zx::duration::infinite()));
+
+  // Subsequent Configure() retry with a fresh function interface must succeed.
+  auto retry_bind_res = BindFakeFunction();
+  ASSERT_OK(retry_bind_res);
+  auto [retry_fake, retry_ep] = std::move(retry_bind_res.value());
+  bool retry_completed = false;
+  zx_status_t retry_status = ZX_ERR_INTERNAL;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()), std::move(retry_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        retry_status = res->is_ok() ? ZX_OK : res->error_value();
+        retry_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] { return retry_completed; });
+  EXPECT_OK(retry_status);
+  fake_events->WaitUntilRegistered(dut().runtime(), 1);
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+  ExpectControllerStarted(true);
+}
+
+// Verifies that Deconfigure() arriving while async StartController() is in flight transitions to
+// kUnregisteringFunction and queues StopController() on pending_stop_callbacks_ until
+// StartController() completes, then stops the controller cleanly without emitting
+// FunctionRegistered.
+TEST_F(UnmanagedUsbPeripheralReadyTest, DeconfigureDuringInFlightStartControllerQueuesStop) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto fake_events = std::make_shared<FakeEvents>();
+  RegisterFakeEvents(fake_events);
+  auto events_cleanup = fit::defer([&] { fake_events->Unbind(); });
+
+  WaitForChildNode("function-000");
+  auto fn_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn_client_res);
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_function, fake_function_ep] = std::move(bind_res.value());
+  auto desc_res = CreateTestRawFunctionDescriptors(fn_client_res.value());
+  ASSERT_OK(desc_res);
+
+  std::mutex start_lock;
+  std::optional<FakeDevice::StartControllerCompleterAsync> held_start;
+  std::atomic<uint32_t> stop_controller_calls{0};
+  auto hooks_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+      env.dci().set_on_stop_controller(nullptr);
+    });
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_start_controller_async(
+        [&](FakeDevice::StartControllerCompleterAsync completer) {
+          std::lock_guard lock(start_lock);
+          held_start.emplace(std::move(completer));
+        });
+    env.dci().set_on_stop_controller([&] { stop_controller_calls.fetch_add(1); });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn_async(
+      fn_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool configure_completed = false;
+  zx_status_t configure_status = ZX_ERR_INTERNAL;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()),
+                  std::move(fake_function_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        configure_status = res->is_ok() ? ZX_OK : res->error_value();
+        configure_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(start_lock);
+    return held_start.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kStarting);
+
+  bool deconfigure_completed = false;
+  zx_status_t deconfigure_status = ZX_ERR_INTERNAL;
+  fn_async->Deconfigure().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<ffunction::UsbFunction::Deconfigure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        deconfigure_status = res->is_ok() ? ZX_OK : res->error_value();
+        deconfigure_completed = true;
+      });
+
+  // Waiting for unconfigure_all_count == 1 guarantees FunctionUnregistered has finished the
+  // unconfigure batch and invoked StopController(), queueing onto pending_stop_callbacks_.
+  WaitForUnconfigureAllCount(1);
+  ExpectState(UsbPeripheral::DeviceState::kUnregisteringFunction);
+  EXPECT_EQ(stop_controller_calls.load(), 0u);
+  EXPECT_FALSE(deconfigure_completed);
+  EXPECT_FALSE(configure_completed);
+
+  {
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+      env.dci().set_controller_started(true);
+    });
+    to_reply->ReplySuccess();
+  }
+
+  dut().runtime().RunUntil([&] { return configure_completed && deconfigure_completed; });
+  EXPECT_OK(configure_status);
+  EXPECT_OK(deconfigure_status);
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_EQ(fake_events->registered_count(), 0u);
+  ExpectState(UsbPeripheral::DeviceState::kWaitForFunctionBind);
+  ExpectControllerStarted(false);
+}
+
+// Verifies that ClearFunctions() arriving while async StartController() is in flight queues
+// StopController() on pending_stop_callbacks_ and completes teardown cleanly once StartController()
+// replies.
+TEST_F(UnmanagedUsbPeripheralReadyTest, ClearFunctionsDuringInFlightStartControllerQueuesStop) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto fake_events = std::make_shared<FakeEvents>();
+  RegisterFakeEvents(fake_events);
+  auto events_cleanup = fit::defer([&] { fake_events->Unbind(); });
+
+  WaitForChildNode("function-000");
+  auto fn_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn_client_res);
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_function, fake_function_ep] = std::move(bind_res.value());
+  auto desc_res = CreateTestRawFunctionDescriptors(fn_client_res.value());
+  ASSERT_OK(desc_res);
+
+  std::mutex start_lock;
+  std::optional<FakeDevice::StartControllerCompleterAsync> held_start;
+  std::atomic<uint32_t> stop_controller_calls{0};
+  auto hooks_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+      env.dci().set_on_stop_controller(nullptr);
+    });
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_start_controller_async(
+        [&](FakeDevice::StartControllerCompleterAsync completer) {
+          std::lock_guard lock(start_lock);
+          held_start.emplace(std::move(completer));
+        });
+    env.dci().set_on_stop_controller([&] { stop_controller_calls.fetch_add(1); });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn_async(
+      fn_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool configure_completed = false;
+  zx_status_t configure_status = ZX_ERR_INTERNAL;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()),
+                  std::move(fake_function_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        configure_status = res->is_ok() ? ZX_OK : res->error_value();
+        configure_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(start_lock);
+    return held_start.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kStarting);
+
+  auto periph_client_res = ConnectPeripheral();
+  ASSERT_OK(periph_client_res);
+  fidl::WireSharedClient<fperipheral::Device> periph_async(
+      periph_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool clear_completed = false;
+  periph_async->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed = true;
+      });
+
+  // Waiting for unconfigure_all_count == 1 guarantees ClearFunctions' unconfigure batch finished
+  // and CompleteFunctionsTeardown() called StopController(), queueing on pending_stop_callbacks_.
+  WaitForUnconfigureAllCount(1);
+  ExpectState(UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_EQ(stop_controller_calls.load(), 0u);
+  EXPECT_FALSE(clear_completed);
+  EXPECT_FALSE(configure_completed);
+
+  {
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(start_lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+      env.dci().set_controller_started(true);
+    });
+    to_reply->ReplySuccess();
+  }
+
+  dut().runtime().RunUntil([&] { return configure_completed && clear_completed; });
+  EXPECT_OK(configure_status);
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_EQ(fake_events->registered_count(), 0u);
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+  ExpectControllerStarted(false);
+}
+
+// Verifies that when StartController() fails while an unconfigure batch (from ClearFunctions()) is
+// in flight on the registering function, UsbFunction's error cleanup drains
+// pending_unconfigure_completers_ cleanly without hanging even if the function driver never replies
+// to SetConfigured(false).
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       StartControllerFailureWhileUnconfigureInFlightDrainsPendingUnconfigures) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  WaitForChildNode("function-000");
+  auto fn_client_res = ConnectFunction("function-000");
+  ASSERT_OK(fn_client_res);
+  auto bind_res = BindFakeFunction();
+  ASSERT_OK(bind_res);
+  auto [fake_function, fake_function_ep] = std::move(bind_res.value());
+  auto desc_res = CreateTestRawFunctionDescriptors(fn_client_res.value());
+  ASSERT_OK(desc_res);
+
+  std::mutex lock;
+  std::optional<FakeDevice::StartControllerCompleterAsync> held_start;
+  std::optional<FakeUsbFunction::SetConfiguredCompleterAsync> held_unconfigure;
+  auto cleanup = fit::defer([&] {
+    fake_function->set_on_set_configured_async(nullptr);
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_start_controller_async(nullptr);
+    });
+    std::optional<FakeDevice::StartControllerCompleterAsync> start_to_reply;
+    std::optional<FakeUsbFunction::SetConfiguredCompleterAsync> unconf_to_reply;
+    {
+      std::lock_guard guard(lock);
+      start_to_reply = std::move(held_start);
+      held_start.reset();
+      unconf_to_reply = std::move(held_unconfigure);
+      held_unconfigure.reset();
+    }
+    if (start_to_reply.has_value()) {
+      start_to_reply->ReplyError(ZX_ERR_CANCELED);
+    }
+    if (unconf_to_reply.has_value()) {
+      unconf_to_reply->ReplySuccess();
+    }
+  });
+
+  fake_function->set_on_set_configured_async(
+      [&](bool configured, FakeUsbFunction::SetConfiguredCompleterAsync completer) {
+        if (!configured) {
+          std::lock_guard guard(lock);
+          held_unconfigure.emplace(std::move(completer));
+        } else {
+          completer.ReplySuccess();
+        }
+      });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_start_controller_async(
+        [&](FakeDevice::StartControllerCompleterAsync completer) {
+          std::lock_guard guard(lock);
+          held_start.emplace(std::move(completer));
+        });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn_async(
+      fn_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool configure_completed = false;
+  zx_status_t configure_status = ZX_OK;
+  fn_async
+      ->Configure(fidl::VectorView<uint8_t>::FromExternal(desc_res.value()),
+                  std::move(fake_function_ep))
+      .ThenExactlyOnce([&](fidl::WireUnownedResult<ffunction::UsbFunction::Configure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        configure_status = res->is_ok() ? ZX_OK : res->error_value();
+        configure_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard guard(lock);
+    return held_start.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kStarting);
+
+  auto periph_client_res = ConnectPeripheral();
+  ASSERT_OK(periph_client_res);
+  fidl::WireSharedClient<fperipheral::Device> periph_async(
+      periph_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool clear_completed = false;
+  periph_async->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed = true;
+      });
+
+  // Wait until ClearFunctions' unconfigure batch is actively held on the registering function.
+  dut().runtime().RunUntil([&] {
+    std::lock_guard guard(lock);
+    return held_unconfigure.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_FALSE(configure_completed);
+  EXPECT_FALSE(clear_completed);
+
+  // Fail StartController() WITHOUT replying to held_unconfigure; pending_unconfigure_completers_
+  // must still drain immediately so ClearFunctions() completes without hanging.
+  {
+    std::optional<FakeDevice::StartControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard guard(lock);
+      to_reply = std::move(held_start);
+      held_start.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    to_reply->ReplyError(ZX_ERR_IO_NOT_PRESENT);
+  }
+
+  dut().runtime().RunUntil([&] { return configure_completed && clear_completed; });
+  EXPECT_STATUS(configure_status, ZX_ERR_IO_NOT_PRESENT);
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+  ExpectControllerStarted(false);
+}
+
+// Verifies that overlapping StopController() calls (FunctionUnregistered from two functions plus
+// ClearFunctions) coalesce onto pending_stop_callbacks_ so only one DCI StopController() RPC is
+// issued and all callers complete once DCI replies.
+TEST_F(UnmanagedUsbPeripheralReadyTest, OverlappingStopControllerCallsCoalesceAndAllComplete) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test", "cdc"};
+  StartDriverWithConfig(config);
+
+  auto function_clients_res = TransitionToPeripheralReady(2);
+  ASSERT_OK(function_clients_res);
+
+  std::mutex stop_lock;
+  std::optional<FakeDevice::StopControllerCompleterAsync> held_stop;
+  std::atomic<uint32_t> stop_controller_calls{0};
+  auto stop_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_on_stop_controller_async(nullptr); });
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stop_lock);
+      to_reply = std::move(held_stop);
+      held_stop.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_stop_controller_async([&](FakeDevice::StopControllerCompleterAsync completer) {
+      stop_controller_calls.fetch_add(1);
+      std::lock_guard lock(stop_lock);
+      held_stop.emplace(std::move(completer));
+    });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_async(
+      function_clients_res.value().clients[0].TakeClientEnd(),
+      fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  fidl::WireSharedClient<ffunction::UsbFunction> fn1_async(
+      function_clients_res.value().clients[1].TakeClientEnd(),
+      fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  auto periph_client_res = ConnectPeripheral();
+  ASSERT_OK(periph_client_res);
+  fidl::WireSharedClient<fperipheral::Device> periph_async(
+      periph_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+
+  bool deconf0_done = false;
+  zx_status_t deconf0_status = ZX_ERR_INTERNAL;
+  fn0_async->Deconfigure().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<ffunction::UsbFunction::Deconfigure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        deconf0_status = res->is_ok() ? ZX_OK : res->error_value();
+        deconf0_done = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(stop_lock);
+    return held_stop.has_value();
+  });
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  ExpectState(UsbPeripheral::DeviceState::kUnregisteringFunction);
+  EXPECT_FALSE(deconf0_done);
+
+  // Second function Deconfigure() while StopController() is in flight coalesces via
+  // wait_for_stop_only onto pending_stop_callbacks_.
+  bool deconf1_done = false;
+  zx_status_t deconf1_status = ZX_ERR_INTERNAL;
+  fn1_async->Deconfigure().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<ffunction::UsbFunction::Deconfigure>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        deconf1_status = res->is_ok() ? ZX_OK : res->error_value();
+        deconf1_done = true;
+      });
+  dut().runtime().RunUntil([&] {
+    bool fn1_registered = true;
+    dut().RunInDriverContext([&](UsbPeripheral& peripheral) {
+      auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
+      const auto* fn1_node = hierarchy.GetByPath({"usb-peripheral", "functions", "function-001"});
+      if (fn1_node != nullptr) {
+        const auto* prop = fn1_node->node().get_property<inspect::BoolPropertyValue>("registered");
+        if (prop != nullptr) {
+          fn1_registered = prop->value();
+        }
+      }
+    });
+    return !fn1_registered;
+  });
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_FALSE(deconf1_done);
+
+  // ClearFunctions() while StopController() is in flight also coalesces onto
+  // pending_stop_callbacks_.
+  bool clear_done = false;
+  periph_async->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        clear_done = true;
+      });
+  WaitForUnconfigureAllCount(2);
+  ExpectState(UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_FALSE(deconf0_done);
+  EXPECT_FALSE(deconf1_done);
+  EXPECT_FALSE(clear_done);
+
+  {
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stop_lock);
+      to_reply = std::move(held_stop);
+      held_stop.reset();
+    }
+    ASSERT_TRUE(to_reply.has_value());
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_stop_controller_async(nullptr);
+      env.dci().set_controller_started(false);
+    });
+    to_reply->ReplySuccess();
+  }
+
+  dut().runtime().RunUntil([&] { return deconf0_done && deconf1_done && clear_done; });
+  EXPECT_OK(deconf0_status);
+  EXPECT_OK(deconf1_status);
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+  ExpectControllerStarted(false);
+}
+
+// Verifies that a second SET_CONFIGURATION arriving while async ClearEndpointStalls() is in flight
+// is deferred via configuring_functions_ / pending_set_configuration_ and executes sequentially
+// only after stall clearing finishes.
+TEST_F(UsbPeripheralReadyTest, SetConfigurationDeferredWhileClearEndpointStallsInFlight) {
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+  FakeUsbFunction& fake_function = *function_clients_.fakes[0];
+
+  std::mutex stall_lock;
+  std::vector<FakeDevice::EndpointClearStallCompleterAsync> held_clear_stalls;
+  auto stall_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_endpoint_clear_stall_async(nullptr);
+    });
+    std::vector<FakeDevice::EndpointClearStallCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stall_lock);
+      to_reply = std::move(held_clear_stalls);
+      held_clear_stalls.clear();
+    }
+    for (auto& completer : to_reply) {
+      completer.ReplySuccess();
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_endpoint_clear_stall_async(
+        [&](uint8_t, FakeDevice::EndpointClearStallCompleterAsync completer) {
+          std::lock_guard lock(stall_lock);
+          held_clear_stalls.push_back(std::move(completer));
+        });
+  });
+
+  fdescriptor::wire::UsbSetup set_config = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+
+  std::atomic<bool> first_finished{false};
+  auto first_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+    EXPECT_TRUE(res.ok()) << res.FormatDescription();
+    if (res.ok()) {
+      EXPECT_TRUE(res->is_ok());
+    }
+    first_finished.store(true);
+  });
+
+  // UsbPeripheralReadyTest allocates 2 endpoints (OUT and IN).
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(stall_lock);
+    return held_clear_stalls.size() == 2u;
+  });
+  EXPECT_FALSE(first_finished.load());
+  ASSERT_EQ(fake_function.configured_history().size(), 1u);
+  EXPECT_TRUE(fake_function.configured_history()[0]);
+
+  std::atomic<bool> second_finished{false};
+  auto second_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+    EXPECT_TRUE(res.ok()) << res.FormatDescription();
+    if (res.ok()) {
+      EXPECT_TRUE(res->is_ok());
+    }
+    second_finished.store(true);
+  });
+
+  dut().runtime().RunUntil([&] {
+    bool has_pending = false;
+    dut().RunInDriverContext(
+        [&](UsbPeripheral& driver) { has_pending = driver.HasPendingSetConfiguration(); });
+    return has_pending;
+  });
+  EXPECT_FALSE(first_finished.load());
+  EXPECT_FALSE(second_finished.load());
+  // The second SET_CONFIGURATION must not execute out-of-order while stall clearing is in flight.
+  EXPECT_EQ(fake_function.configured_history().size(), 1u);
+
+  stall_cleanup.call();
+
+  dut().runtime().RunUntil([&] { return first_finished.load() && second_finished.load(); });
+  first_future.get();
+  second_future.get();
+
+  auto history = fake_function.configured_history();
+  ASSERT_EQ(history.size(), 3u);
+  EXPECT_TRUE(history[0]);
+  EXPECT_FALSE(history[1]);
+  EXPECT_TRUE(history[2]);
+
+  dut().RunInDriverContext(
+      [](UsbPeripheral& driver) { EXPECT_FALSE(driver.HasPendingSetConfiguration()); });
+}
+
+// Verifies that SetConnected(false) arriving while ClearEndpointStalls() is in flight cancels a
+// queued SET_CONFIGURATION with ZX_ERR_CANCELED and does not re-configure the device after
+// disconnect.
+TEST_F(UsbPeripheralReadyTest, DisconnectDuringClearEndpointStallsCancelsQueuedSetConfiguration) {
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+  FakeUsbFunction& fake_function = *function_clients_.fakes[0];
+
+  std::mutex stall_lock;
+  std::vector<FakeDevice::EndpointClearStallCompleterAsync> held_clear_stalls;
+  auto stall_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_endpoint_clear_stall_async(nullptr);
+    });
+    std::vector<FakeDevice::EndpointClearStallCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stall_lock);
+      to_reply = std::move(held_clear_stalls);
+      held_clear_stalls.clear();
+    }
+    for (auto& completer : to_reply) {
+      completer.ReplySuccess();
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_endpoint_clear_stall_async(
+        [&](uint8_t, FakeDevice::EndpointClearStallCompleterAsync completer) {
+          std::lock_guard lock(stall_lock);
+          held_clear_stalls.push_back(std::move(completer));
+        });
+  });
+
+  fdescriptor::wire::UsbSetup set_config = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+
+  std::atomic<bool> first_finished{false};
+  auto first_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+    EXPECT_TRUE(res.ok()) << res.FormatDescription();
+    first_finished.store(true);
+  });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(stall_lock);
+    return held_clear_stalls.size() == 2u;
+  });
+
+  std::atomic<bool> second_finished{false};
+  std::atomic<zx_status_t> second_status{ZX_OK};
+  auto second_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+    EXPECT_TRUE(res.ok()) << res.FormatDescription();
+    if (res.ok()) {
+      second_status.store(res->is_ok() ? ZX_OK : res->error_value());
+    }
+    second_finished.store(true);
+  });
+
+  dut().runtime().RunUntil([&] {
+    bool has_pending = false;
+    dut().RunInDriverContext(
+        [&](UsbPeripheral& driver) { has_pending = driver.HasPendingSetConfiguration(); });
+    return has_pending;
+  });
+
+  // Disconnect while ClearEndpointStalls() is still in flight.
+  ASSERT_OK(dci()->SetConnected(false).status());
+  dut().runtime().RunUntil([&] { return second_finished.load(); });
+  second_future.get();
+  EXPECT_STATUS(second_status.load(), ZX_ERR_CANCELED);
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+  EXPECT_FALSE(first_finished.load());
+
+  // Release the held ClearEndpointStalls() calls; device must remain unconfigured.
+  stall_cleanup.call();
+  dut().runtime().RunUntil([&] { return first_finished.load(); });
+  first_future.get();
+
+  auto history = fake_function.configured_history();
+  ASSERT_EQ(history.size(), 2u);
+  EXPECT_TRUE(history[0]);
+  EXPECT_FALSE(history[1]);
+  EXPECT_FALSE(fake_function.configured());
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+
+  fdescriptor::wire::UsbSetup get_config = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestIn,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetConfiguration),
+      .w_value = 0,
+      .w_index = 0,
+      .w_length = 1,
+  };
+  auto get_res = dci()->Control(get_config, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(get_res.ok()) << get_res.FormatDescription();
+  ASSERT_TRUE(get_res->is_ok());
+  ASSERT_EQ(get_res->value()->read.size(), 1u);
+  EXPECT_EQ(get_res->value()->read[0], 0u);
+
+  // Confirm configuring_functions_ was cleared and a later reconnect + SET_CONFIGURATION succeeds.
+  ASSERT_OK(dci()->SetConnected(true).status());
+  auto reconfig_res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(reconfig_res.ok()) << reconfig_res.FormatDescription();
+  ASSERT_TRUE(reconfig_res->is_ok());
+}
+
+// Verifies that DCI returning domain ZX_ERR_CANCELED from StopController() and CancelAll() during
+// ClearFunctions() still finishes teardown cleanly without wedging clear_in_progress_ or
+// stop_in_progress_.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       ClearFunctionsCompletesWhenStopControllerAndCancelAllReturnCanceled) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto function_clients_res = TransitionToPeripheralReady();
+  ASSERT_OK(function_clients_res);
+
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_fail_stop_status(ZX_ERR_CANCELED);
+    env.dci().fail_cancel_all_status_.store(ZX_ERR_CANCELED);
+  });
+  auto reset_errors = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_fail_stop_status(ZX_OK);
+      env.dci().fail_cancel_all_status_.store(ZX_ERR_NOT_SUPPORTED);
+    });
+  });
+
+  auto periph_client = Client();
+  auto clear_res = periph_client->ClearFunctions();
+  ASSERT_TRUE(clear_res.ok()) << clear_res.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+
+  dut().RunInDriverContext([](UsbPeripheral& peripheral) {
+    auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
+    auto* periph_state = hierarchy.GetByPath({"usb-peripheral", "peripheral_state"});
+    ASSERT_NE(periph_state, nullptr);
+    EXPECT_THAT(*periph_state,
+                NodeMatches(PropertyList(Contains(BoolIs("clear_in_progress", false)))));
+  });
+
+  // Reset DCI error injection and verify a subsequent SetConfiguration + ClearFunctions cycle
+  // succeeds and stops the controller cleanly.
+  reset_errors.call();
+  fidl::Arena arena;
+  auto set_res = periph_client->SetConfiguration(CreateTestDeviceDescriptor(),
+                                                 CreateTestFunctionDescriptors(arena));
+  ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+  ASSERT_TRUE(set_res->is_ok());
+  WaitForChildNode("function-000");
+
+  auto clear_res2 = periph_client->ClearFunctions();
+  ASSERT_TRUE(clear_res2.ok()) << clear_res2.FormatDescription();
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+  ExpectControllerStarted(false);
+}
+
+// Verifies that closing the DCI channel (ZX_ERR_PEER_CLOSED) while StopController() is in flight
+// during ClearFunctions() still completes teardown cleanly without wedging clear_in_progress_ or
+// stop_in_progress_.
+TEST_F(UnmanagedUsbPeripheralReadyTest,
+       ClearFunctionsCompletesWhenDciChannelClosesDuringStopController) {
+  usb_peripheral_config::Config config;
+  config.functions() = {"test"};
+  StartDriverWithConfig(config);
+
+  auto function_clients_res = TransitionToPeripheralReady();
+  ASSERT_OK(function_clients_res);
+
+  std::mutex stop_lock;
+  std::optional<FakeDevice::StopControllerCompleterAsync> held_stop;
+  auto stop_cleanup = fit::defer([&] {
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_close;
+    {
+      std::lock_guard lock(stop_lock);
+      to_close = std::move(held_stop);
+      held_stop.reset();
+    }
+    dut().RunInEnvironmentTypeContext(
+        [to_close = std::move(to_close)](UsbPeripheralTestEnvironment& env) mutable {
+          env.dci().set_on_stop_controller_async(nullptr);
+          if (to_close.has_value()) {
+            to_close->Close(ZX_ERR_PEER_CLOSED);
+          }
+        });
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_stop_controller_async([&](FakeDevice::StopControllerCompleterAsync completer) {
+      std::lock_guard lock(stop_lock);
+      held_stop.emplace(std::move(completer));
+    });
+  });
+
+  auto periph_client_res = ConnectPeripheral();
+  ASSERT_OK(periph_client_res);
+  fidl::WireSharedClient<fperipheral::Device> periph_async(
+      periph_client_res.value().TakeClientEnd(), fdf::Dispatcher::GetCurrent()->async_dispatcher());
+  bool clear_completed = false;
+  periph_async->ClearFunctions().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<fperipheral::Device::ClearFunctions>& res) {
+        ASSERT_TRUE(res.ok()) << res.FormatDescription();
+        clear_completed = true;
+      });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(stop_lock);
+    return held_stop.has_value();
+  });
+  ExpectState(UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_FALSE(clear_completed);
+
+  {
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_close;
+    {
+      std::lock_guard lock(stop_lock);
+      to_close = std::move(held_stop);
+      held_stop.reset();
+    }
+    ASSERT_TRUE(to_close.has_value());
+    dut().RunInEnvironmentTypeContext(
+        [to_close = std::move(to_close)](UsbPeripheralTestEnvironment& env) mutable {
+          env.dci().set_on_stop_controller_async(nullptr);
+          env.dci().set_controller_started(false);
+          to_close->Close(ZX_ERR_PEER_CLOSED);
+        });
+  }
+
+  dut().runtime().RunUntil([&] { return clear_completed; });
+  ExpectState(UsbPeripheral::DeviceState::kNoConfiguration);
+  dut().RunInDriverContext([](UsbPeripheral& peripheral) {
+    auto hierarchy = usb_inspect::ReadHierarchyFromInspector(peripheral.inspector());
+    auto* periph_state = hierarchy.GetByPath({"usb-peripheral", "peripheral_state"});
+    ASSERT_NE(periph_state, nullptr);
+    EXPECT_THAT(*periph_state,
+                NodeMatches(PropertyList(Contains(BoolIs("clear_in_progress", false)))));
+  });
+}
+
+// Verifies that driver Stop() and destruction complete cleanly even when an async DCI CancelAll()
+// call from a control transfer is still in flight and teardown StopController()/CancelAll() calls
+// return domain ZX_ERR_CANCELED.
+TEST_F(UsbPeripheralReadyTest, DriverShutdownCompletesWithInFlightDciCancelAllAndCanceledTeardown) {
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+
+  fdescriptor::wire::UsbSetup set_config = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+  auto set_res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+  ASSERT_TRUE(set_res->is_ok());
+
+  uint8_t ep_addr = 0;
+  dut().RunInDriverContext([&](UsbPeripheral& driver) {
+    auto alloc = driver.GetResourceAllocations(0);
+    ASSERT_FALSE(alloc.endpoint_addrs.empty());
+    ep_addr = alloc.endpoint_addrs[0];
+  });
+
+  std::mutex cancel_lock;
+  std::optional<FakeDevice::CancelAllCompleterAsync> held_cancel;
+  auto cancel_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+      env.dci().set_on_cancel_all_async(nullptr);
+      env.dci().set_fail_stop_status(ZX_OK);
+    });
+    std::optional<FakeDevice::CancelAllCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(cancel_lock);
+      to_reply = std::move(held_cancel);
+      held_cancel.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_cancel_all_async([&](uint8_t, FakeDevice::CancelAllCompleterAsync completer) {
+      std::lock_guard lock(cancel_lock);
+      if (!held_cancel.has_value()) {
+        held_cancel.emplace(std::move(completer));
+        return;
+      }
+      completer.ReplyError(ZX_ERR_CANCELED);
+    });
+  });
+
+  fdescriptor::wire::UsbSetup set_feature = {
+      .bm_request_type = static_cast<uint8_t>(fdescriptor::EndpointDirection::kOut |
+                                              fdescriptor::RequestRecipient::kEndpoint |
+                                              fdescriptor::RequestType::kStandard),
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  auto set_feature_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_feature, fidl::VectorView<uint8_t>());
+    if (res.ok()) {
+      EXPECT_TRUE(res->is_error());
+      if (res->is_error()) {
+        EXPECT_STATUS(res->error_value(), ZX_ERR_CANCELED);
+      }
+    }
+  });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(cancel_lock);
+    return held_cancel.has_value();
+  });
+
+  // Make teardown StopController() return domain ZX_ERR_CANCELED as well, then stop and destroy
+  // the driver while held_cancel is still pending.
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { env.dci().set_fail_stop_status(ZX_ERR_CANCELED); });
+  ASSERT_OK(StopAndDestroyDriverForTesting());
+
+  set_feature_future.get();
+  cancel_cleanup.call();
+}
+
+// Fixture hosting UsbPeripheral on the live foreground dispatcher so tests can destroy
+// UsbPeripheral mid-RPC while the foreground dispatcher is still running (before ~dci_()'s
+// async TeardownTask executes).
+class UsbPeripheralLiveDestroyTest : public ::testing::Test {
+ public:
+  void SetUp() override {
+    env_dispatcher_ = runtime_.StartBackgroundDispatcher();
+    env_wrapper_.emplace(env_dispatcher_->async_dispatcher(), std::in_place);
+    env_wrapper_->SyncCall([](auto* env) { env->user_env().Init("Test serial number"); });
+  }
+
+  void TearDown() override {
+    dut_.reset();
+    runtime_.RunUntilIdle();
+    env_wrapper_.reset();
+  }
+
+ protected:
+  void StartDriver(std::vector<std::string> functions) {
+    auto start_args = env_wrapper_->SyncCall(
+        &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::Init);
+    outgoing_client_ = env_wrapper_->SyncCall(
+        &fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>::TakeOutgoingClient);
+    usb_peripheral_config::Config config;
+    config.functions() = std::move(functions);
+    start_args.config().emplace(config.ToVmo());
+
+    dut_.emplace();
+    ASSERT_OK(runtime_.RunToCompletion(dut_->Start(std::move(start_args))));
+  }
+
+  template <typename ServiceMember>
+  zx::result<fidl::ClientEnd<typename ServiceMember::ProtocolType>> Connect(
+      std::string_view instance = component::kDefaultInstance) {
+    auto [svc_client, svc_server] = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    zx_status_t status = fdio_open3_at(
+        outgoing_client_.handle()->get(), "/svc",
+        uint64_t{fuchsia_io::wire::kPermReadable | fuchsia_io::wire::Flags::kProtocolDirectory},
+        svc_server.TakeChannel().release());
+    if (status != ZX_OK) {
+      return zx::error(status);
+    }
+    return component::ConnectAtMember<ServiceMember>(svc_client, instance);
+  }
+
+  void ConfigureFunction(fidl::WireSyncClient<ffunction::UsbFunction>& fn_client,
+                         std::shared_ptr<FakeUsbFunction>& out_fake) {
+    auto fake_ep = fidl::CreateEndpoints<ffunction::UsbFunctionInterface>();
+    ASSERT_OK(fake_ep);
+    out_fake = std::make_shared<FakeUsbFunction>();
+    out_fake->Bind(runtime_.StartBackgroundDispatcher(), std::move(fake_ep->server));
+
+    runtime_.PerformBlockingWork([&] {
+      fidl::Arena arena;
+      ffunction::wire::EndpointResource endpoints[2];
+      auto ep_ends1 = fidl::CreateEndpoints<fendpoint::Endpoint>();
+      ASSERT_OK(ep_ends1);
+      endpoints[0].direction = fdescriptor::wire::EndpointDirection::kOut;
+      endpoints[0].ep_info = BulkEpInfo(arena);
+      endpoints[0].max_packet_size = 512;
+      endpoints[0].endpoint = std::move(ep_ends1->server);
+
+      auto ep_ends2 = fidl::CreateEndpoints<fendpoint::Endpoint>();
+      ASSERT_OK(ep_ends2);
+      endpoints[1].direction = fdescriptor::wire::EndpointDirection::kIn;
+      endpoints[1].ep_info = BulkEpInfo(arena);
+      endpoints[1].max_packet_size = 512;
+      endpoints[1].endpoint = std::move(ep_ends2->server);
+
+      fidl::WireResult alloc_res = fn_client->AllocResources(
+          1, fidl::VectorView<ffunction::wire::EndpointResource>::FromExternal(endpoints, 2), {});
+      ASSERT_TRUE(alloc_res.ok()) << alloc_res.FormatDescription();
+      ASSERT_TRUE(alloc_res->is_ok()) << zx_status_get_string(alloc_res->error_value());
+
+      const uint8_t intf = alloc_res->value()->interface_nums[0];
+      const uint8_t ep_out = alloc_res->value()->endpoint_addrs[0];
+      const uint8_t ep_in = alloc_res->value()->endpoint_addrs[1];
+      std::vector<uint8_t> descriptors = {
+          0x09, 0x04, intf,   0x00, 0x02, 0xFF, 0x00, 0x00, 0x00,  // Interface
+          0x07, 0x05, ep_out, 0x02, 0x40, 0x00, 0x00,              // Bulk Out
+          0x07, 0x05, ep_in,  0x02, 0x40, 0x00, 0x00,              // Bulk In
+      };
+
+      fidl::WireResult conf_res = fn_client->Configure(
+          fidl::VectorView<uint8_t>::FromExternal(descriptors), std::move(fake_ep->client));
+      ASSERT_TRUE(conf_res.ok()) << conf_res.FormatDescription();
+      ASSERT_TRUE(conf_res->is_ok()) << zx_status_get_string(conf_res->error_value());
+    });
+  }
+
+  uint64_t GetUnconfigureAllCount() {
+    auto hierarchy = usb_inspect::ReadHierarchyFromInspector((**dut_)->inspector());
+    const auto* periph_state = hierarchy.GetByPath({"usb-peripheral", "peripheral_state"});
+    if (periph_state == nullptr) {
+      return 0;
+    }
+    const auto* prop =
+        periph_state->node().get_property<inspect::UintPropertyValue>("unconfigure_all_count");
+    return prop != nullptr ? prop->value() : 0;
+  }
+
+  bool IsFunctionRegistered(std::string_view name) {
+    auto hierarchy = usb_inspect::ReadHierarchyFromInspector((**dut_)->inspector());
+    const auto* fn_node = hierarchy.GetByPath({"usb-peripheral", "functions", std::string(name)});
+    if (fn_node == nullptr) {
+      return false;
+    }
+    const auto* prop = fn_node->node().get_property<inspect::BoolPropertyValue>("registered");
+    return prop != nullptr && prop->value();
+  }
+
+  void DrainForegroundDispatcher() {
+    bool drained = false;
+    ASSERT_OK(async::PostTask(runtime_.GetForegroundDispatcher()->async_dispatcher(),
+                              [&] { drained = true; }));
+    runtime_.RunUntil([&] { return drained; }, zx::duration::infinite());
+    runtime_.RunUntilIdle();
+  }
+
+  fdf_testing::DriverRuntime runtime_;
+  fdf::UnownedSynchronizedDispatcher env_dispatcher_;
+  std::optional<async_patterns::TestDispatcherBound<
+      fdf_testing::internal::EnvWrapper<UsbPeripheralTestEnvironment>>>
+      env_wrapper_;
+  fidl::ClientEnd<fuchsia_io::Directory> outgoing_client_;
+  std::optional<fdf_testing::internal::DriverUnderTest<UsbPeripheral>> dut_;
+};
+
+// Regression test for member destruction order and weak_ptr capture in CompleteFunctionsTeardown():
+// destroying UsbPeripheral on a live dispatcher while ClearFunctions()'s dci_->StopController()
+// .Then() ResponseContext is still pending must synchronously destroy UsbFunction (closing its
+// bindings_) inside ~UsbPeripheral() BEFORE ~dci_()'s async TeardownTask runs, so closing the
+// UsbFunction client channel and draining TeardownTask cannot hit a dangling peripheral_.
+TEST_F(UsbPeripheralLiveDestroyTest,
+       DestroyWhileClearFunctionsDciStopPendingAndFunctionChannelCloses) {
+  StartDriver({"test"});
+
+  auto fn_ep = Connect<ffunction::UsbFunctionService::Device>("function-000");
+  ASSERT_OK(fn_ep);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn_client(std::move(fn_ep.value()));
+  std::shared_ptr<FakeUsbFunction> fake_fn;
+  ConfigureFunction(fn_client, fake_fn);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kPeripheralReady);
+
+  std::mutex stop_lock;
+  std::optional<FakeDevice::StopControllerCompleterAsync> held_stop;
+  auto stop_cleanup = fit::defer([&] {
+    env_wrapper_->SyncCall(
+        [](auto* env) { env->user_env().dci().set_on_stop_controller_async(nullptr); });
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stop_lock);
+      to_reply = std::move(held_stop);
+      held_stop.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+  });
+  env_wrapper_->SyncCall([&](auto* env) {
+    env->user_env().dci().set_on_stop_controller_async(
+        [&](FakeDevice::StopControllerCompleterAsync completer) {
+          {
+            std::lock_guard lock(stop_lock);
+            held_stop.emplace(std::move(completer));
+          }
+          runtime_.Quit();
+        });
+  });
+
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireSyncClient<fperipheral::Device> periph_sync(std::move(periph_ep.value()));
+  std::atomic<bool> clear_done{false};
+  auto clear_future = std::async(std::launch::async, [&] {
+    auto res = periph_sync->ClearFunctions();
+    EXPECT_FALSE(res.ok());
+    clear_done.store(true);
+  });
+
+  while (true) {
+    {
+      std::lock_guard lock(stop_lock);
+      if (held_stop.has_value()) {
+        break;
+      }
+    }
+    runtime_.Run();
+    runtime_.ResetQuit();
+  }
+  runtime_.ResetQuit();
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_FALSE(clear_done.load());
+
+  // Destroy UsbPeripheral on the live foreground dispatcher while dci_->StopController() is still
+  // pending (before ~dci_()'s async TeardownTask has executed).
+  dut_.reset();
+
+  // Synchronously close the UsbFunction client channel immediately after ~UsbPeripheral() (before
+  // ~dci_()'s TeardownTask runs). If CompleteFunctionsTeardown() had captured
+  // shared_ptr<UsbFunction> in dci_'s ResponseContext, UsbFunction would still be alive with open
+  // bindings_ and closing fn_client would trigger empty_set_handler against dangling peripheral_
+  // when the dispatcher drains.
+  fn_client = {};
+  stop_cleanup.call();
+  DrainForegroundDispatcher();
+
+  clear_future.get();
+  EXPECT_TRUE(clear_done.load());
+  ASSERT_OK(fake_fn->WaitUntilUnbound(zx::duration::infinite()));
+}
+
+// Regression test verifying that destroying UsbPeripheral while StopController() is pending AND
+// overlapping Deconfigure() / ClearFunctions() callbacks (including a DeconfigureCompleter::Async)
+// are queued in pending_stop_callbacks_ closes all UsbFunction::bindings_ in ~functions_() BEFORE
+// destroying pending_stop_callbacks_, avoiding AbandonedAsyncReply / empty_set_handler UAFs.
+TEST_F(UsbPeripheralLiveDestroyTest,
+       DestroyWhileOverlappingDeconfigureQueuedInPendingStopCallbacks) {
+  StartDriver({"test", "cdc"});
+
+  auto fn0_ep = Connect<ffunction::UsbFunctionService::Device>("function-000");
+  ASSERT_OK(fn0_ep);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn0_sync(std::move(fn0_ep.value()));
+  std::shared_ptr<FakeUsbFunction> fake_fn0;
+  ConfigureFunction(fn0_sync, fake_fn0);
+
+  auto fn1_ep = Connect<ffunction::UsbFunctionService::Device>("function-001");
+  ASSERT_OK(fn1_ep);
+  fidl::WireSyncClient<ffunction::UsbFunction> fn1_sync(std::move(fn1_ep.value()));
+  std::shared_ptr<FakeUsbFunction> fake_fn1;
+  ConfigureFunction(fn1_sync, fake_fn1);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kPeripheralReady);
+
+  std::mutex stop_lock;
+  std::optional<FakeDevice::StopControllerCompleterAsync> held_stop;
+  std::atomic<uint32_t> stop_controller_calls{0};
+  auto stop_cleanup = fit::defer([&] {
+    env_wrapper_->SyncCall(
+        [](auto* env) { env->user_env().dci().set_on_stop_controller_async(nullptr); });
+    std::optional<FakeDevice::StopControllerCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(stop_lock);
+      to_reply = std::move(held_stop);
+      held_stop.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+  });
+  env_wrapper_->SyncCall([&](auto* env) {
+    env->user_env().dci().set_on_stop_controller_async(
+        [&](FakeDevice::StopControllerCompleterAsync completer) {
+          stop_controller_calls.fetch_add(1);
+          {
+            std::lock_guard lock(stop_lock);
+            held_stop.emplace(std::move(completer));
+          }
+          runtime_.Quit();
+        });
+  });
+
+  fidl::WireSharedClient<ffunction::UsbFunction> fn0_async(
+      fn0_sync.TakeClientEnd(), runtime_.GetForegroundDispatcher()->async_dispatcher());
+  fidl::WireSharedClient<ffunction::UsbFunction> fn1_async(
+      fn1_sync.TakeClientEnd(), runtime_.GetForegroundDispatcher()->async_dispatcher());
+
+  // 1. fn0->Deconfigure() triggers dci_->StopController() (held open, with fn0's
+  //    DeconfigureCompleter::Async captured inside dci_'s ResponseContext).
+  bool deconf0_done = false;
+  fn0_async->Deconfigure().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<ffunction::UsbFunction::Deconfigure>& res) {
+        EXPECT_FALSE(res.ok());
+        deconf0_done = true;
+      });
+  while (true) {
+    {
+      std::lock_guard lock(stop_lock);
+      if (held_stop.has_value()) {
+        break;
+      }
+    }
+    runtime_.Run();
+    runtime_.ResetQuit();
+  }
+  runtime_.ResetQuit();
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kUnregisteringFunction);
+
+  // 2. Overlapping fn1->Deconfigure() queues fn1's DeconfigureCompleter::Async onto
+  //    pending_stop_callbacks_.
+  bool deconf1_done = false;
+  fn1_async->Deconfigure().ThenExactlyOnce(
+      [&](fidl::WireUnownedResult<ffunction::UsbFunction::Deconfigure>& res) {
+        EXPECT_FALSE(res.ok());
+        deconf1_done = true;
+      });
+  runtime_.RunUntil([&] { return !IsFunctionRegistered("function-001"); },
+                    zx::duration::infinite());
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+
+  // 3. Overlapping ClearFunctions() also queues CompleteFunctionsTeardown() (capturing weak_ptr
+  //    to_teardown) onto pending_stop_callbacks_.
+  auto periph_ep = Connect<fperipheral::Service::Device>();
+  ASSERT_OK(periph_ep);
+  fidl::WireSyncClient<fperipheral::Device> periph_sync(std::move(periph_ep.value()));
+  std::atomic<bool> clear_done{false};
+  auto clear_future = std::async(std::launch::async, [&] {
+    auto res = periph_sync->ClearFunctions();
+    EXPECT_FALSE(res.ok());
+    clear_done.store(true);
+  });
+  runtime_.RunUntil([&] { return GetUnconfigureAllCount() >= 2; }, zx::duration::infinite());
+  EXPECT_EQ(stop_controller_calls.load(), 1u);
+  EXPECT_EQ((**dut_)->SnapshotState(), UsbPeripheral::DeviceState::kClearingFunctions);
+  EXPECT_FALSE(deconf0_done);
+  EXPECT_FALSE(deconf1_done);
+  EXPECT_FALSE(clear_done.load());
+
+  // Destroy UsbPeripheral on the live foreground dispatcher while StopController() is pending and
+  // pending_stop_callbacks_ holds both fn1's DeconfigureCompleter::Async and ClearFunctions'
+  // CompleteFunctionsTeardown callback.
+  dut_.reset();
+
+  // Close both UsbFunction client channels, resolve held_stop, and drain the foreground dispatcher
+  // twice so both client-side channel teardown and ~dci_()'s TeardownTask (plus any resulting
+  // server-side handler if UsbFunction had survived) execute cleanly.
+  fn0_async = {};
+  fn1_async = {};
+  stop_cleanup.call();
+  DrainForegroundDispatcher();
+  DrainForegroundDispatcher();
+
+  clear_future.get();
+  EXPECT_TRUE(clear_done.load());
+  ASSERT_OK(fake_fn0->WaitUntilUnbound(zx::duration::infinite()));
+  ASSERT_OK(fake_fn1->WaitUntilUnbound(zx::duration::infinite()));
+}
+
+// Verifies that Start() fails cleanly and stops UsbDciInterfaceServer when dci_->SetInterface()
+// returns an error.
+TEST_F(UnmanagedUsbPeripheralTest, StartFailsCleanlyOnSetInterfaceError) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_fail_set_interface_status(ZX_ERR_IO);
+  });
+
+  auto start_res = dut().StartDriverWithCustomStartArgs([](auto& start_args) {
+    start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+  });
+  EXPECT_STATUS(start_res, ZX_ERR_IO);
+
+  auto dci_client = dut().RunInEnvironmentTypeContext<fidl::ClientEnd<fdci::UsbDciInterface>>(
+      [](auto& env) { return env.TakeDciClient(); });
+  zx_signals_t observed = 0;
+  EXPECT_OK(dci_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+}
+
+// Verifies that Start() fails cleanly and stops UsbDciInterfaceServer when dci_->GetHardwareInfo()
+// returns a non-ZX_ERR_NOT_SUPPORTED error.
+TEST_F(UnmanagedUsbPeripheralTest, StartFailsCleanlyOnGetHardwareInfoError) {
+  dut().RunInEnvironmentTypeContext([](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_fail_get_hardware_info_status(ZX_ERR_IO);
+  });
+
+  auto start_res = dut().StartDriverWithCustomStartArgs([](auto& start_args) {
+    start_args.config().emplace(usb_peripheral_config::Config{}.ToVmo());
+  });
+  EXPECT_STATUS(start_res, ZX_ERR_IO);
+
+  auto dci_client = dut().RunInEnvironmentTypeContext<fidl::ClientEnd<fdci::UsbDciInterface>>(
+      [](auto& env) { return env.TakeDciClient(); });
+  zx_signals_t observed = 0;
+  EXPECT_OK(dci_client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
+  EXPECT_TRUE(observed & ZX_CHANNEL_PEER_CLOSED);
+}
+
+// Verifies that CommonControl SET_FEATURE(ENDPOINT_HALT) racing with SetConnected(false) while
+// async dci_->CancelAll() is in flight does NOT send EndpointSetStall after disconnect and
+// completes the control request with ZX_ERR_CANCELED.
+TEST_F(UsbPeripheralReadyTest, SetFeatureEndpointHaltCanceledOnDisconnectDuringAsyncCancelAll) {
+  ASSERT_OK(dci()->SetConnected(true).status());
+  ExpectState(UsbPeripheral::DeviceState::kHostConnected);
+
+  fdescriptor::wire::UsbSetup set_config = {
+      .bm_request_type = fdescriptor::kStandardDeviceRequestOut,
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+      .w_value = 1,
+      .w_index = 0,
+      .w_length = 0,
+  };
+  auto set_res = dci()->Control(set_config, fidl::VectorView<uint8_t>());
+  ASSERT_TRUE(set_res.ok()) << set_res.FormatDescription();
+  ASSERT_TRUE(set_res->is_ok());
+
+  uint8_t ep_addr = 0;
+  dut().RunInDriverContext([&](UsbPeripheral& driver) {
+    auto alloc = driver.GetResourceAllocations(0);
+    ASSERT_FALSE(alloc.endpoint_addrs.empty());
+    ep_addr = alloc.endpoint_addrs[0];
+  });
+
+  std::mutex cancel_lock;
+  std::optional<FakeDevice::CancelAllCompleterAsync> held_cancel;
+  uint8_t cancel_ep_addr = 0;
+  auto cancel_cleanup = fit::defer([&] {
+    dut().RunInEnvironmentTypeContext(
+        [](UsbPeripheralTestEnvironment& env) { env.dci().set_on_cancel_all_async(nullptr); });
+    std::optional<FakeDevice::CancelAllCompleterAsync> to_reply;
+    {
+      std::lock_guard lock(cancel_lock);
+      to_reply = std::move(held_cancel);
+      held_cancel.reset();
+    }
+    if (to_reply.has_value()) {
+      to_reply->ReplySuccess();
+    }
+  });
+  dut().RunInEnvironmentTypeContext([&](UsbPeripheralTestEnvironment& env) {
+    env.dci().set_on_cancel_all_async(
+        [&](uint8_t addr, FakeDevice::CancelAllCompleterAsync completer) {
+          std::lock_guard lock(cancel_lock);
+          cancel_ep_addr = addr;
+          held_cancel.emplace(std::move(completer));
+        });
+  });
+
+  fdescriptor::wire::UsbSetup set_feature = {
+      .bm_request_type = static_cast<uint8_t>(fdescriptor::EndpointDirection::kOut |
+                                              fdescriptor::RequestRecipient::kEndpoint |
+                                              fdescriptor::RequestType::kStandard),
+      .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+      .w_value = fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt),
+      .w_index = ep_addr,
+      .w_length = 0,
+  };
+  std::atomic<bool> set_feature_finished{false};
+  std::atomic<zx_status_t> set_feature_status{ZX_OK};
+  auto set_feature_future = std::async(std::launch::async, [&] {
+    auto res = dci()->Control(set_feature, fidl::VectorView<uint8_t>());
+    EXPECT_TRUE(res.ok()) << res.FormatDescription();
+    if (res.ok()) {
+      set_feature_status.store(res->is_ok() ? ZX_OK : res->error_value());
+    }
+    set_feature_finished.store(true);
+  });
+
+  dut().runtime().RunUntil([&] {
+    std::lock_guard lock(cancel_lock);
+    return held_cancel.has_value();
+  });
+  EXPECT_EQ(cancel_ep_addr, ep_addr);
+  EXPECT_FALSE(set_feature_finished.load());
+
+  // Disconnect resets configuration_ = 0 while CancelAll is still in flight.
+  ASSERT_OK(dci()->SetConnected(false).status());
+  ExpectState(UsbPeripheral::DeviceState::kPeripheralReady);
+  EXPECT_FALSE(set_feature_finished.load());
+
+  cancel_cleanup.call();
+  dut().runtime().RunUntil([&] { return set_feature_finished.load(); });
+  set_feature_future.get();
+
+  EXPECT_STATUS(set_feature_status.load(), ZX_ERR_CANCELED);
+  dut().RunInEnvironmentTypeContext(
+      [](UsbPeripheralTestEnvironment& env) { EXPECT_TRUE(env.dci().set_stalls().empty()); });
 }
 
 }  // namespace

@@ -53,7 +53,10 @@ fx_cc_library(
         "//sdk/lib/syslog/cpp",
         "//src/lib/files",
     ],
-    visibility = ["//src/ui/lib/escher:__pkg__"],
+    visibility = [
+        "//src/ui/examples/escher/common:__pkg__",
+        "//src/ui/lib/escher:__pkg__",
+    ],
     deps = ["//src/lib/fxl"],
     alwayslink = True,
 )

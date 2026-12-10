@@ -519,7 +519,15 @@ fn test_ip_layer_packet_metadata_multicast_and_device_conversion<
     // `BindingsPacketMatcher` observes GSO metadata through
     // `FilterPacketMetadata`.
     assert_eq!(netstack3_filter::FilterPacketMetadata::gso_info(&rx_meta), Some(gso_info));
-    let (_, _, rx_marks, rx_socket_info, rx_gso_info, packet_type) = rx_meta.into_parts();
+    let IpLayerPacketMetadata {
+        conntrack_connection_and_direction,
+        tx_metadata: _,
+        marks: rx_marks,
+        socket_info: rx_socket_info,
+        gso_info: rx_gso_info,
+        packet_type,
+    } = rx_meta;
+    assert_matches!(conntrack_connection_and_direction, None);
     assert_eq!(rx_marks, marks);
     assert_eq!(rx_socket_info, None);
     assert_eq!(rx_gso_info, Some(gso_info));
@@ -558,23 +566,21 @@ fn test_ip_layer_packet_metadata_multicast_and_device_conversion<
     let SplitMulticastPacketMetadata { primary: split2, secondary: tx_meta } =
         tx_meta.split_for_multicast();
 
-    let (_, _, marks1, sock1, gso1, packet_type1) = split1.into_parts();
-    assert_eq!(marks1, marks);
-    assert_eq!(sock1, Some(socket_info.clone()));
-    assert_eq!(gso1, Some(gso_info));
-    assert_eq!(packet_type1, PacketType::Outgoing);
-
-    let (_, _, marks2, sock2, gso2, packet_type2) = split2.into_parts();
-    assert_eq!(marks2, marks);
-    assert_eq!(sock2, Some(socket_info.clone()));
-    assert_eq!(gso2, Some(gso_info));
-    assert_eq!(packet_type2, PacketType::Outgoing);
-
-    let (_, _, marks_rem, sock_rem, gso_rem, packet_type_rem) = tx_meta.into_parts();
-    assert_eq!(marks_rem, marks);
-    assert_eq!(sock_rem, Some(socket_info));
-    assert_eq!(gso_rem, Some(gso_info));
-    assert_eq!(packet_type_rem, PacketType::Outgoing);
+    for m in [split1, split2, tx_meta] {
+        let IpLayerPacketMetadata {
+            conntrack_connection_and_direction,
+            tx_metadata: _,
+            marks: split_marks,
+            socket_info: split_sock,
+            gso_info: split_gso,
+            packet_type,
+        } = m;
+        assert_matches!(conntrack_connection_and_direction, None);
+        assert_eq!(split_marks, marks);
+        assert_eq!(split_sock, Some(socket_info.clone()));
+        assert_eq!(split_gso, Some(gso_info));
+        assert_eq!(packet_type, PacketType::Outgoing);
+    }
 }
 
 #[test]

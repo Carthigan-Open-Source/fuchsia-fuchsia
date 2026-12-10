@@ -47,7 +47,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_bluetooth_controller_test",
     crate = ":ffx_bluetooth_controller",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:regex-lite",
     ],

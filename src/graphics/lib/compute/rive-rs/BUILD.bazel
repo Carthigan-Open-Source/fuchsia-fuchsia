@@ -149,5 +149,4 @@ rustc_test(
 fx_unittest_package(
     name = "rive-rs-tests",
     unit_tests = [":rive-rs_test"],
-    visibility = ["//src/graphics:__pkg__"],
 )

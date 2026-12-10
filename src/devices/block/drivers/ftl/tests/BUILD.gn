@@ -57,6 +57,15 @@ test("ftl-test-bin") {
     "//src/storage/lib/block_client/cpp",
     "//zircon/system/ulib/zxtest",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  check_includes = false
 }
 
 fuchsia_unittest_package("ftl-test") {
@@ -88,6 +97,7 @@ test("ftl-integration") {
     "//sdk/fidl/fuchsia.hardware.nand:fuchsia.hardware.nand_cpp",
     "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
     "//src/devices/testing/driver-integration-test-shim",

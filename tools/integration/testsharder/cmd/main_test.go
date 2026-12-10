@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
+	"go.fuchsia.dev/fuchsia/tools/lib/productbundle"
 
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -1183,6 +1185,332 @@ func TestPerfShards(t *testing.T) {
 	})
 }
 
+func defaultProductBundleJSON(t *testing.T, overrides productbundle.ProductBundle) string {
+	t.Helper()
+	if overrides.Version == "" {
+		overrides.Version = "2"
+	}
+	if overrides.ProductVersion == "" {
+		overrides.ProductVersion = "1.0.0"
+	}
+	if overrides.SdkVersion == "" {
+		overrides.SdkVersion = "1.0.0"
+	}
+	if overrides.Partitions.HardwareRevision == "" {
+		overrides.Partitions = productbundle.PartitionsConfig{
+			HardwareRevision: "x64",
+			BootloaderPartitions: []productbundle.BootloaderPartition{
+				{Type: "esp", Name: "fuchsia-esp", Image: "partitions/fuchsia.esp.blk"},
+			},
+		}
+	}
+	if overrides.SystemR == nil {
+		overrides.SystemR = []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-r", Path: "system_r/zedboot.zbi"},
+			{Type: "vbmeta", Name: "zircon-r", Path: "system_r/zedboot.vbmeta"},
+		}
+	}
+	raw, err := json.Marshal(overrides)
+	if err != nil {
+		t.Fatalf("failed to marshal product bundle: %v", err)
+	}
+	return string(raw)
+}
+
+func TestGCEStaticBootloaderDeps(t *testing.T) {
+	corePB := defaultProductBundleJSON(t, productbundle.ProductBundle{
+		ProductName: "core.x64",
+		SystemA: []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "system_a/fuchsia.zbi"},
+			{Type: "vbmeta", Name: "zircon-a", Path: "system_a/fuchsia.vbmeta"},
+			{Type: "blk", Name: "fxfs.fastboot", Path: "system_a/fxfs.sparse.blk"},
+			{Type: "blk", Name: "fvm.fastboot", Path: "system_a/fvm.fastboot.blk"},
+			{Type: "kernel", Name: "qemu-kernel", Path: "system_a/qemu-kernel.bin"},
+		},
+	})
+	bringupPB := defaultProductBundleJSON(t, productbundle.ProductBundle{
+		ProductName: "boot-test_product_bundle",
+		SystemA: []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "system_a/bringup.zbi"},
+		},
+	})
+
+	coreSpec := fuchsiaTestSpec("core_gce_test", "GCE")
+	bringupSpec := fuchsiaTestSpec("bringup_gce_test", "GCE")
+	bringupSpec.ProductBundle = "boot-test_product_bundle"
+
+	checkoutFiles := map[string]string{
+		"out/temp/product_bundle/product_bundle.json":           corePB,
+		"out/temp/boot-test_product_bundle/product_bundle.json": bringupPB,
+	}
+
+	diffAddedDeps := func(base, got []string) []string {
+		baseSet := make(map[string]bool, len(base))
+		for _, dep := range base {
+			baseSet[dep] = true
+		}
+		var added []string
+		for _, dep := range got {
+			if !baseSet[dep] {
+				added = append(added, dep)
+			}
+		}
+		return added
+	}
+
+	testCases := []struct {
+		name         string
+		testSpec     build.TestSpec
+		wantAddedDep []string
+		forbiddenDep []string
+	}{
+		{
+			name:     "core",
+			testSpec: coreSpec,
+			wantAddedDep: []string{
+				"product_bundles.json",
+				"product_bundle/product_bundle.json",
+				"product_bundle/system_a/fuchsia.zbi",
+				"product_bundle/system_a/fuchsia.vbmeta",
+				"product_bundle/system_a/fxfs.sparse.blk",
+			},
+			forbiddenDep: []string{
+				"product_bundle/partitions/fuchsia.esp.blk",
+				"product_bundle/system_a/fvm.fastboot.blk",
+				"product_bundle/system_a/qemu-kernel.bin",
+				"product_bundle/system_r/zedboot.zbi",
+				"product_bundle/system_r/zedboot.vbmeta",
+			},
+		},
+		{
+			name:     "bringup",
+			testSpec: bringupSpec,
+			wantAddedDep: []string{
+				"product_bundles.json",
+				"boot-test_product_bundle/product_bundle.json",
+				"boot-test_product_bundle/system_a/bringup.zbi",
+			},
+			forbiddenDep: []string{
+				"boot-test_product_bundle/partitions/fuchsia.esp.blk",
+				"boot-test_product_bundle/system_r/zedboot.zbi",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyShards, _ := runTestsharder(t, testCase{
+				testSpecs:     []build.TestSpec{tc.testSpec},
+				params:        &proto.Params{UseStaticBootloader: false},
+				checkoutFiles: checkoutFiles,
+			})
+			if len(legacyShards) != 1 {
+				t.Fatalf("legacy got %d shards, want 1", len(legacyShards))
+			}
+
+			gotLegacySet := make(map[string]bool, len(legacyShards[0].Deps))
+			for _, dep := range legacyShards[0].Deps {
+				gotLegacySet[dep] = true
+			}
+			for _, dep := range append(append([]string{}, tc.wantAddedDep...), tc.forbiddenDep...) {
+				if gotLegacySet[dep] {
+					t.Errorf("legacy GCE shard unexpectedly included dep %q", dep)
+				}
+			}
+
+			staticShards, _ := runTestsharder(t, testCase{
+				testSpecs:     []build.TestSpec{tc.testSpec},
+				params:        &proto.Params{UseStaticBootloader: true},
+				checkoutFiles: checkoutFiles,
+			})
+			if len(staticShards) != 1 {
+				t.Fatalf("static bootloader got %d shards, want 1", len(staticShards))
+			}
+
+			wantAdded := append([]string(nil), tc.wantAddedDep...)
+			sort.Strings(wantAdded)
+			gotAdded := diffAddedDeps(legacyShards[0].Deps, staticShards[0].Deps)
+			sort.Strings(gotAdded)
+			if diff := cmp.Diff(wantAdded, gotAdded); diff != "" {
+				t.Errorf("static bootloader added deps mismatch (-want +got):\n%s", diff)
+			}
+			for _, forbidden := range tc.forbiddenDep {
+				for _, dep := range staticShards[0].Deps {
+					if dep == forbidden {
+						t.Errorf("static bootloader GCE shard unexpectedly included dep %q", forbidden)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRandomShardPartitioning(t *testing.T) {
+	runWithSeed := func(seed uint64, jitterPercent int) [][]string {
+		tc := testCase{
+			flags: testsharderFlags{
+				randomShardPartitioningSeed:          seed,
+				randomShardPartitioningJitterPercent: jitterPercent,
+			},
+			params: &proto.Params{
+				TargetDuration: &durationpb.Duration{Seconds: 60},
+			},
+			testSpecs: []build.TestSpec{
+				fuchsiaTestSpec("test0"),
+				fuchsiaTestSpec("test1"),
+				fuchsiaTestSpec("test2"),
+				fuchsiaTestSpec("test3"),
+				fuchsiaTestSpec("test4"),
+				fuchsiaTestSpec("test5"),
+				fuchsiaTestSpec("test6"),
+				fuchsiaTestSpec("test7"),
+			},
+			testDurations: []build.TestDuration{
+				{Name: packageURL("test0"), MedianDuration: 30 * time.Second},
+				{Name: packageURL("test1"), MedianDuration: 28 * time.Second},
+				{Name: packageURL("test2"), MedianDuration: 26 * time.Second},
+				{Name: packageURL("test3"), MedianDuration: 24 * time.Second},
+				{Name: packageURL("test4"), MedianDuration: 22 * time.Second},
+				{Name: packageURL("test5"), MedianDuration: 20 * time.Second},
+				{Name: packageURL("test6"), MedianDuration: 18 * time.Second},
+				{Name: packageURL("test7"), MedianDuration: 16 * time.Second},
+			},
+		}
+		shards, _ := runTestsharder(t, tc)
+		var shardTestNames [][]string
+		for _, s := range shards {
+			var names []string
+			for _, test := range s.Tests {
+				names = append(names, test.Name)
+			}
+			sort.Strings(names)
+			shardTestNames = append(shardTestNames, names)
+		}
+		sort.Slice(shardTestNames, func(i, j int) bool {
+			return shardTestNames[i][0] < shardTestNames[j][0]
+		})
+		return shardTestNames
+	}
+
+	const seed1 = 12345
+	const seed2 = 54321
+
+	expectedUnrandomized := [][]string{
+		{packageURL("test0"), packageURL("test7")},
+		{packageURL("test1"), packageURL("test6")},
+		{packageURL("test2"), packageURL("test5")},
+		{packageURL("test3"), packageURL("test4")},
+	}
+
+	testCases := []struct {
+		name          string
+		seed          uint64
+		jitterPercent int
+		want          [][]string
+	}{
+		{
+			name:          "seed 0 and jitter 0 is unrandomized",
+			seed:          0,
+			jitterPercent: 0,
+			want:          expectedUnrandomized,
+		},
+		{
+			name:          "seed 0 ignores non-zero jitter",
+			seed:          0,
+			jitterPercent: 20,
+			want:          expectedUnrandomized,
+		},
+		{
+			name:          "jitter 0 ignores non-zero seed",
+			seed:          seed2,
+			jitterPercent: 0,
+			want:          expectedUnrandomized,
+		},
+		{
+			// Smaller jitter only partly perturbs the partitioning: two shards
+			// stay unchanged while test4 and test5 swap shards.
+			name:          "seed2 with 10% jitter partly perturbs partitioning",
+			seed:          seed2,
+			jitterPercent: 10,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test6")},
+				{packageURL("test2"), packageURL("test4")},
+				{packageURL("test3"), packageURL("test5")},
+			},
+		},
+		{
+			// Increasing jitter to 20% moves more tests across shards.
+			name:          "seed2 with 20% jitter",
+			seed:          seed2,
+			jitterPercent: 20,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test4")},
+				{packageURL("test2"), packageURL("test6")},
+				{packageURL("test3"), packageURL("test5")},
+			},
+		},
+		{
+			// Larger jitter of 50% changes all four shards.
+			name:          "seed2 with 50% jitter",
+			seed:          seed2,
+			jitterPercent: 50,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test4")},
+				{packageURL("test1"), packageURL("test2")},
+				{packageURL("test3"), packageURL("test6")},
+				{packageURL("test5"), packageURL("test7")},
+			},
+		},
+		{
+			name:          "seed1 with 20% jitter",
+			seed:          seed1,
+			jitterPercent: 20,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test2")},
+				{packageURL("test3"), packageURL("test6")},
+				{packageURL("test4"), packageURL("test5")},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runWithSeed(tc.seed, tc.jitterPercent)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("partitioning mismatch for seed=%d jitter=%d (-want +got):\n%s", tc.seed, tc.jitterPercent, diff)
+			}
+		})
+	}
+
+	t.Run("flag validation", func(t *testing.T) {
+		for _, jitterPercent := range []int{-1, 101} {
+			tc := testCase{
+				flags: testsharderFlags{
+					randomShardPartitioningJitterPercent: jitterPercent,
+				},
+			}
+			if _, err := executeTestCase(t, tc); err == nil {
+				t.Errorf("expected error for jitterPercent=%d, got nil", jitterPercent)
+			}
+		}
+
+		for _, jitterPercent := range []int{0, 100} {
+			tc := testCase{
+				flags: testsharderFlags{
+					randomShardPartitioningSeed:          12345,
+					randomShardPartitioningJitterPercent: jitterPercent,
+				},
+			}
+			if _, err := executeTestCase(t, tc); err != nil {
+				t.Errorf("unexpected error for jitterPercent=%d: %v", jitterPercent, err)
+			}
+		}
+	})
+}
+
 type fakeModules struct {
 	testSpecs           []build.TestSpec
 	testList            string
@@ -1201,6 +1529,9 @@ func (m *fakeModules) Platforms() []build.DimensionSet {
 		},
 		{
 			"device_type": "NUC",
+		},
+		{
+			"device_type": "GCE",
 		},
 		{
 			"cpu": "x64",

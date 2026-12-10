@@ -5,6 +5,7 @@
 import("//build/compiled_action.gni")
 import("//tools/fidl/fidlc/testdata/info.gni")
 
+# LINT.IfChange(parsing_tests)
 # Runs the Rust parser against the given FIDL library.
 template("parsing_test") {
   assert(defined(invoker.ir), "Need to specify an IR file")
@@ -45,6 +46,8 @@ group("tests") {
   testonly = true
   deps = all_test_deps
 }
+
+# LINT.ThenChange(//src/devices/tools/fidlgen_banjo/tests/parser/parsing_tests.bzl:parsing_tests)
 
 group("parser") {
   testonly = true

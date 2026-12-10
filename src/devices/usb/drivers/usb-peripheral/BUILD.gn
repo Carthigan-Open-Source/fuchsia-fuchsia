@@ -79,6 +79,8 @@ source_set("common") {
     "//build/config/fuchsia:enable_zircon_asserts",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+    "//sdk/lib/async-default",
     "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/bind/fuchsia.usb:fuchsia.usb_cpp",
   ]
@@ -89,19 +91,19 @@ source_set("common") {
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
+    "//sdk/lib/async:async-cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
     "//sdk/lib/driver/metadata/cpp",
     "//sdk/lib/fidl",
+    "//sdk/lib/fit-promise",
     "//src/devices/usb/lib/usb:cdc",
     "//src/devices/usb/lib/usb:peripheral",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
-    "//src/devices/usb/lib/usb-monitor-util:usb-monitor-util-dfv2",
     "//zircon/system/ulib/fbl",
-    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/trace",
   ]
 }
@@ -142,14 +144,29 @@ cc_test_executable("usb-peripheral-unittest-bin") {
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp_testing",
     "//sdk/fidl/fuchsia.inspect:fuchsia.inspect_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fdio",
+    "//sdk/lib/fit",
     "//sdk/lib/inspect/testing/cpp",
+    "//src/devices/usb/lib/usb:descriptors",
+    "//src/devices/usb/lib/usb:peripheral",
+    "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+    "//src/devices/usb/lib/usb-inspect",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zx",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 fuchsia_unittest_package("usb-peripheral-unittest") {

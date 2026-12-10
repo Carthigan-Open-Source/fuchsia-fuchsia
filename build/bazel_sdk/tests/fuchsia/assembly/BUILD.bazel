@@ -19,6 +19,7 @@ load(
     "fuchsia_partitions_configuration",
     "fuchsia_platform_artifacts",
     "fuchsia_post_processing_script",
+    "fuchsia_prebuilt_assembly_developer_overrides",
     "fuchsia_prebuilt_board_configuration",
     "fuchsia_prebuilt_board_input_bundle",
     "fuchsia_prebuilt_package",
@@ -45,6 +46,7 @@ load(
     "get_fuchsia_api_levels",
 )
 load("//fuchsia/packaging/fuchsia_package:fuchsia_package_checker_test.bzl", "fuchsia_package_checker_test")
+load(":fuchsia_assembly_developer_overrides_test.bzl", "prebuilt_assembly_developer_overrides_missing_files_test")
 load(
     ":fuchsia_board_configuration_test.bzl",
     "fuchsia_board_arch_arm64_test",
@@ -133,6 +135,23 @@ fuchsia_prebuilt_board_input_bundle(
 prebuilt_board_input_bundle_missing_files_test(
     name = "prebuilt_board_input_bundle_missing_files_test",
     target_under_test = ":missing_prebuilt_board_input_bundle",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "missing_developer_overrides_files",
+    srcs = [],
+)
+
+fuchsia_prebuilt_assembly_developer_overrides(
+    name = "missing_prebuilt_assembly_developer_overrides",
+    overrides_path = ":missing_developer_overrides_files",
+    tags = ["manual"],
+)
+
+prebuilt_assembly_developer_overrides_missing_files_test(
+    name = "prebuilt_assembly_developer_overrides_missing_files_test",
+    target_under_test = ":missing_prebuilt_assembly_developer_overrides",
     visibility = ["//visibility:public"],
 )
 

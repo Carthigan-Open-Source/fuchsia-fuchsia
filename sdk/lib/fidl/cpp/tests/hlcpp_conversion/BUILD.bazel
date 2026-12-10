@@ -37,5 +37,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_hlcpp_conversion_tests",
     unit_tests = [":fidl_hlcpp_conversion_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

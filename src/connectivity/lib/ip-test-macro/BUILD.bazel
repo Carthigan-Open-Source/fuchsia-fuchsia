@@ -31,7 +31,7 @@ rustc_proc_macro(
 rustc_test(
     name = "ip-test-macro_test",
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
-    crate = ":ip-test-macro",
+    crate = ":ip-test-macro.actual",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//third_party/rust_crates/vendor:assert_matches"],
 )

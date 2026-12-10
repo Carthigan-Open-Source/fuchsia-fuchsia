@@ -265,8 +265,4 @@ fuchsia_unittest_package("bind_tests") {
   package_name = "bind_tests-gn"
   component_name = "bind_tests"
   deps = [ ":lib_test" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

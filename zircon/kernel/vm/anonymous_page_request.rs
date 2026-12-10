@@ -5,18 +5,17 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::deadline::{Deadline, TimerSlack};
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::thread::ScopedMemoryStall;
 use crate::platform_rs::timer::DurationMono;
 use crate::vm::page::VmPagePtr;
 use crate::vm::pmm_node::PmmOptDelayReuse;
 use crate::vm::vm::oom_ktrace_duration;
 use crate::vm::{pmm, scanner};
-use anonymous_page_request_bindings as bindings;
 use core::mem::DropGuard;
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use zx_status::Status;
-use zx_types::zx_status_t;
 
 /// Atomic token used to ensure that only one thread performs the informational dump so that in the
 /// scenario of many threads all reaching the timeout at the same time there is not a rush of spam.
@@ -27,7 +26,6 @@ static DUMP_INFO_BEFORE_PANIC_TOKEN: AtomicBool = AtomicBool::new(true);
 /// provide a consistent interface. Users are unlikely to want to use this directly, and instead
 /// probably want a MultiPageRequest.
 /// This class is not thread safe.
-#[repr(C)]
 #[derive(Default)]
 pub struct AnonymousPageRequest {
     active: bool,
@@ -35,24 +33,6 @@ pub struct AnonymousPageRequest {
     // `wait_for_single_page_allocation` and owned exclusively by `self`.
     page: Option<VmPagePtr>,
 }
-
-// Compile-time layout assertions against the C++ AnonymousPageRequest type via bindgen.
-zr::static_assert!(
-    core::mem::size_of::<AnonymousPageRequest>()
-        == core::mem::size_of::<bindings::AnonymousPageRequest>()
-);
-zr::static_assert!(
-    core::mem::align_of::<AnonymousPageRequest>()
-        == core::mem::align_of::<bindings::AnonymousPageRequest>()
-);
-zr::static_assert!(
-    core::mem::offset_of!(AnonymousPageRequest, active)
-        == core::mem::offset_of!(bindings::AnonymousPageRequest, active_)
-);
-zr::static_assert!(
-    core::mem::offset_of!(AnonymousPageRequest, page)
-        == core::mem::offset_of!(bindings::AnonymousPageRequest, page_)
-);
 
 impl Drop for AnonymousPageRequest {
     fn drop(&mut self) {
@@ -102,6 +82,25 @@ impl AnonymousPageRequest {
         // achieve this. Therefore blanket require no locks here to ensure no accidental lock
         // dependencies. This can be relaxed in the future if necessary.
         lockdep::assert_no_locks_held();
+
+        // Waiting for free pages may stall up to 30 seconds before panicking, and any `VmObject`s
+        // queued on the calling thread's deferred-deletion scope may themselves hold reclaimable
+        // pages. Drain the active scope before blocking on PMM reclamation, except when interrupts
+        // are still disabled (on x86 VMX/SVM exits where `AutoVmcs::invalidate` /
+        // `AutoVmcb::invalidate` leaves interrupts disabled until the guard drops; those paths
+        // drain at the `VmxVcpu::enter` / `SvmVcpu::enter` loop boundary once interrupts are
+        // re-enabled).
+        if !crate::arch_rs::ints_disabled() {
+            // SAFETY: Waiting for PMM pages blocks, so the caller is already required to be on an
+            // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with no
+            // spinlocks, `ChainLockTransaction`, lockdep-tracked locks (asserted above when
+            // lockdep is enabled), or untracked locks conflicting with queued object destructors
+            // held (outer untracked mutexes such as `StreamDispatcher::seek_lock` and
+            // `KTraceControl::lock` do not conflict with destructors). Interrupts were just
+            // checked enabled above, and the storage of an installed `DeferredDeleteScope` is only
+            // reached through raw pointers, so no Rust reference aliases the active scope.
+            unsafe { drain_current() };
+        }
 
         // Time spent waiting is regarded as a memory stall.
         let _memory_stall = ScopedMemoryStall::new();
@@ -202,25 +201,6 @@ impl AnonymousPageRequest {
         // `wait_for_single_page_allocation`, and `take_page()` transfers ownership to us.
         unsafe { pmm::node().free_page(page, PmmOptDelayReuse::Default) };
     }
-}
-
-/// Forwards `AnonymousPageRequest::Allocate`.
-// SAFETY: The symbol name is prefixed with `rust_anonymous_page_request_` and does not collide
-// with any other symbol in the kernel.
-#[unsafe(no_mangle)]
-extern "C" fn rust_anonymous_page_request_allocate(
-    req: &mut AnonymousPageRequest,
-    suspendable: bool,
-) -> zx_status_t {
-    Status::result_into_raw(req.allocate(suspendable))
-}
-
-/// Forwards `AnonymousPageRequest::FreePage`.
-// SAFETY: The symbol name is prefixed with `rust_anonymous_page_request_` and does not collide
-// with any other symbol in the kernel.
-#[unsafe(no_mangle)]
-extern "C" fn rust_anonymous_page_request_free_page(req: &mut AnonymousPageRequest) {
-    req.free_page();
 }
 
 /// Unit tests for `AnonymousPageRequest`.

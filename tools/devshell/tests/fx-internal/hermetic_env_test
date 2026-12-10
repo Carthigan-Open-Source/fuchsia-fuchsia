@@ -100,4 +100,20 @@ EOF
   rm -rf "${foreign_checkout}"
 }
 
+TEST_hermetic_env_forwards_ffx_isolate_dir() {
+  local val out
+  for val in "/tmp/ffx-isolate" ""; do
+    out="$(FFX_ISOLATE_DIR="${val}" _run_probe FFX_ISOLATE_DIR)"
+    BT_EXPECT_EQ 0 "$?"
+    BT_EXPECT_EQ "set:${val}" "${out}"
+  done
+}
+
+TEST_hermetic_env_omits_ffx_isolate_dir_when_unset() {
+  local out
+  out="$(unset FFX_ISOLATE_DIR && _run_probe FFX_ISOLATE_DIR)"
+  BT_EXPECT_EQ 0 "$?"
+  BT_EXPECT_EQ "unset" "${out}"
+}
+
 BT_RUN_TESTS "$@"

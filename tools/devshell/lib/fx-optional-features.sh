@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 
 # Single source of truth for optional features, read by both bash functions
-# below and tools/devshell/fx_cli/fx_builtins.py.
+# below and tools/devshell/fx_cli/metadata.py (re-exported by fx_builtins/).
 # Format: "<feature_name>|<default:enabled|disabled>|<help_line>"
 # Repeat a feature row for multi-line help descriptions.
 _FX_OPTIONAL_FEATURES_SPEC=(

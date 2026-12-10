@@ -39,6 +39,7 @@ source_set("tracer") {
   ]
   visibility = [
     ":*",
+    "//src/ui/examples/escher/common:*",
     "//src/ui/lib/escher:*",
   ]
   public_deps = [ "//src/lib/fxl" ]

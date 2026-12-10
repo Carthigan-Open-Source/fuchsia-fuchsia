@@ -6,7 +6,7 @@ __all__ = ["STYLES"]
 
 from typing import Callable, List
 
-from common import *
+from common import Style
 
 # Define ways that identifiers may be rendered
 STYLES: List[Style] = []

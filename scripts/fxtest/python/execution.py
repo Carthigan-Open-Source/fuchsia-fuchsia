@@ -11,7 +11,8 @@ import math
 import os
 import tempfile
 import typing
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Literal
 
 import args
 import async_utils.command as command
@@ -57,20 +58,6 @@ def _format_skip_message(
     if output_parts:
         return "\n".join(output_parts)
     return f"Test exited with skip status (exit code {skipped_exit_code})."
-
-
-def _format_target_address(address: str, port: str) -> str:
-    """Format a device address and port as an ffx --target TargetAddr string."""
-    stripped_address = address.strip()
-    stripped_port = port.strip()
-    if not stripped_address or not stripped_port:
-        return stripped_address
-    # Bracket unbracketed IPv6 addresses (which contain at least two colons),
-    # while leaving single-colon prefixes like "usb:cid" and "vsock:cid"
-    # unbracketed.
-    if not stripped_address.startswith("[") and stripped_address.count(":") > 1:
-        return f"[{stripped_address}]:{stripped_port}"
-    return f"{stripped_address}:{stripped_port}"
 
 
 class TestExecutionError(Exception):
@@ -763,14 +750,14 @@ class TestExecution:
             )
         return output
 
-    def environment(self) -> dict[str, str] | None:
+    def environment(self) -> dict[str, str | None] | None:
         """Format environment variables needed to run the test.
 
         Returns:
-            dict[str, str] | None: Environment for
+            dict[str, str | None] | None: Environment for
                 the test, or None if no environment is needed.
         """
-        env = self._flags.computed_env()
+        env: dict[str, str | None] = dict(self._flags.computed_env())
         if self._test.build.test.path or self._test.is_e2e_test():
             env.update(
                 {
@@ -782,8 +769,8 @@ class TestExecution:
                 # TODO(https://fxbug.dev/550548948): don't assume x64 host
                 env.update(
                     {
-                        "FUCHSIA_DEVICE_ADDR": _format_target_address(
-                            self._device_env.address, self._device_env.port
+                        "FUCHSIA_DEVICE_ADDR": (
+                            self._device_env.target_address.ffx_target()
                         ),
                         "FUCHSIA_SSH_KEY": self._device_env.private_key_path,
                         "FUCHSIA_HOST_TOOLS": "./host_x64",
@@ -800,12 +787,24 @@ class TestExecution:
         if self._test.is_e2e_test() and self._device_env is not None:
             env.update(
                 {
-                    "FUCHSIA_DEVICE_ADDR": self._device_env.address,
-                    "FUCHSIA_SSH_PORT": self._device_env.port,
                     "FUCHSIA_SSH_KEY": self._device_env.private_key_path,
                     "FUCHSIA_NODENAME": self._device_env.name,
                 }
             )
+            # TODO(https://fxbug.dev/595208681): Legacy E2E harnesses split
+            # FUCHSIA_DEVICE_ADDR and FUCHSIA_SSH_PORT; migrate them to a
+            # single ffx target specifier or structured testbed config.
+            match self._device_env.target_address:
+                case environment.NetworkAddress(address=addr, port=port):
+                    env["FUCHSIA_DEVICE_ADDR"] = addr
+                    env["FUCHSIA_SSH_PORT"] = str(port)
+                case environment.CidAddress() as cid_addr:
+                    env["FUCHSIA_DEVICE_ADDR"] = cid_addr.ffx_target()
+                    # Clear any inherited FUCHSIA_SSH_PORT so E2E harnesses do
+                    # not append ":" or "-p" (https://fxbug.dev/595208681).
+                    env["FUCHSIA_SSH_PORT"] = None
+                case _:
+                    typing.assert_never(self._device_env.target_address)
 
         if self._exec_env.usb_socket_path:
             env.update(
@@ -921,11 +920,9 @@ class TestExecution:
         if self._device_env is not None and not os.environ.get(
             "FUCHSIA_NODENAME"
         ):
-            target_addr = _format_target_address(
-                self._device_env.address, self._device_env.port
-            )
-            if target_addr:
-                env["FUCHSIA_DEVICE_ADDR"] = target_addr
+            env[
+                "FUCHSIA_DEVICE_ADDR"
+            ] = self._device_env.target_address.ffx_target()
         return env if env else None
 
     async def _resolve_test_package(
@@ -1088,8 +1085,9 @@ class TestExecution:
 
         # Update the outdir to match the current working directory for the test command (if any).
         # Only do this if the output directory is a relative path, otherwise keep it as is.
-        if "CWD" in env and not os.path.isabs(outdir):
-            outdir = os.path.relpath(outdir, env["CWD"])
+        cwd = env.get("CWD")
+        if cwd and not os.path.isabs(outdir):
+            outdir = os.path.relpath(outdir, cwd)
 
         env.update(
             {
@@ -1442,8 +1440,8 @@ def _parse_device_address(
     raw_output: str = "",
     stderr: str = "",
     return_code: int = 0,
-) -> tuple[str, str]:
-    """Parse and validate a device target address and port.
+) -> environment.TargetAddress:
+    """Parse and validate a device target address.
 
     Args:
         target_line: The raw address string (e.g. from `ffx target list`).
@@ -1452,7 +1450,8 @@ def _parse_device_address(
         return_code: Process return code, for error reporting.
 
     Returns:
-        A tuple of (address, port).
+        A `CidAddress` for `usb:cid:<N>` / `vsock:cid:<N>` specifiers, or a
+        `NetworkAddress` for IP/hostname targets.
 
     Raises:
         DeviceConfigError: If the address or port is invalid or cannot be parsed.
@@ -1510,15 +1509,19 @@ def _parse_device_address(
         else:
             port = "22"
     elif target_line.startswith(("usb:cid:", "vsock:cid:")):
-        last_colon_index = target_line.rfind(":")
-        ip = target_line[0:last_colon_index].strip()
-        port = target_line[last_colon_index + 1 :].strip()
-        if not port.isdigit():
+        transport: Literal["usb", "vsock"]
+        if target_line.startswith("usb:cid:"):
+            transport = "usb"
+            cid = target_line.removeprefix("usb:cid:").strip()
+        else:
+            transport = "vsock"
+            cid = target_line.removeprefix("vsock:cid:").strip()
+        if not (cid.isascii() and cid.isdigit()):
             raise DeviceConfigError(
-                f"Invalid CID in target address: {port!r}.\n"
+                f"Invalid CID in target address: {cid!r}.\n"
                 f"Expected non-negative integer."
             )
-        return ip, port
+        return environment.CidAddress(transport=transport, cid=int(cid))
     elif target_line.count(":") > 1:
         # Unbracketed IPv6 address without port (e.g. fe80::1 or fe80::1%eth0)
         base_ip = target_line
@@ -1553,13 +1556,13 @@ def _parse_device_address(
                 f"Missing port after colon."
             )
 
-    if not port.isdigit() or not (1 <= int(port) <= 65535):
+    if not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535):
         raise DeviceConfigError(
             f"Invalid port in target address: {port!r}.\n"
             f"Expected integer between 1 and 65535."
         )
 
-    return ip, port
+    return environment.NetworkAddress(address=ip, port=int(port))
 
 
 async def get_device_environment_from_exec_env(
@@ -1608,7 +1611,7 @@ async def get_device_environment_from_exec_env(
         raise DeviceConfigError("Failed to get the ssh address of the target")
 
     target_line = ssh_output.stdout.strip().splitlines()[-1].strip()
-    ip, port = _parse_device_address(
+    target_address = _parse_device_address(
         target_line,
         raw_output=ssh_output.stdout,
         stderr=ssh_output.stderr,
@@ -1646,8 +1649,55 @@ async def get_device_environment_from_exec_env(
         )
 
     return environment.DeviceEnvironment(
-        address=ip, port=port, name=target_name, private_key_path=ssh_path
+        target_address=target_address,
+        name=target_name,
+        private_key_path=ssh_path,
     )
+
+
+# Bounded timeouts for terminating and killing a child command when run_command
+# is cancelled (e.g., on Ctrl+C).
+_CANCEL_TERMINATE_TIMEOUT_SECONDS: float = 2.0
+_CANCEL_KILL_TIMEOUT_SECONDS: float = 2.0
+
+
+async def _terminate_command_on_cancel(
+    started: command.AsyncCommand,
+    callback: typing.Callable[[command.CommandEvent], None] | None = None,
+) -> int:
+    """Terminate (and if needed kill) a running AsyncCommand on cancellation and await exit."""
+    if getattr(started, "_done_iterating", False) is True:
+        return -1
+
+    with contextlib.suppress(OSError):
+        started.terminate()
+    try:
+        output = await asyncio.wait_for(
+            started.run_to_completion(callback=callback),
+            timeout=_CANCEL_TERMINATE_TIMEOUT_SECONDS,
+        )
+        return output.return_code
+    except (TimeoutError, asyncio.CancelledError):
+        pass
+    except (OSError, RuntimeError, command.AsyncCommandError):
+        return -1
+
+    with contextlib.suppress(OSError):
+        started.kill()
+    try:
+        output = await asyncio.wait_for(
+            started.run_to_completion(callback=callback),
+            timeout=_CANCEL_KILL_TIMEOUT_SECONDS,
+        )
+        return output.return_code
+    except (
+        OSError,
+        RuntimeError,
+        TimeoutError,
+        command.AsyncCommandError,
+        asyncio.CancelledError,
+    ):
+        return -1
 
 
 async def run_command(
@@ -1657,12 +1707,13 @@ async def run_command(
     parent: event.Id | None = None,
     print_verbatim: bool = False,
     symbolizer_args: list[str] | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str | None] | None = None,
     timeout: float | None = None,
     abort_signal: asyncio.Event | None = None,
     quiet_mode: bool = False,
     input_bytes: bytes | None = None,
     do_not_log_output: bool = False,
+    on_event: typing.Callable[[command.CommandEvent], None] | None = None,
 ) -> command.CommandOutput | None:
     """Utility method to run a test command asynchronously.
 
@@ -1677,8 +1728,10 @@ async def run_command(
             output events for stdout and stderr. Defaults to False.
         symbolize (bool, optional): If true, pipe output through
             symbolizer. Defaults to False.
-        env (dict[str, str], optional):
-            Environment to pass to the command. Defaults to None.
+        env (Mapping[str, str | None], optional):
+            Environment overrides to pass to the command. Keys mapped to
+            `None` are unset from the child environment (logged as
+            `"<UNSET>"` in start events). Defaults to None.
         timeout (float, optional): The number of seconds to wait before timing out.
         abort_signal (asyncio.Event, optional): If set, when the
             event is signaled this command will attempt a graceful
@@ -1689,6 +1742,10 @@ async def run_command(
         do_not_log_output (bool, optional): If set, this command will not log its output.
             This is useful for noisy programs whose output may be too much for
             downstream processing.
+        on_event (Callable[[command.CommandEvent], None] | None, optional):
+            If set, called synchronously for each streamed command event
+            (stdout, stderr, termination), including buffered events drained
+            while terminating on cancellation.
 
     Returns:
         command.CommandOutput | None: The command output if it could
@@ -1696,18 +1753,59 @@ async def run_command(
     """
     event_id: event.Id | None = None
     abort_task: asyncio.Task[None] | None = None
+    started: command.AsyncCommand | None = None
+    termination_emitted = False
     if recorder is not None:
-        logged_env = env
-        if env:
-            logged_env = {
-                k: ("<REDACTED>" if "API_KEY" in k.upper() else v)
+        logged_env = (
+            {
+                k: (
+                    "<UNSET>"
+                    if v is None
+                    else ("<REDACTED>" if "API_KEY" in k.upper() else v)
+                )
                 for k, v in env.items()
             }
+            if env
+            else None
+        )
         event_id = recorder.emit_program_start(
             name, list(args), logged_env, parent=parent, quiet_mode=quiet_mode
         )
+
+    def handle_event(current_event: command.CommandEvent) -> None:
+        nonlocal termination_emitted
+        if on_event is not None:
+            on_event(current_event)
+        if recorder is not None:
+            assert event_id is not None
+            if (
+                isinstance(current_event, command.StdoutEvent)
+                and not do_not_log_output
+            ):
+                recorder.emit_program_output(
+                    event_id,
+                    current_event.text.decode(errors="replace"),
+                    stream=event.ProgramOutputStream.STDOUT,
+                    print_verbatim=print_verbatim,
+                )
+            if (
+                isinstance(current_event, command.StderrEvent)
+                and not do_not_log_output
+            ):
+                recorder.emit_program_output(
+                    event_id,
+                    current_event.text.decode(errors="replace"),
+                    stream=event.ProgramOutputStream.STDERR,
+                    print_verbatim=print_verbatim,
+                )
+            if isinstance(current_event, command.TerminationEvent):
+                termination_emitted = True
+                recorder.emit_program_termination(
+                    event_id, current_event.return_code
+                )
+
     try:
-        started = await command.AsyncCommand.create(
+        cmd = await command.AsyncCommand.create(
             name,
             *args,
             symbolizer_args=symbolizer_args,
@@ -1715,14 +1813,15 @@ async def run_command(
             timeout=timeout,
             input_bytes=input_bytes,
         )
+        started = cmd
 
         async def handle_abort() -> None:
             if abort_signal is not None:
                 await abort_signal.wait()
                 if recorder is not None and not quiet_mode:
                     recorder.emit_info_message(f"Aborting {name}...")
-                started.terminate()
-                runner_task = getattr(started, "_runner_task", None)
+                cmd.terminate()
+                runner_task = getattr(cmd, "_runner_task", None)
                 if runner_task is not None:
                     try:
                         await asyncio.wait_for(
@@ -1738,40 +1837,24 @@ async def run_command(
                     recorder.emit_warning_message(
                         f"{name} did not terminate in time, killing it"
                     )
-                started.kill()
+                cmd.kill()
 
         abort_task = asyncio.Task(handle_abort())
 
-        def handle_event(current_event: command.CommandEvent) -> None:
-            if recorder is not None:
-                assert event_id is not None
-                if (
-                    isinstance(current_event, command.StdoutEvent)
-                    and not do_not_log_output
-                ):
-                    recorder.emit_program_output(
-                        event_id,
-                        current_event.text.decode(errors="replace"),
-                        stream=event.ProgramOutputStream.STDOUT,
-                        print_verbatim=print_verbatim,
-                    )
-                if (
-                    isinstance(current_event, command.StderrEvent)
-                    and not do_not_log_output
-                ):
-                    recorder.emit_program_output(
-                        event_id,
-                        current_event.text.decode(errors="replace"),
-                        stream=event.ProgramOutputStream.STDERR,
-                        print_verbatim=print_verbatim,
-                    )
-                if isinstance(current_event, command.TerminationEvent):
-                    recorder.emit_program_termination(
-                        event_id, current_event.return_code
-                    )
-
-        ret = await started.run_to_completion(callback=handle_event)
+        ret = await cmd.run_to_completion(callback=handle_event)
         return ret
+    except asyncio.CancelledError:
+        if abort_task is not None:
+            abort_task.cancel()
+        return_code = -1
+        if started is not None:
+            return_code = await _terminate_command_on_cancel(
+                started, callback=handle_event
+            )
+        if recorder is not None and not termination_emitted:
+            assert event_id is not None
+            recorder.emit_program_termination(event_id, return_code)
+        raise
     except command.AsyncCommandError as e:
         if recorder is not None:
             assert event_id is not None

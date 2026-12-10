@@ -149,6 +149,8 @@ pub struct OpenedFilesState {
     device_inspect_status: Option<Arc<InputDeviceStatus>>,
     #[cfg(test)]
     on_dispatch_hook: Option<Box<dyn FnMut(&[uapi::input_event]) + Send>>,
+    #[cfg(test)]
+    on_reset_hook: Option<Box<dyn FnMut() + Send>>,
 }
 
 impl Default for OpenedFilesState {
@@ -160,6 +162,8 @@ impl Default for OpenedFilesState {
             device_inspect_status: None,
             #[cfg(test)]
             on_dispatch_hook: None,
+            #[cfg(test)]
+            on_reset_hook: None,
         }
     }
 }
@@ -185,6 +189,10 @@ impl OpenedFilesState {
         self.has_been_opened = false;
         self.buffered_events.clear();
         self.device_inspect_status = None;
+        #[cfg(test)]
+        if let Some(hook) = &mut self.on_reset_hook {
+            hook();
+        }
     }
 
     #[cfg(test)]
@@ -193,6 +201,11 @@ impl OpenedFilesState {
         hook: impl FnMut(&[uapi::input_event]) + Send + 'static,
     ) {
         self.on_dispatch_hook = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_reset_hook(&mut self, hook: impl FnMut() + Send + 'static) {
+        self.on_reset_hook = Some(Box::new(hook));
     }
 
     pub fn on_file_opened(&mut self, file: &Arc<InputFile>) {
@@ -560,10 +573,14 @@ impl InputEventsRelay {
     }
 
     fn remove_device(&mut self, current_task: &CurrentTask, device_id: DeviceId) {
-        if let Some(device_state) = self.devices.remove(&device_id) {
-            if let Some(starnix_device) = device_state.starnix_device {
+        if let Some(mut device_state) = self.devices.remove(&device_id) {
+            if let Some(starnix_device) = device_state.starnix_device.take() {
                 InputDevice::unregister(current_task, starnix_device);
             }
+            // Drop `device_state` (and its `shared_lease`) before `update_num_devices()` so
+            // `SharedRelayLease::drop()` calls `release_from_relay()` and resets shared
+            // `OpenedFilesState` before observers see the decremented device count.
+            drop(device_state);
             self.update_num_devices();
         }
     }
@@ -1144,6 +1161,9 @@ impl InputEventsRelay {
                     complete => break,
                 }
             }
+            // Release the relay's `Arc<DirectInputManager>` before `self` (and its
+            // `SharedRelayLease`s) drops when the relay task exits.
+            drop(direct_input_manager);
         };
         let req = SpawnRequestBuilder::new()
             .with_debug_name("input-event-relay")
@@ -6125,7 +6145,7 @@ mod test {
             // end alive so it does not disconnect via PEER_CLOSED.
             let (device_proxy, _device_server) =
                 fidl::endpoints::create_proxy::<fir::InputDeviceMarker>();
-            direct_input
+            let direct_dev_id = direct_input
                 .add_device_with_descriptor_and_options(
                     device_proxy,
                     make_direct_touch_descriptor(),
@@ -6137,6 +6157,15 @@ mod test {
                 .await
                 .expect("add correlated direct device");
 
+            let shared_open_files = direct_input.device(direct_dev_id).unwrap().open_files;
+            let observed_strong_count = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+            let observed_strong_count_clone = observed_strong_count.clone();
+            let direct_input_weak = Arc::downgrade(&direct_input);
+            shared_open_files.lock().set_on_reset_hook(move || {
+                observed_strong_count_clone
+                    .store(direct_input_weak.strong_count(), Ordering::SeqCst);
+            });
+
             assert!(shared.relay_active(SOURCE_RELAY_AND_DIRECT));
             assert_eq!(shared.direct_count(SOURCE_RELAY_AND_DIRECT), 1);
             assert!(shared.relay_active(SOURCE_RELAY_ONLY));
@@ -6146,13 +6175,20 @@ mod test {
             // relay loop terminates and drops `InputEventsRelay`.
             drop(relay_env);
 
-            while shared.contains(SOURCE_RELAY_ONLY) || shared.relay_active(SOURCE_RELAY_AND_DIRECT)
+            while shared.contains(SOURCE_RELAY_ONLY)
+                || shared.relay_active(SOURCE_RELAY_AND_DIRECT)
+                || Arc::strong_count(&direct_input) > 1
             {
                 fuchsia_async::Timer::new(fuchsia_async::MonotonicInstant::after(
                     zx::MonotonicDuration::from_millis(1),
                 ))
                 .await;
             }
+
+            // `InputEventsRelay::start_relays()` must drop its `Arc<DirectInputManager>` before
+            // dropping `self` (and its `SharedRelayLease`s), so `direct_input`'s strong count
+            // is already 1 when `reset_for_relay_removal()` runs.
+            assert_eq!(observed_strong_count.load(Ordering::SeqCst), 1);
 
             // SOURCE_RELAY_ONLY must be evicted, while SOURCE_RELAY_AND_DIRECT stays alive with
             // `direct_count == 1` until `DirectInputManager` drops.
@@ -6274,6 +6310,49 @@ mod test {
             drop(relay);
             assert!(!shared.contains(SOURCE_ID));
             assert_eq!(shared.len(), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_remove_device_drops_shared_lease_before_updating_num_devices() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel().clone();
+            let direct_input = DirectInputManager::new(Arc::downgrade(&kernel), None, None);
+            let shared = direct_input.shared_source_devices();
+
+            let (mut relay, relay_handle) = new_input_relay();
+            relay.shared_source_devices = Some(shared.clone());
+
+            const SOURCE_ID: u32 = 82;
+            register_and_add_device(
+                &current_task,
+                &mut relay,
+                SOURCE_ID,
+                fidl_fuchsia_ui_input::DeviceDescriptor {
+                    touch: Some(fidl_fuchsia_ui_input::TouchDescriptor::default()),
+                    ..Default::default()
+                },
+                1080,
+                2400,
+            )
+            .expect("register relay device");
+            assert_eq!(relay_handle.num_devices(), 1);
+
+            let direct_lease = shared.acquire_for_direct(SOURCE_ID);
+            let observed_num_devices = Arc::new(AtomicU64::new(u64::MAX));
+            let observed_num_devices_clone = observed_num_devices.clone();
+            let relay_handle_clone = relay_handle.clone();
+            direct_lease.open_files().lock().set_on_reset_hook(move || {
+                observed_num_devices_clone
+                    .store(relay_handle_clone.num_devices(), Ordering::SeqCst);
+            });
+
+            relay.remove_device(&current_task, SOURCE_ID);
+
+            assert_eq!(observed_num_devices.load(Ordering::SeqCst), 1);
+            assert_eq!(relay_handle.num_devices(), 0);
+            assert!(!shared.relay_active(SOURCE_ID));
         })
         .await;
     }

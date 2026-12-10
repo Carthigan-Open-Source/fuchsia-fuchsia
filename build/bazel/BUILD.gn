@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//boards/vim3/args.gni")
 import("//build/assembly/developer_overrides.gni")
 import("//build/bazel/bazel_action.gni")
 import("//build/bazel/bazel_content_hashes.gni")
@@ -112,20 +111,6 @@ generated_file("gn_build_variables_for_bazel") {
       location = declaration
     },
   ]
-
-  # LINT.IfChange
-  declaration = "//boards/vim3/args.gni"
-  import(declaration)
-  contents += [
-    {
-      name = "use_vim3_dml"
-      value = use_vim3_dml
-      type = "bool"
-      location = declaration
-    },
-  ]
-
-  # LINT.ThenChange(//boards/vim3/args.gni)
 
   # LINT.IfChange
   declaration = "//src/lib/fuchsia-sync/build/args.gni"
@@ -571,6 +556,20 @@ generated_file("gn_build_variables_for_bazel") {
 
   # LINT.ThenChange(//build/config/zircon/levels.gni:zx_assert_level)
 
+  # LINT.IfChange(internal_access)
+  declaration = "//build/cipd.gni"
+  import(declaration)
+  contents += [
+    {
+      name = "internal_access"
+      value = internal_access
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//build/cipd.gni:internal_access)
+
   # LINT.IfChange(clang)
   declaration = "//build/config/clang/clang.gni"
   import(declaration)
@@ -608,6 +607,68 @@ generated_file("gn_build_variables_for_bazel") {
   ]
 
   # LINT.ThenChange(//build/config/clang/clang.gni:clang)
+
+  # BEGIN profile/config.gni
+  # LINT.IfChange(profile_config)
+  declaration = "//build/config/profile/config.gni"
+  import(declaration)
+
+  _rebased_profile_source_files_list_files = []
+  foreach(f, profile_source_files_list_files) {
+    _rebased_profile_source_files_list_files += [ rebase_path(f, "//") ]
+  }
+  _rebased_pgo_profile_path = ""
+  if (pgo_profile_path != "") {
+    _rebased_pgo_profile_path = rebase_path(pgo_profile_path, root_build_dir)
+  }
+
+  contents += [
+    {
+      name = "profile_source_files"
+      value = profile_source_files
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "dont_profile_source_files"
+      value = dont_profile_source_files
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "profile_source_files_list_files"
+      value = _rebased_profile_source_files_list_files
+      type = "array_of_strings"
+      location = declaration
+    },
+    {
+      name = "pgo_profile_path"
+      value = _rebased_pgo_profile_path
+      type = "string"
+      location = declaration
+    },
+    {
+      name = "profile_has_c_files"
+      value = profile_has_c_files
+      type = "bool"
+      location = declaration
+    },
+    {
+      name = "profile_has_rust_files"
+      value = profile_has_rust_files
+      type = "bool"
+      location = declaration
+    },
+    {
+      name = "is_selective_coverage"
+      value = is_selective_coverage
+      type = "bool"
+      location = declaration
+    },
+  ]
+
+  # LINT.ThenChange(//build/config/profile/config.gni:profile_config)
+  # END profile/config.gni
 
   # BEGIN sanitizer_default_options.gni
   # LINT.IfChange(sanitizer_default_options)
@@ -856,10 +917,20 @@ if (current_toolchain == default_toolchain) {
     ]
   }
 
+  # Unlike bazel_args_json above, evaluate default configs in the base
+  # non-variant toolchains ($default_toolchain and $host_toolchain):
+  # - Variant configs are injected conditionally via
+  #   //build/config:default_variant_build_flags (using select() on
+  #   variant_features) rather than statically from toolchain_variant.configs,
+  #   so they are not applied unconditionally or duplicated.
+  # - Base configs removed by toolchain_variant.remove_common_configs (such as
+  #   no_rtti, icf, and default_frame_pointers) must remain in
+  #   default_build_flags so targets transitioning out of a variant (via
+  #   exclude_toolchain_tags or disable_instrumentation) retain them.
   group("bazel_default_configs_json") {
     deps = [
-      "//build/bazel/config:bazel_default_configs_json($fuchsia_default_variant_toolchain)",
-      "//build/bazel/config:bazel_default_configs_json($host_default_variant_toolchain)",
+      "//build/bazel/config:bazel_default_configs_json($default_toolchain)",
+      "//build/bazel/config:bazel_default_configs_json($host_toolchain)",
     ]
   }
 }

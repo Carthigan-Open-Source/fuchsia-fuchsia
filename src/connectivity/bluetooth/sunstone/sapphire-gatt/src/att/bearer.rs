@@ -245,6 +245,12 @@ where
                 .expect("staged_buf contains valid ATT packet"),
         )
     }
+
+    /// Discards the currently staged ATT packet, if one is staged.
+    pub fn discard_staged_packet(&mut self) {
+        self.staged_buf.clear();
+    }
+
     /// Pulls the next incoming SDU from the channel, validates the header invariants,
     /// and returns a structured zero-copy reference to the parsed ATT Packet.
     pub async fn next_packet<'a>(

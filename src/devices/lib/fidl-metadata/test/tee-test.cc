@@ -12,9 +12,11 @@ using tee_thread_config_t = fidl_metadata::tee::CustomThreadConfig;
 
 static void check_encodes(
     uint32_t thread_count,
-    const cpp20::span<const fidl_metadata::tee::CustomThreadConfig> thread_configs) {
+    const cpp20::span<const fidl_metadata::tee::CustomThreadConfig> thread_configs,
+    const cpp20::span<const fidl_metadata::tee::raw_uuid_t> driver_allowed_trusted_apps = {}) {
   // Encode.
-  auto result = fidl_metadata::tee::TeeMetadataToFidl(thread_count, thread_configs);
+  auto result = fidl_metadata::tee::TeeMetadataToFidl(thread_count, thread_configs,
+                                                      driver_allowed_trusted_apps);
   ASSERT_OK(result.status_value());
   std::vector<uint8_t>& data = result.value();
 
@@ -53,6 +55,23 @@ static void check_encodes(
                 0);
     }
   }
+
+  if (driver_allowed_trusted_apps.empty()) {
+    ASSERT_FALSE(metadata.has_driver_allowed_trusted_apps());
+  } else {
+    ASSERT_TRUE(metadata.has_driver_allowed_trusted_apps());
+    auto allowed_apps = metadata.driver_allowed_trusted_apps();
+    ASSERT_EQ(allowed_apps.size(), driver_allowed_trusted_apps.size());
+    for (size_t i = 0; i < driver_allowed_trusted_apps.size(); ++i) {
+      ASSERT_EQ(allowed_apps[i].time_low, driver_allowed_trusted_apps[i].time_low);
+      ASSERT_EQ(allowed_apps[i].time_mid, driver_allowed_trusted_apps[i].time_mid);
+      ASSERT_EQ(allowed_apps[i].time_hi_and_version,
+                driver_allowed_trusted_apps[i].time_hi_and_version);
+      ASSERT_EQ(memcmp(allowed_apps[i].clock_seq_and_node.data(),
+                       driver_allowed_trusted_apps[i].clock_seq_and_node, 8),
+                0);
+    }
+  }
 }
 
 TEST(TeeMetadataTest, TestEncodeNoTrustedApps) {
@@ -78,4 +97,14 @@ TEST(TeeMetadataTest, TestEncodeManyThreads) {
 TEST(TeeMetadataTest, TestEncodeNoCustomThreads) {
   ASSERT_NO_FATAL_FAILURE(
       check_encodes(1, cpp20::span<const fidl_metadata::tee::CustomThreadConfig>()));
+}
+
+TEST(TeeMetadataTest, TestEncodeDriverAllowedTrustedApps) {
+  static const fidl_metadata::tee::raw_uuid_t kAllowedApps[] = {
+      {0x2c1a33c0, 0x44cc, 0x11e5, {0xbc, 0x3b, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b}},
+      {0x526fc4fc, 0x7ee6, 0x4a12, {0x96, 0xe3, 0x83, 0xda, 0x95, 0x65, 0xbc, 0xe8}},
+  };
+
+  ASSERT_NO_FATAL_FAILURE(
+      check_encodes(2, cpp20::span<const fidl_metadata::tee::CustomThreadConfig>(), kAllowedApps));
 }

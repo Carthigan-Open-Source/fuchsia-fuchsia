@@ -29,6 +29,7 @@ use strum_macros::{Display, EnumIter, EnumString};
 use wlan_common::bss::{self, BssDescription};
 use wlan_common::scan::{Compatibility, CompatibilityExt as _, Compatible};
 use wlan_common::security::SecurityDescriptor;
+use wlan_power_manager::WakeLease;
 use wlan_telemetry::{TelemetryEvent, TelemetrySender};
 
 /// A long amount of time that a scan should be able to finish within. If a scan takes longer than
@@ -308,15 +309,17 @@ pub(crate) struct ConnectSuccess {
     pub transaction_stream: fidl_sme::ConnectTransactionEventStream,
     /// If the connected network is OWE transition, include the SSID to report for the connection.
     pub ssid_if_owe_transition: Option<Ssid>,
+    pub wake_lease: Option<WakeLease>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ConnectFail {
     pub bss: Box<BssDescription>,
     pub status_code: fidl_ieee80211::StatusCode,
     pub is_credential_rejected: bool,
     pub timed_out: bool,
     pub is_owe_transition: bool,
+    pub wake_lease: Option<WakeLease>,
 }
 
 #[derive(Debug)]
@@ -372,7 +375,7 @@ pub(crate) struct ConnectedNetwork {
 #[async_trait]
 pub(crate) trait ClientIface: Sync + Send {
     async fn query(&self) -> Result<fidl_device_service::QueryIfaceResponse, Error>;
-    async fn trigger_scan(&self, ssid: Option<&Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error>;
+    async fn trigger_scan(&self, ssids: Vec<Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error>;
     async fn abort_scan(&self) -> Result<(), Error>;
     fn get_last_scan_results(&self) -> Vec<fidl_sme::ScanResult>;
     async fn connect_to_network(
@@ -386,7 +389,13 @@ pub(crate) trait ClientIface: Sync + Send {
     async fn disconnect(&self) -> Result<(), Error>;
     fn get_connected_network(&self) -> Option<ConnectedNetwork>;
 
-    fn on_disconnect(&self, info: &fidl_sme::DisconnectSource);
+    fn on_disconnect(&self, bssid: Bssid, info: &fidl_sme::DisconnectSource);
+    fn report_disconnect(
+        &self,
+        bssid: Bssid,
+        source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    );
     fn on_rssi_threshold_breached(&self, rssi_dbm: i8);
     async fn set_bt_coexistence_mode(
         &self,
@@ -675,7 +684,7 @@ impl SmeClientIface {
             vec![]
         };
 
-        match self.trigger_scan(Some(&owe_ie.ssid), scan_channels).await? {
+        match self.trigger_scan(vec![owe_ie.ssid.clone()], scan_channels).await? {
             ScanEnd::Complete => info!("OWE transition active scan completed"),
             ScanEnd::Cancelled => {
                 warn!(
@@ -716,18 +725,19 @@ impl ClientIface for SmeClientIface {
         self.last_scan_results.lock().update(fasync::BootInstant::now(), results);
     }
 
-    /// Trigger a scan with the given SSID and channels.
+    /// Trigger a scan with the given SSIDs and channels.
     ///
-    /// If an SSID is provided, an active scan will be performed. Otherwise, a passive scan
+    /// If SSIDs are provided, an active scan will be performed. Otherwise, a passive scan
     /// will be performed. If channels to scan on are not provided, the scan will be performed over
     /// all supported channels.
-    async fn trigger_scan(&self, ssid: Option<&Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error> {
-        let scan_request = match ssid {
-            Some(ssid) => fidl_sme::ScanRequest::Active(fidl_sme::ActiveScanRequest {
-                ssids: vec![ssid.to_vec()],
+    async fn trigger_scan(&self, ssids: Vec<Ssid>, channels: Vec<u8>) -> Result<ScanEnd, Error> {
+        let scan_request = if ssids.is_empty() {
+            fidl_sme::ScanRequest::Passive(fidl_sme::PassiveScanRequest { channels })
+        } else {
+            fidl_sme::ScanRequest::Active(fidl_sme::ActiveScanRequest {
+                ssids: ssids.into_iter().map(|s| s.to_vec()).collect(),
                 channels,
-            }),
-            None => fidl_sme::ScanRequest::Passive(fidl_sme::PassiveScanRequest { channels }),
+            })
         };
         let (abort_sender, mut abort_receiver) = oneshot::channel();
         *self.scan_abort_signal.lock() = Some(abort_sender);
@@ -796,7 +806,7 @@ impl ClientIface for SmeClientIface {
         };
         if refresh_scan {
             info!("Scan results too old or no results available. Starting a connect scan");
-            match self.trigger_scan(None, vec![]).await {
+            match self.trigger_scan(vec![], vec![]).await {
                 Ok(ScanEnd::Complete) => info!("Connect scan completed"),
                 Ok(ScanEnd::Cancelled) => bail!("Connect scan was cancelled"),
                 Err(e) => bail!("Connect scan failed: {}", e),
@@ -873,16 +883,21 @@ impl ClientIface for SmeClientIface {
                     source: wlan_telemetry::TimeoutSource::Connect,
                 });
                 (
-                    Ok(fidl_sme::ConnectResult {
-                        code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
-                        is_credential_rejected: false,
-                        is_reconnect: false,
-                    }),
+                    Ok((
+                        fidl_sme::ConnectResult {
+                            code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
+                            is_credential_rejected: false,
+                            is_reconnect: false,
+                        },
+                        // No baton is received from SME on a connect timeout; the sole caller
+                        // (`SupplicantStaNetworkRequest::Select`) already holds its own wake lease.
+                        None,
+                    )),
                     true,
                 )
             })
             .await;
-        let sme_result = sme_result?;
+        let (sme_result, wake_lease) = sme_result?;
 
         info!("Received connect result from SME: {:?}", sme_result);
         if sme_result.code == fidl_ieee80211::StatusCode::Success {
@@ -895,6 +910,7 @@ impl ClientIface for SmeClientIface {
                 bss: Box::new(bss_description),
                 transaction_stream: stream,
                 ssid_if_owe_transition,
+                wake_lease,
             }))
         } else {
             let is_owe_transition = ssid_if_owe_transition.is_some();
@@ -905,6 +921,7 @@ impl ClientIface for SmeClientIface {
                 is_credential_rejected: sme_result.is_credential_rejected,
                 timed_out,
                 is_owe_transition,
+                wake_lease,
             }))
         }
     }
@@ -930,8 +947,17 @@ impl ClientIface for SmeClientIface {
         self.connected_network.lock().clone()
     }
 
-    fn on_disconnect(&self, _info: &fidl_sme::DisconnectSource) {
-        *self.connected_network.lock() = None;
+    fn on_disconnect(&self, bssid: Bssid, _info: &fidl_sme::DisconnectSource) {
+        let _ = self.connected_network.lock().take_if(|n| n.bssid == bssid);
+    }
+
+    fn report_disconnect(
+        &self,
+        bssid: Bssid,
+        source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    ) {
+        self.bss_scorer.report_disconnect(bssid, source, connected_duration);
     }
 
     fn on_rssi_threshold_breached(&self, rssi_dbm: i8) {
@@ -1230,15 +1256,15 @@ fn find_matching_network_in_scan(
 /// TODO(https://fxbug.dev/42084621): Function taken from wlancfg. Dedupe later.
 async fn wait_for_connect_result(
     stream: &mut fidl_sme::ConnectTransactionEventStream,
-) -> Result<fidl_sme::ConnectResult, Error> {
+) -> Result<(fidl_sme::ConnectResult, Option<WakeLease>), Error> {
     loop {
         let stream_fut = stream.try_next();
         match stream_fut
             .await
             .map_err(|e| format_err!("Failed to receive connect result from sme: {:?}", e))?
         {
-            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
-                return Ok(result);
+            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, wake_lease }) => {
+                return Ok((result, wake_lease.map(WakeLease::from_token)));
             }
             Some(other) => {
                 info!(
@@ -1343,6 +1369,7 @@ pub mod test_utils {
     pub enum ClientIfaceCall {
         Query,
         TriggerScan {
+            ssids: Vec<Ssid>,
             channels: Vec<u8>,
         },
         AbortScan,
@@ -1358,7 +1385,13 @@ pub mod test_utils {
         Disconnect,
         GetConnectedNetwork,
         OnDisconnect {
+            bssid: Bssid,
             info: fidl_sme::DisconnectSource,
+        },
+        ReportDisconnect {
+            bssid: Bssid,
+            source: fidl_sme::DisconnectSource,
+            connected_duration: zx::BootDuration,
         },
         OnRssiThresholdBreached {
             rssi_dbm: i8,
@@ -1396,6 +1429,7 @@ pub mod test_utils {
         pub calls: Arc<Mutex<Vec<ClientIfaceCall>>>,
         pub connect_success: Mutex<bool>,
         pub connect_fail: Mutex<Option<ConnectFail>>,
+        pub connect_wake_lease: Mutex<Option<WakeLease>>,
         pub connected_network: Mutex<Option<ConnectedNetwork>>,
         pub scan_results: Mutex<Vec<fidl_sme::ScanResult>>,
         pub signal_report: Mutex<Option<fidl_stats::SignalReport>>,
@@ -1415,6 +1449,7 @@ pub mod test_utils {
                 calls: Arc::new(Mutex::new(vec![])),
                 connect_success: Mutex::new(true),
                 connect_fail: Mutex::new(None),
+                connect_wake_lease: Mutex::new(None),
                 connected_network: Mutex::new(None),
                 scan_results: Mutex::new(vec![fake_scan_result()]),
                 signal_report: Mutex::new(None),
@@ -1449,10 +1484,10 @@ pub mod test_utils {
 
         async fn trigger_scan(
             &self,
-            _ssid: Option<&Ssid>,
+            ssids: Vec<Ssid>,
             channels: Vec<u8>,
         ) -> Result<ScanEnd, Error> {
-            self.calls.lock().push(ClientIfaceCall::TriggerScan { channels });
+            self.calls.lock().push(ClientIfaceCall::TriggerScan { ssids, channels });
             let scan_end_receiver = self.scan_end_receiver.lock().take();
             match scan_end_receiver {
                 Some(receiver) => receiver.await.expect("scan_end_signal failed"),
@@ -1502,7 +1537,9 @@ pub mod test_utils {
                 let _ = rx.next().await;
                 *self.connect_yielding_rx.lock() = Some(rx);
             }
-            if let Some(fail) = self.connect_fail.lock().clone() {
+            let wake_lease = self.connect_wake_lease.lock().take();
+            if let Some(mut fail) = self.connect_fail.lock().take() {
+                fail.wake_lease = fail.wake_lease.or(wake_lease);
                 return Ok(ConnectResult::Fail(fail));
             }
             if *self.connect_success.lock() {
@@ -1517,6 +1554,7 @@ pub mod test_utils {
                     )),
                     transaction_stream: proxy.take_event_stream(),
                     ssid_if_owe_transition: None,
+                    wake_lease,
                 }))
             } else {
                 Ok(ConnectResult::Fail(ConnectFail {
@@ -1528,6 +1566,7 @@ pub mod test_utils {
                     is_credential_rejected: false,
                     timed_out: false,
                     is_owe_transition: false,
+                    wake_lease,
                 }))
             }
         }
@@ -1542,8 +1581,21 @@ pub mod test_utils {
             self.connected_network.lock().clone()
         }
 
-        fn on_disconnect(&self, info: &fidl_sme::DisconnectSource) {
-            self.calls.lock().push(ClientIfaceCall::OnDisconnect { info: *info });
+        fn on_disconnect(&self, bssid: Bssid, info: &fidl_sme::DisconnectSource) {
+            self.calls.lock().push(ClientIfaceCall::OnDisconnect { bssid, info: *info });
+        }
+
+        fn report_disconnect(
+            &self,
+            bssid: Bssid,
+            source: &fidl_sme::DisconnectSource,
+            connected_duration: zx::BootDuration,
+        ) {
+            self.calls.lock().push(ClientIfaceCall::ReportDisconnect {
+                bssid,
+                source: *source,
+                connected_duration,
+            });
         }
 
         fn on_rssi_threshold_breached(&self, rssi_dbm: i8) {
@@ -1929,7 +1981,7 @@ pub mod test_utils {
 mod tests {
     use assert_matches::assert_matches;
 
-    use fidl_ieee80211::WlanBand::TwoGhz;
+    use fidl_ieee80211::WlanBand::{FiveGhz, TwoGhz};
     use std::pin::pin;
 
     use super::test_utils::{FAKE_IFACE_CAPABILITIES, FAKE_IFACE_RESPONSE};
@@ -1944,7 +1996,7 @@ mod tests {
     use wlan_common::channel::{Bandwidth, Channel};
     use wlan_common::test_utils::ExpectWithin;
     use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
-    use wlan_common::{fake_fidl_bss_description, ie};
+    use wlan_common::{fake_bss_description, fake_fidl_bss_description, ie};
     #[allow(
         clippy::single_component_path_imports,
         reason = "mass allow for https://fxbug.dev/381896734"
@@ -2547,11 +2599,42 @@ mod tests {
     fn test_trigger_scan_success() {
         let mut test_values = setup_test_manager_with_iface();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
-        let (_req, responder) = assert_matches!(
+        let (req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
             Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
+        assert_matches!(
+            req,
+            fidl_sme::ScanRequest::Passive(passive_req) if passive_req.channels.is_empty()
+        );
+        let result = wlan_common::scan::write_vmo(vec![test_utils::fake_scan_result()])
+            .expect("Failed to write scan VMO");
+        responder.send(Ok(result)).expect("Failed to send result");
+        assert_matches!(
+            test_values.exec.run_until_stalled(&mut scan_fut),
+            Poll::Ready(Ok(ScanEnd::Complete))
+        );
+        assert_eq!(test_values.iface.get_last_scan_results().len(), 1);
+    }
+
+    #[test_case(vec![Ssid::try_from("Foo").unwrap()], vec![b"Foo".to_vec()]; "named ssid")]
+    #[test_case(vec![Ssid::empty()], vec![vec![]]; "wildcard ssid")]
+    fn test_trigger_scan_active_success(ssids: Vec<Ssid>, expected_ssids: Vec<Vec<u8>>) {
+        let mut test_values = setup_test_manager_with_iface();
+        assert!(test_values.iface.get_last_scan_results().is_empty());
+        let mut scan_fut = test_values.iface.trigger_scan(ssids, vec![1, 6]);
+        assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
+        let (req, responder) = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Scan { req, responder }))) => (req, responder));
+        match req {
+            fidl_sme::ScanRequest::Active(active_req) => {
+                assert_eq!(active_req.ssids, expected_ssids);
+                assert_eq!(active_req.channels, vec![1, 6]);
+            }
+            fidl_sme::ScanRequest::Passive(_) => panic!("expected active scan request"),
+        }
         let result = wlan_common::scan::write_vmo(vec![test_utils::fake_scan_result()])
             .expect("Failed to write scan VMO");
         responder.send(Ok(result)).expect("Failed to send result");
@@ -2565,7 +2648,7 @@ mod tests {
     #[test]
     fn test_trigger_scan_failure() {
         let mut test_values = setup_test_manager_with_iface();
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2577,7 +2660,7 @@ mod tests {
     #[test]
     fn test_trigger_scan_cancelled() {
         let mut test_values = setup_test_manager_with_iface();
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2595,7 +2678,7 @@ mod tests {
     fn test_abort_scan() {
         let mut test_values = setup_test_manager_with_iface();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, _responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -2616,7 +2699,7 @@ mod tests {
     fn test_trigger_scan_timeout() {
         let mut test_values = setup_test_manager_with_iface_and_fake_time();
         assert!(test_values.iface.get_last_scan_results().is_empty());
-        let mut scan_fut = test_values.iface.trigger_scan(None, vec![]);
+        let mut scan_fut = test_values.iface.trigger_scan(vec![], vec![]);
         assert_matches!(test_values.exec.run_until_stalled(&mut scan_fut), Poll::Pending);
         let (_req, _responder) = assert_matches!(
             test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
@@ -3553,6 +3636,31 @@ mod tests {
         Bssid::from([1, 2, 3, 4, 5, 6]);
         "recent_connect_failure"
     )]
+    #[test_case(
+        vec![
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [1, 2, 3, 4, 5, 6],
+                channel: Channel::new(44, Bandwidth::Cbw40, FiveGhz),
+                rssi_dbm: -45,
+            ),
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [2, 3, 4, 5, 6, 7],
+                channel: Channel::new(1, Bandwidth::Cbw20, TwoGhz),
+                rssi_dbm: -30,
+            ),
+            fake_fidl_bss_description!(Open,
+                ssid: Ssid::try_from("foo").unwrap(),
+                bssid: [3, 4, 5, 6, 7, 8],
+                channel: Channel::new(1, Bandwidth::Cbw20, TwoGhz),
+                rssi_dbm: -50,
+            ),
+        ],
+        None,
+        Bssid::from([1, 2, 3, 4, 5, 6]);
+        "5ghz_bonus"
+    )]
     #[fuchsia::test(add_test_attr = false)]
     fn test_connect_to_network_bss_selection(
         scan_bss_descriptions: Vec<fidl_ieee80211::BssDescription>,
@@ -3651,16 +3759,72 @@ mod tests {
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_on_disconnect() {
         let test_values = setup_test_manager_with_iface();
 
-        *test_values.iface.connected_network.lock() = Some(test_utils::fake_connected_network());
+        let connected_network = test_utils::fake_connected_network();
+        let connected_bssid = connected_network.bssid;
+        let other_bssid = Bssid::from([9, 9, 9, 9, 9, 9]);
+        *test_values.iface.connected_network.lock() = Some(connected_network);
         assert_matches!(test_values.iface.get_connected_network(), Some(_));
-        test_values.iface.on_disconnect(&fidl_sme::DisconnectSource::User(
-            fidl_sme::UserDisconnectReason::Unknown,
-        ));
+
+        // A stale disconnect for a different BSSID should not clear the current connection.
+        test_values.iface.on_disconnect(
+            other_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+        );
+        assert_eq!(
+            test_values.iface.get_connected_network().map(|n| n.bssid),
+            Some(connected_bssid)
+        );
+
+        // A disconnect matching the current BSSID clears the connected network.
+        test_values.iface.on_disconnect(
+            connected_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+        );
         assert_matches!(test_values.iface.get_connected_network(), None);
+    }
+
+    #[fuchsia::test]
+    fn test_report_disconnect() {
+        let test_values = setup_test_manager_with_iface();
+
+        let disconnected_bssid = Bssid::from([1, 2, 3, 4, 5, 6]);
+        let active_bssid = Bssid::from([7, 8, 9, 10, 11, 12]);
+        let disconnected_bss = fake_bss_description!(
+            Open,
+            bssid: disconnected_bssid.to_array(),
+            rssi_dbm: -50,
+        );
+        let active_bss = fake_bss_description!(
+            Open,
+            bssid: active_bssid.to_array(),
+            rssi_dbm: -50,
+        );
+        // Even if connected_network has already moved on to another BSSID, the penalty must be
+        // attributed to the explicitly passed disconnecting BSSID.
+        *test_values.iface.connected_network.lock() =
+            Some(ConnectedNetwork { bssid: active_bssid, ..test_utils::fake_connected_network() });
+
+        test_values.iface.report_disconnect(
+            disconnected_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert_eq!(test_values.iface.bss_scorer.score_bss(&disconnected_bss), -50);
+
+        test_values.iface.report_disconnect(
+            disconnected_bssid,
+            &fidl_sme::DisconnectSource::Ap(fidl_sme::DisconnectCause {
+                mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
+                reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+            }),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert!(test_values.iface.bss_scorer.score_bss(&disconnected_bss) < -50);
+        assert_eq!(test_values.iface.bss_scorer.score_bss(&active_bss), -50);
     }
 
     #[test]
@@ -5048,5 +5212,66 @@ mod tests {
         let t2 = t1 + SCAN_CACHE_AGE_LIMIT + zx::BootDuration::from_seconds(5);
         cache.update(t2, vec![]);
         assert!(cache.get_valid_results(t2).is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_connect_to_network_preserves_wake_lease() {
+        let mut test_values = setup_test_manager_with_iface();
+        let bss_description = fake_fidl_bss_description!(
+            Open,
+            ssid: Ssid::try_from("foo").unwrap(),
+            bssid: [1, 2, 3, 4, 5, 6],
+            rssi_dbm: -30,
+        );
+        test_values.iface.update_last_scan_results(vec![fidl_sme::ScanResult {
+            bss_description,
+            compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                mutual_security_protocols: vec![fidl_security::Protocol::Open],
+            }),
+            timestamp_nanos: 1,
+        }]);
+
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        let connect_txn = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { txn: Some(txn), .. }))) => txn
+        );
+
+        let (wake_lease, wake_lease_peer) = zx::EventPair::create();
+        let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
+        connect_txn_handle
+            .send_on_connect_result(
+                &fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_credential_rejected: false,
+                    is_reconnect: false,
+                },
+                Some(wake_lease),
+            )
+            .expect("failed to send connect result");
+
+        let connected_result = assert_matches!(
+            test_values.exec.run_until_stalled(&mut connect_fut),
+            Poll::Ready(Ok(ConnectResult::Success(r))) => r
+        );
+        assert!(connected_result.wake_lease.is_some());
+        assert_eq!(
+            wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(zx::Signals::empty())
+        );
+        drop(connected_result);
+        assert_eq!(
+            wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
     }
 }

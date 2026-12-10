@@ -35,6 +35,7 @@ cc_test_executable("fake-bti-test-bin") {
   output_name = "fake-bti-test"
   deps = [
     "//src/devices/testing/fake-bti",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
@@ -47,9 +48,4 @@ fuchsia_unittest_package("fake-bti-test") {
   package_name = "fake-bti-test-gn"
   component_name = "fake-bti-test"
   deps = [ ":fake-bti-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-    "//src/devices/testing/fake-bti:*",
-  ]
 }

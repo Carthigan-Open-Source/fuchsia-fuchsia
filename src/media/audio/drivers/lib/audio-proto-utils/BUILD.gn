@@ -60,8 +60,4 @@ fuchsia_unittest_package("audio-proto-utils-tests") {
   package_name = "audio-proto-utils-tests-gn"
   component_name = "audio-proto-utils-tests"
   deps = [ ":audio-proto-utils-unit-tests" ]
-  visibility = [
-    ":*",
-    "//src/media:*",
-  ]
 }

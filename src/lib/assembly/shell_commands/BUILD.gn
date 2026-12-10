@@ -70,9 +70,5 @@ if (is_host) {
              "//third_party/rust_crates:camino",
              "//tools/lib/cml",
            ] + [ "//third_party/rust_crates:tempfile" ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

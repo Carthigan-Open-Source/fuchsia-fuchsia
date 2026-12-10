@@ -101,8 +101,4 @@ rustc_test(
 fx_unittest_package(
     name = "surpass-tests",
     unit_tests = [":surpass_test"],
-    visibility = [
-        "//src/graphics:__pkg__",
-        "//src/graphics/lib/compute:__pkg__",
-    ],
 )

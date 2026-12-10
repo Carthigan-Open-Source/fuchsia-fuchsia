@@ -2,6 +2,20 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load(
+    "//build/bazel/rules/components:cml_shard.bzl",
+    "cml_shard",
+)
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
@@ -25,4 +39,76 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    binary_name = "devfs",
+    build_flags = ["//build/config/rust:bootfs"],
+    edition = "2024",
+    deps = [
+        ":lib",
+        "//sdk/fidl/fuchsia.process:fuchsia.process_rust",
+        "//src/lib/fdio/rust:fdio",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-runtime",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    binary = ":bin",
+    binary_name = "devfs",
+)
+
+cml_shard(
+    name = "meta/devfs-base.shard",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    shard = "meta/devfs-base.shard.cml",
+)
+
+fx_component_manifest(
+    name = "component_manifest",
+    component_name = "devfs",
+    includes = [":meta/devfs-base.shard"],
+    manifest = "meta/devfs.cml",
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":component_manifest",
+)
+
+# Used for /bootstrap/devfs-with-pkg since that component should not be marked
+# `main_process_critical`.
+fx_component_manifest(
+    name = "component_non_critical_manifest",
+    component_name = "devfs-pkg",
+    includes = [":meta/devfs-base.shard"],
+    manifest = "meta/devfs-pkg.cml",
+)
+
+fx_component(
+    name = "component-non-critical",
+    compiled_manifest = ":component_non_critical_manifest",
+)
+
+# This would be testonly, but //sdk/lib/driver_test_realm is not.
+fx_component_manifest(
+    name = "component_for_test_manifest",
+    component_name = "devfs",
+    includes = [":meta/devfs-base.shard"],
+    manifest = "meta/devfs-test.cml",
+)
+
+fx_component(
+    name = "component-for-test",
+    compiled_manifest = ":component_for_test_manifest",
+    visibility = ["//:__subpackages__"],
+    deps = [":bin_packaged"],
 )

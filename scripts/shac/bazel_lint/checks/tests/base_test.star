@@ -9,7 +9,7 @@ predeclared `testing` module to Starlark files ending in `_test.star`.
 """
 
 # Mark the check's allowlist file as deleted in the virtual test root so shac
-# detaches `scripts/shac/bazel_lint/allowlists/` from the real checkout and
+# detaches `build/bazel/shac/allowlists/` from the real checkout and
 # removes `<check_name>.json` if present on disk. This ensures unit tests run
 # without any disk allowlist entries while also not creating a file on disk for
 # checks with `supports_allowlist = False`.
@@ -44,7 +44,7 @@ def run_lint_test(check, check_name, files):
       The result object returned by `testing.run()` (containing `.findings`
       and other test execution results).
     """
-    allowlist_path = "scripts/shac/bazel_lint/allowlists/%s.json" % check_name
+    allowlist_path = "build/bazel/shac/allowlists/%s.json" % check_name
     if allowlist_path in files:
         fail("Per-check tests must not specify %s; allowlist matching is tested in bazel_test.star" % allowlist_path)
     test_files = {allowlist_path: _NO_ALLOWLIST}

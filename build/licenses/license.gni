@@ -87,6 +87,18 @@ import("//build/group_with_inputs.gni")
 #   license_files (required)
 #     List of license text file paths, must have at least one item.
 #
+#   deps (optional)
+#     Targets producing generated `license_files` (for example, a
+#     `cipd_prebuilt()` target staging an on-demand prebuilt license file).
+#     SPDX metadata collection walks `license()` `deps`, and file-scoped
+#     `applicable_licenses` applies to sibling targets in the same file, so
+#     third-party or `cipd_prebuilt()` generator targets listed in `deps` must
+#     set `applicable_licenses = [ "//build/licenses:no_license" ]` to avoid
+#     recursive license lookup or GN dependency cycles.
+#
+#   testonly, visibility (optional)
+#     Standard GN meaning.
+#
 template("license") {
   assert(defined(invoker.public_package_name),
          "Must specify public_package_name.")
@@ -106,6 +118,12 @@ template("license") {
   }
 
   group_with_inputs(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "deps",
+                             "testonly",
+                             "visibility",
+                           ])
     metadata = _metadata
     sources = invoker.license_files
     public_deps = []

@@ -571,7 +571,7 @@ platform_flags_map = {
             generated_json,
             {
                 "BUILD.bazel": {
-                    "content": "",
+                    "content": 'exports_files(["pgo.profdata", "profile-cts.list", "profile-source-files.list"])\n',
                     "type": "file",
                 },
                 "MODULE.bazel": {
@@ -580,6 +580,18 @@ platform_flags_map = {
                 },
                 "args.bzl": {
                     "content": EXPECTED_ARGS_BZL,
+                    "type": "file",
+                },
+                "pgo.profdata": {
+                    "content": "",
+                    "type": "file",
+                },
+                "profile-cts.list": {
+                    "content": "",
+                    "type": "file",
+                },
+                "profile-source-files.list": {
+                    "content": "",
                     "type": "file",
                 },
                 "vendor_alice_args.bzl": {
@@ -596,6 +608,223 @@ platform_flags_map = {
                 },
             },
         )
+
+    def test_record_fuchsia_build_info_dir_profile_and_pgo(self) -> None:
+        generated = workspace_utils.GeneratedWorkspaceFiles()
+
+        bazel_args_dir = self._build_root / "bazel_args"
+        bazel_args_dir.mkdir(parents=True, exist_ok=True)
+        (bazel_args_dir / "host.json").write_text(json.dumps({"build": []}))
+        (bazel_args_dir / "fuchsia.json").write_text(json.dumps({"build": []}))
+
+        pgo_file = self._build_root / "pgo.profdata.real"
+        pgo_file.write_bytes(b"DATA")
+
+        profile_list_file = self._root / "extra_profile.list"
+        profile_list_file.write_text(
+            "# Comment line\n"
+            "source:extra/file.cc\n"
+            "source:../../src/baz/*=skip\n"
+            "source:fidling/gen/sdk/fidl/fuchsia.io/*\n"
+        )
+
+        cts_list_file = self._root / "build/config/profile/profile-cts.list"
+        cts_list_file.parent.mkdir(parents=True, exist_ok=True)
+        cts_list_file.write_text(
+            "default:skip\n"
+            "source:../../sdk/*\n"
+            "source:../../zircon/system/ulib/*\n"
+            "source:fidling/*\n"
+        )
+
+        main_args_path = self._build_root / "gn_build_variables_for_bazel.json"
+        main_args_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "profile_source_files",
+                        "type": "array_of_strings",
+                        "value": ["//src/foo/*", "//src/{{tmpl}}/bar.cc"],
+                    },
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "dont_profile_source_files",
+                        "type": "array_of_strings",
+                        "value": ["//prebuilt/*", "//vendor/{foo}/*"],
+                    },
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "profile_source_files_list_files",
+                        "type": "array_of_strings",
+                        "value": ["extra_profile.list"],
+                    },
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "pgo_profile_path",
+                        "type": "string",
+                        "value": str(pgo_file),
+                    },
+                ]
+            )
+        )
+
+        default_configs_dir = self._build_root / "bazel_default_configs"
+        default_configs_dir.mkdir(parents=True)
+        (default_configs_dir / "fuchsia.json").write_text("{}")
+        (default_configs_dir / "host.json").write_text("{}")
+
+        GnBuildArgs.record_fuchsia_build_info_dir(
+            self._root, self._build_root, generated
+        )
+
+        generated_json = json.loads(generated.to_json())
+        self.assertEqual(
+            generated_json["profile-source-files.list"]["content"],
+            "\n".join(
+                (
+                    r"source:extra/file.cc",
+                    r"source:src/baz/*=skip",
+                    r"source:./src/baz/*=skip",
+                    r"source:bazel-out/*/bin/src/baz/*=skip",
+                    r"source:bazel-out/*/bin/sdk/fidl/fuchsia.io/*",
+                    r"source:fuchsia_build_generated/fidling/gen/sdk/fidl/fuchsia.io/*",
+                    r"default:skip",
+                    r"source:src/foo/*",
+                    r"source:./src/foo/*",
+                    r"source:bazel-out/*/bin/src/foo/*",
+                    r"source:src/\{\{tmpl\}\}/bar.cc",
+                    r"source:./src/\{\{tmpl\}\}/bar.cc",
+                    r"source:bazel-out/*/bin/src/\{\{tmpl\}\}/bar.cc",
+                    r"source:prebuilt/*=skip",
+                    r"source:./prebuilt/*=skip",
+                    r"source:bazel-out/*/bin/prebuilt/*=skip",
+                    r"source:vendor/\{foo\}/*=skip",
+                    r"source:./vendor/\{foo\}/*=skip",
+                    r"source:bazel-out/*/bin/vendor/\{foo\}/*=skip",
+                )
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            generated_json["profile-cts.list"]["content"],
+            "\n".join(
+                (
+                    "default:skip",
+                    "source:sdk/*",
+                    "source:./sdk/*",
+                    "source:bazel-out/*/bin/sdk/*",
+                    "source:external/*fuchsia_sdk/pkg/*",
+                    "source:bazel-out/*/bin/external/*fuchsia_sdk/pkg/*",
+                    "source:external/fuchsia_in_tree_idk+/pkg/*",
+                    "source:bazel-out/*/bin/external/fuchsia_in_tree_idk+/pkg/*",
+                    "source:zircon/system/ulib/*",
+                    "source:./zircon/system/ulib/*",
+                    "source:bazel-out/*/bin/zircon/system/ulib/*",
+                    "source:bazel-out/*/bin/*bindings/cpp/*",
+                    "source:bazel-out/*/bin/*bindings/hlcpp/*",
+                    "source:bazel-out/*/bin/*/_virtual_includes/*_cpp/*",
+                    "source:bazel-out/*/bin/*/_virtual_includes/*_hlcpp/*",
+                    "source:bazel-out/*/bin/*_banjo_gen/*",
+                    "source:bazel-out/*/bin/*/_virtual_includes/*_banjo_*/*",
+                    "source:bazel-out/*/bin/external/*fuchsia_sdk/fidl/*",
+                    "source:bazel-out/*/genfiles/external/*fuchsia_sdk/fidl/*",
+                    "source:bazel-out/*/bin/external/fuchsia_in_tree_idk+/fidl/*",
+                    "source:fuchsia_build_generated/fidling/*",
+                )
+            )
+            + "\n",
+        )
+        self.assertEqual(
+            generated_json["pgo.profdata"]["type"],
+            "symlink",
+        )
+
+        # Full-tree profile_source_files == ["//*"] must guard bazel-out/* and
+        # external/* from instrumentation, and a missing pgo_profile_path must
+        # fail loudly instead of creating a 0-byte placeholder.
+        main_args_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "profile_source_files",
+                        "type": "array_of_strings",
+                        "value": ["//*"],
+                    },
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "dont_profile_source_files",
+                        "type": "array_of_strings",
+                        "value": ["//prebuilt/*"],
+                    },
+                ]
+            )
+        )
+        full_generated = workspace_utils.GeneratedWorkspaceFiles()
+        GnBuildArgs.record_fuchsia_build_info_dir(
+            self._root, self._build_root, full_generated
+        )
+        full_json = json.loads(full_generated.to_json())
+        self.assertEqual(
+            full_json["profile-source-files.list"]["content"],
+            "\n".join(
+                (
+                    "source:*",
+                    "source:bazel-out/*=skip",
+                    "source:./bazel-out/*=skip",
+                    "source:external/*=skip",
+                    "source:./external/*=skip",
+                    "source:fuchsia_build_generated/*=skip",
+                    "source:./fuchsia_build_generated/*=skip",
+                    "source:prebuilt/*=skip",
+                    "source:./prebuilt/*=skip",
+                    "source:bazel-out/*/bin/prebuilt/*=skip",
+                )
+            )
+            + "\n",
+        )
+
+        # Missing profile_source_files_list_files entry must also fail fast.
+        main_args_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "profile_source_files_list_files",
+                        "type": "array_of_strings",
+                        "value": ["does_not_exist.list"],
+                    },
+                ]
+            )
+        )
+        with self.assertRaises(FileNotFoundError):
+            GnBuildArgs.record_fuchsia_build_info_dir(
+                self._root,
+                self._build_root,
+                workspace_utils.GeneratedWorkspaceFiles(),
+            )
+
+        main_args_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "location": "//build/config/profile/config.gni",
+                        "name": "pgo_profile_path",
+                        "type": "string",
+                        "value": str(
+                            self._build_root / "does_not_exist.profdata"
+                        ),
+                    },
+                ]
+            )
+        )
+        with self.assertRaises(FileNotFoundError):
+            GnBuildArgs.record_fuchsia_build_info_dir(
+                self._root,
+                self._build_root,
+                workspace_utils.GeneratedWorkspaceFiles(),
+            )
 
     def test_generate_platforms_flags_bzl(self) -> None:
         bazel_args_dir = self._build_root / "bazel_args"
@@ -890,6 +1119,48 @@ class GnTargetsDirTest(unittest.TestCase):
             )
             """
             ),
+        )
+
+        empty_dir_generated = workspace_utils.GeneratedWorkspaceFiles()
+        workspace_utils.record_gn_targets_dir_from_entries(
+            empty_dir_generated,
+            build_dir,
+            entries,
+            all_licenses_path,
+            empty_output_directories=True,
+        )
+        empty_dir_json = json.loads(empty_dir_generated.to_json())
+        self.assertEqual(
+            empty_dir_json["bundles/assembly/BUILD.bazel"]["content"],
+            dedent(
+                """\
+            # AUTO-GENERATED - DO NOT EDIT
+
+            load("@rules_license//rules:license.bzl", "license")
+
+            package(default_visibility = ["//visibility:public"])
+
+            # From GN target: //bundles/assembly:eng.platform_artifacts(//build/toolchain/fuchsia:x64)
+            license(
+                name = "eng.bazel_inputs.license",
+                package_name = "Legacy Ninja Build Outputs",
+                license_text = "_files/obj/bundles/assembly/eng/platform_artifacts/eng.platform_artifacts.licenses.spdx.json",
+            )
+            filegroup(
+                name = "eng.bazel_inputs",
+                applicable_licenses = [":eng.bazel_inputs.license"],
+                srcs = [],
+            )
+            alias(
+                name = "eng.bazel_inputs.directory",
+                actual = "_files/obj/bundles/assembly/eng/platform_artifacts",
+            )
+            """
+            ),
+        )
+        self.assertEqual(
+            empty_dir_json["src/drivers/virtio/BUILD.bazel"]["content"],
+            generated_json["src/drivers/virtio/BUILD.bazel"]["content"],
         )
 
         self.assertEqual(
@@ -1243,7 +1514,7 @@ alias(
         self.assertNotEqual(build_bazel.stat().st_mtime, 1000)
         self.assertEqual(module_bazel.stat().st_mtime, 1000)
 
-    def test_generate_fuchsia_platform_sysroot_repository_skips_pending_variants(
+    def test_generate_fuchsia_platform_sysroot_repository_maps_all_newly_added_variants(
         self,
     ) -> None:
         sysroot_entries = [
@@ -1305,13 +1576,11 @@ alias(
         self.assertIn("sysroot_library_dist.novariant", build_bazel_content)
         self.assertIn("sysroot_library_dist.asan", build_bazel_content)
         self.assertIn("sysroot_library_dist.heapdump", build_bazel_content)
+        self.assertIn("sysroot_library_dist.coverage-cts", build_bazel_content)
+        self.assertIn("sysroot_library_dist.profile-use", build_bazel_content)
         self.assertIn(
-            '"@@//build/bazel/toolchains/clang:heapdump_variant": ":sysroot_library_dist.heapdump"',
-            build_bazel_content,
+            "sysroot_library_dist.profile-use-rust", build_bazel_content
         )
-        self.assertNotIn("coverage-cts", build_bazel_content)
-        self.assertNotIn("profile-use", build_bazel_content)
-        self.assertNotIn("profile-use-rust", build_bazel_content)
 
     def test_generate_fuchsia_platform_sysroot_repository_rejects_unmapped_variant(
         self,

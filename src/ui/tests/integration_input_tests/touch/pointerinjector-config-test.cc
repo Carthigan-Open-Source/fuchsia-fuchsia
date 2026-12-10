@@ -221,6 +221,11 @@ class PointerInjectorConfigTest
 
   uint32_t display_rotation() override { return GetParam().display_rotation; }
 
+  // Pointer injector config tests exercise input routing and do not inspect
+  // rendered pixel output, so use Scenic's null renderer to avoid Vulkan
+  // setup/teardown.
+  std::string renderer() override { return "null"; }
+
   void SetUp() override {
     ui_testing::PortableUITest::SetUp();
     // Post a "just in case" quit task, if the test hangs.

@@ -51,6 +51,7 @@ template("generated_fshost_config") {
     output_conversion = "json"
     contents = {
       # Defaults
+      # LINT.IfChange(default_fshost_config)
       blobfs = true
       blob_max_bytes = 0
       check_filesystems = true
@@ -76,6 +77,8 @@ template("generated_fshost_config") {
       inline_crypto = false
       provision_fxfs = false
       startup_profiling_seconds = 0
+
+      # LINT.ThenChange(//src/storage/fshost/testing/fshost_config.bzl:default_fshost_config)
 
       if (defined(invoker.options)) {
         forward_variables_from(invoker.options, "*")

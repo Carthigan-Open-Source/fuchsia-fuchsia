@@ -367,7 +367,8 @@ static InternalConfigNode Ge2dMonitoring() {
           result.filename = "watermark-360p.rgba";
           result.image_format = StreamConstraints::MakeImageFormat(
               kWatermark360pWidth, kWatermark360pHeight, kWatermarkPixelFormat);
-          result.loc_x = kOutputStreamMonitoringWidth2 - kWatermark360pWidth;
+          // GE2D rounds odd watermark widths up to a multiple of 2 for NV12 blits.
+          result.loc_x = kOutputStreamMonitoringWidth2 - ((kWatermark360pWidth + 1) & ~1u);
           result.loc_y = 0;
           return result;
         }());

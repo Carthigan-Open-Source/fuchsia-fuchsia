@@ -80,5 +80,4 @@ rustc_test(
 fx_unittest_package(
     name = "vsock-loopback-unittests",
     unit_tests = [":vsock_loopback_bin_test"],
-    visibility = ["//src/paravirtualization:__pkg__"],
 )

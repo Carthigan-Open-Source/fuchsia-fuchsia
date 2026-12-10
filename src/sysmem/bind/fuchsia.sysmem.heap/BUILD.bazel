@@ -8,17 +8,9 @@ package(default_applicable_licenses = ["//:license"])
 
 bind_library(
     name = "fuchsia.sysmem.heap",
+    src = "fuchsia.sysmem.heap.bind",
     # Also Graphics
-    sdk_area = "Media",
-    sdk_category = "partner",
-    source = "fuchsia.sysmem.heap.bind",
-    visibility = ["//:__subpackages__"],
-)
-
-# Temporary alias while in-tree callers migrate to `:fuchsia.sysmem.heap_cpp`.
-# @bazel2gn:skip
-alias(
-    name = "fuchsia.sysmem.heap_cc",
-    actual = ":fuchsia.sysmem.heap_cpp",
+    api_area = "Media",
+    category = "partner",
     visibility = ["//:__subpackages__"],
 )

@@ -594,7 +594,11 @@ if has_head_commit_to_validate and not is_premature_git_commit:
         if (env_changed and env_base_rev and env_base_rev == base_rev)
         else [f for f in git("diff", "--name-only", base_rev, head).splitlines() if f]
     )
-    changed_dirs = [
+    # Prefer target directories with direct file edits over untouched ancestor dirs.
+    direct_changed_dirs = [
+        d for d in dirs if any(os.path.dirname(f) == d for f in changed)
+    ]
+    changed_dirs = direct_changed_dirs or [
         d for d in dirs if any(f == d or f.startswith(d + "/") for f in changed)
     ]
     first = (changed_dirs[0] if changed_dirs else dirs[0]) if dirs else "<dir>"
@@ -1088,15 +1092,23 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             rem_text,
             severity="info",
         )
+    # Keep missing subsystem tag advisory: a valid untagged `[bazel_migration] //<dir>` subject
+    # conforms to commit format, and Planter's post-coder commit-amender can restore an
+    # existing CL's untagged subject across rounds, which would loop endlessly if blocking.
     elif (
         m_none
         and preferred_tags
         and len(f"[bazel_migration][{preferred_tags[0]}] //{first}") <= 65
         and len(subject) + len(f"[{preferred_tags[0]}]") <= 65
     ):
-        add("commit_subject_missing_tag", 1,
+        add(
+            "commit_subject_missing_tag",
+            1,
             "Commit subject has no subsystem tag although the directory's git log uses one.",
-            f"Use '{pref_subj}'{alt_note}. {hint}")
+            f"Optionally add a subsystem tag (e.g. '{pref_subj}'{alt_note}) when not "
+            f"preserved untagged across rounds. {hint}",
+            severity="info",
+        )
 
     test_lines = [(i + 1, l) for i, l in enumerate(lines) if l.startswith("Test:")]
     valid_fx_lint_cmds = (
@@ -1312,7 +1324,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                     r"[^)]*?\bname\s*=\s*\"" + re.escape(t_name) + r"\""
                 )
                 pkg_wrap_pat = (
-                    r"\b(?:fx_unittest_package|fx_test|host_test)\s*\("
+                    r"\b(?:fx_bootfs_test|fx_unittest_package|fx_test|host_test)\s*\("
                     r"[^)]*?\bname\s*=\s*\"" + re.escape(t_name) + r"\""
                 )
                 if re.search(unpackaged_pat, bz_txt, re.S) and not re.search(
@@ -1453,7 +1465,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
             continue
         if not re.search(
             r'with_host_unit_tests\s*=\s*True|with_unit_tests\s*=\s*"(host|both|fuchsia)"'
-            r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_test|fx_unittest_package|test_suite)\(",
+            r"|^\s*(host_\w*test|rustc_test|fx_cc_test_binary|fx_bootfs_test|fx_test|fx_unittest_package|test_suite)\(",
             own,
             re.M,
         ):
@@ -1595,7 +1607,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
     }
     bz_test_or_data_re = re.compile(
         r"^\s*(?:host_test_data_\w+|wrap_host_rust_test|host_\w*test|"
-        r"rustc_test|cc_test|go_test|fx_unittest_package|fx_test)\s*\(",
+        r"rustc_test|cc_test|go_test|fx_bootfs_test|fx_unittest_package|fx_test)\s*\(",
         re.M,
     )
 
@@ -2838,12 +2850,12 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 if tc:
                     for c_name in re.findall(r'":([^"]+)"', tc.group(1)):
                         pkg_test_comp_names.add(c_name)
-            if rule in ("host_test", "fx_packaged_binary", "fx_unittest_component"):
+            if rule in ("fx_bootfs_test", "fx_packaged_binary", "fx_unittest_component", "host_test"):
                 b = re.search(r'^\s*binary\s*=\s*":([^"]+)"', blk, re.M)
                 if b:
                     if b.group(1) not in base_gn_names:
                         wrapped_bins.add(b.group(1))
-                    if rule in ("host_test", "fx_unittest_component") or re.search(
+                    if rule in ("fx_bootfs_test", "fx_unittest_component", "host_test") or re.search(
                         r"^\s*testonly\s*=\s*True\b", blk, re.M
                     ):
                         wrapped_test_bins.add(b.group(1))
@@ -3811,6 +3823,7 @@ if has_head_commit_to_validate and not is_premature_git_commit:
                 "fuchsia_unittest_component",
                 "fuchsia_test_package",
                 "fuchsia_test_component",
+                "fx_bootfs_test",
                 "fx_test",
                 "fx_test_component",
                 "rustc_test",
@@ -4298,12 +4311,12 @@ elif head:
                     p = re.search(r'^\s*package\s*=\s*":([^"]+)"', blk, re.M)
                     if p:
                         test_wrapped_pkgs.add(p.group(1))
-                if rule in ("host_test", "fx_packaged_binary", "fx_unittest_component"):
+                if rule in ("fx_bootfs_test", "fx_packaged_binary", "fx_unittest_component", "host_test"):
                     b = re.search(r'^\s*binary\s*=\s*":([^"]+)"', blk, re.M)
                     if b:
                         if b.group(1) not in orig_gn:
                             wrapped_bins.add(b.group(1))
-                        if rule in ("host_test", "fx_unittest_component") or re.search(
+                        if rule in ("fx_bootfs_test", "fx_unittest_component", "host_test") or re.search(
                             r"^\s*testonly\s*=\s*True\b", blk, re.M
                         ):
                             wrapped_test_bins.add(b.group(1))

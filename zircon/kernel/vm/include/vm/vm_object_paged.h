@@ -17,25 +17,30 @@
 #include <fbl/canary.h>
 #include <fbl/intrusive_double_list.h>
 #include <fbl/macros.h>
+#include <fbl/recycler.h>
 #include <fbl/ref_counted.h>
 #include <fbl/ref_ptr.h>
 #include <kernel/mutex.h>
 #include <kernel/range_check.h>
 #include <ktl/type_traits.h>
-#include <vm/page_source.h>
 #include <vm/pmm.h>
 #include <vm/stream_size_manager.h>
 #include <vm/vm.h>
-#include <vm/vm_aspace.h>
 #include <vm/vm_cow_pages.h>
 #include <vm/vm_object.h>
 
 class VmObjectPaged;
+extern "C" VmObjectPaged* cpp_vm_object_paged_init_in_place(void* mem, uint32_t options,
+                                                            VmCowPages* cow_pages);
 extern "C" void cpp_vm_object_paged_free(VmObjectPaged* vmo);
+
+extern "C" VmObjectPaged* cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
+                                                  uint64_t range_offset, uint64_t range_len);
 
 // the main VM object type, based on a copy-on-write set of pages.
 // LINT.IfChange
-class VmObjectPaged final : private VmObject {
+// NOLINTNEXTLINE(misc-multiple-inheritance)
+class VmObjectPaged final : private VmObject, public fbl::Recyclable<VmObjectPaged> {
   // LINT.ThenChange(
   //   //zircon/kernel/vm/include/vm/vm_object_paged_layout.h:VmObjectPagedLayout,
   //   //zircon/kernel/vm/vm_object_paged.rs:VmObjectPagedLayout,
@@ -89,30 +94,6 @@ class VmObjectPaged final : private VmObject {
     return this;
   }
 
-  static zx_status_t Create(uint32_t pmm_alloc_flags, uint32_t options, uint64_t size,
-                            fbl::RefPtr<VmObjectPaged>* vmo);
-
-  // Create a VMO backed by a contiguous range of physical memory.  The
-  // returned vmo has all of its pages committed, and does not allow
-  // decommitting them.
-  static zx_status_t CreateContiguous(uint32_t pmm_alloc_flags, uint64_t size,
-                                      uint8_t alignment_log2, fbl::RefPtr<VmObjectPaged>* vmo);
-
-  // Creates a VMO from wired pages.
-  //
-  // Creating a VMO using this method is destructive. Once the VMO is released, its
-  // pages will be released into the general purpose page pool, so it is not possible
-  // to create multiple VMOs for the same region using this method.
-  //
-  // |exclusive| indicates whether or not the created vmo should have exclusive access to
-  // the pages. If exclusive is true, then [data, data + size) will be unmapped from the
-  // kernel address space (unless they lie in the physmap).
-  static zx_status_t CreateFromWiredPages(const void* data, size_t size, bool exclusive,
-                                          fbl::RefPtr<VmObjectPaged>* vmo);
-
-  static zx_status_t CreateExternal(fbl::RefPtr<PageSource> src, uint32_t options, uint64_t size,
-                                    fbl::RefPtr<VmObjectPaged>* vmo);
-
   uint64_t size_locked() const TA_REQ(lock()) {
     // If this VmObject has a limit to the pages it references from |cow_pages_|, then that limit
     // determines the size of this object rather than the size of the whole |cow_pages_| object.
@@ -126,16 +107,8 @@ class VmObjectPaged final : private VmObject {
   // Returns true if the object is backed by a contiguous range of physical
   // memory.
   bool is_contiguous() const { return (options_ & kContiguous); }
-  // Returns true if the object size can be changed.
-  bool is_resizable() const { return (options_ & kResizable); }
   // Returns true if the VMO was created via CreatePagerVmo().
   bool is_user_pager_backed() const { return cow_pages_->is_root_source_user_pager_backed(); }
-  // Returns true if the VMO's pages require dirty bit tracking.
-  bool is_dirty_tracked() const { return cow_pages_->is_dirty_tracked(); }
-
-  // Marks the VMO as modified if the VMO tracks modified state (only supported for pager-backed
-  // VMOs).
-  void mark_modified_locked() TA_REQ(lock()) { cow_pages_locked()->mark_modified_locked(); }
   ChildType child_type() const {
     // Slices are implemented as references internally so for the purposes of reporting the
     // expected type back to the user the slice check must be done before the plain reference check.
@@ -182,59 +155,6 @@ class VmObjectPaged final : private VmObject {
     return reference_list_.is_empty() && cow_pages_locked()->has_no_children_locked();
   }
 
-  // find physical pages to back the range of the object
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t CommitRange(uint64_t offset, uint64_t len) {
-    return CommitRangeInternal(offset, len, /*pin=*/false, /*write=*/false);
-  }
-
-  // find physical pages to back the range of the object and pin them.
-  // |len| must be non-zero. |write| indicates whether the range is being pinned for a write or a
-  // read.
-  // May block on user pager requests and must be called without locks held.
-  zx_status_t CommitRangePinned(uint64_t offset, uint64_t len, bool write) {
-    return CommitRangeInternal(offset, len, /*pin=*/true, write);
-  }
-
-  // Removes the pages from this vmo in the range [offset, offset + len) and returns
-  // them in pages.  This vmo must be a paged vmo with no parent, and it cannot have any
-  // pinned pages in the source range. |offset| and |len| must be page aligned.
-  zx_status_t TakePages(uint64_t offset, uint64_t len, VmPageSpliceList* pages);
-
-  // Supplies this vmo with pages for the range [offset, offset + len). If this vmo
-  // already has pages in the target range, the |options| field will dictate what happens:
-  // If options is SupplyOptions::TransferData, the pages in the target range will be overwritten,
-  // Otherwise, the corresponding pages in |pages| will be freed.
-  // |offset| and |len| must be page aligned.
-  zx_status_t SupplyPages(uint64_t offset, uint64_t len, VmPageSpliceList* pages,
-                          SupplyOptions options);
-
-  // Dirties pages in the vmo in the range [offset, offset + len).
-  zx_status_t DirtyPages(uint64_t offset, uint64_t len);
-
-  void Dump(uint depth, bool verbose) const {
-    Guard<CriticalMutex> guard{lock()};
-    DumpLocked(depth, verbose);
-  }
-
-  // create a copy-on-write clone vmo at the page-aligned offset and length
-  // note: it's okay to start or extend past the size of the parent
-  zx_status_t CreateClone(Resizability resizable, SnapshotType type, uint64_t offset, uint64_t size,
-                          bool copy_name, fbl::RefPtr<VmObject>* child_vmo);
-
-  arch_mmu_flags_t GetMappingCachePolicyLocked() const TA_REQ(lock()) {
-    return self_locked()->GetMappingCachePolicyLocked();
-  }
-
-  zx_status_t CreateChildSlice(uint64_t offset, uint64_t size, bool copy_name,
-                               fbl::RefPtr<VmObject>* child_vmo);
-
-  // TODO(adanis): use a zx::result return instead of multiple out parameters and be consistent with
-  // the other Create* methods.
-  zx_status_t CreateChildReference(Resizability resizable, uint64_t offset, uint64_t size,
-                                   bool copy_name, bool* first_child,
-                                   fbl::RefPtr<VmObject>* child_vmo);
-
   // Exposed for testing.
   fbl::RefPtr<VmCowPages> DebugGetCowPages() const {
     Guard<CriticalMutex> guard{lock()};
@@ -242,43 +162,25 @@ class VmObjectPaged final : private VmObject {
   }
 
  private:
-  // private constructor (use Create())
+  // private constructors (use Rust `VmObjectPaged::create*`)
   VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages);
   VmObjectPaged(uint32_t options, fbl::RefPtr<VmCowPages> cow_pages, VmCowRange range);
 
-  static zx_status_t CreateCommon(uint32_t pmm_alloc_flags, uint32_t options, uint64_t size,
-                                  fbl::RefPtr<VmObjectPaged>* vmo);
-  static zx_status_t CreateWithSourceCommon(fbl::RefPtr<PageSource> src, uint32_t pmm_alloc_flags,
-                                            uint32_t options, uint64_t size,
-                                            fbl::RefPtr<VmObjectPaged>* obj);
-
-  // private destructor, only called from refptr / VmObject::fbl_recycle
+  // private destructor, only called via deferred deletion (`cpp_vm_object_paged_free`) after
+  // `fbl_recycle` enqueues the VMO.
   ~VmObjectPaged();
-  friend fbl::RefPtr<VmObjectPaged>;
+  friend class fbl::Recyclable<VmObjectPaged>;
+  void fbl_recycle() { VmObject::fbl_recycle(); }
   friend class VmObject;
+  friend VmObjectPaged* ::cpp_vm_object_paged_new(uint32_t options, VmCowPages* cow_pages,
+                                                  uint64_t range_offset, uint64_t range_len);
   friend void ::cpp_vm_object_paged_free(VmObjectPaged* vmo);
+  friend VmObjectPaged* ::cpp_vm_object_paged_init_in_place(void* mem, uint32_t options,
+                                                            VmCowPages* cow_pages);
   // The Rust `VmObjectPaged` mirrors this layout (see vm_object_paged_layout.h).
   friend struct VmObjectPagedLayout;
 
   DISALLOW_COPY_ASSIGN_AND_MOVE(VmObjectPaged);
-
-  // Helper for the destructor as by default destructors do not require locks to be held under the
-  // assumption the destructor runs when no other entities can see the object. This is not true here
-  // and locking is still relevant, so having the cleanup logic in a separate method allows for full
-  // static analysis to happen while still inlining into ~VmObjectPaged() to avoid an extra frame.
-  __ALWAYS_INLINE void DestructorHelper();
-  __NO_INLINE void ClearOrMoveReferencesOnDestroyLocked() TA_REQ(lock());
-  __NO_INLINE void RehomeChildrenOnDestroy();
-
-  zx_status_t CreateChildReferenceCommon(uint32_t options, VmCowRange range, bool allow_uncached,
-                                         bool copy_name, bool* first_child,
-                                         fbl::RefPtr<VmObject>* child_vmo);
-
-  // Unified function that implements both CommitRange and CommitRangePinned
-  zx_status_t CommitRangeInternal(uint64_t offset, uint64_t len, bool pin, bool write);
-
-  // Internal implementations that assume lock is already held.
-  void DumpLocked(uint depth, bool verbose) const TA_REQ(lock());
 
   // Convenience wrapper that returns cow_pages_ whilst asserting that the lock is held.
   VmCowPages* cow_pages_locked() const TA_REQ(lock()) TA_ASSERT(cow_pages_locked()->lock()) {
@@ -293,15 +195,6 @@ class VmObjectPaged final : private VmObject {
   // should not be referenced by this VmObject (e.g., if this VmObject is a slice reference).
   ktl::optional<VmCowRange> GetCowRange(uint64_t offset, uint64_t len) const {
     if (likely(InRange(offset, len, cow_range_.len))) {
-      return VmCowRange(offset + cow_range_.offset, len);
-    }
-    return ktl::nullopt;
-  }
-
-  // Similar to GetCowRange, but also checks for being within the range of the cow pages size.
-  ktl::optional<VmCowRange> GetCowRangeSizeCheckLocked(uint64_t offset, uint64_t len) const
-      TA_REQ(lock()) {
-    if (likely(InRange(offset, len, size_locked()))) {
       return VmCowRange(offset + cow_range_.offset, len);
     }
     return ktl::nullopt;
@@ -331,7 +224,8 @@ class VmObjectPaged final : private VmObject {
   ReferenceList reference_list_ TA_GUARDED(lock());
 
   // parent pointer (may be null). This is a raw pointer as we have no need to hold our parent alive
-  // once they want to go away.
+  // once they want to go away. While non-null, this object is linked in the parent's child list
+  // until this object's Rust `rehome_children_on_destroy` unlinks it.
   VmObjectPaged* parent_ TA_GUARDED(VmObject::ChildListLock::Get()) = nullptr;
 
   const fbl::RefPtr<VmCowPages> cow_pages_;

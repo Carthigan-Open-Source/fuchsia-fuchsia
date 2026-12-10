@@ -14,6 +14,8 @@ fx_cc_test_binary(
     disable_build_flags = ["//build/config/fuchsia:fdio_config"],
     tags = ["manual"],
     deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
@@ -23,6 +25,7 @@ fx_cc_test_binary(
         "//src/lib/testing/predicates",
         "//src/storage/lib/block_client/cpp",
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/sync:sync-cpp",
     ],
 )
 

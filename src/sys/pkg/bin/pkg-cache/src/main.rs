@@ -26,6 +26,7 @@ use fidl_fuchsia_pkg_http as fpkg_http;
 use fidl_fuchsia_pkg_internal as fpkg_internal;
 use fidl_fuchsia_pkg_resolution as fpkg_resolution;
 use fidl_fuchsia_storage_block as fstorage_block;
+use fidl_fuchsia_storage_cache as fstorage_cache;
 use fidl_fuchsia_storage_mapping as fstorage_mapping;
 use fidl_fuchsia_update::CommitStatusProviderMarker;
 use fuchsia_async as fasync;
@@ -364,6 +365,12 @@ async fn main_inner() -> Result<(), Error> {
         )
         .context("adding fuchsia.fxfs/BlobReader to /svc")?;
     if let Some(blob_verifier) = blob_verifier {
+        let () = svc_dir
+            .add_entry(
+                fstorage_cache::CacheControlMarker::PROTOCOL_NAME,
+                blob_verifier.get_cache_control_handler(),
+            )
+            .context("adding fuchsia.storage.cache/CacheControl to /svc")?;
         let () = svc_dir
             .add_entry(
                 fstorage_mapping::FileMapperMarker::PROTOCOL_NAME,

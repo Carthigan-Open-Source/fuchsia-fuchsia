@@ -14,10 +14,12 @@ for the Fuchsia build.
 """
 
 import json
-import re
-import typing
+import os
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from typing import Self
 
+import package_repository
 import tests_json_file
 from dataparse import dataparse
 
@@ -53,7 +55,7 @@ class TestListExecutionEntry:
 
     # If set, the test_filter selecting an empty set of cases to run is
     # treated as success rather than failure.
-    no_cases_equals_success: bool = False
+    no_cases_equals_success: bool | None = None
 
 
 @dataparse
@@ -83,10 +85,9 @@ class TestListEntry:
         Returns:
             bool: True if the test is definitely hermetic, False otherwise.
         """
-        for tag in self.tags:
-            if tag.key == "hermetic" and tag.value == "true":
-                return True
-        return False
+        return any(
+            tag.key == "hermetic" and tag.value == "true" for tag in self.tags
+        )
 
 
 @dataparse
@@ -97,34 +98,31 @@ class TestListFile:
     # The list of test list entries stored in the file.
     data: list[TestListEntry]
 
-    @staticmethod
-    def entries_from_file(file: str) -> dict[str, TestListEntry]:
+    @classmethod
+    def entries_from_file(
+        cls, file: str | os.PathLike[str]
+    ) -> dict[str, TestListEntry]:
         """Parse the file at the given path as a test-list.json file.
 
         This method converts the flat list in the file into a dictionary
         keyed by test name.
 
         Args:
-            file (os.PathLike): The file path to parse.
+            file: The file path to parse.
 
         Returns:
             dict[str, TestListEntry]: Map from test name to entry for that test in the file.
 
         Raises:
-            IOError: If the file could not be read.
-            JSONDecodeError: If the file is not valid JSON.
+            OSError: If the file could not be read.
+            json.JSONDecodeError: If the file is not valid JSON.
             DataParseError: If the data in the file does not match the data model.
         """
         with open(file) as f:
             data = json.load(f)
-            parsed: TestListFile = TestListFile.from_dict(data)  # type:ignore
-            ret = dict()
-            for value in parsed.data:
-                ret[value.name] = value
-        return ret
-
-
-_PACKAGE_REGEX = re.compile(r"/([\w\-_]+)#meta")
+        # pyrefly: ignore[missing-attribute]
+        parsed: Self = cls.from_dict(data)  # type: ignore[attr-defined]
+        return {value.name: value for value in parsed.data}
 
 
 @dataclass
@@ -152,7 +150,7 @@ class Test:
     _maybe_info: TestListEntry | None = None
 
     def __hash__(self) -> int:
-        return self.build.test.name.__hash__()
+        return hash(self.build.test.name)
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, Test):
@@ -196,14 +194,14 @@ class Test:
             and not self.is_boot_test()
         )
 
-    def join_info(self, entries: dict[str, TestListEntry]) -> None:
+    def join_info(self, entries: Mapping[str, TestListEntry]) -> None:
         """Add info from test-list.json to this test.
 
-        This is done is two stages to support lazily creating test-list.json
+        This is done in two stages to support lazily creating test-list.json
         following the build.
 
         Args:
-            entries (dict[str, TestListEntry]): Result of parsing test-list.json.
+            entries: Result of parsing test-list.json.
         """
         self._maybe_info = entries[self.name()]
 
@@ -211,7 +209,7 @@ class Test:
         """Return the unique name of this test.
 
         Returns:
-            str: This tests name, which is unique among Tests.
+            str: This test's name, which is unique among Tests.
         """
         return self.build.test.name
 
@@ -235,11 +233,9 @@ class Test:
         is_linux = self.build.test.os.lower() == "linux"
         has_device = any(
             env.dimensions.device_type is not None
-            for env in self.build.environments or []
+            for env in self.build.environments or ()
         )
-        expects_ssh = (
-            self.build.expects_ssh is not None and self.build.expects_ssh
-        )
+        expects_ssh = bool(self.build.expects_ssh)
         # End-to-end tests are treated as linux host tests, because they are
         # largely self-contained linux executables, hence `is_linux` below.
         # A device is required to run them, so we look for a device type or
@@ -272,7 +268,7 @@ class Test:
         Returns:
             bool: True only if this test is a boot test.
         """
-        return self.build.is_boot_test is not None and self.build.is_boot_test
+        return bool(self.build.is_boot_test)
 
     def package_name(self) -> str | None:
         """Get the package name for this test if applicable.
@@ -284,26 +280,24 @@ class Test:
         """
         if self.build.test.package_url is None:
             return None
-        m = _PACKAGE_REGEX.findall(self.build.test.package_url)
-        return m[0] if m else None
+        return package_repository.extract_package_name_from_url(
+            self.build.test.package_url
+        )
 
     @classmethod
     def augment_tests_with_info(
         _cls,
-        test_entries: list[typing.Self],
-        test_list_entries: dict[str, TestListEntry],
+        test_entries: Collection[Self],
+        test_list_entries: Mapping[str, TestListEntry],
     ) -> None:
-        """Augment a list of Tests with info fields.
+        """Augment a collection of Tests with info fields in place.
 
         Args:
-            test_entries (list[Test]): A list of Tests to augment.
-            test_list_entries (Dict[str, TestListEntry]): The contents parsed from test-list.json
+            test_entries: Tests to augment.
+            test_list_entries: The contents parsed from test-list.json.
 
         Raises:
             ValueError: If a test from tests.json does not have a corresponding entry in test-list.json.
-
-        Returns:
-            List[Test]: List of joined contents for all tests in tests.json.
         """
         try:
             for entry in test_entries:
@@ -311,6 +305,6 @@ class Test:
         except KeyError as e:
             raise ValueError(
                 f"Test '{e.args[0]}' was found in "
-                + "tests.json, but not test-list.json.\nYou may need to run "
-                + "`fx build //:test-list` or a full `fx build`."
-            )
+                "tests.json, but not test-list.json.\nYou may need to run "
+                "`fx build //:test-list` or a full `fx build`."
+            ) from e

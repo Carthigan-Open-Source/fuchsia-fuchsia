@@ -1690,20 +1690,20 @@ mod tests {
         // 2. Sole-property composite parent (`node_name == parent_name`, no service/protocol or
         //    other bind fields) is allowed.
         let sole_parent = vec![AdditionalParentInfo {
-            parent_name: "interrupt-controller-0".to_string(),
+            parent_name: "partition-0".to_string(),
             service_name: None,
             optional: false,
             bind: Some(DmlBind {
-                node_name: Some(Value::String("interrupt-controller-0".to_string())),
+                node_name: Some(Value::String("partition-0".to_string())),
                 ..Default::default()
             }),
         }];
         let content =
             generate_bind_file("comp", &DmlBind::default(), Some(&primary), &sole_parent, "2026")
                 .unwrap();
-        assert!(content.contains(
-            "parent \"interrupt-controller-0\" {\n  fuchsia.NAME == \"interrupt-controller-0\";\n}"
-        ));
+        assert!(
+            content.contains("parent \"partition-0\" {\n  fuchsia.NAME == \"partition-0\";\n}")
+        );
 
         // 3. Composite parent with `service` + `node_name: "<same>"` is rejected.
         let with_service = vec![AdditionalParentInfo {
@@ -1742,11 +1742,11 @@ mod tests {
 
         // 5. Composite parent with `node_name: "<different>"` is rejected.
         let mismatched = vec![AdditionalParentInfo {
-            parent_name: "interrupt-controller-0".to_string(),
+            parent_name: "partition-0".to_string(),
             service_name: None,
             optional: false,
             bind: Some(DmlBind {
-                node_name: Some(Value::String("interrupt-controller-1".to_string())),
+                node_name: Some(Value::String("partition-1".to_string())),
                 ..Default::default()
             }),
         }];
@@ -1758,12 +1758,12 @@ mod tests {
 
         // 6. Composite parent with array `node_name` is rejected.
         let array_name = vec![AdditionalParentInfo {
-            parent_name: "interrupt-controller-0".to_string(),
+            parent_name: "partition-0".to_string(),
             service_name: None,
             optional: false,
             bind: Some(
                 serde_json::from_value(serde_json::json!({
-                    "node_name": ["interrupt-controller-0", "interrupt-controller-1"],
+                    "node_name": ["partition-0", "partition-1"],
                 }))
                 .unwrap(),
             ),

@@ -24,5 +24,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_fpromise_tests",
     unit_tests = [":fidl_cpp_fpromise_tests_bin"],
-    visibility = ["//src/lib:__pkg__"],
 )

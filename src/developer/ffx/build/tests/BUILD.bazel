@@ -38,7 +38,6 @@ host_go_test(
     embed = [":lib"],
     rundir = ".",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx:__pkg__"],
 )
 
 host_test(
@@ -46,7 +45,6 @@ host_test(
     binary = ":gn_ffx_test_data_test_bin",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-test.v"],
-    visibility = ["//src/developer/ffx:__pkg__"],
 )
 
 go_binary(
@@ -61,5 +59,4 @@ host_test(
     name = "gn_ffx_test_data_runfiles_test",
     binary = ":verify_runfiles_bin",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

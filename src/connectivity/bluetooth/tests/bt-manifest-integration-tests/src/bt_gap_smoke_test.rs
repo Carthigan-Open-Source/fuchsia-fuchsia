@@ -5,7 +5,6 @@
 use anyhow::Error;
 use fidl::endpoints::DiscoverableProtocolMarker;
 use fidl_fuchsia_bluetooth_bredr::{ProfileMarker, ProfileProxy};
-use fidl_fuchsia_bluetooth_gatt as fbgatt;
 use fidl_fuchsia_bluetooth_gatt2 as fbgatt2;
 use fidl_fuchsia_bluetooth_le as fble;
 use fidl_fuchsia_bluetooth_sys::{
@@ -38,7 +37,6 @@ const SECURE_STORE_MONIKER: &str = "fake-secure-store";
 /// Proxy is preserved.
 enum Event {
     Profile { _profile: Option<ProfileProxy> },
-    GattServer { _gatt_server: Option<fbgatt::Server_Proxy> },
     Gatt2Server { _gatt2_server: Option<fbgatt2::Server_Proxy> },
     LeCentral { _le_central: Option<fble::CentralProxy> },
     LePeripheral { _le_peripheral: Option<fble::PeripheralProxy> },
@@ -55,7 +53,7 @@ enum Event {
 }
 
 /// The expected number of FIDL capability events.
-const NUMBER_OF_EVENTS: usize = 12;
+const NUMBER_OF_EVENTS: usize = 11;
 
 impl From<NameProviderRequestStream> for Event {
     fn from(src: NameProviderRequestStream) -> Self {
@@ -78,12 +76,6 @@ async fn mock_client(
     let profile_svc = handles.connect_to_protocol()?;
     sender
         .send(Event::Profile { _profile: Some(profile_svc) })
-        .await
-        .expect("failed sending ack to test");
-
-    let gatt_server_svc = handles.connect_to_protocol()?;
-    sender
-        .send(Event::GattServer { _gatt_server: Some(gatt_server_svc) })
         .await
         .expect("failed sending ack to test");
 
@@ -218,7 +210,6 @@ async fn bt_gap_component_topology() {
 
     // Add routes from bt-gap to the mock bt-gap client.
     route_from_bt_gap_to_mock_client::<ProfileMarker>(&builder).await;
-    route_from_bt_gap_to_mock_client::<fbgatt::Server_Marker>(&builder).await;
     route_from_bt_gap_to_mock_client::<fbgatt2::Server_Marker>(&builder).await;
     route_from_bt_gap_to_mock_client::<fble::CentralMarker>(&builder).await;
     route_from_bt_gap_to_mock_client::<fble::PeripheralMarker>(&builder).await;
@@ -340,7 +331,6 @@ async fn bt_gap_component_topology() {
     let discriminants: Vec<_> = events.iter().map(std::mem::discriminant).collect();
     for event in vec![
         Event::Profile { _profile: None },
-        Event::GattServer { _gatt_server: None },
         Event::Gatt2Server { _gatt2_server: None },
         Event::LeCentral { _le_central: None },
         Event::LePeripheral { _le_peripheral: None },

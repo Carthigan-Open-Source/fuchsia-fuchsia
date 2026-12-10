@@ -4569,7 +4569,7 @@ mod tests {
         // 1. Both port and delivery queue provided (with pager):
         let (_mapper_session_proxy, mapper_session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(4096).unwrap();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
         let port = zx::Port::create();
         let delivery_queue = zx::Vmo::create(65536).unwrap();
         let res = mapper_proxy
@@ -4581,7 +4581,7 @@ mod tests {
         // 2. Neither port nor delivery queue provided (pager-less):
         let (_mapper_session_proxy, mapper_session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(4096).unwrap();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
         let res = mapper_proxy
             .open_session(mapper_session_server, mapping_vmo, None, None)
             .await
@@ -4591,7 +4591,7 @@ mod tests {
         // 3. Port provided without delivery queue (invalid):
         let (_mapper_session_proxy, mapper_session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(4096).unwrap();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
         let port = zx::Port::create();
         let res = mapper_proxy
             .open_session(mapper_session_server, mapping_vmo, Some(port), None)
@@ -4602,7 +4602,7 @@ mod tests {
         // 4. Delivery queue provided without port (invalid):
         let (_mapper_session_proxy, mapper_session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(4096).unwrap();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
         let delivery_queue = zx::Vmo::create(4096).unwrap();
         let res = mapper_proxy
             .open_session(mapper_session_server, mapping_vmo, None, Some(delivery_queue))
@@ -4961,7 +4961,7 @@ mod tests {
         let client_fut = async move {
             let (session_proxy, session_server) =
                 fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-            let mapping_vmo = zx::Vmo::create(4096).unwrap();
+            let mapping_vmo = zx::Vmo::create(65536).unwrap();
             mapper_proxy
                 .open_session(session_server, mapping_vmo, None, None)
                 .await
@@ -4996,7 +4996,7 @@ mod tests {
 
         let (session_proxy, session_server) =
             fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
-        let mapping_vmo = zx::Vmo::create(4096).unwrap();
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
         mapper_proxy.open_session(session_server, mapping_vmo, None, None).await.unwrap().unwrap();
 
         let (_key, _paged_vmo) = session_proxy

@@ -26,7 +26,10 @@ executable("adb-reboot") {
     "adb-reboot.cc",
     "main.cc",
   ]
-  deps = [ ":common" ]
+  deps = [
+    ":common",
+    "//zircon/system/public",
+  ]
 }
 
 fuchsia_component("adb-reboot-component") {
@@ -46,10 +49,12 @@ test("adb-reboot-test-bin") {
     "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_hlcpp",
     "//sdk/lib/sys/component/cpp/testing:cpp",
     "//sdk/lib/vfs/cpp",
+    "//src/firmware/lib/android_bootloader_message",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture:gtest",
     "//src/storage/lib/block_server:fake_block_server_cc",
     "//third_party/googletest:gtest",
+    "//zircon/system/public",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -64,6 +69,11 @@ fuchsia_component("adb-reboot-test-component") {
 fuchsia_test_package("adb-reboot-test") {
   test_components = [ ":adb-reboot-test-component" ]
   deps = [ ":adb-reboot-component" ]
+  test_specs = {
+    log_settings = {
+      max_severity = "ERROR"
+    }
+  }
 }
 
 group("tests") {

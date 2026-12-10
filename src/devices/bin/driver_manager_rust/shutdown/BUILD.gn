@@ -107,8 +107,4 @@ fuchsia_unittest_package("driver-manager-shutdown-unittests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/devices/bin/driver_manager_rust:*",
-  ]
 }

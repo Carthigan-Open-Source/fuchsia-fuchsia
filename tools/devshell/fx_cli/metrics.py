@@ -1934,6 +1934,11 @@ def _cmd_track_build_event(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_should_track_test(ns: argparse.Namespace) -> int:
+    cfg = _resolve_reporting_config(ns.fuchsia_dir, os.environ)
+    return 0 if (cfg.should_report and cfg.level > 0 and cfg.is_internal) else 1
+
+
 def _cmd_track_test_event(ns: argparse.Namespace) -> int:
     cfg = _resolve_reporting_config(ns.fuchsia_dir, os.environ)
     if not cfg.should_report or cfg.level == 0 or not cfg.is_internal:
@@ -2061,6 +2066,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_build.add_argument("--quiet", default="false")
     p_build.set_defaults(handler=_cmd_track_build_event)
+
+    p_should_test = subparsers.add_parser("should-track-test")
+    _add_common_fuchsia_dir(p_should_test)
+    p_should_test.set_defaults(handler=_cmd_should_track_test)
 
     p_test = subparsers.add_parser("track-test-event")
     _add_common_fuchsia_dir(p_test)

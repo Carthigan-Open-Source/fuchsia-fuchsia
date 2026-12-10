@@ -3,29 +3,51 @@
 # found in the LICENSE file.
 
 import argparse
+import builtins
+import dataclasses
+import datetime
 import enum
 import json
+import math
 import os
 import pathlib
 import re
 import sys
-import typing
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Sequence
 
 import agents.agents as agents_lib
 import selection_action
 import termout
 
 LOG_TO_STDOUT_OPTION = "-"
-DEPRECATED_FLAGS = {
-    "--use-test-pilot",
-}
-REMOVED_FLAGS = {
-    "--no-use-test-pilot",
-}
+_DEPRECATED_FLAGS = frozenset({"--use-test-pilot"})
+_REMOVED_FLAGS = frozenset({"--no-use-test-pilot"})
+ZERO_ARG_SHORT_FLAGS = frozenset({"d", "f", "o", "q", "r", "v"})
+_TIMESTAMP_SUFFIX_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\Z")
+_RFC1035_NAME_RE = re.compile(r"\A[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
+_PROFILER_LIFECYCLE_FLAGS = frozenset(
+    {"--duration", "--abort", "--background", "--on-boot"}
+)
 
 
+def is_valid_rfc1035_name(name: str) -> bool:
+    """Return True if `name` is a valid RFC 1035 label (1-63 chars)."""
+    return bool(_RFC1035_NAME_RE.match(name))
+
+
+@enum.unique
+class TemporaryTargetBackend(enum.StrEnum):
+    EMU = "emu"
+    GCE = "gce"
+
+
+@enum.unique
+class TemporaryTargetLifetime(enum.StrEnum):
+    INVOCATION = "invocation"
+    SESSION = "session"
+
+
+@enum.unique
 class PrevOption(enum.StrEnum):
     LOG = "log"
     PATH = "path"
@@ -43,7 +65,7 @@ class PrevOption(enum.StrEnum):
             RuntimeError: If an invalid option is passed.
 
         Returns:
-            str: Human-readable information about how this options is used.
+            str: Human-readable information about how this option is used.
         """
         if self is PrevOption.LOG:
             return "Print all test logs from the previous run. Logs are grouped by test suite."
@@ -58,14 +80,14 @@ class PrevOption(enum.StrEnum):
         elif self is PrevOption.HELP:
             return "Print this help output."
         elif self is PrevOption.STATS:
-            return "Print statistics from the previous run"
+            return "Print statistics from the previous run."
         elif self is PrevOption.STATS_ANALYTICS:
             return "Print statistics from the previous run formatted for analytics (minified JSON)."
         else:
             raise RuntimeError("BUG: Invalid prev option")
 
 
-@dataclass
+@dataclasses.dataclass
 class Flags:
     """Command line flags for fx test.
 
@@ -80,9 +102,9 @@ class Flags:
     list_runtime_deps: bool
     previous: PrevOption | None
     remote_suggestions: bool
-    remote_suggestion_builder: typing.List[str]
+    remote_suggestion_builder: builtins.list[str]
 
-    gemini_analysis: bool
+    gemini_analysis: int | None
     gemini_model: str
     build: bool
     updateifinbase: bool
@@ -93,7 +115,7 @@ class Flags:
     exact: bool
     e2e: bool
     only_e2e: bool
-    selection: typing.List[str]
+    selection: builtins.list[str]
     fuzzy: int
     allow_empty_selection: bool
     show_suggestions: bool
@@ -105,10 +127,10 @@ class Flags:
     count: int
     limit: int | None
     offset: int
-    min_severity_logs: typing.List[str]
+    min_severity_logs: builtins.list[str]
     timeout: float | None
     timeout_grace_period: float
-    test_filter: typing.List[str]
+    test_filter: builtins.list[str]
     fail: bool
     fail_by_group: bool
     use_package_hash: bool
@@ -117,17 +139,20 @@ class Flags:
     show_full_moniker_in_logs: bool
     capture_syslog: bool
     break_on_failure: bool
-    breakpoints: typing.List[str]
+    breakpoints: builtins.list[str]
     use_existing_debugger: bool
     enable_debug_adapter: bool
     debug_adapter_port: int | None
     agent_debugging_mode: bool
     profiler: bool
     profiler_config: str | None
-    extra_args: typing.List[str]
-    env: typing.List[str]
+    extra_args: builtins.list[str]
+    env: builtins.list[str]
     allow_temporary_package_server: bool
     allow_temporary_emulator: bool
+    temporary_target_backend: TemporaryTargetBackend
+    temporary_target_lifetime: TemporaryTargetLifetime
+    temporary_gce_name: str | None
     preflight: bool
     ffx_usb_socket_path: str | None
 
@@ -153,8 +178,12 @@ class Flags:
 
     # Extra `ffx profiler attach` / `ffx profiler stop` arguments loaded from
     # --profiler-config by validate(). (`list` is shadowed by the --list field.)
-    profiler_attach_args: typing.List[str] = field(default_factory=lambda: [])
-    profiler_stop_args: typing.List[str] = field(default_factory=lambda: [])
+    profiler_attach_args: builtins.list[str] = dataclasses.field(
+        default_factory=builtins.list
+    )
+    profiler_stop_args: builtins.list[str] = dataclasses.field(
+        default_factory=builtins.list
+    )
 
     def validate(self) -> None:
         """Validate incoming flags, raising an exception on failure.
@@ -174,9 +203,9 @@ class Flags:
             self.break_on_failure = True
             self.enable_debug_adapter = True
 
-        if self.break_on_failure is None:
+        if not self.break_on_failure:
             self.break_on_failure = False
-        if self.enable_debug_adapter is None:
+        if not self.enable_debug_adapter:
             self.enable_debug_adapter = False
 
         if self.simple and self.status:
@@ -197,16 +226,42 @@ class Flags:
             raise FlagError(
                 "--device excludes E2E tests; omit --device when passing --e2e or --only-e2e"
             )
-        if self.status_delay < 0.005:
+        if not math.isfinite(self.status_delay) or self.status_delay < 0.005:
             raise FlagError("--status-delay must be at least 0.005 (5ms)")
-        if self.timeout and self.timeout < 0:
+        if self.status_lines <= 0:
+            raise FlagError("--status-lines must be a positive number")
+        if self.timeout is not None and (
+            not math.isfinite(self.timeout) or self.timeout < 0
+        ):
             raise FlagError("--timeout must be non-negative")
-        if self.timeout_grace_period and self.timeout_grace_period <= 0:
+        if (
+            not math.isfinite(self.timeout_grace_period)
+            or self.timeout_grace_period <= 0
+        ):
             raise FlagError("--timeout-grace-period must be greater than 0")
+        if not math.isfinite(self.slow) or self.slow < 0:
+            raise FlagError("--slow must be non-negative")
         if self.count < 1:
             raise FlagError("--count must be a positive number")
+        if self.limit is not None and self.limit < 0:
+            raise FlagError("--limit must be non-negative")
+        if self.offset < 0:
+            raise FlagError("--offset must be non-negative")
+        if self.fuzzy < 0:
+            raise FlagError("--fuzzy must be non-negative")
         if self.suggestion_count < 0:
             raise FlagError("--suggestion-count must be non-negative")
+        if self.gemini_analysis is not None and not (
+            1 <= self.gemini_analysis <= 3
+        ):
+            raise FlagError("--gemini-analysis must be between 1 and 3")
+        if self.affected_since is not None:
+            stripped_since = self.affected_since.strip()
+            if not stripped_since or stripped_since.startswith("-"):
+                raise FlagError(
+                    "--affected-since must be a non-empty git revision not starting with '-'"
+                )
+            self.affected_since = stripped_since
         if (
             self.artifact_output_directory is not None
             and pathlib.Path(self.artifact_output_directory).is_file()
@@ -236,11 +291,16 @@ class Flags:
             raise FlagError(
                 "--enable-debug-adapter must be used with either --breakpoint or --break-on-failure."
             )
-        if self.debug_adapter_port and not self.enable_debug_adapter:
-            raise FlagError(
-                "--enable-debug-adapter must be set when passing --debug-adapter-port."
-            )
-        if self.replay_speed <= 0:
+        if self.debug_adapter_port is not None:
+            if not self.enable_debug_adapter:
+                raise FlagError(
+                    "--enable-debug-adapter must be set when passing --debug-adapter-port."
+                )
+            if not (1 <= self.debug_adapter_port <= 65535):
+                raise FlagError(
+                    "--debug-adapter-port must be between 1 and 65535."
+                )
+        if not math.isfinite(self.replay_speed) or self.replay_speed <= 0:
             raise FlagError("--replay-speed must be a positive number")
 
         if self.profiler:
@@ -275,7 +335,7 @@ class Flags:
                 except (OSError, ValueError) as e:
                     raise FlagError(
                         f"Failed to read --profiler-config {self.profiler_config}: {e}"
-                    )
+                    ) from e
                 if not isinstance(profiler_config, dict) or not set(
                     profiler_config
                 ) <= {"attach", "stop"}:
@@ -289,12 +349,9 @@ class Flags:
                         raise FlagError(
                             f'--profiler-config "{key}" must be a list of strings.'
                         )
-                lifecycle_flags = {
-                    "--duration",
-                    "--abort",
-                    "--background",
-                    "--on-boot",
-                } & {arg for value in profiler_config.values() for arg in value}
+                lifecycle_flags = _PROFILER_LIFECYCLE_FLAGS & {
+                    arg for value in profiler_config.values() for arg in value
+                }
                 if lifecycle_flags:
                     flags_str = ", ".join(sorted(lifecycle_flags))
                     raise FlagError(
@@ -312,14 +369,26 @@ class Flags:
             self.artifact_output_directory is not None
             and self.timestamp_artifacts
         ):
-            self.artifact_output_directory = os.path.join(
-                self.artifact_output_directory,
-                datetime.now().strftime("%Y-%m-%d-%H:%M:%S"),
+            basename = os.path.basename(
+                os.path.normpath(self.artifact_output_directory)
             )
+            if not _TIMESTAMP_SUFFIX_RE.match(basename):
+                self.artifact_output_directory = os.path.join(
+                    self.artifact_output_directory,
+                    datetime.datetime.now().strftime("%Y-%m-%d-%H:%M:%S"),
+                )
 
         if self.remote_suggestion_builder and not self.remote_suggestions:
             raise FlagError(
                 "--remote-suggestion-builder is only effective when --remote-suggestions is enabled"
+            )
+        if self.temporary_gce_name is not None and not is_valid_rfc1035_name(
+            self.temporary_gce_name
+        ):
+            raise FlagError(
+                "--temporary-gce-name must be a valid RFC 1035 label "
+                "(1-63 lowercase letters, digits, or hyphens; starting with a "
+                "lowercase letter and ending with a lowercase letter or digit)."
             )
 
         # Compute environment and check it is valid.
@@ -335,7 +404,8 @@ class Flags:
             self.style = False
             self.status = False
         else:
-            if self.style is None:
+            raw_style: object = self.style
+            if raw_style is None:
                 self.style = termout.is_valid()
             if self.status is None:
                 self.status = termout.is_valid()
@@ -348,10 +418,11 @@ class Flags:
             self.artifact_output_directory is not None
             and "FUCHSIA_OUT" in self.artifact_output_directory
         ):
-            self.artifact_output_directory = re.sub(
-                r"(\$FUCHSIA_OUT|\$\{FUCHSIA_OUT\})",
-                path,
-                self.artifact_output_directory,
+            self.artifact_output_directory = path.join(
+                part.replace("$FUCHSIA_OUT", path)
+                for part in self.artifact_output_directory.split(
+                    "${FUCHSIA_OUT}"
+                )
             )
 
     def debugger_will_attach(self) -> bool:
@@ -374,9 +445,7 @@ class Flags:
         Returns:
             bool: True if a debugger needs to be spawned, False otherwise.
         """
-        return bool(
-            self.debugger_will_attach() and not self.use_existing_debugger
-        )
+        return self.debugger_will_attach() and not self.use_existing_debugger
 
     def is_replay(self) -> bool:
         """Determine if these flags specify that replay mode is active.
@@ -400,15 +469,15 @@ class Flags:
                 variables for tests executed by this invocation of the
                 command.
         """
-        ret = {}
+        parsed_env: dict[str, str] = {}
         for val in self.env:
             split = val.split("=", maxsplit=1)
             if len(split) != 2:
                 raise FlagError(
                     f'Environment variable "{val}" must be formatted as "name=value"'
                 )
-            ret[split[0]] = split[1]
-        return ret
+            parsed_env[split[0]] = split[1]
+        return parsed_env
 
 
 class FlagError(Exception):
@@ -416,12 +485,12 @@ class FlagError(Exception):
 
 
 def parse_args(
-    cli_args: typing.List[str] | None = None, defaults: Flags | None = None
+    cli_args: Sequence[str] | None = None, defaults: Flags | None = None
 ) -> Flags:
     """Parse command line flags.
 
     Args:
-        cli_args (List[str], optional): Arguments to parse. If
+        cli_args (Sequence[str], optional): Arguments to parse. If
             unset, read arguments from actual command line.
         defaults (Flags, optional): Default set of flags. If set,
             overrides the defaults from the command line.
@@ -429,26 +498,26 @@ def parse_args(
     Returns:
         Flags: Typed representation of the command line for this program.
     """
+    extra_args: list[str] = []
+    raw_args = list(cli_args) if cli_args is not None else sys.argv[1:]
 
-    extra_args: typing.List[str] = []
-
-    cli_args = cli_args if cli_args is not None else sys.argv[1:]
-
-    if cli_args is not None and "--" in cli_args:
-        extra_index = cli_args.index("--")
-        (cli_args, extra_args) = (
-            cli_args[:extra_index],
-            cli_args[extra_index + 1 :],
+    if "--" in raw_args:
+        extra_index = raw_args.index("--")
+        raw_args, extra_args = (
+            raw_args[:extra_index],
+            raw_args[extra_index + 1 :],
         )
 
-    for arg in cli_args:
-        if arg in DEPRECATED_FLAGS:
+    for arg in raw_args:
+        if arg in _DEPRECATED_FLAGS:
             print(f"WARNING: {arg} is deprecated.", file=sys.stderr)
-        elif arg in REMOVED_FLAGS:
+        elif arg in _REMOVED_FLAGS:
             raise argparse.ArgumentError(None, f"{arg} has been removed.")
-    cli_args = [arg for arg in cli_args if arg not in DEPRECATED_FLAGS]
+    filtered_args = tuple(
+        arg for arg in raw_args if arg not in _DEPRECATED_FLAGS
+    )
 
-    show_advanced_help = "--help-advanced" in cli_args
+    show_advanced_help = "--help-advanced" in filtered_args
 
     def adv_help(help_text: str) -> str:
         """Hides an argument's help usage behind `--help-advanced`.
@@ -464,6 +533,11 @@ def parse_args(
         description="Test Executor for Humans",
         epilog="Run 'fx test --help-advanced' to show all advanced and internal options.",
         exit_on_error=False,
+        allow_abbrev=False,
+    )
+    parser.add_argument(
+        selection_action.END_OPT_SENTINEL,
+        action=selection_action.EndOptAction,
     )
     parser.add_argument(
         "--help-advanced",
@@ -558,7 +632,7 @@ def parse_args(
         type=PrevOption,
         choices=list(PrevOption),
         metavar="OPTION",
-        help="Print information from the previous run (choices: log, path, replay, artifact-path, failed-tests, stats, help).",
+        help=f"Print information from the previous run (choices: {', '.join(PrevOption)}).",
     )
     build = parser.add_argument_group("Build Options")
     build.add_argument(
@@ -602,7 +676,7 @@ def parse_args(
         "--exact",
         action="store_true",
         default=False,
-        help="Only match tests whose name exactly matches the selection (incompatible with --host/--device).",
+        help="Only match tests whose name, label, package, or component exactly matches the selection.",
     )
     selection.add_argument(
         "--e2e",
@@ -621,6 +695,7 @@ def parse_args(
         "--package",
         action=selection_action.InvalidAction,
         nargs=0,
+        default=argparse.SUPPRESS,
         dest="selection",
         help="Match tests against their Fuchsia package name",
     )
@@ -629,6 +704,7 @@ def parse_args(
         "--component",
         action=selection_action.InvalidAction,
         nargs=0,
+        default=argparse.SUPPRESS,
         dest="selection",
         help="Match tests against their Fuchsia component name",
     )
@@ -637,6 +713,7 @@ def parse_args(
         "--and",
         action=selection_action.InvalidAction,
         nargs=0,
+        default=argparse.SUPPRESS,
         dest="selection",
         help="Add requirements to the preceding filter",
     )
@@ -644,6 +721,7 @@ def parse_args(
         "selection",
         action=selection_action.SelectionAction,
         nargs="*",
+        default=[],
         help="Test targets or patterns to select.",
     )
     selection.add_argument(
@@ -898,6 +976,46 @@ def parse_args(
         ),
         default=True,
     )
+    execution.add_argument(
+        "--temporary-target-backend",
+        type=TemporaryTargetBackend,
+        choices=list(TemporaryTargetBackend),
+        default=TemporaryTargetBackend.EMU,
+        metavar="BACKEND",
+        help=adv_help(
+            f"Backend used to start a temporary target when no active device is detected "
+            f"(choices: {', '.join(TemporaryTargetBackend)}; default: {TemporaryTargetBackend.EMU}). "
+            f"When 'gce' is selected, or when a follow-up run targets an active GCE instance, "
+            f"temporary package servers bind to 127.0.0.1 for Overnet/RCS tunneling."
+        ),
+    )
+    execution.add_argument(
+        "--temporary-target-lifetime",
+        type=TemporaryTargetLifetime,
+        choices=list(TemporaryTargetLifetime),
+        default=TemporaryTargetLifetime.INVOCATION,
+        metavar="LIFETIME",
+        help=adv_help(
+            f"Lifetime of a temporary GCE target started with --temporary-target-backend=gce: "
+            f"'invocation' stops it on exit, 'session' leaves it running for reuse across "
+            f"invocations. Follow-up `fx test` runs automatically detect active session GCE "
+            f"targets and bind temporary package servers to 127.0.0.1; pass "
+            f"--temporary-target-backend=gce (or configure it in ~/.fxtestrc) to start or "
+            f"reconnect the session VM when none is currently active (ignored by the 'emu' "
+            f"backend, which always stops on exit; choices: {', '.join(TemporaryTargetLifetime)}; "
+            f"default: {TemporaryTargetLifetime.INVOCATION})."
+        ),
+    )
+    execution.add_argument(
+        "--temporary-gce-name",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=adv_help(
+            "Explicit GCE instance name (RFC 1035 label, 1-63 chars) to start or reuse when "
+            "--temporary-target-backend=gce."
+        ),
+    )
 
     execution.add_argument(
         "--preflight",
@@ -911,12 +1029,13 @@ def parse_args(
         "-o",
         "--output",
         action=argparse.BooleanOptionalAction,
+        default=False,
         help="Display the output from passing tests.",
     )
     output.add_argument(
         "--simple",
         action=argparse.BooleanOptionalAction,
-        default=True if agents_lib.is_invoked_by_agent() else False,
+        default=agents_lib.is_invoked_by_agent(),
         help=adv_help(
             "Remove any color or decoration from output. Disable pretty status printing. Implies --no-style"
         ),
@@ -1001,7 +1120,7 @@ def parse_args(
         "-s",
         "--slow",
         type=float,
-        default=0,
+        default=0.0,
         help=adv_help(
             "If non-zero, automatically show output for tests taking longer than this many seconds."
         ),
@@ -1016,7 +1135,7 @@ def parse_args(
     output.add_argument(
         "--replay-speed",
         type=float,
-        default=1,
+        default=1.0,
         help=adv_help(
             "Speed up replays by this amount. Can be less than 1 for slow motion."
         ),
@@ -1047,7 +1166,7 @@ def parse_args(
     output.add_argument(
         "--agent-output",
         action=argparse.BooleanOptionalAction,
-        default=True if agents_lib.is_invoked_by_agent() else False,
+        default=agents_lib.is_invoked_by_agent(),
         help=adv_help(
             "Format output for AI agents with isolated logs and JSON summary output."
         ),
@@ -1055,7 +1174,7 @@ def parse_args(
 
     if defaults is not None:
         actions = parser._actions.copy()
-        groups_to_process: typing.List[
+        groups_to_process: list[
             argparse._ArgumentGroup
         ] = parser._action_groups.copy()
 
@@ -1067,10 +1186,21 @@ def parse_args(
 
         # Apply defaults for all identified actions from the given defaults.
         for action in actions:
-            if hasattr(defaults, action.dest):
-                action.default = getattr(defaults, action.dest)
+            if action.default is not argparse.SUPPRESS and hasattr(
+                defaults, action.dest
+            ):
+                default_val = getattr(defaults, action.dest)
+                action.default = (
+                    default_val.copy()
+                    if isinstance(default_val, list)
+                    else default_val
+                )
+        extra_args = [*defaults.extra_args, *extra_args]
 
-    cli_args = selection_action.SelectionAction.preprocess_args(cli_args)
-    namespace = parser.parse_intermixed_args(cli_args)
-    flags: Flags = Flags(**vars(namespace), extra_args=extra_args)
-    return flags
+    preprocessed_args = selection_action.SelectionAction.preprocess_args(
+        filtered_args,
+        zero_arg_short_flags=ZERO_ARG_SHORT_FLAGS,
+        parser=parser,
+    )
+    namespace = parser.parse_intermixed_args(preprocessed_args)
+    return Flags(**vars(namespace), extra_args=extra_args)

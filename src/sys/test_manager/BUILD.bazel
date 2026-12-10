@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")
 load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component",
@@ -177,7 +178,6 @@ fx_package(
 fx_test(
     name = "test-manager-unittests",
     package = ":test-manager-unittests_package",
-    visibility = ["//src/sys:__pkg__"],
 )
 
 rustc_binary(
@@ -205,6 +205,86 @@ rustc_binary(
         "//third_party/rust_crates/vendor:futures-util",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+fx_packaged_binary(
+    name = "bin_packaged",
+    testonly = True,
+    binary = ":bin",
+    binary_name = "test_manager",
+)
+
+cml_shard(
+    name = "meta/google_test_realm.shard",
+    shard = "meta/google_test_realm.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+cml_shard(
+    name = "meta/common.shard",
+    includes = [
+        ":meta/google_test_realm.shard",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/lib/vulkan:vulkan_test_realm.shard",
+        "//src/sys/testing:meta/chromium_system_test_realm.shard",
+        "//src/sys/testing:meta/chromium_test_realm.shard",
+    ],
+    shard = "meta/common.shard.cml",
+    visibility = ["//:__subpackages__"],
+)
+
+cml_shard(
+    name = "meta/test_manager_for_test.shard",
+    shard = "meta/test_manager_for_test.shard.cml",
+    visibility = [
+        "//src/connectivity/network/testing/netemul/runner/tests:__subpackages__",
+        "//src/lib/testing/sharding/tests:__subpackages__",
+        "//src/sys/run_test_suite/tests:__subpackages__",
+        "//src/sys/test_manager/tests:__subpackages__",
+        "//src/sys/test_runners:__subpackages__",
+    ],
+)
+
+fx_component_manifest(
+    name = "test_manager_manifest",
+    testonly = True,
+    component_name = "test_manager",
+    includes = [":meta/common.shard"],
+    manifest = "meta/test_manager.cml",
+)
+
+fx_component(
+    name = "test_manager_cmp",
+    testonly = True,
+    compiled_manifest = ":test_manager_manifest",
+    visibility = ["//visibility:private"],
+    deps = [":bin_packaged"],
+)
+
+fx_component_manifest(
+    name = "test_manager_for_bootstrap_manifest",
+    testonly = True,
+    component_name = "test_manager_for_bootstrap",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/sys/component:realm_builder.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:client.shard",
+        "//src/sys/testing:meta/bootstrap-test-memfs.shard",
+        "//src/sys/testing:meta/runners/bootstrap-test-runners.shard",
+    ],
+    manifest = "meta/test_manager_for_bootstrap.cml",
+)
+
+fx_component(
+    name = "test_manager_for_bootstrap_cmp",
+    testonly = True,
+    compiled_manifest = ":test_manager_for_bootstrap_manifest",
+    visibility = ["//visibility:private"],
+    deps = [":bin_packaged"],
 )
 
 rustc_binary(

@@ -10,6 +10,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.rtc.Service" },
+        { devfs_class: "rtc" },
     ],
     use: [
         {

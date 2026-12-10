@@ -22,8 +22,4 @@ rustc_test(
 fx_unittest_package(
     name = "reverser_rust_unittest",
     unit_tests = [":reverser_crate_test"],
-    visibility = [
-        "//examples:__pkg__",
-        "//examples/assembly/test_product_bundle:__pkg__",
-    ],
 )

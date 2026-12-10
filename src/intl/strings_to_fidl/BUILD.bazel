@@ -32,6 +32,5 @@ host_rustc_test(
     name = "strings_to_fidl_bin_test",
     crate = ":strings_to_fidl_bin",
     edition = "2024",
-    visibility = ["//src/intl:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:tempfile"],
 )

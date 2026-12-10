@@ -10,11 +10,12 @@ use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use super::discovery::{ActiveRevert, Discovery, DiscoveryState, HostedChange};
+use super::discovery::{ActiveRevert, Discovery, DiscoveryState, HostedChange, Origin};
+use super::local_scan::LocalScan;
 use super::simulate::{BaseTips, SimulationOutcome, simulate_plan};
 use super::{
     RevertOptions, RevertPlan, STATUS_MERGED, change_branch, change_ref, current_commit_message,
-    format_gerrit_revert_reason, latest_revision,
+    format_gerrit_revert_reason, guards, latest_revision,
 };
 use crate::gerrit::{GerritFetcher, GerritUrl};
 use crate::git::GitRepo;
@@ -79,11 +80,12 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
                 parsed_url.host
             ));
         }
-        state.add(parsed_url.host.clone(), target_change.clone(), None);
+        state.add(parsed_url.host.clone(), target_change.clone(), None, Origin::Explicit);
         discovery.seed_included_changes(&opts.include, &parsed_url.host, &mut state)?;
         // Commit each repository's and branch's simulations run against (the up-to-date remote
         // branch tip when reachable), resolved once and shared by all discovery passes.
         let mut base_tips = BaseTips::new();
+        let mut local_scan = LocalScan::new(opts.depends_on_scan_depth);
         let mut discovered_count = 0usize;
 
         for pass_count in 1..=MAX_DISCOVERY_PASSES {
@@ -103,6 +105,10 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
 
             // Map changes to local git repositories and extract commit SHAs
             let (nodes, repos_map) = self.build_nodes(&state.changes, &mut base_tips)?;
+
+            if local_scan.discover(&discovery, self.jiri_map, &mut state, &nodes, &base_tips)? {
+                continue;
+            }
 
             // Build Dependency Graph
             let mut builder = RevertGraphBuilder::new();
@@ -125,10 +131,10 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
             }
 
             let mut planned = builder.compute_revert_plan()?;
-            split_unrevertible_submissions(&mut planned, &state.partial_submissions);
+            split_unrevertible_submissions(&mut planned, state.unrevertible_submissions());
             // Reject dependency cycles before spending time on (meaningless) merge simulations
             // of an arbitrarily ordered plan.
-            let waves = builder.compute_revert_waves(&planned)?;
+            let mut waves = builder.compute_revert_waves(&planned)?;
 
             let remaining_budget = opts.max_discovered_cls.saturating_sub(discovered_count);
             match simulate_plan(&planned, &repos_map, &base_tips, remaining_budget)? {
@@ -137,6 +143,13 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
                         "==> Simulation succeeded with 0 conflicts! Revert plan is complete ({} total commits).",
                         planned.len()
                     );
+                    let guards = guards::collect(&discovery, &mut state, &planned)?;
+                    if split_unrevertible_submissions(
+                        &mut planned,
+                        state.unrevertible_submissions(),
+                    ) {
+                        waves = builder.compute_revert_waves(&planned)?;
+                    }
                     let excluded_related_changes = if opts.whole_stack {
                         Vec::new()
                     } else {
@@ -153,6 +166,7 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
                         reverts: planned,
                         waves,
                         excluded_related_changes,
+                        guards,
                     });
                 }
                 SimulationOutcome::Conflict {
@@ -219,7 +233,7 @@ impl<'a, F: GerritFetcher> RevertPlanner<'a, F> {
                             "    + Discovered downstream CL: [{}] {} ({})",
                             detail.project, detail.subject, detail.change_id
                         );
-                        if state.add(host.clone(), detail, Some(dsha)) {
+                        if state.add(host.clone(), detail, Some(dsha), Origin::Conflict) {
                             discovered_count += 1;
                             made_progress = true;
                         }
@@ -421,22 +435,25 @@ fn refresh_base_for_revert(
 /// Clears the submission of every change in `planned` whose submission cannot be reverted
 /// as a unit via `revert_submission`, so that its changes are reverted individually (via
 /// `revert`, in dependency order):
-/// - submissions in `partial_submissions`, which contain a change that is already
-///   reverted (Gerrit would revert it again), and
+/// - submissions in `unrevertible`, which contain a change that already has a merged or
+///   open revert on Gerrit (`revert_submission` would revert the whole submission blindly), and
 /// - submissions with a change that has atomic partners (the `Depends-on` footers that
 ///   link the reverts of atomic partners are added to individually created reverts).
 fn split_unrevertible_submissions(
     planned: &mut [PlannedRevert],
-    partial_submissions: &HashSet<(String, String)>,
-) {
+    mut unrevertible: HashSet<(String, String)>,
+) -> bool {
     let submission = |p: &PlannedRevert| Some((p.host.clone(), p.submission_id.clone()?));
-    let mut split = partial_submissions.clone();
-    split.extend(planned.iter().filter(|p| !p.atomic_partners.is_empty()).filter_map(submission));
+    unrevertible
+        .extend(planned.iter().filter(|p| !p.atomic_partners.is_empty()).filter_map(submission));
+    let mut changed = false;
     for p in planned.iter_mut() {
-        if submission(p).is_some_and(|s| split.contains(&s)) {
+        if submission(p).is_some_and(|s| unrevertible.contains(&s)) {
             p.submission_id = None;
+            changed = true;
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -446,8 +463,10 @@ mod tests {
     use crate::revert::test_util::{
         FUCHSIA_HOST, INTERNAL_HOST, MockFetcher, TARGET_URL, change, commit_reviewed,
         compute_plan, conflict_setup, init_checkout, options, plan_ids, plan_numbers,
-        planned_revert, reland_setup, single_change_setup,
+        planned_revert, reland_setup, revert_change, single_change_setup,
     };
+    use crate::revert::{RevertExecutor, STATUS_NEW};
+    use std::time::Duration;
 
     #[fuchsia::test]
     fn test_single_change_plan_is_one_wave() {
@@ -661,10 +680,11 @@ mod tests {
         fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 302, "I_c", &c_sha, &c_msg, "s302"));
         fetcher.add_change(FUCHSIA_HOST, rev_c.clone());
         fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![rev_c]);
-        fetcher.land_on_query.lock().unwrap().insert(
-            "status:merged revertof:302".into(),
-            (origin, "refs/heads/main".into(), rev_c_sha),
-        );
+        fetcher
+            .land_on_query
+            .lock()
+            .unwrap()
+            .insert("revertof:302".into(), (origin, "refs/heads/main".into(), rev_c_sha));
 
         let plan = compute_plan(&fetcher, &options(&local_path, TARGET_URL, false)).unwrap();
         assert_eq!(plan_numbers(&plan), vec![123456]);
@@ -782,7 +802,7 @@ mod tests {
             planned_revert(FUCHSIA_HOST, 400, Some("s3"), Vec::new()),
         ];
         let partial = HashSet::from([(FUCHSIA_HOST.to_string(), "s1".to_string())]);
-        split_unrevertible_submissions(&mut planned, &partial);
+        split_unrevertible_submissions(&mut planned, partial);
 
         assert_eq!(planned[0].submission_id, None);
         assert_eq!(planned[1].submission_id, None);
@@ -790,5 +810,114 @@ mod tests {
         assert_eq!(planned[3].submission_id, None);
         assert_eq!(planned[4].submission_id, None);
         assert_eq!(planned[5].submission_id.as_deref(), Some("s3"));
+    }
+
+    #[fuchsia::test]
+    fn test_open_reverted_submission_splits_into_individual_reverts() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        let base_msg = "Base\n\nChange-Id: I_base";
+        let mid_msg = "Mid\n\nChange-Id: I_mid";
+        let top_msg = "Top\n\nChange-Id: I_top";
+        let base_sha = commit_files(&repo, &[("base.txt", "base\n")], base_msg);
+        let mid_sha = commit_files(&repo, &[("mid.txt", "mid\n")], mid_msg);
+        let top_sha = commit_files(&repo, &[("top.txt", "top\n")], top_msg);
+
+        let base = change("fuchsia", 100, "I_base", &base_sha, base_msg, "sub");
+        let mid = change("fuchsia", 101, "I_mid", &mid_sha, mid_msg, "sub");
+        let top = change("fuchsia", 102, "I_top", &top_sha, top_msg, "sub");
+        let mut open_rev = revert_change(901, 101);
+        open_rev.status = STATUS_NEW.into();
+
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, base.clone());
+        fetcher.add_change(FUCHSIA_HOST, mid.clone());
+        fetcher.add_change(FUCHSIA_HOST, top.clone());
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![open_rev]);
+        fetcher
+            .submitted_together
+            .insert((FUCHSIA_HOST.into(), "100".into()), vec![top, mid, base]);
+
+        let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/100";
+        let opts = options(temp_dir.path(), url, true);
+        let plan = compute_plan(&fetcher, &opts).unwrap();
+        assert_eq!(plan_numbers(&plan), vec![102, 101, 100]);
+        assert!(plan.reverts.iter().all(|p| p.submission_id.is_none()));
+        assert_eq!(plan.guards.open_reverts.len(), 1);
+        assert_eq!(plan.guards.open_reverts[0].change.change_number, 101);
+
+        // Blocked without `--allow-duplicate-revert`.
+        let err = RevertExecutor::new(&fetcher).execute(&plan, &opts).unwrap_err();
+        assert!(format!("{err}").contains("--allow-duplicate-revert"), "{err}");
+        assert!(fetcher.call_log.lock().unwrap().is_empty());
+
+        // Allowed with `--allow-duplicate-revert`: reverts each change individually.
+        let mut allow_opts = opts;
+        allow_opts.allow_duplicate_revert = true;
+        RevertExecutor::new(&fetcher)
+            .with_poll_interval(Duration::ZERO)
+            .execute(&plan, &allow_opts)
+            .unwrap();
+        assert!(fetcher.revert_submission_calls.lock().unwrap().is_empty());
+        let refs: Vec<String> =
+            fetcher.revert_single_calls.lock().unwrap().iter().map(|c| c.1.clone()).collect();
+        assert_eq!(refs, vec!["102", "101", "100"]);
+    }
+
+    #[fuchsia::test]
+    fn test_transient_revert_lookup_failure_retried_in_guards_catches_merged_revert() {
+        require_git!();
+        let (temp_dir, mut fetcher, _) = single_change_setup();
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![revert_change(800, 123456)]);
+        fetcher.failing_queries_once.lock().unwrap().insert("revertof:123456".into());
+
+        let err = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("already been reverted on Gerrit by 800"), "{msg}");
+    }
+
+    #[fuchsia::test]
+    fn test_persistent_revert_lookup_failure_records_unverified_and_dry_run_succeeds() {
+        require_git!();
+        let (temp_dir, mut fetcher, _) = single_change_setup();
+        fetcher.failing_queries.insert("revertof:123456".into());
+
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap();
+        assert_eq!(plan_numbers(&plan), vec![123456]);
+        assert_eq!(plan.guards.unverified_reverts.len(), 1);
+        assert_eq!(plan.guards.unverified_reverts[0].change.change_number, 123456);
+    }
+
+    #[fuchsia::test]
+    fn test_transient_revert_lookup_failure_retried_in_guards_splits_open_reverted_submission() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        let base_msg = "Base\n\nChange-Id: I_base";
+        let top_msg = "Top\n\nChange-Id: I_top";
+        let base_sha = commit_files(&repo, &[("base.txt", "base\n")], base_msg);
+        let top_sha = commit_files(&repo, &[("top.txt", "top\n")], top_msg);
+
+        let base = change("fuchsia", 100, "I_base", &base_sha, base_msg, "sub");
+        let top = change("fuchsia", 101, "I_top", &top_sha, top_msg, "sub");
+        let mut open_rev = revert_change(901, 101);
+        open_rev.status = STATUS_NEW.into();
+
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, base.clone());
+        fetcher.add_change(FUCHSIA_HOST, top.clone());
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![open_rev]);
+        fetcher.submitted_together.insert((FUCHSIA_HOST.into(), "100".into()), vec![top, base]);
+        // Fail the first lookup during `expand_dependencies`, so the open revert is only
+        // discovered on retry inside `guards::collect` and waves must be recomputed in place.
+        fetcher.failing_queries_once.lock().unwrap().insert("revertof:101".into());
+
+        let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/100";
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), url, false)).unwrap();
+        assert_eq!(plan_numbers(&plan), vec![101, 100]);
+        assert!(plan.reverts.iter().all(|p| p.submission_id.is_none()));
+        assert_eq!(plan_ids(&plan), vec![vec!["I_top".to_string()], vec!["I_base".to_string()]]);
+        assert_eq!(plan.guards.open_reverts.len(), 1);
     }
 }

@@ -35,6 +35,20 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let pager = Arc::new(ErofsPager::new().context("Failed to create ErofsPager")?);
 
+    match fuchsia_component_client::connect_to_protocol::<
+        fidl_fuchsia_memory_attribution::PagerStatsSinkMarker,
+    >() {
+        Ok(sink) => match pager.page_fault_counter().readonly_vmo() {
+            Ok(vmo) => {
+                if let Err(e) = sink.send_pager_stats(vmo) {
+                    log::info!("Failed to send pager stats VMO to PagerStatsSink: {e}");
+                }
+            }
+            Err(e) => log::info!("Failed to duplicate pager stats VMO: {e}"),
+        },
+        Err(e) => log::info!("Failed to connect to PagerStatsSink: {e}"),
+    }
+
     let export = vfs::pseudo_directory! {
         "svc" => vfs::pseudo_directory! {
             ErofsMarker::PROTOCOL_NAME => {

@@ -4,8 +4,8 @@
 
 # Report events to the metrics collector from non-shell subcommands.
 # How to use it:
-#   - if the caller subcommand is Bash, don't use this, just source
-#     lib/metrics.sh and call track-subcommand-custom-event directly
+#   - if the caller subcommand is Bash, use `_fx-metrics-run track-custom-event`
+#     or source lib/metrics.sh
 #   - if the caller subcommand is in any other language, fork a process
 #     and execute:
 #       bash ${FUCHSIA_DIR}/tools/devshell/lib/metrics_custom_report.sh SUBCOMMAND ACTION [LABEL]
@@ -24,11 +24,18 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"/vars.sh |
 if fx-build-dir-if-present; then
   fx-config-read
 fi
-declare -r metrics_sh="${FUCHSIA_DIR}/tools/devshell/lib/metrics.sh"
-source "${metrics_sh}" || exit $?
 
 if [[ $# -lt 2 ]]; then
   exit 1
 fi
 
-track-subcommand-custom-event "$@"
+_m_rc=0
+_fx-metrics-run track-custom-event \
+  --fuchsia-dir="${FUCHSIA_DIR}" \
+  --subcommand="$1" \
+  --action="$2" \
+  -- "${@:3}" </dev/null >/dev/null 2>&1 || _m_rc=$?
+if [[ ${_m_rc} -eq 127 ]]; then
+  exit 0
+fi
+exit "${_m_rc}"

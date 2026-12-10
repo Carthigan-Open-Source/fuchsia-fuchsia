@@ -74,6 +74,27 @@ pub struct StartCommand {
     /// optional path to VBMeta key metadata (.bin).
     #[argh(option)]
     pub vbmeta_metadata: Option<PathBuf>,
+
+    /// GCE VPC network name or resource path. Defaults to `gce.network` or "default".
+    #[argh(option)]
+    pub network: Option<String>,
+
+    /// GCE VPC subnetwork name or resource path. Defaults to `gce.subnetwork` if configured.
+    #[argh(option)]
+    pub subnetwork: Option<String>,
+
+    /// skip checking or creating the SSH ingress firewall rule before starting the instance.
+    #[argh(switch)]
+    pub skip_firewall_check: bool,
+
+    /// instance label in `key=value` format (may be repeated). Merged with `gce.instance_labels`.
+    #[argh(option)]
+    pub label: Vec<String>,
+
+    /// maximum instance run duration in seconds; GCE deletes the instance when elapsed
+    /// (0 disables). Defaults to `gce.max_run_duration_seconds` if configured.
+    #[argh(option)]
+    pub max_run_duration_seconds: Option<u64>,
 }
 
 #[derive(ArgsInfo, FromArgs, Debug, Default, PartialEq)]

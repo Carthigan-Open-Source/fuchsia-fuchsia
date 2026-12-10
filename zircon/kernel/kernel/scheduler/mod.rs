@@ -219,6 +219,7 @@ pub use profile::{
     QueueDisposition, SchedDeadlineParams, SchedDiscipline, SchedulerQueueState, SchedulerState,
     WaitQueueInheritedSchedulerState,
 };
+use reschedule::RescheduleTimeslice;
 pub(crate) use reschedule::trampoline_lock_handoff;
 pub use run_queue::{FifoRunQueue, RunQueue, find_earliest_eligible_thread};
 
@@ -1690,8 +1691,11 @@ impl Scheduler {
                 ts
             }
         };
+        // Per-CPU constant (deadline) demand changes only when deadline utilization changes, so it
+        // gets its own low-rate category that can be enabled without the high-rate variable and
+        // total demand counters in `kernel:sched-demand`.
         ktrace::cpu_counter_timestamp!(
-            "kernel:sched-demand",
+            "kernel:sched-demand-deadline",
             "Demand:Constant",
             get_ts(),
             this_cpu as u64,
@@ -2296,17 +2300,19 @@ fn sched_user_thread_state(state: ThreadState) -> zx_types::zx_thread_state_t {
 /// so that user mode tracing can track which threads are running.
 ///
 /// # Safety
-/// `current_thread` and `next_thread` must point to valid `Thread` instances,
-/// their thread locks must be held exclusively, and no active references to
-/// their `SchedulerState` may be held across this call.
+///
+/// `current_thread` and `next_thread` must point to valid `Thread` instances whose thread locks
+/// are held exclusively.
 unsafe fn sched_trace_context_switch(
-    current_thread: *mut Thread,
-    next_thread: *mut Thread,
+    current_thread: *const Thread,
+    next_thread: *const Thread,
     current_cpu: CpuNum,
 ) {
-    // SAFETY: `current_thread` and `next_thread` are valid with their thread locks held
-    // exclusively. Each `SchedulerState` borrow is a non-overlapping temporary expression
-    // so `current_thread == next_thread` does not alias.
+    // SAFETY: `current_thread` and `next_thread` are valid and their thread locks are held
+    // exclusively, which excludes every writer of `state` and `effective_profile`. Reading those
+    // fields by value through raw pointers avoids forming `&SchedulerState` or
+    // `&EffectiveProfile`, so concurrent `queue_lock_` writes to queue-guarded fields (after
+    // `context_switch` releases `queue_lock_`) cannot alias.
     unsafe {
         ktrace::context_switch!(
             "kernel:sched",
@@ -2317,14 +2323,16 @@ unsafe fn sched_trace_context_switch(
             "outgoing_weight" => if Thread::is_idle_ptr(current_thread) {
                 IDLE_WEIGHT
             } else {
-                (*Thread::scheduler_state_raw(current_thread))
-                    .get_weight_or_packed_deadline_params()
+                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                    &raw const (*Thread::scheduler_state_raw(current_thread)).effective_profile,
+                )
             },
             "incoming_weight" => if Thread::is_idle_ptr(next_thread) {
                 IDLE_WEIGHT
             } else {
-                (*Thread::scheduler_state_raw(next_thread))
-                    .get_weight_or_packed_deadline_params()
+                EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                    &raw const (*Thread::scheduler_state_raw(next_thread)).effective_profile,
+                )
             },
         );
     }
@@ -2334,13 +2342,15 @@ unsafe fn sched_trace_context_switch(
 /// so that user mode tracing can track which threads are waking.
 ///
 /// # Safety
-/// `thread` must point to a valid `Thread` whose thread lock is held exclusively,
-/// no active references to its `SchedulerState` may be held across this call, and
-/// the current CPU must have a valid current thread.
-unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
+///
+/// `thread` must point to a valid `Thread` whose thread lock is held exclusively, and the current
+/// CPU must have a valid current thread.
+unsafe fn sched_trace_wakeup(thread: *const Thread, target_cpu: CpuNum) {
     let current_thread = super::thread::current_get();
-    // SAFETY: `thread` is valid with its lock held exclusively, and `current_thread` is valid
-    // on the current CPU (`is_idle` and `tid` are immutable after thread initialization).
+    // SAFETY: `thread` is valid and its thread lock is held exclusively, which excludes every
+    // writer of `effective_profile`, and `current_thread` is valid on the current CPU (`is_idle`
+    // and `tid` are immutable after thread initialization). Reading `effective_profile` by value
+    // through raw pointers avoids forming `&SchedulerState` or `&EffectiveProfile`.
     unsafe {
         if !Thread::is_idle_ptr(current_thread) {
             ktrace::thread_wakeup!(
@@ -2350,8 +2360,9 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*Thread::scheduler_state_raw(thread))
-                        .get_weight_or_packed_deadline_params()
+                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
+                    )
                 },
                 "waker" => ktrace::Koid(Thread::tid_ptr(current_thread)),
             );
@@ -2363,8 +2374,9 @@ unsafe fn sched_trace_wakeup(thread: *mut Thread, target_cpu: CpuNum) {
                 "weight" => if Thread::is_idle_ptr(thread) {
                     IDLE_WEIGHT
                 } else {
-                    (*Thread::scheduler_state_raw(thread))
-                        .get_weight_or_packed_deadline_params()
+                    EffectiveProfile::get_weight_or_packed_deadline_params_raw(
+                        &raw const (*Thread::scheduler_state_raw(thread)).effective_profile,
+                    )
                 },
             );
         }
@@ -2788,41 +2800,41 @@ pub unsafe fn yield_thread(current_thread: *mut Thread) {
     debug_assert_eq!(current_thread, super::thread::current_get());
     // SAFETY: `current_thread` is valid.
     debug_assert!(!unsafe { Thread::is_idle_ptr(current_thread) });
-    let sched = {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller, with no
-        // conflicting reference or proof live; `state` is scoped to this block so no reference
-        // remains live across `reschedule_common`.
-        let state = unsafe { &mut *Thread::scheduler_state_raw(current_thread) };
-        if state.effective_profile.is_fair() {
-            // Update the virtual timeline in preparation for snapping the thread's
-            // effective finish time to the current virtual time.
+
+    // `current_thread` is running on this CPU with interrupts disabled and its lock held, so no
+    // other CPU can write its `effective_profile` or `start_time`, while another CPU holding only
+    // `queue_lock_` (for example, `dump_to`) may concurrently read them via raw pointers. Project
+    // fields through the raw pointer rather than forming `&mut SchedulerState`, and defer expiring
+    // `time_slice_used_ns` until `reschedule_common` holds `queue_lock_`.
+    // SAFETY: `current_thread` is valid and its lock is held exclusively by the caller.
+    let (is_fair, start_time) = unsafe {
+        let state_ptr = Thread::scheduler_state_raw(current_thread);
+        let is_fair = EffectiveProfile::discipline_raw(&raw const (*state_ptr).effective_profile)
+            == SchedDiscipline::Fair;
+        (is_fair, (*state_ptr).start_time)
+    };
+    if is_fair {
+        // If the thread is running in an eligible activation, expire the time slice
+        // to push it into the next activation, potentially allowing other eligible
+        // threads to run. However, if the start time is in the future, this thread
+        // is running because there were no other eligible fair threads to run and
+        // the eligible time was snapped forward. In that case, avoid pushing the
+        // activation further into the future.
+        let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
+        if start_time < now {
             let current_cpu = crate::arch_rs::curr_cpu_num();
             // SAFETY: `current_cpu` is a valid CPU number.
             let sched = unsafe { scheduler_get(current_cpu) };
-
-            // If the thread is running in an eligible activation, expire the time slice
-            // to push it into the next activation, potentially allowing other eligible
-            // threads to run. However, if the start time is in the future, this thread
-            // is running because there were no other eligible fair threads to run and
-            // the eligible time was snapped forward. In that case, avoid pushing the
-            // activation further into the future.
-            let now = SchedTime::from_raw(crate::platform_rs::timer::current_mono_time().0);
-            if state.start_time < now {
-                state.time_slice_used_ns = state.time_slice_ns;
-                Some(sched)
-            } else {
-                None
+            // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s
+            // lock is the sole lock held in the active `ChainLockTransaction` with no
+            // conflicting `ChainLockProof` or live borrow of its lock-protected state.
+            unsafe {
+                (*sched).reschedule_common(
+                    current_thread,
+                    trace.as_erased(),
+                    RescheduleTimeslice::Expire,
+                );
             }
-        } else {
-            None
-        }
-    };
-    if let Some(sched) = sched {
-        // SAFETY: `sched` and `current_thread` are valid, and `current_thread`'s
-        // lock is the sole lock held in the active `ChainLockTransaction` with no
-        // conflicting `ChainLockProof` or live borrow of its lock-protected state.
-        unsafe {
-            (*sched).reschedule_common(current_thread, trace.as_erased());
         }
     }
 }
@@ -2883,12 +2895,16 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
         return;
     }
 
+    #[cfg(debug_assertions)]
     {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
-        debug_assert!(state.curr_cpu == current_cpu);
-        debug_assert!(state.last_cpu == state.curr_cpu);
-        debug_assert_eq!(state.state, ThreadState::Running);
+        // SAFETY: `current_thread` is valid and running on this CPU with its lock held; project
+        // individual fields through the raw pointer to avoid forming `&SchedulerState`.
+        unsafe {
+            let state_ptr = Thread::scheduler_state_raw(current_thread);
+            debug_assert_eq!((*state_ptr).curr_cpu, current_cpu);
+            debug_assert_eq!((*state_ptr).last_cpu, (*state_ptr).curr_cpu);
+            debug_assert_eq!((*state_ptr).state, ThreadState::Running);
+        }
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
@@ -2897,7 +2913,7 @@ unsafe fn preempt_locked(current_thread: *mut Thread, preempt_type: PreemptType)
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -2936,11 +2952,15 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
         return;
     }
 
+    #[cfg(debug_assertions)]
     {
-        // SAFETY: `current_thread` is valid and its lock is held by the caller.
-        let state = unsafe { &*Thread::scheduler_state_raw(current_thread) };
-        debug_assert!(state.curr_cpu == current_cpu);
-        debug_assert!(state.last_cpu == state.curr_cpu);
+        // SAFETY: `current_thread` is valid and running on this CPU with its lock held; project
+        // individual fields through the raw pointer to avoid forming `&SchedulerState`.
+        unsafe {
+            let state_ptr = Thread::scheduler_state_raw(current_thread);
+            debug_assert_eq!((*state_ptr).curr_cpu, current_cpu);
+            debug_assert_eq!((*state_ptr).last_cpu, (*state_ptr).curr_cpu);
+        }
     }
 
     // SAFETY: `current_cpu` is a valid CPU number.
@@ -2949,7 +2969,7 @@ pub unsafe fn reschedule(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -2997,7 +3017,7 @@ unsafe fn reschedule_internal_raw(current_thread: *mut Thread) {
     // is the sole lock held in the active `ChainLockTransaction` with no
     // conflicting `ChainLockProof` or live borrow of its lock-protected state.
     unsafe {
-        (*sched).reschedule_common(current_thread, trace.as_erased());
+        (*sched).reschedule_common(current_thread, trace.as_erased(), RescheduleTimeslice::Keep);
     }
 }
 
@@ -3222,6 +3242,63 @@ pub extern "C" fn rust_scheduler_peek_active_mask() -> CpuMask {
     peek_active_mask()
 }
 
+/// Emits the current processing rate (`kernel:power` `Rate`) and constant (deadline) demand
+/// (`kernel:sched-demand-deadline` `Demand:Constant`) of every active CPU.
+///
+/// The scheduler otherwise emits these counters only when they change, so a trace would have no
+/// value for a CPU until its first change. KTrace calls this when a trace session starts or changes
+/// categories, so each counter has a known value from the start of the trace.
+///
+/// Takes no scheduler locks.
+pub fn report_starting_cpu_counters() {
+    if !(ktrace::category_enabled!("kernel:power")
+        || ktrace::category_enabled!("kernel:sched-demand-deadline"))
+    {
+        return;
+    }
+
+    // This runs `report` on each CPU in an IPI. It emits that CPU's `Rate` and `Demand:Constant`
+    // trace events, timestamped before the values are read. This protects against a value that
+    // changes concurrently being emitted with a later timestamp than the change's own event,
+    // making the old value look current:
+    //
+    // - `Rate` only changes during the CPU's own reschedule, which timestamps its event before
+    //   storing the new value, but runs with interrupts disabled, so the IPI runs entirely before
+    //   or after it.
+    // - `Demand:Constant` can change from another CPU, but its event is timestamped after the new
+    //   value is stored, so in practice it sorts after an event emitted here with the old value.
+    let report = || {
+        let ts = ktrace::KTrace::timestamp();
+        let cpu = crate::arch_rs::curr_cpu_num();
+        // SAFETY: `cpu` is the current CPU, so it is less than `PerCpu::processor_count()`, and
+        // the `exported_*` fields are atomic shadow values that are safe to read without the
+        // scheduler's lock.
+        let (rate, utilization) = unsafe {
+            let state = (*scheduler_get(cpu)).state.get();
+            (
+                SchedProcessingRate::from_raw((*state).exported_processing_rate.load()),
+                SchedUtilization::from_raw((*state).exported_deadline_utilization.load()),
+            )
+        };
+        ktrace::cpu_counter_timestamp!(
+            "kernel:power",
+            "Rate",
+            ts,
+            cpu as u64,
+            "CPU" => Scheduler::round_1000(rate)
+        );
+        ktrace::cpu_counter_timestamp!(
+            "kernel:sched-demand-deadline",
+            "Demand:Constant",
+            ts,
+            cpu as u64,
+            "CPU" => Scheduler::round_1000(utilization)
+        );
+    };
+    // SAFETY: `MpIpiTarget::Mask` does not require interrupts to be disabled on the calling CPU.
+    unsafe { super::mp::sync_exec(super::mp::MpIpiTarget::Mask, peek_active_mask(), report) };
+}
+
 /// Blocks `current_thread` in the scheduler.
 ///
 /// The scheduler drops `current_thread`'s lock during the context switch and reacquires it
@@ -3254,7 +3331,11 @@ pub unsafe fn block(
     // `ChainLockProof` or `KCell` borrow is live across the call.
     unsafe {
         let sched = scheduler_get(crate::arch_rs::curr_cpu_num());
-        (*sched).reschedule_common(current_thread_ptr, trace.as_erased());
+        (*sched).reschedule_common(
+            current_thread_ptr,
+            trace.as_erased(),
+            RescheduleTimeslice::Keep,
+        );
     }
 }
 

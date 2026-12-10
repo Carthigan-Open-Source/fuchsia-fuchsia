@@ -114,6 +114,27 @@ TEST_F(ComposedServiceDirTest, Connect) {
   EXPECT_EQ(fallback_attempts()["service_c"], kFallbackServiceConnections);
 }
 
+TEST_F(ComposedServiceDirTest, AddServiceRejectsEmbeddedNul) {
+  ASSERT_DEATH(
+      {
+        root()->AddService(std::string("a\0b", 3),
+                           std::make_unique<vfs::Service>([](zx::channel, async_dispatcher_t*) {}));
+      },
+      "");
+  ASSERT_DEATH(
+      {
+        root()->AddService(std::string("a\0", 2),
+                           std::make_unique<vfs::Service>([](zx::channel, async_dispatcher_t*) {}));
+      },
+      "");
+  ASSERT_DEATH(
+      {
+        root()->AddService(std::string("\0", 1),
+                           std::make_unique<vfs::Service>([](zx::channel, async_dispatcher_t*) {}));
+      },
+      "");
+}
+
 TEST_F(ComposedServiceDirTest, ServeFailsWithInvalidArgs) {
   // Serve should fail with an invalid channel.
   ASSERT_EQ(root()->Serve(fuchsia_io::kPermReadable, {}), ZX_ERR_BAD_HANDLE);

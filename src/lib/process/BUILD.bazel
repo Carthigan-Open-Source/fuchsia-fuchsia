@@ -85,5 +85,4 @@ fx_package(
 fx_test(
     name = "process_unittests",
     package = ":process_unittests_package",
-    visibility = ["//src/lib:__pkg__"],
 )

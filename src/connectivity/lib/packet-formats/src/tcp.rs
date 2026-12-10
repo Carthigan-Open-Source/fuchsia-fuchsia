@@ -31,10 +31,10 @@ use zerocopy::{
 
 use crate::error::{ParseError, ParseResult};
 use crate::ip::IpProto;
-use crate::{
+use crate::transport::{
     TransportChecksumAction, compute_transport_checksum_parts,
     compute_transport_checksum_serialize, compute_transport_pseudo_header_partial_checksum,
-    remove_transport_pseudo_header_checksum,
+    recover_transport_payload_partial_sum,
 };
 
 use self::data_offset_reserved_flags::DataOffsetReservedFlags;
@@ -594,18 +594,14 @@ impl<B: SplitByteSlice> TcpSegment<B> {
         src_ip: I::Addr,
         dst_ip: I::Addr,
     ) -> Result<[u8; 2], TryFromIntError> {
-        let tcp_checksum = self.checksum();
-        let csum = remove_transport_pseudo_header_checksum::<I>(
-            tcp_checksum,
+        recover_transport_payload_partial_sum::<I>(
+            self.checksum(),
             src_ip,
             dst_ip,
             IpProto::Tcp.into(),
             self.total_segment_len(),
-        )?;
-        let csum = internet_checksum::remove(csum, Ref::bytes(&self.hdr_prefix));
-        let csum = internet_checksum::remove(csum, self.options.bytes());
-        let csum = internet_checksum::add(csum, &tcp_checksum);
-        Ok([!csum[0], !csum[1]])
+            &[Ref::bytes(&self.hdr_prefix), self.options.bytes()],
+        )
     }
 
     /// Constructs a builder with the same contents as this packet.
@@ -672,6 +668,9 @@ impl<B: SplitByteSlice> TcpSegment<B> {
     }
 }
 
+// NOTE: Any setters exposed on `TcpSegment` must keep the checksum up to date
+// so that, combined with checksum validation in `TcpSegment::parse`, a
+// `TcpSegment` maintains a valid checksum.
 impl<B: SplitByteSliceMut> TcpSegment<B> {
     /// Set the source port of the TCP packet.
     pub fn set_src_port(&mut self, new: NonZeroU16) {
@@ -1082,12 +1081,6 @@ impl<A: IpAddress, O: InnerPacketBuilder, C: TcpSerializationContext> PartialPac
         self.options.serialize(options)
     }
 }
-
-// NOTE(joshlf): In order to ensure that the checksum is always valid, we don't
-// expose any setters for the fields of the TCP segment; the only way to set
-// them is via TcpSegmentBuilder. This, combined with checksum validation
-// performed in TcpSegment::parse, provides the invariant that a TcpSegment
-// always has a valid checksum.
 
 /// A builder for TCP segments.
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -1911,7 +1904,7 @@ mod tests {
         OPTION_LEN_TIMESTAMP, TcpOptions, TcpSackBlock, TimestampOption,
     };
     use crate::testutil::*;
-    use crate::{add_transport_pseudo_header_checksum, compute_transport_checksum};
+    use crate::transport::add_transport_pseudo_header_checksum;
 
     const TEST_SRC_IPV4: Ipv4Addr = Ipv4Addr::new([1, 2, 3, 4]);
     const TEST_DST_IPV4: Ipv4Addr = Ipv4Addr::new([5, 6, 7, 8]);

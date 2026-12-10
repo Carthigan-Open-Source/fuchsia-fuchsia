@@ -2,9 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Usage predicates, overflow-checked alignment/rounding helpers, and DMA memory barriers.
+//! Usage predicates, overflow-checked alignment/rounding helpers, scheduler role helpers, and DMA
+//! memory barriers.
 
+use bind_fuchsia_sysmem_heap as sysmem_heap;
+use fidl_fuchsia_scheduler as fscheduler;
 use fidl_fuchsia_sysmem2 as fsysmem2;
+use fuchsia_component::client::connect_to_protocol_sync;
 
 /// Returns `true` if `buffer_usage` requests any CPU, Vulkan, or Video write usage.
 pub fn is_write_usage(buffer_usage: &fsysmem2::BufferUsage) -> bool {
@@ -149,6 +153,70 @@ pub fn barrier_after_flush() {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64", target_arch = "riscv64")))]
     {
         compile_error!("barrier_after_flush() is not implemented for this architecture");
+    }
+}
+
+/// Returns `true` if `buffer_settings` describes a non-contiguous System RAM (`heap.id == 0`)
+/// allocation.
+pub(crate) fn is_non_contiguous_system_ram(
+    buffer_settings: &fsysmem2::BufferMemorySettings,
+) -> bool {
+    buffer_settings.is_physically_contiguous == Some(false)
+        && buffer_settings.heap.as_ref().is_some_and(|h| {
+            h.heap_type.as_deref() == Some(sysmem_heap::HEAP_TYPE_SYSTEM_RAM) && h.id == Some(0)
+        })
+}
+
+/// Error returned by [`set_thread_role`], preserving both the failure phase/underlying error for
+/// diagnostics and the mapped `zx::Status`.
+#[derive(Debug)]
+pub(crate) enum SetThreadRoleError {
+    Connect(String),
+    DuplicateHandle(zx::Status),
+    Fidl(fidl::Error),
+    RoleManager(zx::Status),
+}
+
+impl SetThreadRoleError {
+    pub(crate) fn status(&self) -> zx::Status {
+        match self {
+            Self::Connect(_) | Self::Fidl(_) => zx::Status::INTERNAL,
+            Self::DuplicateHandle(status) | Self::RoleManager(status) => *status,
+        }
+    }
+}
+
+impl std::fmt::Display for SetThreadRoleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connect(err) => write!(f, "connect to RoleManager failed: {err}"),
+            Self::DuplicateHandle(status) => write!(f, "duplicate thread handle failed: {status}"),
+            Self::Fidl(err) => write!(f, "RoleManager.SetRole FIDL failed: {err:?}"),
+            Self::RoleManager(status) => write!(f, "RoleManager.SetRole returned: {status}"),
+        }
+    }
+}
+
+/// Applies a `fuchsia.scheduler.RoleManager` scheduler role to the calling thread.
+///
+/// Returns a [`SetThreadRoleError`] without logging so callers can log at their own severity.
+pub(crate) fn set_thread_role(role_name: &str) -> Result<(), SetThreadRoleError> {
+    let role_manager = connect_to_protocol_sync::<fscheduler::RoleManagerMarker>()
+        .map_err(|err| SetThreadRoleError::Connect(format!("{err:?}")))?;
+    let thr_dup =
+        fuchsia_runtime::with_thread_self(|thr| thr.duplicate_handle(zx::Rights::SAME_RIGHTS))
+            .map_err(SetThreadRoleError::DuplicateHandle)?;
+    let req = fscheduler::RoleManagerSetRoleRequest {
+        target: Some(fscheduler::RoleTarget::Thread(thr_dup)),
+        role: Some(fscheduler::RoleName { role: role_name.to_string() }),
+        ..Default::default()
+    };
+    match role_manager.set_role(req, zx::MonotonicInstant::INFINITE) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(status_raw)) => {
+            Err(SetThreadRoleError::RoleManager(zx::Status::err_from_raw(status_raw)))
+        }
+        Err(err) => Err(SetThreadRoleError::Fidl(err)),
     }
 }
 

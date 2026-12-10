@@ -63,8 +63,4 @@ fuchsia_unittest_package("camera_gym_controller_error_unittest") {
   package_name = "camera_gym_controller_error_unittest-gn"
   component_name = "camera_gym_controller_error_unittest"
   deps = [ ":camera_gym_controller_error_unittest_bin" ]
-  visibility = [
-    ":*",
-    "//src/camera:*",
-  ]
 }

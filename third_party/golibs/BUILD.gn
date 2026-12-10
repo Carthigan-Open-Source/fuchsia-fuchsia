@@ -1492,61 +1492,6 @@ go_library("github.com/spiffe/go-spiffe/v2") {
   ]
 }
 
-go_library("github.com/tent/canonical-json-go") {
-  name = "github.com/tent/canonical-json-go/..."
-  source_dir = "vendor/github.com/tent/canonical-json-go"
-  sources = [ "encode.go" ]
-}
-
-go_library("github.com/theupdateframework/go-tuf") {
-  name = "github.com/theupdateframework/go-tuf/..."
-  source_dir = "vendor/github.com/theupdateframework/go-tuf"
-  deps = [
-    ":github.com/tent/canonical-json-go",
-    ":golang.org/x/crypto",
-  ]
-  sources = [
-    "data/hex_bytes.go",
-    "data/types.go",
-    "encrypted/encrypted.go",
-    "errors.go",
-    "internal/signer/sort.go",
-    "local_store.go",
-    "pkg/keys/ecdsa.go",
-    "pkg/keys/ed25519.go",
-    "pkg/keys/keys.go",
-    "pkg/keys/rsa.go",
-    "repo.go",
-    "sign/sign.go",
-    "util/util.go",
-    "verify/db.go",
-    "verify/errors.go",
-    "verify/verify.go",
-  ]
-}
-
-go_library("github.com/theupdateframework/go-tuf/data") {
-  name = "github.com/theupdateframework/go-tuf/data"
-  source_dir = "vendor/github.com/theupdateframework/go-tuf/data"
-  deps = [ ":github.com/tent/canonical-json-go" ]
-  sources = [
-    "hex_bytes.go",
-    "types.go",
-  ]
-}
-
-go_library("github.com/theupdateframework/go-tuf/pkg/keys") {
-  name = "github.com/theupdateframework/go-tuf/pkg/keys"
-  source_dir = "vendor/github.com/theupdateframework/go-tuf/pkg/keys"
-  deps = [ ":github.com/theupdateframework/go-tuf/data" ]
-  sources = [
-    "ecdsa.go",
-    "ed25519.go",
-    "keys.go",
-    "rsa.go",
-  ]
-}
-
 ### go.opentelemetry.io/*
 # Actually aggregates the dependencies of other go.opentelemetry.io/*
 # packages as well. Use this as a convenience target for any such package.
@@ -1906,7 +1851,6 @@ go_library("golang.org/x/crypto") {
     "internal/poly1305/sum_riscv64.s",
     "internal/poly1305/sum_s390x.go",
     "internal/poly1305/sum_s390x.s",
-    "nacl/secretbox/secretbox.go",
     "openpgp/armor/armor.go",
     "openpgp/armor/encode.go",
     "openpgp/canonical_text.go",
@@ -1934,16 +1878,6 @@ go_library("golang.org/x/crypto") {
     "openpgp/read.go",
     "openpgp/s2k/s2k.go",
     "openpgp/write.go",
-    "pbkdf2/pbkdf2.go",
-    "salsa20/salsa/hsalsa20.go",
-    "salsa20/salsa/salsa208.go",
-    "salsa20/salsa/salsa20_amd64.go",
-    "salsa20/salsa/salsa20_amd64.s",
-    "salsa20/salsa/salsa20_loong64.go",
-    "salsa20/salsa/salsa20_loong64.s",
-    "salsa20/salsa/salsa20_noasm.go",
-    "salsa20/salsa/salsa20_ref.go",
-    "scrypt/scrypt.go",
     "ssh/buffer.go",
     "ssh/certs.go",
     "ssh/channel.go",

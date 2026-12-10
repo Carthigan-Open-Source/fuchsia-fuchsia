@@ -14,7 +14,8 @@ import typing
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, TypedDict, TypeVar
 
-from .validate_idk import *
+from .validate_idk import *  # noqa: F403  # Re-exports the module's public API.
+from .validate_idk import get_idk_manifest_type_file_for_atom_type
 
 # version_history.json doesn't follow the same schema as other IDK metadata
 # files, so we treat it specially.

@@ -100,5 +100,4 @@ fx_unittest_package(
         "//src/sys/lib/library_loader:config_test_foo",
     ],
     unit_tests = [":bin_test"],
-    visibility = ["//src/sys:__pkg__"],
 )

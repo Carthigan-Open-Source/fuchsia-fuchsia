@@ -17,6 +17,8 @@
 
 #ifndef __Fuchsia__
 #include <sys/wait.h>
+
+#include <csignal>
 #endif
 
 namespace {
@@ -269,6 +271,64 @@ TEST(ZxdumpTests, TestToolProcessOutputFile) {
   EXPECT_EQ(child.collected_stdout(), "");
   EXPECT_EQ(child.collected_stderr(), "");
   EXPECT_EQ(out_file.OutputContents(), kFileContents);
+}
+
+TEST(ZxdumpTests, ZstdBrokenPipeExitClassification) {
+  const std::string epipe_msg = std::string("zstd: ") + strerror(EPIPE) + "\n";
+  const std::string enospc_msg = std::string("zstd: ") + strerror(ENOSPC) + "\n";
+
+  // Clean exit is not classified as a broken-pipe exit, and ExpectZstdPipeExit
+  // accepts it with empty stderr.
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_SUCCESS, ""));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_SUCCESS, epipe_msg));
+  zxdump::testing::ExpectZstdPipeExit(EXIT_SUCCESS, "");
+
+  // Any positive non-zero exit status with strerror(EPIPE) on stderr is
+  // accepted as a broken-pipe exit.
+  EXPECT_TRUE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_FAILURE, epipe_msg));
+  zxdump::testing::ExpectZstdPipeExit(EXIT_FAILURE, epipe_msg);
+  EXPECT_TRUE(zxdump::testing::IsZstdBrokenPipeExit(70, epipe_msg));
+  zxdump::testing::ExpectZstdPipeExit(70, epipe_msg);
+
+#ifndef __Fuchsia__
+  EXPECT_TRUE(zxdump::testing::IsZstdBrokenPipeExit(-SIGPIPE, ""));
+  zxdump::testing::ExpectZstdPipeExit(-SIGPIPE, "");
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(-SIGPIPE, epipe_msg));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(-SIGTERM, ""));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(-SIGTERM, epipe_msg));
+#else
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(-1, ""));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(-1, epipe_msg));
+#endif
+
+  // Non-zero exits with empty stderr or unrelated errors must be rejected.
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_FAILURE, ""));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_FAILURE, "corrupted stream\n"));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(EXIT_FAILURE, enospc_msg));
+  EXPECT_FALSE(zxdump::testing::IsZstdBrokenPipeExit(127, "command not found\n"));
+}
+
+TEST(ZxdumpTests, ZstdEarlyClosedStdoutPipe) {
+  constexpr std::string_view kPayload = "zxdump broken pipe test payload";
+  zxdump::testing::TestToolProcess zstd;
+  ASSERT_NO_FATAL_FAILURE(zstd.Init());
+  ASSERT_NO_FATAL_FAILURE(zstd.Start("zstd", {"-1", "-q"}));
+  ASSERT_NO_FATAL_FAILURE(zstd.CollectStderr());
+
+  // Close the read end of stdout before feeding stdin so zstd deterministically
+  // hits broken pipe when flushing its compressed output.
+  zstd.tool_stdout().reset();
+  ASSERT_EQ(write(zstd.tool_stdin().get(), kPayload.data(), kPayload.size()),
+            static_cast<ssize_t>(kPayload.size()))
+      << strerror(errno);
+  zstd.tool_stdin().reset();
+
+  int exit_status;
+  ASSERT_NO_FATAL_FAILURE(zstd.Finish(exit_status));
+  const std::string stderr_output = zstd.collected_stderr();
+  EXPECT_TRUE(zxdump::testing::IsZstdBrokenPipeExit(exit_status, stderr_output))
+      << "exit_status=" << exit_status << ", stderr=\"" << stderr_output << "\"";
+  zxdump::testing::ExpectZstdPipeExit(exit_status, stderr_output);
 }
 
 }  // namespace

@@ -7,6 +7,10 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Allow dependents to #include transitive public_deps headers without direct deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
+# @bazel2gn:raw_attribute:deps += [ "//third_party/crashpad/src/snapshot:context" ]
 fx_cc_library(
     name = "client",
     srcs = [
@@ -99,10 +103,13 @@ fx_cc_library(
         "tracepoint_capture.cc",
         "until_process_controller.cc",
         "until_thread_controller.cc",
+        "zxdump_loader.cc",
         "zxdump_memory.cc",
         "zxdump_memory.h",
         "zxdump_preparer.cc",
         "zxdump_preparer.h",
+        "zxdump_remote_api.cc",
+        "zxdump_remote_api.h",
         "zxdump_thread_state.cc",
         "zxdump_thread_state.h",
     ],
@@ -180,6 +187,7 @@ fx_cc_library(
         "tracepoint_spec.h",
         "until_process_controller.h",
         "until_thread_controller.h",
+        "zxdump_loader.h",
     ],
     # GN only: lets these targets include the non-public headers in `srcs`.
     friend = [
@@ -204,6 +212,7 @@ fx_cc_library(
         "//third_party/rapidjson",
         "//third_party/zstd",
         "//zircon/third_party/ulib/safemath",
+        "//zircon/system/ulib/fbl",
     ],
     # Host-only in Bazel (depends on host-only //src/developer/debug/zxdb/symbols
     # and //src/lib/llvm/host:*); keep unguarded in BUILD.gn.
@@ -234,6 +243,7 @@ fx_cc_library(
         "//src/lib/llvm/host:LLVMX86Desc",
         "//src/lib/llvm/host:LLVMX86Disassembler",
         "//src/lib/uuid",
+        "//zircon/system/public",
     ],
 )
 
@@ -273,6 +283,7 @@ fx_cc_library(
     ],
     deps = [
         ":client",
+        "//src/developer/debug/shared:test_support",
         "//src/developer/debug/zxdb/common:test_support",
         "//src/developer/debug/zxdb/symbols:test_support",
         "@com_google_googletest//:gtest",

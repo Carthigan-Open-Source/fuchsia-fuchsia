@@ -15,11 +15,17 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
+#include <optional>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 #include <gmock/gmock.h>
@@ -481,6 +487,71 @@ TEST(TestHelperTest, ScopedMMapLifecycleAndAccessors) {
   EXPECT_TRUE(mapped.is_valid());
 }
 
+TEST(TestHelperTest, ScopedPipeInvalidFlags) {
+  std::optional<test_helper::ScopedPipe> pipe;
+  EXPECT_NONFATAL_FAILURE(pipe.emplace(-1), std::strerror(EINVAL));
+  ASSERT_TRUE(pipe.has_value());
+  EXPECT_FALSE(pipe->ReadSide().is_valid());
+  EXPECT_FALSE(pipe->WriteSide().is_valid());
+}
+
+std::atomic<int> g_hold_sigalrm_count{0};
+static_assert(std::atomic<int>::is_always_lock_free);
+
+void HoldSigAlrmHandler(int) { g_hold_sigalrm_count.fetch_add(1, std::memory_order_relaxed); }
+
+TEST(TestHelperTest, RendezvousTimedHold) {
+  auto rendezvous = test_helper::MakeRendezvous();
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(-1))),
+                          "Timed out after 0ms");
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(1))),
+                          "Timed out after 1ms");
+  rendezvous.poker.poke();
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::seconds(1)));
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(0)));
+  EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds::max()));
+
+  auto unpoked = test_helper::MakeRendezvous();
+  unpoked.poker = {};
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(unpoked.holder.hold(std::chrono::seconds(1))),
+                          "Peer closed pipe");
+
+  test_helper::Holder invalid;
+  EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(invalid.hold(std::chrono::seconds(1))),
+                          "Holder pipe is invalid");
+  EXPECT_NONFATAL_FAILURE(invalid.hold(), "Holder pipe is invalid");
+}
+
+TEST(TestHelperTest, RendezvousTimedHoldRetriesOnEintr) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    g_hold_sigalrm_count.store(0, std::memory_order_relaxed);
+    auto rendezvous = test_helper::MakeRendezvous();
+    // poll() always returns EINTR on signal delivery even with SA_RESTART (see signal(7)).
+    test_helper::ScopedSigAction sa(SIGALRM, HoldSigAlrmHandler, SA_RESTART);
+
+    struct itimerval timer = {};
+    timer.it_value.tv_usec = 5000;
+    timer.it_interval.tv_usec = 5000;
+    ASSERT_THAT(setitimer(ITIMER_REAL, &timer, nullptr), SyscallSucceeds());
+    auto disarm_timer = fit::defer([] {
+      struct itimerval zero = {};
+      setitimer(ITIMER_REAL, &zero, nullptr);
+      // Block late in-flight SIGALRM delivery before `sa` restores SIG_DFL on scope exit.
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGALRM);
+      sigprocmask(SIG_BLOCK, &set, nullptr);
+    });
+
+    EXPECT_NONFATAL_FAILURE(EXPECT_TRUE(rendezvous.holder.hold(std::chrono::milliseconds(100))),
+                            "Timed out");
+    disarm_timer.call();
+    EXPECT_GT(g_hold_sigalrm_count.load(std::memory_order_relaxed), 0);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
 TEST(CapabilitiesHelperTest, GetLastCap) {
   EXPECT_THAT(test_helper::GetLastCap(), SyscallResultIsOk(::testing::Gt(0)));
 }
@@ -544,9 +615,9 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
     const gid_t groups[] = {1000};
     ASSERT_THAT(setgroups(1, groups), SyscallSucceeds());
     ASSERT_THAT(prctl(PR_SET_KEEPCAPS, 1UL, 0UL, 0UL, 0UL), SyscallSucceeds());
-    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/false));
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65533, 65534, /*keep_caps=*/false));
 
-    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResUid(65533u, 65533u, 65533u));
     EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 0);
@@ -562,9 +633,9 @@ TEST(CapabilitiesHelperTest, SwitchToUnprivilegedUser) {
   });
 
   fork_helper.RunInForkedProcess([] {
-    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65534, 65534, /*keep_caps=*/true));
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(65533, 65534, /*keep_caps=*/true));
 
-    EXPECT_TRUE(test_helper::CheckResUid(65534u, 65534u, 65534u));
+    EXPECT_TRUE(test_helper::CheckResUid(65533u, 65533u, 65533u));
     EXPECT_TRUE(test_helper::CheckResGid(65534u, 65534u, 65534u));
     EXPECT_EQ(getgroups(0, nullptr), 0);
     EXPECT_EQ(prctl(PR_GET_KEEPCAPS, 0UL, 0UL, 0UL, 0UL), 1);
@@ -737,6 +808,82 @@ TEST(TestHelperTest, ScopedSigActionRestoresPreviousHandler) {
   struct sigaction restored = {};
   ASSERT_THAT(sigaction(SIGUSR1, nullptr, &restored), SyscallSucceeds());
   EXPECT_EQ(restored.sa_handler, original.sa_handler);
+}
+
+TEST(TestHelperTest, WaitForCtimeTick) {
+  // Past timestamps succeed immediately even with zero or negative timeouts.
+  const struct timespec past = {.tv_sec = 0, .tv_nsec = 0};
+  EXPECT_TRUE(test_helper::WaitForCtimeTick(past, std::chrono::milliseconds(0)));
+  EXPECT_TRUE(test_helper::WaitForCtimeTick(past, std::chrono::milliseconds(-1)));
+
+  // Waiting on the current coarse timestamp advances CLOCK_REALTIME_COARSE.
+  struct timespec now = {};
+  ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(now));
+  struct timespec after = {};
+  ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &after), SyscallSucceeds());
+  EXPECT_GT(std::tie(after.tv_sec, after.tv_nsec), std::tie(now.tv_sec, now.tv_nsec));
+
+  // Subsequent file metadata updates observe a strictly greater st_ctim.
+  test_helper::ScopedTempFD temp_file;
+  ASSERT_TRUE(temp_file.is_valid());
+  struct stat before_stat = {};
+  ASSERT_THAT(fstat(temp_file.fd(), &before_stat), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before_stat.st_ctim));
+  ASSERT_THAT(fchmod(temp_file.fd(), 0644), SyscallSucceeds());
+  struct stat after_stat = {};
+  ASSERT_THAT(fstat(temp_file.fd(), &after_stat), SyscallSucceeds());
+  EXPECT_GT(std::tie(after_stat.st_ctim.tv_sec, after_stat.st_ctim.tv_nsec),
+            std::tie(before_stat.st_ctim.tv_sec, before_stat.st_ctim.tv_nsec));
+
+  // Future timestamps time out with a descriptive message for non-positive and positive timeouts.
+  const struct timespec future = {.tv_sec = after.tv_sec + 3600, .tv_nsec = after.tv_nsec};
+  for (const auto timeout : {std::chrono::milliseconds(-1), std::chrono::milliseconds(0)}) {
+    testing::AssertionResult res = test_helper::WaitForCtimeTick(future, timeout);
+    EXPECT_FALSE(res);
+    EXPECT_THAT(res.message(), ::testing::HasSubstr("did not advance past"));
+    EXPECT_THAT(res.message(), ::testing::HasSubstr("within 0ms"));
+  }
+  testing::AssertionResult timed_res =
+      test_helper::WaitForCtimeTick(future, std::chrono::milliseconds(10));
+  EXPECT_FALSE(timed_res);
+  EXPECT_THAT(timed_res.message(), ::testing::HasSubstr("did not advance past"));
+  EXPECT_THAT(timed_res.message(), ::testing::HasSubstr("within 10ms"));
+}
+
+TEST(TestHelperTest, WaitForCtimeTickRetriesOnEintr) {
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([] {
+    g_hold_sigalrm_count.store(0, std::memory_order_relaxed);
+    test_helper::ScopedSigAction sa(SIGALRM, HoldSigAlrmHandler, SA_RESTART);
+
+    struct itimerval timer = {};
+    timer.it_value.tv_usec = 5000;
+    timer.it_interval.tv_usec = 5000;
+    ASSERT_THAT(setitimer(ITIMER_REAL, &timer, nullptr), SyscallSucceeds());
+    auto disarm_timer = fit::defer([] {
+      struct itimerval zero = {};
+      setitimer(ITIMER_REAL, &zero, nullptr);
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGALRM);
+      sigprocmask(SIG_BLOCK, &set, nullptr);
+    });
+
+    struct timespec now = {};
+    ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
+    const struct timespec future = {.tv_sec = now.tv_sec + 3600, .tv_nsec = now.tv_nsec};
+    testing::AssertionResult res =
+        test_helper::WaitForCtimeTick(future, std::chrono::milliseconds(50));
+    EXPECT_FALSE(res);
+    EXPECT_THAT(res.message(), ::testing::HasSubstr("within 50ms"));
+    EXPECT_GT(g_hold_sigalrm_count.load(std::memory_order_relaxed), 0);
+
+    ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
+    EXPECT_TRUE(test_helper::WaitForCtimeTick(now));
+    disarm_timer.call();
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

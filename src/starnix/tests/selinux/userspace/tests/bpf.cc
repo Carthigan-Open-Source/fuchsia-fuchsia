@@ -226,6 +226,29 @@ TEST_P(BpfCapabilityAuditTest, MapCreate) {
   }));
 }
 
+TEST_P(BpfCapabilityAuditTest, ProgLoadAboveMaxInsns) {
+  auto [test_name, label, should_succeed] = GetParam();
+  constexpr char kUnprivBpfDisabledPath[] = "/proc/sys/kernel/unprivileged_bpf_disabled";
+  auto unpriv_bpf = test_helper::ScopedSysctl::Create(kUnprivBpfDisabledPath, "0");
+  ASSERT_THAT(unpriv_bpf, SyscallResultIsOk());
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  ASSERT_TRUE(RunSubprocessAs(label, [&] {
+    bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    attr.insns = 0;
+    attr.insn_cnt = BPF_MAXINSNS + 1;
+    attr.license = reinterpret_cast<uint64_t>("N/A");
+
+    // Passing a null `insns` pointer makes privileged callers fail with `EFAULT` on instruction
+    // copy before reaching verifier `CAP_PERFMON` checks, while unprivileged callers fail early
+    // with `E2BIG` from the capability check alone.
+    fbl::unique_fd fd(bpf(BPF_PROG_LOAD, &attr));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(should_succeed ? EFAULT : E2BIG));
+  }));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     BpfCapabilityAuditTestSuite, BpfCapabilityAuditTest,
     ::testing::Values(

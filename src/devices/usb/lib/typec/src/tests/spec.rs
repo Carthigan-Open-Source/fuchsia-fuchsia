@@ -597,30 +597,38 @@ fn test_attach_wait_src_loads_residual_vbus_per_4_5_2_2_8_1() {
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.hw_discharge.lock(), Some(true));
     assert_eq!(*h.tcpc.hw_sink.lock(), Some(false));
-    assert!(!h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(!is_lease_closed(&observer));
 
     h.advance_to_expiry(DEFAULT_T_CC_DEBOUNCE);
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert!(!h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(!h.tcpc.is_vbus_source_enabled());
     assert!(h.tcpc.is_vbus_discharge_armed());
     assert!(!is_lease_closed(&observer));
 
-    // At `DEFAULT_DISCHARGE_TIMEOUT` (`tVsafe0V` = 650 ms), discharge stops cleanly without calling
-    // `on_vsafe0v` and releases the timeout wake lease.
+    // At `DEFAULT_DISCHARGE_TIMEOUT` (`tVsafe0V` = 650 ms), `AttachWait.SRC` exits via
+    // `ErrorRecovery` to `Unattached.SNK`, stopping discharge and releasing the timeout wake lease
+    // (R2.5 §4.5.2.2.8.2).
     let remaining_to_vsafe0v = DEFAULT_DISCHARGE_TIMEOUT - DEFAULT_T_CC_DEBOUNCE;
     h.advance_to_expiry(remaining_to_vsafe0v);
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.hw_discharge.lock(), Some(false));
     assert_eq!(h.tcpc.port.state.lock().machine.telemetry.discharge_timeout_count, 1);
+    assert!(h.tcpc.typec_state().is_unattached());
     assert!(h.tcpc.events.lock().is_empty());
     assert!(is_lease_closed(&observer));
 
-    // Once VBUS reaches `vSafe0V`, `AttachWait.SRC` transitions to `Attached.SRC`.
+    // Re-entering `AttachWait.SRC` above `vSafe0V`, waiting `tCCDebounce`, and reaching `vSafe0V`
+    // before `tVsafe0V` transitions `AttachWait.SRC` directly to `Attached.SRC`.
+    h.cc_alert(SRC_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.is_vbus_discharge_armed());
+    h.advance_to_expiry(DEFAULT_T_CC_DEBOUNCE);
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
     h.tcpc.set_vsafe0v(true);
     h.vbus_alert(None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    assert!(h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(h.tcpc.is_vbus_source_enabled());
     h.tcpc.assert_tcpci_invariants();
 
     // Detaching at `vSafe0V` returns to `Unattached.SNK`; a second partner entering `AttachWait.SRC`
@@ -749,13 +757,13 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
 
     h.cc_alert(SRC_CC1, None).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::AttachedSrc);
-    assert!(h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(h.tcpc.is_vbus_source_enabled());
 
     let tcpc_disable = Arc::clone(&h.tcpc);
     h.run(async move { tcpc_disable.set_enabled(false, None).await }).unwrap();
     assert_eq!(h.tcpc.typec_state(), TypecState::Disabled);
     assert_eq!(*h.tcpc.hw_role.lock(), Some(RoleControl::FORCE_OPEN));
-    assert!(!h.tcpc.vbus_sourced.load(Ordering::SeqCst));
+    assert!(!h.tcpc.is_vbus_source_enabled());
     assert_eq!(*h.tcpc.hw_sink.lock(), Some(false));
     h.tcpc.assert_tcpci_invariants();
 
@@ -781,7 +789,7 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
 async fn test_attach_wait_snk_exit_enters_unattached_src_for_drp() {
     let scope = fasync::Scope::new();
     for (port_type, state, seed) in [
-        (PortType::Drp, TypecState::UnattachedSrc, RoleControl::DRP_RP),
+        (PortType::Drp(TryRole::None), TypecState::UnattachedSrc, RoleControl::DRP_RP),
         (PortType::Sink, TypecState::UnattachedSnk, RoleControl::STATIC_RD),
     ] {
         let tcpc = unattached_tcpc(&scope, port_type).await;
@@ -821,7 +829,7 @@ async fn test_sink_port_ignores_sink_partners() {
 #[fuchsia::test]
 async fn test_drp_commits_resolved_role_control_and_sink_path() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     {
         let gate = tcpc.port.debounce_gate().lock().await;
@@ -851,4 +859,26 @@ async fn test_drp_commits_resolved_role_control_and_sink_path() {
     tcpc.handle_vbus_change(None).await.unwrap();
     tcpc.wait_for_debounce().await;
     assert_eq!(*tcpc.sink_writes.lock(), vec![false, true, false]);
+}
+
+/// Verifies that a port-type change while unattached drops an `Unattached.SRC` toggle seed chosen
+/// under the old port type, so a DRP restored later starts from `Unattached.SNK`.
+#[fuchsia::test]
+async fn test_port_type_change_resets_unattached_src_seed() {
+    let scope = fasync::Scope::new();
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
+    let gate = tcpc.port.debounce_gate().lock().await;
+    tcpc.set_cc(SNK_CC1);
+    tcpc.handle_cc_status(None).await.unwrap();
+    tcpc.set_cc(OPEN);
+    tcpc.handle_cc_status(None).await.unwrap();
+    drop(gate);
+    tcpc.wait_for_debounce().await;
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSrc);
+
+    tcpc.set_port_type(PortType::Sink, None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
+    assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
+    assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
 }

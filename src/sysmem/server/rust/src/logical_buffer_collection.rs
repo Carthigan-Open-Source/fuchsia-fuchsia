@@ -11,8 +11,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
+#[cfg(test)]
+use bind_fuchsia_sysmem_heap as sysmem_heap;
 use fidl::endpoints::ServerEnd;
 use fidl_fuchsia_hardware_sysmem as fhw_sysmem;
 use fidl_fuchsia_images2 as fimages2;
@@ -22,6 +25,7 @@ use fidl_fuchsia_sysmem as fsysmem;
 use fidl_fuchsia_sysmem2 as fsysmem2;
 use fuchsia_async as fasync;
 use fuchsia_inspect as inspect;
+use futures::channel::oneshot;
 
 use crate::koid_util::get_handle_koids;
 use crate::logging::{ComplainFn, IndentTracker, create_unique_name};
@@ -37,6 +41,7 @@ use crate::sanitized_constraints::{self, ConstraintsContext, ConstraintsEntry};
 use crate::table_diff::log_diffs_buffer_collection_info;
 use crate::usage_pixel_format_cost::UsagePixelFormatCost;
 use crate::utils::{barrier_after_flush, check_round_up_u32, check_round_up_u64};
+use crate::vmo_zeroing_pool::{VmoCommitCancel, VmoCommitMode, VmoCommitOutcome};
 
 /// Sysmem creates the VMOs so it holds all default VMO rights except `ZX_RIGHT_EXECUTE`.
 const SYSMEM_VMO_RIGHTS: zx::Rights = zx::Rights::VMO_DEFAULT.difference(zx::Rights::EXECUTE);
@@ -70,11 +75,16 @@ pub struct SysmemSettings {
     /// Defaults to `u64::MAX` (unlimited); tests and fuzzers may lower it to simulate OOM or bound
     /// memory pressure.
     pub max_allocation_size: u64,
+    /// Whether non-contiguous System RAM (`heap.id == 0`) collections with `usage.cpu == 0` and
+    /// Vulkan or display usage eagerly commit and use `WriteCombining` (when supported by Zircon),
+    /// and whether `cpu == 0 && vulkan != 0` collections prefer `CoherencyDomain::Ram`.
+    /// Defaults to `false` (board opt-in via `fuchsia.sysmem.EagerCommitNonCpuGfx`).
+    pub eager_commit_non_cpu_gfx: bool,
 }
 
 impl Default for SysmemSettings {
     fn default() -> Self {
-        Self { max_allocation_size: u64::MAX }
+        Self { max_allocation_size: u64::MAX, eager_commit_non_cpu_gfx: false }
     }
 }
 
@@ -169,6 +179,222 @@ pub trait SysmemHost: 'static {
 
     /// Looks up a handed-out VMO koid.
     fn find_vmo_koid(&self, koid: zx::Koid) -> Option<VmoKoidEntry>;
+
+    /// Offloads eager `ZX_VMO_OP_COMMIT` (and either `WriteCombining` or
+    /// `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE`) for `vmos` (each committed over `0..size_bytes`) off
+    /// the single-threaded sysmem executor, returning the completion receiver and an RAII
+    /// [`VmoCommitCancel`] token.
+    ///
+    /// Contract:
+    /// * Implementations MUST preserve both the exact count and original index order of `vmos` in
+    ///   `VmoCommitOutcome.vmos` (including on error, cancellation, or shutdown), because
+    ///   `finalize_allocated_vmos()` zips `outcome.vmos` positionally with `bci.buffers` and
+    ///   `vmo_names`.
+    /// * `size_bytes` is the raw VMO byte range `0..size_bytes` to commit; empty `vmos` or
+    ///   `size_bytes == 0` MUST complete immediately with `Ok(())` without mutating any VMO.
+    /// * Callers MUST retain the returned [`VmoCommitCancel`] token for as long as the commit
+    ///   should proceed; dropping it signals cancellation.
+    ///
+    /// Threading invariant: worker threads must only touch `vmos`, `size_bytes`, `mode`, and the
+    /// internal cancellation flag, and must always return all `vmos` in `VmoCommitOutcome` so the
+    /// main thread returns them to `MemoryAllocator::delete` on any error or cancellation.
+    ///
+    /// Shutdown-ordering contract: implementors MUST stop and join all offloaded `commit_vmos`
+    /// workers (so every in-flight `oneshot::Receiver` is already populated) *before* dropping or
+    /// cancelling [`SysmemHost::scope`]. Dropping `SysmemHost::scope()` aborts tasks
+    /// asynchronously, and `PendingEagerCommitTask::drop()` drains `rx.try_recv()` to return every
+    /// VMO to `MemoryAllocator::delete` on the main thread when the executor drops the aborted
+    /// task.
+    fn commit_vmos(
+        &self,
+        vmos: Vec<zx::Vmo>,
+        size_bytes: u64,
+        mode: VmoCommitMode,
+    ) -> (oneshot::Receiver<VmoCommitOutcome>, VmoCommitCancel);
+
+    /// Test-only hook allowing unit tests to override the `VmoCommitMode` chosen in `allocate()`
+    /// (decoupling `CachedCleanInvalidate` fallback and `WriteCombining` tests from the global
+    /// kernel probe `*SUPPORTS_NON_CONTIGUOUS_WC_SLICE`).
+    #[cfg(test)]
+    fn eager_commit_mode_override(&self) -> Option<VmoCommitMode> {
+        None
+    }
+}
+
+/// Returns every VMO in `vmos` to `allocator_rc` under a single mutable borrow.
+fn delete_vmos(
+    allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+    vmos: impl IntoIterator<Item = zx::Vmo>,
+) {
+    let mut allocator = allocator_rc.borrow_mut();
+    for vmo in vmos {
+        allocator.delete(vmo);
+    }
+}
+
+/// Main-thread continuation state for an offloaded eager VMO commit. Stays strictly on the
+/// single-threaded `LocalExecutor` (never sent to worker threads).
+struct PendingEagerCommit {
+    allocator_rc: Rc<RefCell<dyn MemoryAllocator>>,
+    bci: fsysmem2::BufferCollectionInfo,
+    vmo_names: Option<Vec<zx::Name>>,
+    nodes: Vec<NodeId>,
+    all_subtree_nodes: Vec<NodeId>,
+    use_write_combining: bool,
+}
+
+/// Owns the `oneshot::Receiver` and [`PendingEagerCommit`] inside the `spawn_local` continuation
+/// future so that dropping the task before it is polled to completion (e.g., during
+/// `Sysmem::shutdown` after `VmoZeroingPool::shutdown()` has joined all workers and populated
+/// every `oneshot::Receiver`) still drains `rx.try_recv()` and returns every VMO to
+/// `MemoryAllocator::delete`.
+struct PendingEagerCommitTask {
+    rx: oneshot::Receiver<VmoCommitOutcome>,
+    pending: Option<PendingEagerCommit>,
+}
+
+impl Drop for PendingEagerCommitTask {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take()
+            && let Ok(Some(outcome)) = self.rx.try_recv()
+        {
+            pending.delete_vmos(outcome.vmos);
+        }
+    }
+}
+
+impl PendingEagerCommit {
+    fn delete_vmos(&self, vmos: Vec<zx::Vmo>) {
+        delete_vmos(&self.allocator_rc, vmos);
+    }
+
+    /// Completes an offloaded eager-commit allocation on the single-threaded sysmem executor once
+    /// the worker pool returns `VmoCommitOutcome`.
+    fn finish(
+        mut self,
+        lbc_weak: Weak<RefCell<LogicalBufferCollection>>,
+        commit_res: Result<VmoCommitOutcome, oneshot::Canceled>,
+    ) {
+        let Some(owner) = lbc_weak.upgrade() else {
+            if let Ok(outcome) = commit_res {
+                self.delete_vmos(outcome.vmos);
+            }
+            return;
+        };
+
+        let cancelled_or_failed = {
+            let mut lbc = owner.borrow_mut();
+            lbc.pending_vmo_commit = None;
+            lbc.tree.root().is_none()
+                || lbc.has_allocation_result
+                || lbc.maybe_allocation_error.is_some()
+        };
+        if cancelled_or_failed {
+            if let Ok(outcome) = commit_res {
+                self.delete_vmos(outcome.vmos);
+            }
+            return;
+        }
+
+        let committed_vmos = match commit_res {
+            Ok(VmoCommitOutcome { vmos, result: Ok(()) }) => vmos,
+            Ok(VmoCommitOutcome { vmos, result: Err(status) }) => {
+                self.delete_vmos(vmos);
+                owner.borrow().log_error(&format!(
+                    "offloaded eager VMO commit failed (write_combining={}) - status: {status}",
+                    self.use_write_combining
+                ));
+                LogicalBufferCollection::set_failed_allocation_result(
+                    &owner,
+                    fsysmem2::Error::NoMemory,
+                );
+                return;
+            }
+            Err(oneshot::Canceled) => {
+                owner.borrow().log_error("offloaded eager VMO commit task was canceled");
+                LogicalBufferCollection::set_failed_allocation_result(
+                    &owner,
+                    fsysmem2::Error::NoMemory,
+                );
+                return;
+            }
+        };
+
+        let finalize_res = owner.borrow_mut().finalize_allocated_vmos(
+            &owner,
+            &self.allocator_rc,
+            &mut self.bci,
+            committed_vmos,
+            self.vmo_names,
+            self.use_write_combining,
+        );
+        if finalize_res.is_err() {
+            LogicalBufferCollection::set_failed_allocation_result(
+                &owner,
+                fsysmem2::Error::NoMemory,
+            );
+            return;
+        }
+
+        LogicalBufferCollection::complete_initial_allocation(
+            &owner,
+            &self.nodes,
+            &self.all_subtree_nodes,
+            self.bci,
+        );
+        // Re-run `maybe_allocate` in case any `AttachToken()` subtrees became ready while the
+        // initial allocation was pending.
+        LogicalBufferCollection::maybe_allocate(&owner);
+    }
+}
+
+/// One-time runtime probe for whether Zircon permits `ZX_VMO_CHILD_SLICE` on non-contiguous VMOs
+/// with `ZX_CACHE_POLICY_WRITE_COMBINING`.
+///
+/// Allows this sysmem change to merge ahead of the Zircon change: when `false`, sysmem falls back
+/// to eager `ZX_VMO_OP_COMMIT` + `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE` on `Cached` VMOs, and
+/// automatically upgrades to `WriteCombining` + `ZX_VMO_OP_COMMIT` once Zircon supports it.
+// TODO(https://fxbug.dev/594470832): Remove this probe and the `Cached` fallback once the Zircon
+// non-contiguous uncached-slice change has landed and baked.
+static SUPPORTS_NON_CONTIGUOUS_WC_SLICE: LazyLock<bool> = LazyLock::new(|| {
+    let page_size = u64::from(zx::system_get_page_size());
+    let Ok(vmo) = zx::Vmo::create(page_size) else {
+        return false;
+    };
+    vmo.set_cache_policy(zx::CachePolicy::WriteCombining).is_ok()
+        && vmo.create_child(zx::VmoChildOptions::SLICE, 0, page_size).is_ok()
+});
+
+/// Returns whether `constraints` request any CPU usage (`usage.cpu != 0`).
+fn constraints_require_cpu_usage(constraints: &fsysmem2::BufferCollectionConstraints) -> bool {
+    constraints.usage.as_ref().and_then(|u| u.cpu).unwrap_or(0) != 0
+}
+
+/// Returns whether a collection's newly allocated VMOs should be eagerly committed (and set to
+/// `WriteCombining` when supported by Zircon) off the render path.
+///
+/// Gated on `eager_commit_non_cpu_gfx` (structured config
+/// `fuchsia.sysmem.EagerCommitNonCpuGfx`, default `false`) so software Vulkan renderers and
+/// emulators stay `Cached` unless a board opts in. When enabled, applies to non-empty,
+/// non-zero-size, non-contiguous System RAM (`heap.id == 0`) collections whose negotiated
+/// coherency domain is not `CoherencyDomain::Cpu` and whose usage has no CPU usage (`cpu == 0`)
+/// and Vulkan or display usage. Tradeoff: all buffer slots in these collections (including slack)
+/// commit their physical RAM upfront, and `WriteCombining` VMOs are marked `skip_reclaim`
+/// (non-compressible) in Zircon for their lifetime.
+fn should_eager_commit(
+    buffer_settings: &fsysmem2::BufferMemorySettings,
+    constraints: &fsysmem2::BufferCollectionConstraints,
+    buffer_count: usize,
+    eager_commit_non_cpu_gfx: bool,
+) -> bool {
+    eager_commit_non_cpu_gfx
+        && buffer_count > 0
+        && buffer_settings.raw_vmo_size.unwrap_or(0) > 0
+        && buffer_settings.coherency_domain != Some(fsysmem2::CoherencyDomain::Cpu)
+        && crate::utils::is_non_contiguous_system_ram(buffer_settings)
+        && constraints.usage.as_ref().is_some_and(|u| {
+            u.cpu.unwrap_or(0) == 0 && (u.vulkan.unwrap_or(0) != 0 || u.display.unwrap_or(0) != 0)
+        })
 }
 
 /// Collection debug name + priority set via `Node.SetName`.
@@ -509,6 +735,18 @@ pub struct LogicalBufferCollection {
     creation_timer_run_count: u32,
 
     is_verbose_logging: bool,
+    /// `true` iff this collection's parent VMOs were permanently configured with
+    /// `ZX_CACHE_POLICY_WRITE_COMBINING`. Read by `try_late_logical_allocation()` (`AttachToken()`),
+    /// `check_constraints_against_existing_settings()` (`GetVmoInfo` `constraints_to_check`), and
+    /// `handle_get_vmo_info()` (`vmo_settings_to_check`). Late `usage.cpu != 0` requests are
+    /// rejected even under `CoherencyDomain::Ram` because existing child slices prevent reverting
+    /// the cache policy to `Cached`, and `WriteCombining` breaks `zx_vmo_read()`/`zx_vmo_write()`
+    /// and incurs uncached CPU read penalties.
+    is_write_combining: bool,
+    /// RAII cancellation handle for an in-flight offloaded eager `ZX_VMO_OP_COMMIT` on the worker
+    /// pool. Dropping this signals the worker to skip remaining work while the main-thread `Scope`
+    /// task remains alive to return all allocated VMOs to `MemoryAllocator::delete`.
+    pending_vmo_commit: Option<VmoCommitCancel>,
     /// Becomes `true` before initial allocation if waiting on secure allocators was necessary at
     /// least once, and intentionally stays `true` even after secure allocators become ready so
     /// resuming allocation does not create duplicate Inspect `collection-at-allocation-*` nodes.
@@ -525,6 +763,13 @@ pub struct LogicalBufferCollection {
     log_buffer: RefCell<Option<Vec<BufferedLogEntry>>>,
 }
 
+#[cfg(test)]
+impl LogicalBufferCollection {
+    pub(crate) fn parent_vmo_info(&self, index: u32) -> Option<zx::VmoInfo> {
+        self.buffers.get(&index)?.parent_vmo.as_ref()?.vmo.as_ref()?.info().ok()
+    }
+}
+
 // `Drop` mutably borrows `self.host` (`remove_logical_buffer_collection`, `remove_vmo_koid`) and
 // `self.memory_allocator` (`delete`, `remove_destroy_callback`). Callers must never drop the last
 // strong `Rc<RefCell<LogicalBufferCollection>>` while `Sysmem` (`self.host`) or the collection's
@@ -534,8 +779,9 @@ impl Drop for LogicalBufferCollection {
         fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::~LogicalBufferCollection");
         self.log_info("~LogicalBufferCollection");
 
-        // Cancel creation timer before member drops.
+        // Cancel creation timer and signal any pending offloaded VMO commit before member drops.
         self.creation_timer = None;
+        self.pending_vmo_commit = None;
 
         // Synchronously cancel any remaining VMO waits and return backing VMOs to allocator.
         self.clear_buffers();
@@ -637,6 +883,8 @@ impl LogicalBufferCollection {
             creation_timer: None,
             creation_timer_run_count: 0,
             is_verbose_logging: false,
+            is_write_combining: false,
+            pending_vmo_commit: None,
             waiting_for_secure_allocators_ready: false,
             done_with_group_child_selection: false,
             current_node_id: None,
@@ -826,15 +1074,29 @@ impl LogicalBufferCollection {
         Ok(())
     }
 
+    /// Returns `true` iff this collection's parent VMOs use `ZX_CACHE_POLICY_WRITE_COMBINING`.
+    pub(crate) fn is_write_combining(&self) -> bool {
+        self.is_write_combining
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_is_write_combining_for_testing(&mut self, value: bool) {
+        self.is_write_combining = value;
+    }
+
     /// Checks whether `constraints` is compatible with this collection's already-allocated
     /// `SingleBufferSettings` (`Allocator.GetVmoInfo` `constraints_to_check`).
     ///
-    /// Returns `Ok(true)` iff combining `constraints` with constraints synthesized from the
-    /// existing settings generates exactly the existing `SingleBufferSettings`:
+    /// Returns `Ok(true)` only when combining `constraints` with constraints synthesized from the
+    /// existing settings generates exactly the existing `SingleBufferSettings` and all collection-
+    /// level invariants are satisfied:
     ///
     /// * Buffer counts in `constraints` are ignored (per `GetVmoInfo` docs).
     /// * Empty (default) `constraints` are accepted as passive (`NONE_USAGE`) constraints.
     /// * `constraints` that set only buffer counts (no `usage`, etc.) are rejected.
+    /// * Returns `Ok(false)` when `constraints` requires secure memory on a non-secure collection.
+    /// * Returns `Ok(false)` when the existing collection uses `WriteCombining` and `constraints`
+    ///   requests `usage.cpu != 0`.
     ///
     /// Returns `Err(Error::Unspecified)` if the existing collection is secure but secure memory
     /// is not currently ready (see `ensure_secure_mem_ready_for_existing_collection`).
@@ -859,6 +1121,13 @@ impl LogicalBufferCollection {
             self.ensure_secure_mem_ready_for_existing_collection(
                 "GetVmoInfo constraints_to_check",
             )?;
+        }
+        if self.is_write_combining && constraints_require_cpu_usage(&user_constraints) {
+            self.log_info(
+                "GetVmoInfo constraints_to_check requires CPU usage but existing collection uses \
+                 WriteCombining",
+            );
+            return Ok(false);
         }
 
         // Per `fuchsia.sysmem2/Allocator.GetVmoInfo`, buffer counts are ignored during
@@ -1566,6 +1835,21 @@ impl LogicalBufferCollection {
                         let props = lbc.tree.get(nid).expect("failure domain node exists");
                         if props.connected_client_count() == 0 {
                             let is_root = lbc.tree.root() == Some(nid);
+                            // While an offloaded eager VMO commit is in flight, logical allocation
+                            // has not completed yet (`buffers_logically_allocated == false`). Skip
+                            // failing non-root `PropagateBeforeAllocation` (`SetDispensable()`)
+                            // subtrees whose last participant pipelined `SetConstraints()` +
+                            // `Release()` + close, so `find_tree_to_fail()` does not walk to `root`
+                            // and cancel the valid pending allocation. `PendingEagerCommit::finish`
+                            // re-runs `maybe_allocate()` to fail the orphaned dispensable subtree
+                            // once logical allocation completes.
+                            if !is_root
+                                && lbc.pending_vmo_commit.is_some()
+                                && props.error_propagation_mode
+                                    == ErrorPropagationMode::PropagateBeforeAllocation
+                            {
+                                continue;
+                            }
                             if is_root {
                                 if lbc.is_allocate_attempted {
                                     lbc.log_client(
@@ -1669,7 +1953,7 @@ impl LogicalBufferCollection {
         let did_something =
             Self::process_eligible_subtree_inner(owner, eligible_subtree, &mut maybe_subtree_error);
 
-        if maybe_subtree_error.is_some() {
+        if matches!(maybe_subtree_error, Some(err) if err != fsysmem2::Error::Pending) {
             owner.borrow().log_buffer_flush_and_disable();
         } else {
             owner.borrow().log_buffer_discard_and_disable();
@@ -1766,7 +2050,7 @@ impl LogicalBufferCollection {
                     }
                 }
             } else {
-                let alloc_res = Self::try_allocate(owner, &nodes);
+                let alloc_res = Self::try_allocate(owner, &nodes, &all_subtree_nodes);
                 match alloc_res {
                     Err(fsysmem2::Error::ConstraintsIntersectionEmpty) => {
                         debug_assert_eq!(
@@ -1785,8 +2069,7 @@ impl LogicalBufferCollection {
                     Ok(info) => {
                         *maybe_subtree_error = None;
                         done_with_subtree = true;
-                        owner.borrow_mut().is_allocate_attempted = true;
-                        Self::set_allocation_result(owner, &nodes, info, &all_subtree_nodes);
+                        Self::complete_initial_allocation(owner, &nodes, &all_subtree_nodes, info);
                     }
                 }
             }
@@ -1817,10 +2100,14 @@ impl LogicalBufferCollection {
     fn try_allocate(
         owner: &Rc<RefCell<Self>>,
         nodes: &[NodeId],
+        all_subtree_nodes: &[NodeId],
     ) -> Result<fsysmem2::BufferCollectionInfo, fsysmem2::Error> {
         fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::TryAllocate");
 
         let mut lbc = owner.borrow_mut();
+        if lbc.pending_vmo_commit.is_some() {
+            return Err(fsysmem2::Error::Pending);
+        }
         let root_id = lbc.tree.root().expect("root exists");
         debug_assert_ne!(lbc.tree.get(root_id).unwrap().connected_client_count(), 0);
         debug_assert!(!lbc.tree.get(root_id).unwrap().buffers_logically_allocated());
@@ -1944,15 +2231,13 @@ impl LogicalBufferCollection {
         };
         lbc.buffer_collection_info_before_population = Some(before_pop);
 
-        let result = lbc.allocate(owner, &combined_constraints, &mut buffer_collection_info)?;
-
-        if lbc.is_verbose_logging {
-            let indent = IndentTracker::new(0);
-            lbc.log_info(&format!("{indent}BufferCollectionInfo:"));
-            sanitized_constraints::log_buffer_collection_info(&*lbc, indent, &result);
-        }
-
-        Ok(result)
+        lbc.allocate(
+            owner,
+            &combined_constraints,
+            &mut buffer_collection_info,
+            nodes,
+            all_subtree_nodes,
+        )
     }
 
     fn try_late_logical_allocation(&mut self, nodes: &[NodeId]) -> Result<(), fsysmem2::Error> {
@@ -2013,6 +2298,18 @@ impl LogicalBufferCollection {
         // Past this point, `participant_requires_secure` implies `existing_is_secure`.
         if existing_is_secure {
             self.ensure_secure_mem_ready_for_existing_collection("late logical allocation")?;
+        }
+
+        if self.is_write_combining
+            && constraints_list
+                .iter()
+                .any(|entry| constraints_require_cpu_usage(&entry.constraints))
+        {
+            self.log_info(
+                "late logical allocation (AttachToken()) requires CPU usage \
+                 but existing collection uses WriteCombining",
+            );
+            return Err(fsysmem2::Error::ConstraintsIntersectionEmpty);
         }
 
         // 3. Synthetic constraints pinning buffer count, pixel format, heap, and coherency domain
@@ -2143,6 +2440,7 @@ impl LogicalBufferCollection {
             debug_assert!(lbc.allocation_result_info.is_none());
 
             lbc.creation_timer = None;
+            lbc.pending_vmo_commit = None;
             lbc.maybe_allocation_error = Some(error);
             lbc.has_allocation_result = true;
             if lbc.creation_timer_run_count != 0 {
@@ -2153,6 +2451,26 @@ impl LogicalBufferCollection {
             lbc.tree.breadth_first_all(root_id)
         };
         Self::send_allocation_result(owner, &bfo);
+    }
+
+    /// Logs `bci` (when verbose logging is enabled), marks initial allocation attempted, and
+    /// delivers the result to participants (shared by both sync and async-offload paths).
+    fn complete_initial_allocation(
+        owner: &Rc<RefCell<Self>>,
+        nodes: &[NodeId],
+        all_subtree_nodes: &[NodeId],
+        bci: fsysmem2::BufferCollectionInfo,
+    ) {
+        {
+            let mut lbc = owner.borrow_mut();
+            if lbc.is_verbose_logging {
+                let indent = IndentTracker::new(0);
+                lbc.log_info(&format!("{indent}BufferCollectionInfo:"));
+                sanitized_constraints::log_buffer_collection_info(&*lbc, indent, &bci);
+            }
+            lbc.is_allocate_attempted = true;
+        }
+        Self::set_allocation_result(owner, nodes, bci, all_subtree_nodes);
     }
 
     fn set_allocation_result(
@@ -2384,9 +2702,15 @@ impl LogicalBufferCollection {
             return Err(zx::Status::NO_MEMORY);
         };
 
+        let eager_commit_non_cpu_gfx = self.host.borrow().settings().eager_commit_non_cpu_gfx;
         let coherency_domain = {
             let alloc = allocator_rc.borrow();
-            match sanitized_constraints::get_coherency_domain(constraints, &*alloc) {
+            match sanitized_constraints::get_coherency_domain(
+                constraints,
+                &buffer_settings,
+                eager_commit_non_cpu_gfx,
+                &*alloc,
+            ) {
                 Some(cd) => cd,
                 None => {
                     self.log_error("No coherency domain found for buffer constraints");
@@ -2679,12 +3003,14 @@ impl LogicalBufferCollection {
     ///
     /// `RefCell` invariant: the caller (`try_allocate`) already holds `owner.borrow_mut()` as
     /// `&mut self`; `owner` is passed strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be
-    /// borrowed inside `allocate`, `allocate_vmo`, or `create_logical_buffer`.
+    /// borrowed inside `allocate`, `finish_allocate_vmo`, or `create_logical_buffer`.
     fn allocate(
         &mut self,
         owner: &Rc<RefCell<Self>>,
         constraints: &fsysmem2::BufferCollectionConstraints,
         builder: &mut fsysmem2::BufferCollectionInfo,
+        nodes: &[NodeId],
+        all_subtree_nodes: &[NodeId],
     ) -> Result<fsysmem2::BufferCollectionInfo, fsysmem2::Error> {
         fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection:Allocate");
 
@@ -2805,44 +3131,201 @@ impl LogicalBufferCollection {
             .and_then(|b| b.min_physical_base_alignment);
         let buffer_count = buffers_mut.len();
 
+        let eager_commit_non_cpu_gfx = self.host.borrow().settings().eager_commit_non_cpu_gfx;
+        if should_eager_commit(buffer_settings, constraints, buffer_count, eager_commit_non_cpu_gfx)
+        {
+            let (raw_vmos, vmo_names) =
+                match self.allocate_raw_vmos(&allocator_rc, settings, min_phys_align, buffer_count)
+                {
+                    Ok(pair) => pair,
+                    Err(()) => {
+                        self.log_error("AllocateVmo() failed");
+                        return Err(fsysmem2::Error::NoMemory);
+                    }
+                };
+
+            // Offload eager `ZX_VMO_OP_COMMIT` (and `WriteCombining` or
+            // `ZX_VMO_OP_CACHE_CLEAN_INVALIDATE`) to `SysmemHost::commit_vmos` so multi-buffer
+            // commits do not block sysmem's single-threaded `LocalExecutor`.
+            #[cfg(test)]
+            let mode_override = self.host.borrow().eager_commit_mode_override();
+            #[cfg(not(test))]
+            let mode_override: Option<VmoCommitMode> = None;
+            let mode = mode_override.unwrap_or_else(|| {
+                if *SUPPORTS_NON_CONTIGUOUS_WC_SLICE {
+                    VmoCommitMode::WriteCombining
+                } else {
+                    VmoCommitMode::CachedCleanInvalidate
+                }
+            });
+            let use_write_combining = mode == VmoCommitMode::WriteCombining;
+            let commit_size = buffer_settings.raw_vmo_size.unwrap();
+            let (rx, cancel) = self.host.borrow().commit_vmos(raw_vmos, commit_size, mode);
+            let pending = PendingEagerCommit {
+                allocator_rc: Rc::clone(&allocator_rc),
+                bci: std::mem::take(builder),
+                vmo_names,
+                nodes: nodes.to_vec(),
+                all_subtree_nodes: all_subtree_nodes.to_vec(),
+                use_write_combining,
+            };
+            let lbc_weak = Rc::downgrade(owner);
+            // Spawn on `SysmemHost::scope()` rather than storing the `Task` on `self`, so
+            // dropping `LogicalBufferCollection` cancels worker work via `VmoCommitCancel`
+            // while keeping this main-thread continuation alive to return all VMOs to
+            // `MemoryAllocator::delete`. `PendingEagerCommitTask::drop` also drains `rx` if the
+            // scope is dropped during `Sysmem::shutdown`.
+            let mut task = PendingEagerCommitTask { rx, pending: Some(pending) };
+            self.host.borrow().scope().spawn_local(async move {
+                let commit_res = (&mut task.rx).await;
+                let pending = task.pending.take().expect("pending present before finish");
+                pending.finish(lbc_weak, commit_res);
+            });
+            // Isolate unselected `BufferCollectionTokenGroup` children while the commit is in
+            // flight so an unselected sibling closing without `Release()` does not walk through
+            // `find_tree_to_fail()` to `root` and cancel `pending_vmo_commit`. On commit failure,
+            // `set_failed_allocation_result()` still delivers `NoMemory` to all nodes; on success,
+            // `fail_unselected_group_subtrees()` closes any remaining unselected nodes.
+            for &nid in all_subtree_nodes {
+                if !nodes.contains(&nid)
+                    && let Some(props) = self.tree.get_mut(nid)
+                {
+                    props.error_propagation_mode = ErrorPropagationMode::DoNotPropagate;
+                }
+            }
+            self.pending_vmo_commit = Some(cancel);
+            return Err(fsysmem2::Error::Pending);
+        }
+
+        // Synchronous path: allocate and wrap each buffer in a single pass with no intermediate
+        // `Vec` allocations.
         for (i, vmo_buf) in buffers_mut.iter_mut().enumerate() {
             let idx = u32::try_from(i).expect("buffer index fits u32");
-            match self.allocate_vmo(owner, &allocator_rc, settings, min_phys_align, idx) {
+            let (raw_parent_vmo, vmo_name) =
+                match self.allocate_raw_vmo(&allocator_rc, settings, min_phys_align, idx) {
+                    Ok(pair) => pair,
+                    Err(()) => {
+                        self.log_error("AllocateVmo() failed");
+                        self.clear_buffers();
+                        return Err(fsysmem2::Error::NoMemory);
+                    }
+                };
+            match self.finish_allocate_vmo(owner, &allocator_rc, idx, raw_parent_vmo, vmo_name) {
                 Ok(vmo) => {
                     vmo_buf.vmo = Some(vmo);
                     debug_assert_eq!(vmo_buf.vmo_usable_start, Some(0));
                 }
                 Err(()) => {
                     self.log_error("AllocateVmo() failed");
-                    // Synchronously reclaim any buffers already allocated for this collection so
-                    // an immediate client retry doesn't spuriously hit OOM.
+                    // Synchronously reclaim any buffers already wrapped for this collection so an
+                    // immediate client retry doesn't spuriously hit OOM.
                     self.clear_buffers();
                     return Err(fsysmem2::Error::NoMemory);
                 }
             }
         }
 
-        self.vmo_count_property =
-            Some(self.inspect_node.create_uint("vmo_count", buffer_count as u64));
-        // Ensure a sufficient barrier after allocating/clearing/flushing all newly allocated VMOs
-        // from the allocator above.
-        barrier_after_flush();
+        self.record_allocation_complete(buffer_count, /*is_write_combining=*/ false);
 
         Ok(std::mem::take(builder))
     }
 
-    /// Allocates and wraps a single buffer VMO.
+    /// Records shared post-allocation inspect state, cache barrier, and `WriteCombining` flag for
+    /// both the synchronous and offloaded eager-commit allocation paths.
+    fn record_allocation_complete(&mut self, buffer_count: usize, is_write_combining: bool) {
+        self.vmo_count_property =
+            Some(self.inspect_node.create_uint("vmo_count", buffer_count as u64));
+        // Ensure a sufficient barrier after allocating/clearing/flushing all newly allocated VMOs.
+        barrier_after_flush();
+        self.is_write_combining = is_write_combining;
+    }
+
+    /// Allocates all `buffer_count` raw parent VMOs upfront, deleting already-allocated VMOs if
+    /// any allocation fails.
+    fn allocate_raw_vmos(
+        &self,
+        allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+        settings: &fsysmem2::SingleBufferSettings,
+        min_physical_alignment: Option<u64>,
+        buffer_count: usize,
+    ) -> Result<(Vec<zx::Vmo>, Option<Vec<zx::Name>>), ()> {
+        let mut raw_vmos = Vec::with_capacity(buffer_count);
+        let mut vmo_names = self.name.as_ref().map(|_| Vec::with_capacity(buffer_count));
+        for i in 0..buffer_count {
+            let idx = u32::try_from(i).expect("buffer index fits u32");
+            match self.allocate_raw_vmo(allocator_rc, settings, min_physical_alignment, idx) {
+                Ok((raw_parent_vmo, vmo_name)) => {
+                    raw_vmos.push(raw_parent_vmo);
+                    if let (Some(names), Some(name)) = (vmo_names.as_mut(), vmo_name) {
+                        names.push(name);
+                    }
+                }
+                Err(()) => {
+                    delete_vmos(allocator_rc, raw_vmos);
+                    return Err(());
+                }
+            }
+        }
+        Ok((raw_vmos, vmo_names))
+    }
+
+    /// Wraps already-allocated parent VMOs into tracked `LogicalBuffer`s, populates `bci.buffers`,
+    /// records `vmo_count_property`, and issues `barrier_after_flush()`.
+    ///
+    /// On any error, deletes remaining unconsumed parent VMOs and calls `self.clear_buffers()`.
     ///
     /// `RefCell` invariant: `&mut self` is already borrowed from `owner`; `owner` is passed
     /// strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be borrowed here.
-    fn allocate_vmo(
+    fn finalize_allocated_vmos(
         &mut self,
         owner: &Rc<RefCell<Self>>,
+        allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+        bci: &mut fsysmem2::BufferCollectionInfo,
+        parent_vmos: Vec<zx::Vmo>,
+        vmo_names: Option<Vec<zx::Name>>,
+        is_write_combining: bool,
+    ) -> Result<(), ()> {
+        let buffers_mut = bci.buffers.as_mut().expect("buffers present");
+        let buffer_count = buffers_mut.len();
+        debug_assert_eq!(buffer_count, parent_vmos.len());
+        if let Some(ref names) = vmo_names {
+            debug_assert_eq!(buffer_count, names.len());
+        }
+
+        let mut vmo_iter = parent_vmos.into_iter();
+        let mut name_iter = vmo_names.map(IntoIterator::into_iter);
+        for (i, vmo_buf) in buffers_mut.iter_mut().enumerate() {
+            let idx = u32::try_from(i).expect("buffer index fits u32");
+            let parent_vmo = vmo_iter.next().expect("vmo count matches");
+            let vmo_name = name_iter.as_mut().and_then(Iterator::next);
+            match self.finish_allocate_vmo(owner, allocator_rc, idx, parent_vmo, vmo_name) {
+                Ok(vmo) => {
+                    vmo_buf.vmo = Some(vmo);
+                    debug_assert_eq!(vmo_buf.vmo_usable_start, Some(0));
+                }
+                Err(()) => {
+                    self.log_error("AllocateVmo() failed");
+                    delete_vmos(allocator_rc, vmo_iter);
+                    // Synchronously reclaim any buffers already wrapped for this collection so an
+                    // immediate client retry doesn't spuriously hit OOM.
+                    self.clear_buffers();
+                    return Err(());
+                }
+            }
+        }
+
+        self.record_allocation_complete(buffer_count, is_write_combining);
+        Ok(())
+    }
+
+    /// Allocates the raw backing parent VMO and computes its formatted debug name.
+    fn allocate_raw_vmo(
+        &self,
         allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
         settings: &fsysmem2::SingleBufferSettings,
         mut min_physical_alignment: Option<u64>,
         index: u32,
-    ) -> Result<zx::Vmo, ()> {
+    ) -> Result<(zx::Vmo, Option<zx::Name>), ()> {
         let size_bytes = settings.buffer_settings.as_ref().unwrap().size_bytes.unwrap();
         fuchsia_trace::duration!(c"gfx", c"LogicalBufferCollection::AllocateVmo", "size_bytes" => size_bytes);
 
@@ -2865,7 +3348,7 @@ impl LogicalBufferCollection {
 
         // Truncate at any embedded NUL byte before appending `:{index}` (consistent with
         // NUL-terminated VMO names).
-        let vmo_name = self.name.as_ref().map(|n| {
+        let vmo_name_str = self.name.as_ref().map(|n| {
             let prefix = n.name.split('\0').next().unwrap_or("");
             format!("{prefix}:{index}")
         });
@@ -2878,7 +3361,7 @@ impl LogicalBufferCollection {
             rounded_size_bytes,
             min_physical_alignment,
             settings,
-            vmo_name.as_deref(),
+            vmo_name_str.as_deref(),
             self.buffer_collection_id,
             index,
         ) {
@@ -2890,7 +3373,22 @@ impl LogicalBufferCollection {
                 return Err(());
             }
         };
+        let vmo_name = vmo_name_str.as_deref().map(zx::Name::new_lossy);
+        Ok((raw_parent_vmo, vmo_name))
+    }
 
+    /// Wraps a raw parent VMO into a tracked `LogicalBuffer` and returns the strong child VMO.
+    ///
+    /// `RefCell` invariant: `&mut self` is already borrowed from `owner`; `owner` is passed
+    /// strictly for `Rc::clone` / `Rc::downgrade` and MUST NOT be borrowed here.
+    fn finish_allocate_vmo(
+        &mut self,
+        owner: &Rc<RefCell<Self>>,
+        allocator_rc: &Rc<RefCell<dyn MemoryAllocator>>,
+        index: u32,
+        raw_parent_vmo: zx::Vmo,
+        vmo_name: Option<zx::Name>,
+    ) -> Result<zx::Vmo, ()> {
         let (logical_buffer, strong_child_vmo) =
             match self.create_logical_buffer(owner, allocator_rc, index, raw_parent_vmo) {
                 Ok(pair) => pair,
@@ -2900,9 +3398,9 @@ impl LogicalBufferCollection {
                 }
             };
 
-        if let Some(ref name_str) = vmo_name {
+        if let Some(ref name) = vmo_name {
             fuchsia_trace::duration!(c"gfx", c"strong_child_vmo.set_property", "buffer_index" => index);
-            if let Err(status) = strong_child_vmo.set_name(&zx::Name::new_lossy(name_str)) {
+            if let Err(status) = strong_child_vmo.set_name(name) {
                 self.log_info(&format!(
                     "strong_child_vmo.set_property(name) failed (ignoring): {status}"
                 ));
@@ -2915,8 +3413,10 @@ impl LogicalBufferCollection {
     }
 
     /// Initializes the 3-tier VMO hierarchy (`parent_vmo` -> `strong_parent_vmo` ->
-    /// `strong_child_vmo`), performs required zeroing & cache clean, tracks the strong child koid,
-    /// and starts `ZX_VMO_ZERO_CHILDREN` watches on both parents.
+    /// `strong_child_vmo`), performs any allocator-requested zeroing & cache clean (eager
+    /// `WriteCombining` + `ZX_VMO_OP_COMMIT` for non-CPU GPU/display System RAM VMOs is performed
+    /// off-thread before this call), tracks the strong child koid, and starts
+    /// `ZX_VMO_ZERO_CHILDREN` watches on both parents.
     ///
     /// On any error, synchronously calls `allocator.delete(parent_vmo)` before returning.
     ///
@@ -3551,6 +4051,9 @@ impl NodeOwner for LogicalBufferCollection {
     }
 
     fn on_root_failed(&mut self) {
+        // Cancel any in-flight offloaded VMO commit immediately (including on `Sysmem::shutdown`
+        // before `LogicalBufferCollection::drop` runs).
+        self.pending_vmo_commit = None;
         // All nodes are gone, so no further strong VMOs can be vended; drop cached strong VMO
         // handles immediately so `ZX_VMO_ZERO_CHILDREN` can fire once clients close theirs.
         self.allocation_result_info = None;
@@ -3631,8 +4134,9 @@ impl NodeOwner for LogicalBufferCollection {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use bind_fuchsia_sysmem_heap as sysmem_heap;
     use fidl::endpoints::{Proxy as _, create_endpoints};
 
     use crate::memory_allocator::{
@@ -3748,6 +4252,21 @@ mod tests {
         tokens: HashMap<zx::Koid, TokenRef>,
         unfound_tokens: VecDeque<zx::Koid>,
         vmo_koids: HashMap<zx::Koid, VmoKoidEntry>,
+        /// Optional test hook to hold offloaded VMO commits until manually released.
+        hold_vmo_commits: bool,
+        /// Optional test hook to force offloaded VMO commits to fail with this status.
+        fail_vmo_commits_with: Option<zx::Status>,
+        /// Optional test hook to override `VmoCommitMode` in `allocate()`.
+        eager_commit_mode_override: Option<VmoCommitMode>,
+        held_vmo_commits: RefCell<Vec<HeldVmoCommit>>,
+    }
+
+    struct HeldVmoCommit {
+        vmos: Vec<zx::Vmo>,
+        size_bytes: u64,
+        mode: VmoCommitMode,
+        canceled: Arc<AtomicBool>,
+        tx: oneshot::Sender<VmoCommitOutcome>,
     }
 
     impl FakeSysmemHost {
@@ -3775,7 +4294,28 @@ mod tests {
                 tokens: HashMap::new(),
                 unfound_tokens: VecDeque::new(),
                 vmo_koids: HashMap::new(),
+                hold_vmo_commits: false,
+                fail_vmo_commits_with: None,
+                eager_commit_mode_override: None,
+                held_vmo_commits: RefCell::new(Vec::new()),
             }))
+        }
+
+        fn release_held_vmo_commits(&self) {
+            let pending = std::mem::take(&mut *self.held_vmo_commits.borrow_mut());
+            for held in pending {
+                let outcome = if let Some(status) = self.fail_vmo_commits_with {
+                    VmoCommitOutcome { vmos: held.vmos, result: Err(status) }
+                } else {
+                    crate::vmo_zeroing_pool::commit_vmo_batch(
+                        held.vmos,
+                        held.size_bytes,
+                        held.mode,
+                        &held.canceled,
+                    )
+                };
+                let _ = held.tx.send(outcome);
+            }
         }
 
         fn as_dyn(rc: &Rc<RefCell<Self>>) -> Rc<RefCell<dyn SysmemHost>> {
@@ -3869,6 +4409,34 @@ mod tests {
         }
         fn find_vmo_koid(&self, koid: zx::Koid) -> Option<VmoKoidEntry> {
             self.vmo_koids.get(&koid).cloned()
+        }
+        fn commit_vmos(
+            &self,
+            vmos: Vec<zx::Vmo>,
+            size_bytes: u64,
+            mode: VmoCommitMode,
+        ) -> (oneshot::Receiver<VmoCommitOutcome>, VmoCommitCancel) {
+            let (tx, rx) = oneshot::channel();
+            let (cancel, canceled) = VmoCommitCancel::new_pair();
+            if self.hold_vmo_commits {
+                self.held_vmo_commits.borrow_mut().push(HeldVmoCommit {
+                    vmos,
+                    size_bytes,
+                    mode,
+                    canceled,
+                    tx,
+                });
+            } else if let Some(status) = self.fail_vmo_commits_with {
+                let _ = tx.send(VmoCommitOutcome { vmos, result: Err(status) });
+            } else {
+                let _ = tx.send(crate::vmo_zeroing_pool::commit_vmo_batch(
+                    vmos, size_bytes, mode, &canceled,
+                ));
+            }
+            (rx, cancel)
+        }
+        fn eager_commit_mode_override(&self) -> Option<VmoCommitMode> {
+            self.eager_commit_mode_override
         }
     }
 
@@ -5986,5 +6554,1164 @@ mod tests {
             expected_winner
         );
         assert_eq!(allocate_with(equal_costs, vec![ifc_bgra, ifc_rgba]).await, expected_winner);
+    }
+
+    /// Independent kernel probe for unit tests (decoupled from production
+    /// `SUPPORTS_NON_CONTIGUOUS_WC_SLICE`).
+    fn probe_kernel_wc_slice_support() -> bool {
+        let page_size = u64::from(zx::system_get_page_size());
+        zx::Vmo::create(page_size).is_ok_and(|v| {
+            v.set_cache_policy(zx::CachePolicy::WriteCombining).is_ok()
+                && v.create_child(zx::VmoChildOptions::SLICE, 0, page_size).is_ok()
+        })
+    }
+
+    #[fuchsia::test]
+    async fn non_cpu_gpu_display_system_ram_uses_write_combining() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let kernel_supports_wc_slice = probe_kernel_wc_slice_support();
+        let expected_eager_policy = if kernel_supports_wc_slice {
+            zx::CachePolicy::WriteCombining
+        } else {
+            zx::CachePolicy::Cached
+        };
+
+        let allocate_with_usage = |usage: fsysmem2::BufferUsage| {
+            let host_dyn = Rc::clone(&host_dyn);
+            async move {
+                let (tok_client, tok_server) =
+                    create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+                let lbc =
+                    LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+                let coll = bind_v2_token(&host_dyn, tok_client);
+                let mut constraints =
+                    basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+                constraints.usage = Some(usage);
+                coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(constraints),
+                    ..Default::default()
+                })
+                .unwrap();
+                let resp =
+                    coll.wait_for_all_buffers_allocated().await.unwrap().expect("alloc succeeded");
+                let bci = resp.buffer_collection_info.unwrap();
+                let coherency_domain = bci
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .buffer_settings
+                    .as_ref()
+                    .unwrap()
+                    .coherency_domain;
+                let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+                let parent_info = lbc.borrow().parent_vmo_info(0).unwrap();
+                (lbc, coll, vmo, coherency_domain, parent_info)
+            }
+        };
+
+        // 1. Display + Vulkan with cpu == 0 -> Ram domain, eagerly committed, WriteCombining.
+        {
+            let (_lbc, _coll, vmo, domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                    vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(domain, Some(fsysmem2::CoherencyDomain::Ram));
+            assert_eq!(vmo.info().unwrap().cache_policy(), expected_eager_policy);
+            assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+            assert!(parent_info.size_bytes > 0);
+        }
+
+        // 2. Vulkan-only with cpu == 0 -> Ram domain, eagerly committed, WriteCombining.
+        {
+            let (_lbc, _coll, vmo, domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(domain, Some(fsysmem2::CoherencyDomain::Ram));
+            assert_eq!(vmo.info().unwrap().cache_policy(), expected_eager_policy);
+            assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+        }
+
+        // 3. Display-only with cpu == 0 -> Ram domain, eagerly committed, WriteCombining.
+        {
+            let (_lbc, _coll, vmo, domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(domain, Some(fsysmem2::CoherencyDomain::Ram));
+            assert_eq!(vmo.info().unwrap().cache_policy(), expected_eager_policy);
+            assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+        }
+
+        // 4. Video-only with cpu == 0 -> stays Cached and demand-backed (uncommitted).
+        {
+            let (_lbc, _coll, vmo, _domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(vmo.info().unwrap().cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(parent_info.populated_bytes, 0);
+        }
+
+        // 5. Display + CPU usage -> stays Cached and demand-backed (uncommitted).
+        {
+            let (_lbc, _coll, vmo, _domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                    display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(vmo.info().unwrap().cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(parent_info.populated_bytes, 0);
+        }
+
+        // 5b. Vulkan + CPU usage (display == 0) -> Cpu domain, stays Cached and uncommitted.
+        {
+            let (_lbc, _coll, vmo, domain, parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                    vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                    ..Default::default()
+                })
+                .await;
+            assert_eq!(domain, Some(fsysmem2::CoherencyDomain::Cpu));
+            assert_eq!(vmo.info().unwrap().cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(parent_info.populated_bytes, 0);
+        }
+
+        // 6. Late AttachToken() with cpu != 0 is rejected on WriteCombining collections, while
+        //    late AttachToken() with cpu == 0 succeeds.
+        {
+            let (_lbc, coll, _vmo, _domain, _parent_info) =
+                allocate_with_usage(fsysmem2::BufferUsage {
+                    display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                    vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                    ..Default::default()
+                })
+                .await;
+
+            // Late AttachToken with cpu == 0 succeeds.
+            let late_ok = attach_v2_collection(&host_dyn, &coll).await;
+            let mut late_ok_constraints =
+                basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+            late_ok_constraints.usage = Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_SAMPLED),
+                ..Default::default()
+            });
+            late_ok
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(late_ok_constraints),
+                    ..Default::default()
+                })
+                .unwrap();
+            late_ok
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .expect("late cpu==0 attach succeeded");
+
+            // Late AttachToken with cpu != 0 fails with exact `ConstraintsIntersectionEmpty` when
+            // WriteCombining is active (and succeeds on the Cached fallback), leaving `coll`
+            // healthy.
+            let (late_cpu, late_peer) = attach_v2_pair(&host_dyn, &coll).await;
+            let mut late_cpu_constraints =
+                basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+            late_cpu_constraints.usage = Some(fsysmem2::BufferUsage {
+                cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+                ..Default::default()
+            });
+            late_cpu
+                .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                    constraints: Some(late_cpu_constraints),
+                    ..Default::default()
+                })
+                .unwrap();
+            let wait_fut = late_cpu.wait_for_all_buffers_allocated();
+            late_cpu.sync().await.unwrap();
+            late_peer.set_constraints(Default::default()).unwrap();
+            let late_cpu_res = wait_fut.await;
+            if kernel_supports_wc_slice {
+                assert_eq!(
+                    late_cpu_res.unwrap(),
+                    Err(fsysmem2::Error::ConstraintsIntersectionEmpty),
+                    "expected exact ConstraintsIntersectionEmpty for late cpu!=0 attach"
+                );
+            } else {
+                late_cpu_res.unwrap().expect("late cpu!=0 attach succeeds on Cached fallback");
+            }
+            coll.sync().await.unwrap();
+        }
+    }
+
+    /// Wrapping `SystemRamMemoryAllocator` that counts `allocate` and `delete` calls to verify
+    /// every allocated VMO is returned to `MemoryAllocator::delete` on the main thread.
+    struct CountingRamAllocator {
+        inner: SystemRamMemoryAllocator,
+        allocate_count: Rc<Cell<usize>>,
+        delete_count: Rc<Cell<usize>>,
+    }
+
+    impl MemoryAllocator for CountingRamAllocator {
+        fn allocate(
+            &mut self,
+            raw_vmo_size: u64,
+            min_physical_alignment: Option<u64>,
+            settings: &fsysmem2::SingleBufferSettings,
+            name: Option<&str>,
+            buffer_collection_id: u64,
+            buffer_index: u32,
+        ) -> Result<zx::Vmo, zx::Status> {
+            let vmo = self.inner.allocate(
+                raw_vmo_size,
+                min_physical_alignment,
+                settings,
+                name,
+                buffer_collection_id,
+                buffer_index,
+            )?;
+            self.allocate_count.set(self.allocate_count.get() + 1);
+            Ok(vmo)
+        }
+        fn delete(&mut self, parent_vmo: zx::Vmo) {
+            self.delete_count.set(self.delete_count.get() + 1);
+            self.inner.delete(parent_vmo);
+        }
+        fn heap_properties(&self) -> &fhw_sysmem::HeapProperties {
+            self.inner.heap_properties()
+        }
+        fn add_destroy_callback(&mut self, key: u64, callback: Box<dyn FnOnce()>) {
+            self.inner.add_destroy_callback(key, callback);
+        }
+        fn remove_destroy_callback(&mut self, key: u64) {
+            self.inner.remove_destroy_callback(key);
+        }
+        fn is_empty(&self) -> bool {
+            self.inner.is_empty()
+        }
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+    }
+
+    fn install_counting_ram_allocator(
+        fake_host: &Rc<RefCell<FakeSysmemHost>>,
+    ) -> (Rc<Cell<usize>>, Rc<Cell<usize>>) {
+        let allocate_count = Rc::new(Cell::new(0));
+        let delete_count = Rc::new(Cell::new(0));
+        let alloc_owner = FakeAllocatorOwner::new(&fake_host.borrow().inspector);
+        let counting: Rc<RefCell<dyn MemoryAllocator>> =
+            Rc::new(RefCell::new(CountingRamAllocator {
+                inner: SystemRamMemoryAllocator::new(&alloc_owner),
+                allocate_count: Rc::clone(&allocate_count),
+                delete_count: Rc::clone(&delete_count),
+            }));
+        fake_host
+            .borrow_mut()
+            .allocators
+            .insert(HeapKey::new(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0), counting);
+        (allocate_count, delete_count)
+    }
+
+    /// Yields once to the local executor so ready port packets and spawned local tasks can run.
+    async fn yield_now() {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// Creates a v2 `LogicalBufferCollection` with a single bound `BufferCollectionProxy` and
+    /// submits non-CPU display+vulkan `R8G8B8A8` 64x64 constraints for `min_buffer_count` buffers.
+    fn create_gpu_display_collection(
+        host_dyn: &Rc<RefCell<dyn SysmemHost>>,
+        min_buffer_count: u32,
+    ) -> (Rc<RefCell<LogicalBufferCollection>>, fsysmem2::BufferCollectionProxy) {
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(host_dyn), tok_server, None);
+        let coll = bind_v2_token(host_dyn, tok_client);
+        let mut constraints =
+            basic_image_constraints(min_buffer_count, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(constraints),
+            ..Default::default()
+        })
+        .unwrap();
+        (lbc, coll)
+    }
+
+    #[fuchsia::test]
+    async fn cpu_domain_only_vulkan_stays_cached() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let coll = bind_v2_token(&host_dyn, tok_client);
+        let mut constraints = basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        constraints.usage = Some(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        constraints.buffer_memory_constraints.as_mut().unwrap().ram_domain_supported = Some(false);
+        constraints.buffer_memory_constraints.as_mut().unwrap().cpu_domain_supported = Some(true);
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(constraints),
+            ..Default::default()
+        })
+        .unwrap();
+        let resp = coll.wait_for_all_buffers_allocated().await.unwrap().expect("alloc succeeded");
+        let bci = resp.buffer_collection_info.unwrap();
+        assert_eq!(
+            bci.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().coherency_domain,
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+        let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        assert_eq!(vmo.info().unwrap().cache_policy(), zx::CachePolicy::Cached);
+        let parent_info = lbc.borrow().parent_vmo_info(0).unwrap();
+        assert_eq!(parent_info.populated_bytes, 0);
+        assert!(!lbc.borrow().is_write_combining);
+    }
+
+    #[fuchsia::test]
+    async fn dropping_collection_while_eager_commit_pending_deletes_vmos_on_main_thread() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let (allocate_count, delete_count) = install_counting_ram_allocator(&fake_host);
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (lbc, coll) = create_gpu_display_collection(&host_dyn, 2);
+        coll.sync().await.unwrap();
+
+        // Offloaded commit is now queued and collection is waiting in `Pending`.
+        assert_eq!(allocate_count.get(), 2);
+        assert_eq!(delete_count.get(), 0);
+        assert_eq!(fake_host.borrow().held_vmo_commits.borrow().len(), 1);
+        assert!(lbc.borrow().pending_vmo_commit.is_some());
+
+        // Disconnect client and drop strong collection reference before the worker finishes.
+        drop(coll);
+        let lbc_weak = Rc::downgrade(&lbc);
+        drop(lbc);
+
+        // Drain the client close event on the executor; `VmoCommitCancel` must mark the held job
+        // canceled.
+        for _ in 0..100 {
+            if lbc_weak.upgrade().is_none() {
+                break;
+            }
+            yield_now().await;
+        }
+        assert!(lbc_weak.upgrade().is_none(), "lbc must drop after client disconnects");
+        assert!(fake_host.borrow().held_vmo_commits.borrow()[0].canceled.load(Ordering::Relaxed));
+
+        // Release the held worker commit; worker skips `COMMIT` and main-thread `Scope` task
+        // returns all VMOs to `MemoryAllocator::delete`.
+        fake_host.borrow().release_held_vmo_commits();
+        let scope = fake_host.borrow().scope.to_handle();
+        scope.on_no_tasks().await;
+        assert_eq!(delete_count.get(), 2);
+    }
+
+    #[fuchsia::test]
+    async fn eager_commit_worker_error_deletes_all_vmos_and_fails_collection() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let (allocate_count, delete_count) = install_counting_ram_allocator(&fake_host);
+        fake_host.borrow_mut().fail_vmo_commits_with = Some(zx::Status::NO_MEMORY);
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (_lbc, coll) = create_gpu_display_collection(&host_dyn, 2);
+
+        let res = coll.wait_for_all_buffers_allocated().await;
+        assert!(matches!(res, Ok(Err(fsysmem2::Error::NoMemory))));
+        assert_eq!(allocate_count.get(), 2);
+        assert_eq!(delete_count.get(), 2);
+    }
+
+    #[fuchsia::test]
+    async fn attach_token_while_eager_commit_pending_completes_after_commit() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (_lbc, coll) = create_gpu_display_collection(&host_dyn, 1);
+        coll.sync().await.unwrap();
+
+        // Attach a late cpu==0 participant while initial eager commit is still in flight.
+        let late = attach_v2_collection(&host_dyn, &coll).await;
+        let mut late_constraints =
+            basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        late_constraints.usage = Some(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_SAMPLED),
+            ..Default::default()
+        });
+        late.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(late_constraints),
+            ..Default::default()
+        })
+        .unwrap();
+        late.sync().await.unwrap();
+
+        // Release the held commit; both initial and attached collections must succeed.
+        fake_host.borrow().release_held_vmo_commits();
+        coll.wait_for_all_buffers_allocated().await.unwrap().expect("initial alloc succeeded");
+        late.wait_for_all_buffers_allocated().await.unwrap().expect("late attach succeeded");
+    }
+
+    #[fuchsia::test]
+    async fn get_vmo_info_constraints_to_check_rejects_cpu_usage_on_write_combining_collection() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        // First, exercise the `CachedCleanInvalidate` fallback explicitly via mode override.
+        fake_host.borrow_mut().eager_commit_mode_override =
+            Some(VmoCommitMode::CachedCleanInvalidate);
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (lbc, coll) = create_gpu_display_collection(&host_dyn, 1);
+        coll.wait_for_all_buffers_allocated().await.unwrap().unwrap();
+        assert!(!lbc.borrow().is_write_combining);
+        let cpu_check = basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        assert_eq!(
+            lbc.borrow_mut().check_constraints_against_existing_settings(cpu_check.clone()),
+            Ok(true)
+        );
+
+        // Deterministically test the `is_write_combining == true` rejection regardless of kernel
+        // version, plus `usage.cpu == 0` remaining compatible.
+        lbc.borrow_mut().is_write_combining = true;
+        assert_eq!(
+            lbc.borrow_mut().check_constraints_against_existing_settings(cpu_check),
+            Ok(false)
+        );
+
+        let mut gpu_check = basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        gpu_check.usage = Some(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_SAMPLED),
+            ..Default::default()
+        });
+        assert_eq!(
+            lbc.borrow_mut().check_constraints_against_existing_settings(gpu_check),
+            Ok(true)
+        );
+    }
+
+    #[fuchsia::test]
+    async fn on_root_failed_cancels_pending_eager_commit_and_scope_drop_deletes_vmos() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let (allocate_count, delete_count) = install_counting_ram_allocator(&fake_host);
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (lbc, coll) = create_gpu_display_collection(&host_dyn, 2);
+        coll.sync().await.unwrap();
+
+        assert_eq!(allocate_count.get(), 2);
+        assert_eq!(delete_count.get(), 0);
+        assert!(!fake_host.borrow().held_vmo_commits.borrow()[0].canceled.load(Ordering::Relaxed));
+
+        // Simulating `Sysmem::shutdown`: `LogicalBufferCollection::fail` runs `on_root_failed`,
+        // which must immediately cancel the pending commit even while `lbc` is still strongly held.
+        LogicalBufferCollection::fail(&lbc);
+        assert!(fake_host.borrow().held_vmo_commits.borrow()[0].canceled.load(Ordering::Relaxed));
+
+        // Pool finishes and populates the `oneshot::Receiver`, then `Sysmem::shutdown` cancels the
+        // `Scope` without polling the continuation future to completion.
+        // `PendingEagerCommitTask::drop` must still return every VMO to `MemoryAllocator::delete`.
+        fake_host.borrow().release_held_vmo_commits();
+        let old_scope = std::mem::replace(
+            &mut fake_host.borrow_mut().scope,
+            fasync::Scope::new_with_name("test-sysmem-replacement"),
+        );
+        old_scope.cancel().await;
+        assert_eq!(delete_count.get(), 2);
+    }
+
+    #[fuchsia::test]
+    fn should_eager_commit_truth_table() {
+        let base_bs = || fsysmem2::BufferMemorySettings {
+            raw_vmo_size: Some(4096),
+            is_physically_contiguous: Some(false),
+            coherency_domain: Some(fsysmem2::CoherencyDomain::Ram),
+            heap: Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0)),
+            ..Default::default()
+        };
+        let base_constraints = || fsysmem2::BufferCollectionConstraints {
+            usage: Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(should_eager_commit(&base_bs(), &base_constraints(), 1, true));
+        // Config disabled.
+        assert!(!should_eager_commit(&base_bs(), &base_constraints(), 1, false));
+        // Zero buffer count.
+        assert!(!should_eager_commit(&base_bs(), &base_constraints(), 0, true));
+        // Zero raw_vmo_size.
+        let mut bs = base_bs();
+        bs.raw_vmo_size = Some(0);
+        assert!(!should_eager_commit(&bs, &base_constraints(), 1, true));
+        // Physically contiguous.
+        let mut bs = base_bs();
+        bs.is_physically_contiguous = Some(true);
+        assert!(!should_eager_commit(&bs, &base_constraints(), 1, true));
+        // CoherencyDomain::Cpu.
+        let mut bs = base_bs();
+        bs.coherency_domain = Some(fsysmem2::CoherencyDomain::Cpu);
+        assert!(!should_eager_commit(&bs, &base_constraints(), 1, true));
+        // Non-SYSTEM_RAM heap.
+        let mut bs = base_bs();
+        bs.heap = Some(sysmem_version::make_heap("fuchsia.goldfish.HostVisible", 0));
+        assert!(!should_eager_commit(&bs, &base_constraints(), 1, true));
+        // SYSTEM_RAM with heap.id != 0.
+        let mut bs = base_bs();
+        bs.heap = Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 1));
+        assert!(!should_eager_commit(&bs, &base_constraints(), 1, true));
+        // CPU usage set.
+        let mut c = base_constraints();
+        c.usage.as_mut().unwrap().cpu = Some(fsysmem2::CPU_USAGE_READ);
+        assert!(!should_eager_commit(&base_bs(), &c, 1, true));
+        // Video-only usage (no vulkan/display).
+        let mut c = base_constraints();
+        c.usage = Some(fsysmem2::BufferUsage {
+            video: Some(fsysmem2::VIDEO_USAGE_HW_DECODER),
+            ..Default::default()
+        });
+        assert!(!should_eager_commit(&base_bs(), &c, 1, true));
+        // Display-only usage succeeds.
+        let mut c = base_constraints();
+        c.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            ..Default::default()
+        });
+        assert!(should_eager_commit(&base_bs(), &c, 1, true));
+    }
+
+    #[fuchsia::test]
+    async fn eager_commit_non_cpu_gfx_config_toggle_controls_eager_commit_and_ram_preference() {
+        let fake_host = FakeSysmemHost::new();
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        // Default (`eager_commit_non_cpu_gfx == false`): non-CPU Vulkan stays Cpu domain,
+        // Cached, and uncommitted.
+        {
+            let (tok_client, tok_server) =
+                create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+            let coll = bind_v2_token(&host_dyn, tok_client);
+            let mut constraints =
+                basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+            constraints.usage = Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                ..Default::default()
+            });
+            coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(constraints),
+                ..Default::default()
+            })
+            .unwrap();
+            let bci = coll
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .unwrap()
+                .buffer_collection_info
+                .unwrap();
+            assert_eq!(
+                bci.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().coherency_domain,
+                Some(fsysmem2::CoherencyDomain::Cpu)
+            );
+            let parent_info = lbc.borrow().parent_vmo_info(0).unwrap();
+            assert_eq!(parent_info.cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(parent_info.populated_bytes, 0);
+        }
+
+        // Enabled (`eager_commit_non_cpu_gfx == true`): same constraints get Ram domain and
+        // eager commit.
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        {
+            let (tok_client, tok_server) =
+                create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+            let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+            let coll = bind_v2_token(&host_dyn, tok_client);
+            let mut constraints =
+                basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+            constraints.usage = Some(fsysmem2::BufferUsage {
+                vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                ..Default::default()
+            });
+            coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(constraints),
+                ..Default::default()
+            })
+            .unwrap();
+            let bci = coll
+                .wait_for_all_buffers_allocated()
+                .await
+                .unwrap()
+                .unwrap()
+                .buffer_collection_info
+                .unwrap();
+            assert_eq!(
+                bci.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap().coherency_domain,
+                Some(fsysmem2::CoherencyDomain::Ram)
+            );
+            let parent_info = lbc.borrow().parent_vmo_info(0).unwrap();
+            assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+            assert!(parent_info.size_bytes > 0);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn cached_clean_invalidate_fallback_and_deterministic_wc_cpu_reject() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        fake_host.borrow_mut().eager_commit_mode_override =
+            Some(VmoCommitMode::CachedCleanInvalidate);
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (lbc, coll) = create_gpu_display_collection(&host_dyn, 1);
+        let bci = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .unwrap()
+            .buffer_collection_info
+            .unwrap();
+        let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        let info = vmo.info().unwrap();
+        assert_eq!(info.cache_policy(), zx::CachePolicy::Cached);
+        let parent_info = lbc.borrow().parent_vmo_info(0).unwrap();
+        assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+        assert!(parent_info.size_bytes > 0);
+        assert!(!lbc.borrow().is_write_combining);
+
+        // On CachedCleanInvalidate fallback, late CPU AttachToken() succeeds.
+        let late_ok = attach_v2_collection(&host_dyn, &coll).await;
+        let mut late_cpu_constraints =
+            basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        late_cpu_constraints.usage = Some(fsysmem2::BufferUsage {
+            cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+            ..Default::default()
+        });
+        late_ok
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(late_cpu_constraints.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        late_ok
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("cached fallback allows cpu");
+
+        // Deterministically test `is_write_combining == true` late AttachToken() rejection with
+        // exact `ConstraintsIntersectionEmpty` regardless of kernel version.
+        lbc.borrow_mut().is_write_combining = true;
+        let (late_cpu, late_peer) = attach_v2_pair(&host_dyn, &coll).await;
+        late_cpu
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(late_cpu_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        let wait_fut = late_cpu.wait_for_all_buffers_allocated();
+        late_cpu.sync().await.unwrap();
+        late_peer.set_constraints(Default::default()).unwrap();
+        assert_eq!(wait_fut.await.unwrap(), Err(fsysmem2::Error::ConstraintsIntersectionEmpty));
+        coll.sync().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn unselected_group_child_closed_while_eager_commit_pending_does_not_fail_collection() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let tok = tok_client.into_proxy();
+        let (group_client, group_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        tok.create_buffer_collection_token_group(
+            fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                group_request: Some(group_server),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tok.sync().await.unwrap();
+        let group = group_client.into_proxy();
+
+        let (c0_tok, c0_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let (c1_tok, c1_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c0_server),
+                ..Default::default()
+            })
+            .unwrap();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c1_server),
+                ..Default::default()
+            })
+            .unwrap();
+        group.all_children_present().unwrap();
+        group.sync().await.unwrap();
+
+        let c0 = bind_v2_token(&host_dyn, c0_tok);
+        let c1 = bind_v2_token(&host_dyn, c1_tok);
+        let root_coll = bind_v2_token(&host_dyn, tok.into_client_end().unwrap());
+
+        let mut gpu_constraints =
+            basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        gpu_constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        root_coll.set_constraints(Default::default()).unwrap();
+        c0.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(gpu_constraints.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(gpu_constraints),
+            ..Default::default()
+        })
+        .unwrap();
+        c0.sync().await.unwrap();
+        assert_eq!(fake_host.borrow().held_vmo_commits.borrow().len(), 1);
+
+        // Drop the unselected child (`c1`) without `Release()` while commit is held.
+        drop(c1);
+        c0.sync().await.unwrap();
+
+        fake_host.borrow().release_held_vmo_commits();
+        let bci = c0
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("collection must succeed after unselected sibling drop")
+            .buffer_collection_info
+            .unwrap();
+        let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        let expected_policy = if probe_kernel_wc_slice_support() {
+            zx::CachePolicy::WriteCombining
+        } else {
+            zx::CachePolicy::Cached
+        };
+        assert_eq!(vmo.info().unwrap().cache_policy(), expected_policy);
+    }
+
+    #[fuchsia::test]
+    async fn dispensable_last_participant_release_close_while_eager_commit_pending_succeeds() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let tok = tok_client.into_proxy();
+        let (disp_tok_client, disp_tok_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        tok.duplicate(fsysmem2::BufferCollectionTokenDuplicateRequest {
+            rights_attenuation_mask: Some(zx::Rights::SAME_RIGHTS),
+            token_request: Some(disp_tok_server),
+            ..Default::default()
+        })
+        .unwrap();
+        tok.sync().await.unwrap();
+
+        let disp_tok = disp_tok_client.into_proxy();
+        disp_tok.set_dispensable().unwrap();
+        disp_tok.sync().await.unwrap();
+
+        let coll_main = bind_v2_token(&host_dyn, tok.into_client_end().unwrap());
+        let coll_disp = bind_v2_token(&host_dyn, disp_tok.into_client_end().unwrap());
+
+        let mut gpu_constraints =
+            basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        gpu_constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        coll_main
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(gpu_constraints.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+        coll_main.sync().await.unwrap();
+
+        // Dispensable participant is the last to call `SetConstraints()`, then pipelines
+        // `Release()` and channel close while `pending_vmo_commit` is held.
+        coll_disp
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(gpu_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+        coll_disp.release().unwrap();
+        drop(coll_disp);
+        coll_main.sync().await.unwrap();
+
+        assert!(lbc.borrow().pending_vmo_commit.is_some(), "pending commit must stay active");
+        assert!(!fake_host.borrow().held_vmo_commits.borrow()[0].canceled.load(Ordering::Relaxed));
+
+        fake_host.borrow().release_held_vmo_commits();
+        coll_main.wait_for_all_buffers_allocated().await.unwrap().expect("allocation must succeed");
+    }
+
+    #[fuchsia::test]
+    async fn token_group_fallback_to_eager_commit_discards_speculative_logs() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+        let log_capture = TestLogCapture::start();
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let _lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let tok = tok_client.into_proxy();
+        let (group_client, group_server) =
+            create_endpoints::<fsysmem2::BufferCollectionTokenGroupMarker>();
+        tok.create_buffer_collection_token_group(
+            fsysmem2::BufferCollectionTokenCreateBufferCollectionTokenGroupRequest {
+                group_request: Some(group_server),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        tok.sync().await.unwrap();
+        let group = group_client.into_proxy();
+
+        let (c0_tok, c0_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let (c1_tok, c1_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c0_server),
+                ..Default::default()
+            })
+            .unwrap();
+        group
+            .create_child(fsysmem2::BufferCollectionTokenGroupCreateChildRequest {
+                token_request: Some(c1_server),
+                ..Default::default()
+            })
+            .unwrap();
+        group.all_children_present().unwrap();
+        group.sync().await.unwrap();
+
+        let c0 = bind_v2_token(&host_dyn, c0_tok);
+        let c1 = bind_v2_token(&host_dyn, c1_tok);
+        let root_coll = bind_v2_token(&host_dyn, tok.into_client_end().unwrap());
+
+        let mut root_constraints =
+            basic_image_constraints(1, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        root_constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            ..Default::default()
+        });
+        root_coll
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(root_constraints),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Child 0 requests incompatible pixel format so it fails speculatively.
+        let mut c0_constraints =
+            basic_image_constraints(0, fimages2::PixelFormat::B8G8R8A8, 64, 64);
+        c0_constraints.usage = Some(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        c0.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(c0_constraints),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Child 1 matches root and eager-commits.
+        let mut c1_constraints =
+            basic_image_constraints(0, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        c1_constraints.usage = Some(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        c1.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(c1_constraints),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let bci = c1
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("child 1 fallback succeeded")
+            .buffer_collection_info
+            .unwrap();
+        let vmo = bci.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+        let expected_policy = if probe_kernel_wc_slice_support() {
+            zx::CachePolicy::WriteCombining
+        } else {
+            zx::CachePolicy::Cached
+        };
+        assert_eq!(vmo.info().unwrap().cache_policy(), expected_policy);
+
+        let logs = log_capture.take();
+        let err_or_warn: Vec<_> = logs
+            .into_iter()
+            .filter(|(lvl, _)| matches!(lvl, log::Level::Error | log::Level::Warn))
+            .collect();
+        assert!(err_or_warn.is_empty(), "expected zero ERROR/WARN logs, got {err_or_warn:?}");
+    }
+
+    #[fuchsia::test]
+    async fn eager_commit_fail_while_lbc_held_deletes_vmos_without_allocation_result() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let (allocate_count, delete_count) = install_counting_ram_allocator(&fake_host);
+        fake_host.borrow_mut().hold_vmo_commits = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (lbc, coll) = create_gpu_display_collection(&host_dyn, 2);
+        coll.sync().await.unwrap();
+        assert_eq!(allocate_count.get(), 2);
+        assert_eq!(delete_count.get(), 0);
+
+        // Fail `lbc` while keeping `lbc` strongly held, then release the held commit and let
+        // `PendingEagerCommit::finish()` run to exercise its `cancelled_or_failed` branch.
+        LogicalBufferCollection::fail(&lbc);
+        fake_host.borrow().release_held_vmo_commits();
+        let scope = fake_host.borrow().scope.to_handle();
+        scope.on_no_tasks().await;
+        assert_eq!(delete_count.get(), 2);
+        assert!(!lbc.borrow().has_allocation_result);
+    }
+
+    #[fuchsia::test]
+    async fn eager_commit_mid_batch_allocate_and_finalize_rollback_deletes_all_vmos() {
+        struct FaultyRamAllocator {
+            inner: SystemRamMemoryAllocator,
+            fail_on_index: Option<u32>,
+            resizable_on_index: Option<u32>,
+            allocate_count: Rc<Cell<usize>>,
+            delete_count: Rc<Cell<usize>>,
+        }
+        impl MemoryAllocator for FaultyRamAllocator {
+            fn allocate(
+                &mut self,
+                raw_vmo_size: u64,
+                min_physical_alignment: Option<u64>,
+                settings: &fsysmem2::SingleBufferSettings,
+                name: Option<&str>,
+                buffer_collection_id: u64,
+                buffer_index: u32,
+            ) -> Result<zx::Vmo, zx::Status> {
+                if self.fail_on_index == Some(buffer_index) {
+                    return Err(zx::Status::NO_MEMORY);
+                }
+                let vmo = if self.resizable_on_index == Some(buffer_index) {
+                    // Resizable VMOs cannot have `ZX_VMO_CHILD_SLICE` children, forcing
+                    // `finalize_allocated_vmos()` to fail on `buffer_index`.
+                    zx::Vmo::create_with_opts(zx::VmoOptions::RESIZABLE, raw_vmo_size)?
+                } else {
+                    self.inner.allocate(
+                        raw_vmo_size,
+                        min_physical_alignment,
+                        settings,
+                        name,
+                        buffer_collection_id,
+                        buffer_index,
+                    )?
+                };
+                self.allocate_count.set(self.allocate_count.get() + 1);
+                Ok(vmo)
+            }
+            fn delete(&mut self, parent_vmo: zx::Vmo) {
+                self.delete_count.set(self.delete_count.get() + 1);
+                self.inner.delete(parent_vmo);
+            }
+            fn heap_properties(&self) -> &fhw_sysmem::HeapProperties {
+                self.inner.heap_properties()
+            }
+            fn add_destroy_callback(&mut self, key: u64, callback: Box<dyn FnOnce()>) {
+                self.inner.add_destroy_callback(key, callback);
+            }
+            fn remove_destroy_callback(&mut self, key: u64) {
+                self.inner.remove_destroy_callback(key);
+            }
+            fn is_empty(&self) -> bool {
+                self.inner.is_empty()
+            }
+            fn id(&self) -> u64 {
+                self.inner.id()
+            }
+        }
+
+        // 1. Mid-batch rollback in `allocate_raw_vmos()` (buffer 1 of 2 fails).
+        {
+            let fake_host = FakeSysmemHost::new();
+            fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+            let allocate_count = Rc::new(Cell::new(0));
+            let delete_count = Rc::new(Cell::new(0));
+            let alloc_owner = FakeAllocatorOwner::new(&fake_host.borrow().inspector);
+            let faulty: Rc<RefCell<dyn MemoryAllocator>> =
+                Rc::new(RefCell::new(FaultyRamAllocator {
+                    inner: SystemRamMemoryAllocator::new(&alloc_owner),
+                    fail_on_index: Some(1),
+                    resizable_on_index: None,
+                    allocate_count: Rc::clone(&allocate_count),
+                    delete_count: Rc::clone(&delete_count),
+                }));
+            fake_host
+                .borrow_mut()
+                .allocators
+                .insert(HeapKey::new(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0), faulty);
+            let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+            let (_lbc, coll) = create_gpu_display_collection(&host_dyn, 2);
+            let res = coll.wait_for_all_buffers_allocated().await;
+            assert!(
+                matches!(
+                    res,
+                    Ok(Err(fsysmem2::Error::NoMemory))
+                        | Err(fidl::Error::ClientChannelClosed {
+                            epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                            ..
+                        })
+                ),
+                "expected NoMemory (or INTERNAL epitaph after auto-fail), got {res:?}"
+            );
+            assert_eq!(allocate_count.get(), 1);
+            assert_eq!(delete_count.get(), allocate_count.get());
+        }
+
+        // 2. Mid-batch rollback in `finalize_allocated_vmos()` (buffer 1 of 3 is resizable so
+        //    `create_child(SLICE)` fails).
+        {
+            let fake_host = FakeSysmemHost::new();
+            fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+            fake_host.borrow_mut().eager_commit_mode_override =
+                Some(VmoCommitMode::CachedCleanInvalidate);
+            let allocate_count = Rc::new(Cell::new(0));
+            let delete_count = Rc::new(Cell::new(0));
+            let alloc_owner = FakeAllocatorOwner::new(&fake_host.borrow().inspector);
+            let faulty: Rc<RefCell<dyn MemoryAllocator>> =
+                Rc::new(RefCell::new(FaultyRamAllocator {
+                    inner: SystemRamMemoryAllocator::new(&alloc_owner),
+                    fail_on_index: None,
+                    resizable_on_index: Some(1),
+                    allocate_count: Rc::clone(&allocate_count),
+                    delete_count: Rc::clone(&delete_count),
+                }));
+            fake_host
+                .borrow_mut()
+                .allocators
+                .insert(HeapKey::new(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0), faulty);
+            let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+            let (_lbc, coll) = create_gpu_display_collection(&host_dyn, 3);
+            let res = coll.wait_for_all_buffers_allocated().await;
+            assert!(
+                matches!(
+                    res,
+                    Ok(Err(fsysmem2::Error::NoMemory))
+                        | Err(fidl::Error::ClientChannelClosed {
+                            epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                            ..
+                        })
+                ),
+                "expected NoMemory (or INTERNAL epitaph after auto-fail), got {res:?}"
+            );
+            assert_eq!(allocate_count.get(), 3);
+            assert_eq!(delete_count.get(), allocate_count.get());
+        }
+    }
+
+    #[fuchsia::test]
+    async fn eager_commit_named_multi_buffer_collection_names_children_by_index() {
+        let fake_host = FakeSysmemHost::new();
+        fake_host.borrow_mut().settings.eager_commit_non_cpu_gfx = true;
+        let host_dyn = FakeSysmemHost::as_dyn(&fake_host);
+
+        let (tok_client, tok_server) = create_endpoints::<fsysmem2::BufferCollectionTokenMarker>();
+        let lbc = LogicalBufferCollection::create_v2(Rc::clone(&host_dyn), tok_server, None);
+        let coll = bind_v2_token(&host_dyn, tok_client);
+        coll.set_name(&fsysmem2::NodeSetNameRequest {
+            priority: Some(10),
+            name: Some("GpuSwapchain".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut constraints = basic_image_constraints(2, fimages2::PixelFormat::R8G8B8A8, 64, 64);
+        constraints.usage = Some(fsysmem2::BufferUsage {
+            display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(constraints),
+            ..Default::default()
+        })
+        .unwrap();
+        let bci = coll
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .expect("named alloc succeeded")
+            .buffer_collection_info
+            .unwrap();
+        let expected_policy = if probe_kernel_wc_slice_support() {
+            zx::CachePolicy::WriteCombining
+        } else {
+            zx::CachePolicy::Cached
+        };
+        let buffers = bci.buffers.unwrap();
+        assert_eq!(buffers.len(), 2);
+        for (i, buf) in buffers.into_iter().enumerate() {
+            let vmo = buf.vmo.unwrap();
+            assert_eq!(vmo.get_name().unwrap().as_bstr(), format!("GpuSwapchain:{i}"));
+            let info = vmo.info().unwrap();
+            assert_eq!(info.cache_policy(), expected_policy);
+            assert!(info.size_bytes > 0);
+            let parent_info = lbc.borrow().parent_vmo_info(i as u32).unwrap();
+            assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+            assert!(parent_info.size_bytes > 0);
+        }
     }
 }

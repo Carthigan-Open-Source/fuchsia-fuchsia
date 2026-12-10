@@ -62,9 +62,5 @@ if (is_host) {
              "//src/developer/ffx/lib/writer:lib",
              "//src/developer/ffx/plugins/package/archive:lib",
            ] + [ "//third_party/rust_crates:serde_json" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

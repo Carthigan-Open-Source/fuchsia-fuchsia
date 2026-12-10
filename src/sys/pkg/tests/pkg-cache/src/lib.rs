@@ -24,6 +24,7 @@ use fidl_fuchsia_pkg_http as fpkg_http;
 use fidl_fuchsia_pkg_internal as fpkg_internal;
 use fidl_fuchsia_pkg_resolution as fpkg_resolution;
 use fidl_fuchsia_storage_block as fstorage_block;
+use fidl_fuchsia_storage_cache as fstorage_cache;
 use fidl_fuchsia_storage_mapping as fstorage_mapping;
 use fidl_fuchsia_update as fupdate;
 use fidl_fuchsia_update_verify as fupdate_verify;
@@ -1024,6 +1025,7 @@ where
                     .capability(Capability::protocol::<fpkg::RetainedPackagesMarker>())
                     .capability(Capability::protocol::<fpkg::RetainedBlobsMarker>())
                     .capability(Capability::protocol::<fpkg_gc::ManagerMarker>())
+                    .capability(Capability::protocol::<fstorage_cache::CacheControlMarker>())
                     .capability(Capability::protocol::<fpkg_internal::OtaDownloaderMarker>())
                     .capability(Capability::protocol::<fpkg_resolution::PackageResolverMarker>())
                     .capability(Capability::directory(SHELL_COMMANDS_BIN_PATH))
@@ -1106,6 +1108,10 @@ where
                 .root
                 .connect_to_protocol_at_exposed_dir()
                 .expect("connect to ota downloader"),
+            cache_control: realm_instance
+                .root
+                .connect_to_protocol_at_exposed_dir()
+                .expect("connect to cache control"),
             pkgfs: fuchsia_fs::directory::open_directory_async(
                 realm_instance.root.get_exposed_dir(),
                 "pkgfs",
@@ -1144,6 +1150,7 @@ struct Proxies {
     full_package_resolver: fpkg::PackageResolverProxy,
     full_component_resolver: fcomponent_resolution::ResolverProxy,
     ota_downloader: fpkg_internal::OtaDownloaderProxy,
+    cache_control: fstorage_cache::CacheControlProxy,
     pkgfs: fio::DirectoryProxy,
 }
 

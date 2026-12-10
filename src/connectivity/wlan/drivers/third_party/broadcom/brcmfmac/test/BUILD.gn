@@ -186,6 +186,16 @@ cc_test_executable("timer_test") {
   ]
 }
 
+cc_test_executable("wme_rx_err_backoff_test") {
+  output_name = "wme_rx_err_backoff_test"
+  testonly = true
+  sources = [ "wme_rx_err_backoff_test.cc" ]
+  deps = [
+    "//src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac:core",
+    "//src/lib/fxl/test:gtest_main",
+  ]
+}
+
 cc_test_executable("workqueue_test") {
   output_name = "workqueue_test"
   testonly = true
@@ -208,6 +218,7 @@ _tests = [
   "intrusive_list_test",
   "task_queue_test",
   "timer_test",
+  "wme_rx_err_backoff_test",
   "workqueue_test",
 ]
 

@@ -159,6 +159,7 @@ rustc_test("elf_runner_test") {
         "//third_party/rust_crates:thiserror",
       ] +
       [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
         "//src/lib/fidl/rust/fidl_test_util",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-fs",

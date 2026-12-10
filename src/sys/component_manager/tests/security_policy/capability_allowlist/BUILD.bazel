@@ -227,5 +227,4 @@ fx_package(
 fx_test(
     name = "security-policy-capability-allowlist-integration-test",
     package = ":security-policy-capability-allowlist-integration-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

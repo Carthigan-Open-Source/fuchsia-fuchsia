@@ -27,7 +27,6 @@ constexpr uint64_t kCbusDemuxOffset = 0x6000;
 constexpr uint64_t kCbusDemuxLength = 0x1000;
 constexpr uint64_t kCbusParserOffset = 0xe000;
 constexpr uint64_t kCbusParserLength = 0x1000;
-constexpr uint64_t kAobusLength = 0x1000;
 
 static const std::vector<fpbus::Mmio> nelson_video_mmios{
     {{
@@ -48,10 +47,6 @@ static const std::vector<fpbus::Mmio> nelson_video_mmios{
     {{
         .base = S905D3_DOS_BASE,
         .length = S905D3_DOS_LENGTH,
-    }},
-    {{
-        .base = S905D3_AOBUS_BASE,
-        .length = kAobusLength,
     }},
     {{
         .base = S905D3_DMC_BASE,
@@ -111,81 +106,79 @@ static const fpbus::Node video_dev = []() {
 }();
 
 zx_status_t Nelson::VideoInit() {
-  // We only map the specific pages needed of the AOBUS and CBUS register blocks to limit MMIO
-  // access privilege. Assert that our mapped ranges do not exceed the hardware register block
-  // lengths.
-  static_assert(kAobusLength <= S905D3_AOBUS_LENGTH);
+  // Map only the CBUS pages the decoder needs to limit MMIO access privilege, and check that the
+  // mapped ranges stay inside the CBUS block.
   static_assert(kCbusResetOffset + kCbusResetLength <= S905D3_CBUS_LENGTH);
   static_assert(kCbusDemuxOffset + kCbusDemuxLength <= S905D3_CBUS_LENGTH);
   static_assert(kCbusParserOffset + kCbusParserLength <= S905D3_CBUS_LENGTH);
   fidl::Arena<> fidl_arena;
   fdf::Arena arena('VIDE');
   auto video_canvas = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules =
-          {
-              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE,
-                                      "fuchsia.hardware.amlogiccanvas.Service"),
-          },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.amlogiccanvas.Service"),
-          },
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.amlogiccanvas.Service"),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.amlogiccanvas.Service"),
+      },
   }};
 
   auto video_clock_dos_vdec = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules =
-          {
-              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID, sm1_clk::CLK_DOS_GCLK_VDEC),
-          },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeProperty2(bind_fuchsia::NAME, "clock-dos-vdec"),
-          },
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::ID, sm1_clk::CLK_DOS_GCLK_VDEC),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "clock-dos-vdec"),
+      },
   }};
 
   auto video_clock_dos = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules =
-          {
-              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::ID, sm1_clk::CLK_DOS),
-          },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
-              fdf::MakeProperty2(bind_fuchsia::NAME, "clock-dos"),
-          },
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::ID, sm1_clk::CLK_DOS),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.clock.Service"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "clock-dos"),
+      },
   }};
 
   auto video_tee = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules =
-          {
-              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
-          },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
-          },
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.tee.Service"),
+      },
   }};
 
   auto video_vdec_hiu = fuchsia_driver_framework::ParentSpec2{{
-      .bind_rules =
-          {
-              fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
-              fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_VDEC_HIU),
-          },
-      .properties =
-          {
-              fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
-              fdf::MakeProperty2(bind_fuchsia::NAME, "vdec-hiu"),
-          },
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_VDEC_HIU),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "vdec-hiu"),
+      },
+  }};
+
+  auto video_vdec_ao_rti = fuchsia_driver_framework::ParentSpec2{{
+      .bind_rules = {
+          fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+          fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_VDEC_AO_RTI),
+      },
+      .properties = {
+          fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+          fdf::MakeProperty2(bind_fuchsia::NAME, "vdec-ao-rti"),
+      },
   }};
 
   auto video_spec = fuchsia_driver_framework::CompositeNodeSpec{{
       .name = "aml_video",
-      .parents2 = {{video_canvas, video_clock_dos_vdec, video_clock_dos, video_tee,
-                    video_vdec_hiu}},
+      .parents2 = {{video_canvas, video_clock_dos_vdec, video_clock_dos, video_tee, video_vdec_hiu,
+                    video_vdec_ao_rti}},
   }};
 
   auto result = pbus_.buffer(arena)->AddCompositeNodeSpec(fidl::ToWire(fidl_arena, video_dev),

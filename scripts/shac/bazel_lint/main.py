@@ -16,10 +16,17 @@ from framework import (
     REGISTRY,
     BazelCheck,
     Finding,
+    normalize_subrepo_prefix,
     run_check_on_contents,
 )
 
-_DEFAULT_ALLOWLISTS_DIR = Path(__file__).resolve().parent / "allowlists"
+_DEFAULT_ALLOWLISTS_DIR = (
+    Path(__file__).resolve().parents[3]
+    / "build"
+    / "bazel"
+    / "shac"
+    / "allowlists"
+)
 
 # LINT.IfChange(exit_codes)
 EXIT_OK = 0
@@ -42,10 +49,43 @@ def _resolve_allowlist_path(
     if allowlists_dir is not None:
         return allowlists_dir / filename
     if root is not None:
-        return (
-            root / "scripts" / "shac" / "bazel_lint" / "allowlists" / filename
-        )
+        return root / "build" / "bazel" / "shac" / "allowlists" / filename
     return _DEFAULT_ALLOWLISTS_DIR / filename
+
+
+def _resolve_workspace_context(
+    *,
+    root: Path | None,
+    fuchsia_dir: Path | None,
+    subrepo_prefix: str | None,
+) -> tuple[Path | None, str]:
+    """Resolves `(fuchsia_dir, subrepo_prefix)` from CLI arguments."""
+    if subrepo_prefix is not None:
+        normalized_prefix = normalize_subrepo_prefix(subrepo_prefix)
+    elif root is not None and fuchsia_dir is not None:
+        if root.is_relative_to(fuchsia_dir):
+            rel = root.relative_to(fuchsia_dir).as_posix()
+            normalized_prefix = normalize_subrepo_prefix(rel)
+        else:
+            raise ValueError(
+                f"--root ({root}) is not inside --fuchsia-dir ({fuchsia_dir}); "
+                "pass --subrepo-prefix explicitly"
+            )
+    else:
+        normalized_prefix = ""
+
+    if fuchsia_dir is not None or root is None:
+        return fuchsia_dir, normalized_prefix
+    if not normalized_prefix:
+        return root, normalized_prefix
+
+    prefix_parts = tuple(normalized_prefix.split("/"))
+    if (
+        len(root.parts) > len(prefix_parts)
+        and root.parts[-len(prefix_parts) :] == prefix_parts
+    ):
+        return root.parents[len(prefix_parts) - 1], normalized_prefix
+    return root, normalized_prefix
 
 
 def _check_file(
@@ -54,6 +94,8 @@ def _check_file(
     check: BazelCheck,
     root: Path | None,
     allowlist: Allowlist | None,
+    fuchsia_dir: Path | None = None,
+    subrepo_prefix: str = "",
 ) -> list[Finding]:
     """Checks a single file on disk against `check`."""
     path = Path(filepath)
@@ -78,6 +120,8 @@ def _check_file(
         rel_path,
         allowlist=allowlist,
         root=root,
+        fuchsia_dir=fuchsia_dir,
+        subrepo_prefix=subrepo_prefix,
     )
 
 
@@ -102,6 +146,25 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root directory against which relative paths are resolved.",
     )
     parser.add_argument(
+        "--fuchsia-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Fuchsia workspace root directory (defaults to --root, or derived "
+            "from --root and --subrepo-prefix when possible)."
+        ),
+    )
+    parser.add_argument(
+        "--subrepo-prefix",
+        type=str,
+        default=None,
+        help=(
+            "POSIX path prefix of --root relative to --fuchsia-dir (for "
+            "example, 'vendor/google'). Automatically derived when --root is "
+            "a subdirectory of --fuchsia-dir."
+        ),
+    )
+    parser.add_argument(
         "--allowlists-dir",
         type=Path,
         default=None,
@@ -122,14 +185,22 @@ def main(argv: list[str] | None = None) -> int:
 
     check = REGISTRY[args.check]
     root = args.root.resolve() if args.root else None
+    raw_fuchsia_dir = args.fuchsia_dir.resolve() if args.fuchsia_dir else None
     all_findings: list[Finding] = []
 
     try:
+        fuchsia_dir, subrepo_prefix = _resolve_workspace_context(
+            root=root,
+            fuchsia_dir=raw_fuchsia_dir,
+            subrepo_prefix=args.subrepo_prefix,
+        )
         allowlist_path = _resolve_allowlist_path(
-            check.name, root=root, allowlists_dir=args.allowlists_dir
+            check.name,
+            root=root,
+            allowlists_dir=args.allowlists_dir,
         )
         if check.supports_allowlist:
-            allowlist: Allowlist | None = load_allowlist(
+            allowlist = load_allowlist(
                 allowlist_path,
                 supports_targets_allowlist=check.supports_targets_allowlist,
             )
@@ -147,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
                     check=check,
                     root=root,
                     allowlist=allowlist,
+                    fuchsia_dir=fuchsia_dir,
+                    subrepo_prefix=subrepo_prefix,
                 )
             )
     except Exception as e:

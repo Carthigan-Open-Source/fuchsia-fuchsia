@@ -857,9 +857,11 @@ class AdbServerTests(unittest.TestCase):
         self, mock_run: mock.Mock, mock_kill: mock.Mock
     ) -> None:
         """Test conflict logs include attribution tags and peer-DUT servers log INFO without killing."""
-        self.mock_get_process_attribution.side_effect = (
-            lambda pid: f"ppid={pid - 10}, uid=1000, etime=42.0s"
-        )
+
+        def _get_attribution(pid: int) -> str:
+            return f"ppid={pid - 10}, uid=1000, etime=42.0s"
+
+        self.mock_get_process_attribution.side_effect = _get_attribution
         mock_run.return_value = subprocess.CompletedProcess(
             args=["pgrep", "-u", str(os.getuid()), "-af", "adb"],
             returncode=0,
@@ -1301,7 +1303,16 @@ class AdbServerTests(unittest.TestCase):
         _, popen_kwargs = mock_popen_cls.call_args
         self.assertNotIn("ADB_VENDOR_KEYS", popen_kwargs["env"])
 
-    def test_start_and_stop_with_fake_adb(self) -> None:
+    @unittest.skipUnless(
+        sys.platform == "linux",
+        "AdbServer conflict detection uses Linux pgrep -af and /proc",
+    )
+    # getppid() != 1 ensures _run_server does not exit early under PID namespaces
+    # (e.g. nsjail with an exec wrapper where the test's parent is PID 1).
+    @mock.patch("os.getppid", return_value=1234, autospec=True)
+    def test_start_and_stop_with_fake_adb(
+        self, _mock_getppid: mock.Mock
+    ) -> None:
         """Test end-to-end AdbServer lifecycle with a fake adb script.
 
         Verifies that:

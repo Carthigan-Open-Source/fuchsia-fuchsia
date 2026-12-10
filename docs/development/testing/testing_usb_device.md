@@ -22,7 +22,7 @@ The usb-virtual-bus connects the USB Peripheral bus to the USB bus, as seen
 in the below graphic:
 
 ```
-usb-peripheral-bus -> {Your usb-function driver}
+usb-peripheral -> {Your usb-function driver}
 ^
 |
 usb-virtual-bus
@@ -52,32 +52,41 @@ Examples of usb-function drivers:
 * [ftdi-function driver](/src/devices/serial/drivers/ftdi/ftdi-function.cc)
 
 The usb-function driver needs to implement the
-[UsbFunctionInterface](/sdk/fidl/fuchsia.hardware.usb.function/usb-function.fidl#143)
+[UsbFunctionInterface](/sdk/fidl/fuchsia.hardware.usb.function/usb-function.fidl#290)
 FIDL interface. These are the functions that are called from the
 usb-virtual-bus library as it sets up the driver in the USB stack.
 
 A usb-function driver binds on top of the
-[UsbFunction](/sdk/fidl/fuchsia.hardware.usb.function/usb-function.fidl#17)
+[UsbFunction](/sdk/fidl/fuchsia.hardware.usb.function/usb-function.fidl#31)
 protocol.  These are the calls that allow the function driver to allocate
-endpoints, register interface callbacks, queue USB requests, and more.
+endpoints, register interface callbacks, connect to `fuchsia.hardware.usb.endpoint/Endpoint`
+channels, and more.
 
 ### Bind rules
 
-The usb-function driver needs to bind to the `ZX_PROTOCOL_USB_FUNCTION`
-protocol. There can be additional bind rules for the USB class, USB subclass,
-and USB protocol.
+The usb-function driver needs to bind to `fuchsia.usb.BIND_PROTOCOL.FUNCTION`
+in its `.dml` driver manifest. There can be additional bind rules for the USB
+class, USB subclass, and USB protocol.
 
-This example shows a bind rule where `{}` represents an area that should be
-replaced with your information:
+This example shows a `.dml` bind section where `{}` represents an area that
+should be replaced with your information:
 
 
 ```
-using fuchsia.usb;
-
-fuchsia.BIND_PROTOCOL == fuchsia.usb.BIND_PROTOCOL.FUNCTION;
-fuchsia.usb.CLASS == {usb_class}
-fuchsia.usb.SUBCLASS == {usb_subclass}
-fuchsia.usb.PROTOCOL == {usb_protocol}
+include: [ "driver/dml/usb.constants.dml" ],
+program: {
+    bind: {
+        protocol: "fuchsia.usb.BIND_PROTOCOL.FUNCTION",
+        usb: {
+            class: {usb_class},
+            subclass: {usb_subclass},
+            protocol: {usb_protocol},
+        },
+    },
+},
+use: [
+    { service: "fuchsia.hardware.usb.function.UsbFunctionService" },
+],
 ```
 
 ## Writing the usb-virtual-bus test
@@ -87,23 +96,29 @@ The test should be written using the
 
 The first thing the test launches is the usb-function driver described in
 [Write a USB-function driver](#write-usb-function-driver). You can launch this
-test by adding the bind rules to a `usb_peripheral::FunctionDescriptor` and
-using the `SetupPeripheralDevice()` function. For example:
+test by adding the bind rules to a
+`fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor` and using the
+`BusLauncher::SetupPeripheralDevice()` function. For example:
 
 ```c++
 // Set up your USB Device Descriptor.
-usb_peripheral::DeviceDescriptor device_desc = {};
+usb_virtual::DeviceDescriptor device_desc = {};
 
-/ Set up your USB Function descriptors.
-std::vector<usb_peripheral::FunctionDescriptor> function_descs;
-usb_peripheral::FunctionDescriptor function_desc = {
+// Set up your USB Function descriptors.
+std::vector<fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor> function_descs;
+fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor function_desc = {
     .interface_class = {usb_class},
     .interface_subclass = {usb_subclass},
     .interface_protocol = {usb_protocol},
 };
 function_descs.push_back(function_desc);
 
-ASSERT_NO_FATAL_FAILURE(SetupPeripheralDevice(device_desc, std::move(function_descs)));
+std::vector<usb_virtual::ConfigurationDescriptor> config_descs;
+config_descs.emplace_back(
+    fidl::VectorView<fuchsia_hardware_usb_peripheral::wire::FunctionDescriptor>::FromExternal(
+        function_descs));
+
+ASSERT_EQ(bus->SetupPeripheralDevice(std::move(device_desc), std::move(config_descs)), ZX_OK);
 ```
 
 Once the `SetupPeripheralDevice` function has succeeded, the usb-function driver

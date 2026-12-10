@@ -50,6 +50,7 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
       "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
       "//sdk/lib/async:async-cpp",
+      "//sdk/lib/stdcompat",
       "//src/devices/lib/dma-buffer",
       "//src/devices/lib/goldfish/pipe_headers",
       "//src/graphics/display/lib/driver-framework-migration-utils/logging:zxlogf",
@@ -68,10 +69,13 @@ if (is_fuchsia) {
     configs += [ "//build/config:all_source" ]
     deps = [
       ":pipe_io",
+      "//sdk/fidl/fuchsia.hardware.goldfish:fuchsia.hardware.goldfish_cpp",
+      "//sdk/fidl/fuchsia.hardware.goldfish.pipe:fuchsia.hardware.goldfish.pipe_cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//src/devices/testing/goldfish/fake_pipe",
       "//src/devices/testing/no_ddk",
       "//src/graphics/display/lib/driver-framework-migration-utils/logging:logging-dfv1",
+      "//src/lib/ddktl",
       "//src/lib/fxl/test:gtest_main",
       "//src/lib/testing/loop_fixture",
       "//third_party/googletest:gtest",

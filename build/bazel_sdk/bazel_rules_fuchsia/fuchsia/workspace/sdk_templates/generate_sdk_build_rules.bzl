@@ -132,6 +132,7 @@ _SDK_TEMPLATES = {
     "sysroot": "//fuchsia/workspace/sdk_templates:sysroot.BUILD.template",
     "sysroot_arch_sub": "//fuchsia/workspace/sdk_templates:sysroot_arch_sub.BUILD.template",
     "sysroot_arch_sub_variant": "//fuchsia/workspace/sdk_templates:sysroot_arch_sub_variant.BUILD.template",
+    "sysroot_filegroups": "//fuchsia/workspace/sdk_templates:sysroot_filegroups.BUILD.template",
 }
 
 # Location of template for the top-level BUILD.bazel file in the final repository directory.
@@ -175,6 +176,9 @@ def _final_bazel_path(path):
     """Convert a path that appears in a metadata file into a corresponding Bazel label."""
     if _is_external_file(path):
         return path  # Already a label
+    for subpkg in ("arch", "obj"):
+        if path.startswith(subpkg + "/"):
+            return "//%s:%s" % (subpkg, path[len(subpkg) + 1:])
     return "//:" + path
 
 def _sdk_template_path(runtime, name):
@@ -450,14 +454,14 @@ def _generate_sysroot_build_rules(
         #    "dist.novariant": {
         #       "{{name}}": "dist.novariant",
         #       "{{dest}}": "lib/ld.so.1",
-        #       "{{stripped_file}}": "//:arch/x64/sysroot/dist/lib/libc.so",
-        #       "{{unstripped_file}}": "//:arch/x64/sysroot/debug/lib/libc.so",
+        #       "{{stripped_file}}": "//arch:x64/sysroot/dist/lib/libc.so",
+        #       "{{unstripped_file}}": "//arch:x64/sysroot/debug/lib/libc.so",
         #    },
         #    "dist.asan_variant": {
         #       "{{name}}": "dist.asan_variant",
         #       "{{dest}}": "lib/asan/ld.so.1",
-        #       "{{stripped_file}}": "//:arch/x64/sysroot/dist/lib/asan/libc.so",
-        #       "{{unstripped_file}}": "//:arch/x64/sysroot/debug/lib/asan/libc.so",
+        #       "{{stripped_file}}": "//arch:x64/sysroot/dist/lib/asan/libc.so",
+        #       "{{unstripped_file}}": "//arch:x64/sysroot/debug/lib/asan/libc.so",
         #  }
         #
         variant_targets_map = {}
@@ -501,16 +505,6 @@ def _generate_sysroot_build_rules(
             variant, _, _ = dist_lib_subpath.rpartition("/")
             variant_config = _FUCHSIA_CLANG_VARIANT_MAP.get(variant)
             if not variant_config:
-                # Temporarily skip the remaining sysroot variants added in
-                # //sdk/lib/c/sysroot_entries.gni whose @fuchsia_clang
-                # config_setting targets are wired in a follow-up commit; this
-                # special case will be removed by that commit.
-                if variant in (
-                    "coverage-cts",
-                    "profile-use",
-                    "profile-use-rust",
-                ):
-                    continue
                 runtime.fail(
                     "Unmapped sysroot variant '%s' for %s; add it to _FUCHSIA_CLANG_VARIANT_MAP" % (
                         variant,
@@ -897,10 +891,7 @@ def _generate_cc_source_library_build_rules(
         # Example:    { "binding_type": "hlcpp", "deps": [ "fuchsia.images" ] }
         for deps_per_type in meta["fidl_binding_deps"]:
             binding_type = deps_per_type["binding_type"]
-            if binding_type == "hlcpp":
-                suffixes = ["cc"]
-            else:
-                suffixes = ["cpp"]
+            suffix = "cc" if binding_type == "hlcpp" else "cpp"
             for fidl in deps_per_type["deps"]:
                 dep_path = _find_dep_path(
                     fidl,
@@ -908,12 +899,7 @@ def _generate_cc_source_library_build_rules(
                     ctx.attr.parent_sdk,
                     parent_sdk_contents,
                 )
-                fidl_deps.extend(
-                    [
-                        dep_path + ":" + fidl + "_" + suffix
-                        for suffix in suffixes
-                    ],
-                )
+                fidl_deps.append(dep_path + ":" + fidl + "_" + suffix)
 
     deps = []
     for bind in meta.get("bind_deps", []):
@@ -982,6 +968,12 @@ _TO_FUCHSIA_CPU_NAME_MAP = {
     "aarch64": "arm64",
 }
 
+# Maps a Fuchsia cpu name to its Bazel name.
+_TO_BAZEL_CPU_NAME_MAP = {
+    "x64": "x86_64",
+    "arm64": "aarch64",
+}
+
 def _to_fuchsia_cpu_name(cpu_name):
     return _TO_FUCHSIA_CPU_NAME_MAP.get(cpu_name, cpu_name)
 
@@ -1007,11 +999,14 @@ _FUCHSIA_CLANG_VARIANT_MAP = {
     "ubsan-sancov": "@fuchsia_clang//:ubsan-sancov_variant",
     "coverage": "@fuchsia_clang//:coverage_variant",
     "coverage-rust": "@fuchsia_clang//:coverage-rust_variant",
+    "coverage-cts": "@fuchsia_clang//:coverage-cts_variant",
     "profile": "@fuchsia_clang//:profile_variant",
     "profile-rust": "@fuchsia_clang//:profile-rust_variant",
+    "profile-use": "@fuchsia_clang//:profile-use_variant",
+    "profile-use-rust": "@fuchsia_clang//:profile-use-rust_variant",
     "heapdump": "@fuchsia_clang//:heapdump_variant",
 }
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:variant_config_settings)
+# LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl:sysroot_variants)
 
 def _get_variant_suffix(variant):
     return variant if variant else "novariant"
@@ -1019,15 +1014,16 @@ def _get_variant_suffix(variant):
 def _get_api_level(variant):
     return variant["api_level"]
 
-# We can't just do f"//:{file}" for file srcs, since the relative dir may have a
-# BUILD.bazel file, making that subdir its own Bazel package.
+# We can't just do f"//:{file}" for file srcs, since the relative dir (or
+# arch/ / obj/) may have a BUILD.bazel file, making that subdir its own Bazel
+# package.
 def _bazel_file_path(relative_dir, file):
     if _is_external_file(file):
         return file
 
-    prefix = relative_dir if file.startswith(relative_dir) else ""
-    suffix = file[len(prefix):].lstrip("/")
-    return "//%s:%s" % (prefix, suffix)
+    if relative_dir and file.startswith(relative_dir + "/"):
+        return "//%s:%s" % (relative_dir, file[len(relative_dir) + 1:])
+    return _final_bazel_path(file)
 
 # buildifier: disable=unused-variable
 def _generate_cc_prebuilt_library_build_rules(
@@ -1821,6 +1817,38 @@ def _ensure_build_id_file(runtime):
     if not ctx.path(".build-id").exists:
         ctx.file(".build-id/.empty-on-purpose", "")
 
+def _generate_arch_build_file(runtime, constants):
+    """Generates BUILD.bazel for the arch/ prebuilt subpackage."""
+    ctx = runtime.ctx
+    build_file = "arch/BUILD.bazel"
+    ctx.file(build_file, content = _header(), executable = False)
+    _merge_template(
+        ctx,
+        build_file,
+        _sdk_template_path(runtime, "export_all_files"),
+    )
+    for cpu in constants.target_cpus:
+        _merge_template(
+            ctx,
+            build_file,
+            _sdk_template_path(runtime, "sysroot_filegroups"),
+            {
+                "{{bazel_cpu}}": _TO_BAZEL_CPU_NAME_MAP.get(cpu, cpu),
+                "{{cpu}}": cpu,
+            },
+        )
+
+def _generate_obj_build_file(runtime):
+    """Generates BUILD.bazel for the obj/ prebuilt subpackage."""
+    ctx = runtime.ctx
+    build_file = "obj/BUILD.bazel"
+    ctx.file(build_file, content = _header(), executable = False)
+    _merge_template(
+        ctx,
+        build_file,
+        _sdk_template_path(runtime, "export_all_files"),
+    )
+
 def _export_all_files(runtime):
     ctx = runtime.ctx
 
@@ -1884,6 +1912,11 @@ def generate_sdk_repository(runtime, manifests):
 
     # We need to make sure that there is a build id directory at the root
     _ensure_build_id_file(runtime)
+
+    # Expose arch/ and obj/ as standalone subpackages rather than exporting
+    # their prebuilt files from the root package.
+    _generate_arch_build_file(runtime, constants)
+    _generate_obj_build_file(runtime)
 
     # Should only be called after all BUILD.bazel files have been added.
     _export_all_files(runtime)

@@ -24,6 +24,7 @@ from honeydew import (
     affordances,
     auxiliary_devices,
     device_classes,
+    errors,
     transports,
 )
 from honeydew.affordances import affordance as affordance_module
@@ -575,6 +576,42 @@ class ArchitectureTests(unittest.TestCase):
             "synced with `fx bazel2gn -d src/testing/end_to_end/honeydew`): "
             f"{missing_from_walk}.",
         )
+
+    def test_timeout_errors_are_honeydew_timeout_errors(self) -> None:
+        """Verifies Honeydew exceptions don't inherit OSError and timeout errors inherit HoneydewTimeoutError."""
+        # Check every exception class, not only HoneydewError subclasses, so a
+        # new error that inherits the built-in TimeoutError directly is caught.
+        error_classes: set[type[BaseException]] = set()
+        for _, module_name, _ in pkgutil.walk_packages(
+            honeydew.__path__, "honeydew."
+        ):
+            parts = module_name.split(".")
+            if "tests" in parts or "fidl_servers" in parts:
+                continue
+            module = importlib.import_module(module_name)
+            for _, obj in inspect.getmembers(module, inspect.isclass):
+                if obj.__module__ == module_name and issubclass(
+                    obj, BaseException
+                ):
+                    error_classes.add(obj)
+        self.assertIn(errors.HoneydewTimeoutError, error_classes)
+
+        for cls in sorted(error_classes, key=lambda c: c.__qualname__):
+            name = f"{cls.__module__}.{cls.__qualname__}"
+            with self.subTest(error=name):
+                # The built-in `TimeoutError` (and `ConnectionError`) are
+                # `OSError` subclasses, so an `except OSError:` block around a
+                # Honeydew call would catch and could swallow these errors.
+                self.assertFalse(
+                    issubclass(cls, OSError),
+                    f"'{name}' must not inherit from OSError (e.g. via the "
+                    "built-in TimeoutError).",
+                )
+                if cls.__name__.endswith("TimeoutError"):
+                    self.assertTrue(
+                        issubclass(cls, errors.HoneydewTimeoutError),
+                        f"'{name}' must inherit from HoneydewTimeoutError.",
+                    )
 
     def test_no_mobly_imports(self) -> None:
         """Verifies Honeydew library modules do not import mobly directly."""

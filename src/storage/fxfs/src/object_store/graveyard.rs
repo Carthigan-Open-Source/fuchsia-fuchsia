@@ -382,21 +382,27 @@ mod tests {
     use super::{Graveyard, GraveyardEntryInfo, ObjectStore};
     use crate::errors::FxfsError;
     use crate::filesystem::{FxFilesystem, FxFilesystemBuilder};
-    use crate::fsck::fsck;
+    use crate::fsck::{FsckOptions, fsck, fsck_volume_with_options, fsck_with_options};
     use crate::hooks::Hooks;
+    use crate::lsm_tree::Query;
+    use crate::lsm_tree::types::LayerIterator;
     use crate::object_handle::ObjectHandle;
     use crate::object_store::data_object_handle::WRITE_ATTR_BATCH_SIZE;
-    use crate::object_store::directory::Directory;
+    use crate::object_store::directory::{Directory, ReplacedChild, replace_child};
     use crate::object_store::journal::JournalOptions;
     use crate::object_store::object_record::{AttributeKey, ObjectValue};
     use crate::object_store::transaction::{Options, lock_keys};
     use crate::object_store::volume::root_volume;
     use crate::object_store::{
-        AttributeId, HandleOptions, LockKey, Mutation, NewChildStoreOptions, ObjectKey, Timestamp,
+        AttributeId, HandleOptions, LockKey, MAX_INLINE_XATTR_SIZE, Mutation, NewChildStoreOptions,
+        ObjectKey, SetExtendedAttributeMode, StoreOptions, Timestamp,
     };
     use assert_matches::assert_matches;
+    use fxfs_insecure_crypto::new_insecure_crypt;
+    use std::sync::Arc;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
+    use test_case::test_case;
 
     const TEST_DEVICE_BLOCK_SIZE: u32 = 512;
 
@@ -935,6 +941,279 @@ mod tests {
         root_dir_last.create_child_file(&mut transaction, "trigger").await.expect("create failed");
         transaction.commit().await.expect("commit failed");
 
+        fs.close().await.expect("close failed");
+    }
+
+    // Exercises `TrimResult::Done(Some(next))` and `TrimResult::Done(None)` for both live
+    // (`exists() == false`) and staged graveyarded (`exists() == true`) out-of-line extended
+    // attributes:
+    // - `with_trailing_live_xattr = true`: live (64), staged graveyarded (65), live (66).
+    // - `with_trailing_live_xattr = false`: live (64), trailing staged graveyarded (65).
+    #[test_case(true; "with_trailing_live_xattr")]
+    #[test_case(false; "with_trailing_graveyarded_xattr")]
+    #[fuchsia::test]
+    async fn test_tombstone_file_with_out_of_line_extended_attributes(
+        with_trailing_live_xattr: bool,
+    ) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+        let root_dir = Directory::open(&root_store, root_store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+        let strict_fsck = FsckOptions { fail_on_warning: true, ..Default::default() };
+
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let file = root_dir
+            .create_child_file(&mut transaction, "file_with_xattrs")
+            .await
+            .expect("create_child_file failed");
+        let file_id = file.object_id();
+        transaction.commit().await.expect("commit failed");
+
+        file.set_extended_attribute(
+            b"user.large1".to_vec(),
+            vec![0x33; MAX_INLINE_XATTR_SIZE + 128],
+            SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("set large1 xattr failed");
+
+        let staged_attr = {
+            let mut transaction = file.new_transaction().await.expect("new_transaction failed");
+            let id = file
+                .create_graveyarded_extended_attribute(
+                    &mut transaction,
+                    &vec![0x44; MAX_INLINE_XATTR_SIZE + 128],
+                    |_| true,
+                )
+                .await
+                .expect("create_graveyarded_extended_attribute failed");
+            transaction.commit().await.expect("commit failed");
+            id
+        };
+        assert_eq!(staged_attr, AttributeId::XATTR_RANGE_START.next());
+        assert_eq!(root_store.graveyard_count(), 1);
+
+        if with_trailing_live_xattr {
+            file.set_extended_attribute(
+                b"user.large2".to_vec(),
+                vec![0x55; MAX_INLINE_XATTR_SIZE + 128],
+                SetExtendedAttributeMode::Set,
+            )
+            .await
+            .expect("set large2 xattr failed");
+            assert_eq!(root_store.graveyard_count(), 1);
+        }
+
+        let mut transaction = root_store
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(root_store.store_object_id(), root_dir.object_id()),
+                    LockKey::object(root_store.store_object_id(), file_id),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        assert_matches!(
+            replace_child(&mut transaction, None, (&root_dir, "file_with_xattrs"))
+                .await
+                .expect("replace_child failed"),
+            ReplacedChild::Object(id) if id == file_id
+        );
+        transaction.commit().await.expect("commit failed");
+        assert_eq!(root_store.graveyard_count(), 2);
+
+        fsck_with_options(fs.clone(), &strict_fsck).await.expect("pre-tombstone fsck failed");
+
+        fs.tombstone_object(root_store.store_object_id(), file_id, None)
+            .await
+            .expect("tombstone_object failed");
+        assert_eq!(root_store.graveyard_count(), 0);
+        assert_eq!(
+            root_store.graveyard_entry(file_id).await.expect("graveyard_entry failed"),
+            None
+        );
+        assert!(
+            !root_store
+                .tree()
+                .exists(&ObjectKey::graveyard_attribute_entry(
+                    root_store.graveyard_directory_object_id(),
+                    file_id,
+                    staged_attr,
+                ))
+                .await
+                .expect("exists failed")
+        );
+
+        fsck_with_options(fs.clone(), &strict_fsck).await.expect("post-tombstone fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[test_case(false; "unencrypted")]
+    #[test_case(true; "encrypted")]
+    #[fuchsia::test]
+    async fn test_reap_graveyarded_directory_with_extended_attributes(encrypted: bool) {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let strict_fsck = FsckOptions { fail_on_warning: true, ..Default::default() };
+        let (device, store_id, dir_id) = {
+            let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+            let (store_id, dir_id) = {
+                let store = if encrypted {
+                    let crypt = Arc::new(new_insecure_crypt());
+                    let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+                    root_vol
+                        .new_volume(
+                            "encrypted",
+                            NewChildStoreOptions {
+                                options: StoreOptions {
+                                    crypt: Some(crypt),
+                                    ..StoreOptions::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("new_volume failed")
+                } else {
+                    fs.root_store()
+                };
+                let store_id = store.store_object_id();
+                let root_dir = Directory::open(&store, store.root_directory_object_id())
+                    .await
+                    .expect("open root_dir failed");
+
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                let dir = root_dir
+                    .create_child_dir(&mut transaction, "dir")
+                    .await
+                    .expect("create_child_dir failed");
+                let dir_id = dir.object_id();
+                transaction.commit().await.expect("commit failed");
+
+                dir.set_extended_attribute(
+                    b"user.inline".to_vec(),
+                    b"inline_val".to_vec(),
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set inline xattr failed");
+                dir.set_extended_attribute(
+                    b"user.large1".to_vec(),
+                    vec![0x5a; MAX_INLINE_XATTR_SIZE + 128],
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set large1 xattr failed");
+                dir.set_extended_attribute(
+                    b"user.large2".to_vec(),
+                    vec![0x6b; MAX_INLINE_XATTR_SIZE + 192],
+                    SetExtendedAttributeMode::Set,
+                )
+                .await
+                .expect("set large2 xattr failed");
+
+                // Unlink without tombstoning to simulate a crash while the directory was still
+                // open.
+                let mut transaction = store
+                    .new_transaction(
+                        lock_keys![
+                            LockKey::object(store_id, root_dir.object_id()),
+                            LockKey::object(store_id, dir_id),
+                        ],
+                        Options::default(),
+                    )
+                    .await
+                    .expect("new_transaction failed");
+                assert_matches!(
+                    replace_child(&mut transaction, None, (&root_dir, "dir"))
+                        .await
+                        .expect("replace_child failed"),
+                    ReplacedChild::Object(id) if id == dir_id
+                );
+                transaction.commit().await.expect("commit failed");
+                assert_eq!(store.graveyard_count(), 1);
+
+                (store_id, dir_id)
+            };
+
+            fs.close().await.expect("close failed");
+            (fs.take_device().await, store_id, dir_id)
+        };
+
+        // Pre-reap read-only fsck must succeed with the directory parked in the graveyard.
+        device.reopen(false);
+        let device = {
+            let fs =
+                FxFilesystemBuilder::new().read_only(true).open(device).await.expect("open failed");
+            fsck_with_options(fs.clone(), &strict_fsck).await.expect("pre-reap fsck failed");
+            if encrypted {
+                let crypt = Arc::new(new_insecure_crypt());
+                fsck_volume_with_options(&fs, &strict_fsck, store_id, Some(crypt))
+                    .await
+                    .expect("pre-reap fsck_volume failed");
+            }
+            fs.close().await.expect("close failed");
+            fs.take_device().await
+        };
+
+        // Reopen read-write so mount-time `initial_reap` reaps the directory and its xattrs.
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("open failed");
+        let crypt = encrypted.then(|| Arc::new(new_insecure_crypt()));
+        let store = if let Some(crypt) = crypt.clone() {
+            let root_vol = root_volume(fs.clone()).await.expect("root_volume failed");
+            root_vol
+                .volume("encrypted", StoreOptions { crypt: Some(crypt), ..StoreOptions::default() })
+                .await
+                .expect("open encrypted volume failed")
+        } else {
+            fs.root_store()
+        };
+
+        fs.graveyard().wait_for_reap().await;
+
+        assert_eq!(store.graveyard_count(), 0);
+        assert_eq!(store.graveyard_entry(dir_id).await.expect("graveyard_entry failed"), None);
+        let err = Directory::open(&store, dir_id)
+            .await
+            .expect_err("reaped directory should not be openable");
+        assert!(FxfsError::NotFound.matches(&err));
+
+        let layer_set = store.tree().layer_set();
+        let mut merger = layer_set.merger();
+        let mut iter =
+            merger.query(Query::FullRange(&ObjectKey::object(dir_id))).await.expect("query failed");
+        while let Some(item) = iter.get() {
+            if item.key.object_id != dir_id {
+                break;
+            }
+            assert!(
+                matches!(item.value, ObjectValue::None),
+                "unexpected remaining record for reaped directory {dir_id}: {item:?}"
+            );
+            iter.advance().await.expect("advance failed");
+        }
+
+        fsck_with_options(fs.clone(), &strict_fsck).await.expect("post-reap fsck failed");
+        if let Some(crypt) = crypt {
+            fsck_volume_with_options(&fs, &strict_fsck, store_id, Some(crypt))
+                .await
+                .expect("post-reap fsck_volume failed");
+        }
         fs.close().await.expect("close failed");
     }
 }

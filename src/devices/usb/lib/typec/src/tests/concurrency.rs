@@ -8,12 +8,13 @@ const CONCURRENT_INTERLEAVED_TASKS: usize = 16;
 const RANDOM_CONFIG_COMBINATIONS: usize = 32;
 const RANDOM_STEPS_PER_CONFIG: usize = 32;
 const RANDOM_OVERLAP_WINDOW: usize = 4;
-const RANDOM_CHOICE_COUNT: u64 = 10;
+const RANDOM_CHOICE_COUNT: u64 = 13;
 const RANDOM_VBUS_CHOICE_COUNT: u64 = 5;
 const RANDOM_CC_ERR_PERIOD: u64 = 8;
 const RANDOM_FAIL_ATTACH_PERIOD: u64 = 11;
 const RANDOM_FAIL_ROLE_PERIOD: u64 = 9;
 const RANDOM_FAIL_POWER_WRITE_PERIOD: u64 = 13;
+const RANDOM_FAIL_SOURCE_DISABLE_PERIOD: u64 = 7;
 const RANDOM_SEED: u64 = 0x5eed_cafe_d00d_beef;
 
 /// Verifies that dropping the driver mid-attach debounce frees the
@@ -404,7 +405,9 @@ async fn test_fifo_queued_commands_and_wake_leases() {
     assert!(poll!(&mut ok_turn).is_pending());
     assert_eq!(tcpc.port.state.lock().runner.queue.len(), 2);
 
-    tcpc.set_cc_err_once("queued cc read error");
+    // `handle_cc_status` retries a single transient CC read error once, so fail two consecutive
+    // reads so `err_turn` returns an error while `ok_turn` succeeds.
+    tcpc.set_cc_err_times(2, "queued cc read error");
     drop(cc_hold);
     in_flight.await.unwrap();
     let (e1, r2) = futures::join!(err_turn, ok_turn);
@@ -455,7 +458,8 @@ async fn test_concurrent_interleaved_operations() {
 }
 
 /// Verifies that state machine invariants and non-overlapping callbacks hold across seeded
-/// randomized CC, `vSafe0V`, error, disable/enable, and register-reset sequences.
+/// randomized CC, `vSafe0V`, error, disable/enable, port-type, VBUS fault, supply-loss, failed
+/// VBUS cut, and register-reset sequences.
 #[fuchsia::test(logging = false)]
 async fn test_randomized_state_machine_invariants() {
     let scope = fasync::Scope::new();
@@ -483,14 +487,27 @@ async fn test_randomized_state_machine_invariants() {
 
     for cfg_idx in 0..RANDOM_CONFIG_COMBINATIONS {
         let port = TypecPort::new(scope.to_handle())
+            .with_port_type(if cfg_idx & 2 != 0 {
+                PortType::Drp(TryRole::Sink)
+            } else {
+                PortType::Drp(TryRole::None)
+            })
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_rp_value_change(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
             .with_role_control_settle(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
-        let tcpc = FakeTcpc::new_drp_with_port(port, CcStatus::LOOKING4CONNECTION);
+            .with_sink_debug_accessory_mode(cfg_idx & 1 != 0)
+            .with_drp_try(zx::BootDuration::ZERO)
+            .with_try_cc_debounce(zx::BootDuration::ZERO)
+            .with_try_wait_src_debounce(zx::BootDuration::ZERO)
+            .with_try_snk_cooldown(if cfg_idx & 1 != 0 {
+                zx::BootDuration::ZERO
+            } else {
+                zx::BootDuration::INFINITE
+            });
+        let tcpc = FakeTcpc::new_with_port_type(port, CcStatus::LOOKING4CONNECTION);
         tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {
@@ -515,6 +532,10 @@ async fn test_randomized_state_machine_invariants() {
             tcpc.fail_role_write.store(next_u64() % RANDOM_FAIL_ROLE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_sink_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_source_write
+                .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
+            tcpc.fail_source_disable
+                .store(next_u64() % RANDOM_FAIL_SOURCE_DISABLE_PERIOD == 0, Ordering::SeqCst);
             tcpc.fail_discharge_write
                 .store(next_u64() % RANDOM_FAIL_POWER_WRITE_PERIOD == 0, Ordering::SeqCst);
 
@@ -539,6 +560,23 @@ async fn test_randomized_state_machine_invariants() {
                 8 => {
                     let _ = tcpc.set_enabled(next_u64() & 1 == 0, None).await;
                 }
+                9 => {
+                    let port_type = match next_u64() % 3 {
+                        0 => PortType::Sink,
+                        1 => PortType::Drp(TryRole::None),
+                        _ => PortType::Drp(TryRole::Sink),
+                    };
+                    let _ = tcpc.set_port_type(port_type, None).await;
+                }
+                10 => {
+                    let _ = tcpc.handle_vbus_fault(None).await;
+                }
+                11 => {
+                    let _ = tcpc.handle_source_supply_lost(None).await;
+                }
+                12 => {
+                    let _ = tcpc.retry_source_attach(None).await;
+                }
                 _ => {
                     let _ = tcpc.recover_from_reset(None).await;
                 }
@@ -557,6 +595,49 @@ async fn test_randomized_state_machine_invariants() {
                 }
             }
 
+            let check_power_invariants = || {
+                let state = tcpc.typec_state();
+                let sourcing = tcpc.is_vbus_source_enabled();
+                if sourcing {
+                    assert!(
+                        matches!(state, TypecState::AttachedSrc | TypecState::Disabled),
+                        "{state:?}"
+                    );
+                    assert!(!tcpc.is_vbus_discharge_armed());
+                    assert!(!tcpc.port.state.lock().runner.hw.vbus_sink.is_enabled());
+                }
+                if state == TypecState::AttachedSrc {
+                    assert!(sourcing);
+                }
+                if matches!(state, TypecState::AttachedSnk | TypecState::DebugAccessorySnk) {
+                    let state = tcpc.port.state.lock();
+                    assert_eq!(
+                        state.runner.hw.vbus_sink,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                    assert_ne!(
+                        state.runner.hw.vbus_discharge,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                }
+                if state == TypecState::AttachedSrc {
+                    assert_eq!(
+                        tcpc.port.state.lock().runner.hw.vbus_sink,
+                        PowerPathState::Disabled
+                    );
+                    assert!(!tcpc.is_vbus_discharge_armed());
+                }
+                if state == TypecState::Disabled {
+                    assert_ne!(
+                        tcpc.port.state.lock().runner.hw.vbus_sink,
+                        PowerPathState::Enabled { confirmed: true }
+                    );
+                }
+            };
+            if !tcpc.is_busy() {
+                check_power_invariants();
+            }
+
             if step % RANDOM_OVERLAP_WINDOW == RANDOM_OVERLAP_WINDOW - 1
                 || step == RANDOM_STEPS_PER_CONFIG - 1
             {
@@ -564,8 +645,20 @@ async fn test_randomized_state_machine_invariants() {
                 assert!(!tcpc.is_busy());
                 assert_eq!(tcpc.active_callbacks.load(Ordering::SeqCst), 0);
                 assert_eq!(tcpc.active_debounce_direction(), None);
+                check_power_invariants();
             }
         }
+
+        tcpc.fail_attach.store(false, Ordering::SeqCst);
+        tcpc.fail_role_write.store(false, Ordering::SeqCst);
+        tcpc.fail_sink_write.store(false, Ordering::SeqCst);
+        tcpc.fail_source_write.store(false, Ordering::SeqCst);
+        tcpc.fail_source_disable.store(false, Ordering::SeqCst);
+        tcpc.fail_discharge_write.store(false, Ordering::SeqCst);
+        if tcpc.is_disabled() && tcpc.is_vbus_source_enabled() {
+            tcpc.set_enabled(false, None).await.unwrap();
+        }
+        assert_eq!(tcpc.is_vbus_source_enabled(), tcpc.typec_state() == TypecState::AttachedSrc);
     }
 }
 

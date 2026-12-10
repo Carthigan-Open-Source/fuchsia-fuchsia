@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/host.gni")
 import("//src/developer/ffx/config.gni")
 
 assert(is_host, "ffx_isolate is for use with the host toolchain only")

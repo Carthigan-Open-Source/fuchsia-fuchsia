@@ -33,6 +33,5 @@ rustc_library(
 host_rustc_test(
     name = "named_file_map_test",
     crate = ":named_file_map",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:serde_json"],
 )

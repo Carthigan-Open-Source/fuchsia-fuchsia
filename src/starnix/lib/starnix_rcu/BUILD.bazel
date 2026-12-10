@@ -30,7 +30,6 @@ rustc_library(
         "//src/lib/fuchsia-sync",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_types",
-        "//third_party/rust_crates/vendor:rapidhash",
     ],
 )
 

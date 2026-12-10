@@ -56,7 +56,6 @@ idk_ffx_tool(
 host_rustc_test(
     name = "ffx_coverage_test",
     crate = ":ffx_coverage",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",

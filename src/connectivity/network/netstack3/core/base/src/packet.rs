@@ -12,12 +12,12 @@ use packet::{
     DynamicPartialSerializer, DynamicSerializer, PacketBuilder, PacketConstraints,
     PartialSerializer, SerializationContext, Serializer,
 };
-use packet_formats::TransportChecksumAction;
 use packet_formats::esp::{EspEnvelope, EspSerializationContext};
 use packet_formats::ethernet::{EthernetEnvelope, EthernetSerializationContext};
 use packet_formats::icmp::{IcmpEnvelope, IcmpSerializationContext};
 use packet_formats::ip::{IpEnvelope, IpExt, IpSerializationContext};
 use packet_formats::tcp::{TcpEnvelope, TcpParseContext, TcpSerializationContext};
+use packet_formats::transport::TransportChecksumAction;
 use packet_formats::udp::{UdpEnvelope, UdpParseContext, UdpSerializationContext};
 use static_assertions::const_assert;
 

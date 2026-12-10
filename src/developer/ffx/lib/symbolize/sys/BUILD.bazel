@@ -18,13 +18,21 @@ rustc_library(
     visibility = ["//src/developer/ffx/lib/symbolize:__pkg__"],
 )
 
+# Includes headers from //src/developer/debug/zxdb/format, which restricts
+# visibility to //src/developer/debug/zxdb/*.
+# TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+# @bazel2gn:raw_attribute:check_includes = false
 fx_cc_library(
     name = "wrapper",
     srcs = [
         "wrapper.cc",
         "wrapper.h",
     ],
-    implementation_deps = ["//tools/symbolizer:src"],
+    implementation_deps = [
+        "//src/developer/debug/ipc",
+        "//src/developer/debug/zxdb/common",
+        "//tools/symbolizer:src",
+    ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     alwayslink = True,
 )

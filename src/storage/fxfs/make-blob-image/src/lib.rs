@@ -262,7 +262,10 @@ impl FxBlobBuilder {
         }
 
         // Write the metadata to the object handle.
-        blob.metadata.write_to(&handle).await.context("write blob metadata")?;
+        blob.metadata
+            .write_to(&handle, blob.uncompressed_size as u64)
+            .await
+            .context("write blob metadata")?;
 
         Ok(handle)
     }
@@ -321,7 +324,6 @@ impl BlobToInstall {
             BlobData::CompressedZstd(chunked_archive) => BlobMetadata {
                 merkle_leaves: hashes,
                 format: BlobFormat::ChunkedZstd {
-                    uncompressed_size: uncompressed_size as u64,
                     chunk_size: chunked_archive.chunk_size() as u64,
                     compressed_offsets: chunked_archive.compressed_offsets(),
                 },
@@ -329,7 +331,6 @@ impl BlobToInstall {
             BlobData::CompressedLz4(chunked_archive) => BlobMetadata {
                 merkle_leaves: hashes,
                 format: BlobFormat::ChunkedLz4WithRawChunks {
-                    uncompressed_size: uncompressed_size as u64,
                     chunk_size: chunked_archive.chunk_size() as u64,
                     compressed_offsets: chunked_archive.compressed_offsets(),
                 },
@@ -539,15 +540,17 @@ pub async fn extract_blobs(image: PathBuf, out_dir: PathBuf) -> anyhow::Result<(
             let mut file = std::fs::File::create(&out_path)?;
             let read_buf = handle.contents(usize::MAX).await?;
 
-            let metadata = BlobMetadata::read_from(&handle).await?;
+            let compressed_size = read_buf.len() as u64;
+            let (metadata, uncompressed_size) =
+                BlobMetadata::read_with_uncompressed_size(&handle).await?;
+            let uncompressed_size = uncompressed_size.unwrap_or(compressed_size);
             blob_extraction_futures.push(fasync::unblock(move || -> Result<(), Error> {
-                let compressed_size = read_buf.len() as u64;
-                let Some(compression_info) = metadata.format.compression_info(compressed_size)?
+                let Some(compression_info) =
+                    metadata.format.compression_info(compressed_size, uncompressed_size)?
                 else {
                     file.write_all(&read_buf)?;
                     return Ok(());
                 };
-                let uncompressed_size = metadata.format.uncompressed_size().unwrap();
                 let chunk_size = compression_info.chunk_size();
                 let mut buf = vec![0; chunk_size as usize];
                 let mut offset = 0;
@@ -769,7 +772,7 @@ mod tests {
                 // always compress down to a single block.
                 size: 8192,
                 file_size: 65537,
-                merkle_tree_size: 308,
+                merkle_tree_size: 303,
                 used_space_in_blobfs: 8192,
                 ..
             } if merkle == "1194c76d2d3b61f29df97a85ede7b2fd2b293b452f53072356e3c5c939c8131d"
@@ -975,7 +978,7 @@ mod tests {
         }
         // Write uncompressed metadata (simplest).
         let metadata = BlobMetadata { merkle_leaves: vec![], format: BlobFormat::Uncompressed };
-        metadata.write_to(&handle).await.unwrap();
+        metadata.write_to(&handle, b"malicious data".len() as u64).await.expect("write_to failed");
 
         fs.close().await.unwrap();
 

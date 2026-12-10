@@ -4,6 +4,10 @@
 
 import("//build/python/python_host_test.gni")
 
+# TODO(https://fxbug.dev/570694755): Remove this hand-written GN copy once
+# bazel2gn supports host_py_test() or
+# //src/testing/end_to_end/honeydew:unit_tests drops this test.
+# LINT.IfChange(cpu_load_unit_tests)
 if (is_host) {
   python_host_test("cpu_load_test") {
     main_source = "cpu_load_test.py"
@@ -12,6 +16,8 @@ if (is_host) {
     extra_args = [ "-v" ]
   }
 }
+
+# LINT.ThenChange(BUILD.bazel:cpu_load_unit_tests)
 
 group("tests") {
   testonly = true

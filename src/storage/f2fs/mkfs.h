@@ -68,7 +68,7 @@ class MkfsWorker {
   GlobalParameters params_;
   Superblock super_block_;
 
-  void InitGlobalParameters();
+  zx_status_t InitGlobalParameters();
   zx_status_t GetDeviceInfo();
   zx_status_t FormatDevice();
 
@@ -93,8 +93,6 @@ class MkfsWorker {
 
 inline MkfsWorker::MkfsWorker(std::unique_ptr<BcacheMapper> bc, MkfsOptions options)
     : bc_(std::move(bc)), mkfs_options_(std::move(options)) {}
-
-zx_status_t ParseOptions(const MkfsOptions& options);
 
 zx::result<std::unique_ptr<BcacheMapper>> Mkfs(const MkfsOptions& options,
                                                std::unique_ptr<BcacheMapper> bc);

@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/config/current_target_tuple.gni")
-import("//build/dist/resource.gni")
 
 # This config allows linking against libFuzzer regardless of the toolchain
 # variant, which is useful for testing.
@@ -36,14 +35,6 @@ config("libfuzzer") {
 
 # LINT.ThenChange(BUILD.bazel:libfuzzer)
 
-resource("data") {
-  sources = [
-    "data/cert_fuzzer.stderr",
-    "data/test_fuzzer.stderr",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -69,6 +60,18 @@ resource("data") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+resource("data") {
+  sources = [
+    "data/cert_fuzzer.stderr",
+    "data/test_fuzzer.stderr",
+  ]
+  outputs = [ "data/{{source_file_part}}" ]
+  visibility = [
+    ":*",
+    "//src/sys/fuzzing/libfuzzer:*",
+  ]
+}
+
 fidl("test.fuzzer") {
   testonly = true
   sources = [ "test.fuzzer.fidl" ]
@@ -78,6 +81,17 @@ fidl("test.fuzzer") {
     "//src/sys/fuzzing/libfuzzer/*",
   ]
   public_deps = [ "//zircon/vdso/zx" ]
+}
+if (is_fuchsia) {
+  source_set("feedback") {
+    testonly = true
+    public = [ "feedback.h" ]
+    visibility = [
+      ":*",
+      "//src/sys/fuzzing/libfuzzer:*",
+    ]
+    public_deps = [ "//src/sys/fuzzing/common" ]
+  }
 }
 if (is_fuchsia) {
   executable("fuzzer") {
@@ -94,6 +108,7 @@ if (is_fuchsia) {
       "//src/sys/fuzzing/*",
     ]
     deps = [
+      ":feedback",
       ":test.fuzzer_hlcpp",
       "//sdk/lib/sys/cpp",
       "//sdk/lib/syslog/cpp",

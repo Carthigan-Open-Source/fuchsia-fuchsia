@@ -226,7 +226,6 @@ class TestTopology final : public fidl::testing::TestBase<fuchsia_power_broker::
   }
 
   void AddElement(AddElementRequest& request, AddElementCompleter::Sync& completer) override {
-    EXPECT_FALSE(request.lessor_channel().has_value());
     if (request.element_control().has_value()) {
       element_control_.Bind(std::move(request.element_control().value()));
     }

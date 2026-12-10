@@ -112,5 +112,4 @@ fx_test(
     name = "ota-health-verification-test",
     max_log_severity = "ERROR",
     package = ":ota-health-verification-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

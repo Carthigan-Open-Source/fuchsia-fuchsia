@@ -59,5 +59,4 @@ rustc_test(
 fx_unittest_package(
     name = "display-utils-test",
     unit_tests = [":display-utils_test"],
-    visibility = ["//src/graphics:__pkg__"],
 )

@@ -47,8 +47,4 @@ fuchsia_unittest_package("phys-iter-test") {
   package_name = "phys-iter-test-gn"
   component_name = "phys-iter-test"
   deps = [ ":phys-iter-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

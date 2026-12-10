@@ -13,6 +13,11 @@ bootfs_files_for_assembly("bootfs") {
   ]
 }
 
+group("tests") {
+  testonly = true
+  deps = [ ":clkctl-test" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -38,6 +43,19 @@ bootfs_files_for_assembly("bootfs") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+static_library("clock_debug") {
+  sources = [ "clock_debug.cc" ]
+  public = [ "clock_debug.h" ]
+  deps = [
+    "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+    "//sdk/lib/component/incoming/cpp",
+  ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+    "//zircon/system/ulib/zx",
+  ]
+}
+
 executable("clock") {
   sources = [ "clock.cc" ]
   deps = [
@@ -48,15 +66,31 @@ executable("clock") {
 }
 
 executable("clkctl") {
-  sources = [
-    "clkctl.cc",
-    "clock_debug.cc",
-    "clock_debug.h",
-  ]
+  sources = [ "clkctl.cc" ]
   deps = [
+    ":clock_debug",
     "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
     "//sdk/fidl/fuchsia.hardware.clock.measure:fuchsia.hardware.clock.measure_cpp",
     "//sdk/lib/component/incoming/cpp",
     "//src/lib/files",
   ]
+}
+
+cc_test_executable("clkctl-test-bin") {
+  sources = [ "clock_debug_test.cc" ]
+  deps = [
+    ":clock_debug",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
+    "//src/lib/fxl/test:gtest_main",
+    "//third_party/googletest:gtest",
+  ]
+  testonly = true
+  emit_tool_path = false
+}
+
+fuchsia_unittest_package("clkctl-test") {
+  package_name = "clkctl-test-gn"
+  component_name = "clkctl-test"
+  deps = [ ":clkctl-test-bin" ]
 }

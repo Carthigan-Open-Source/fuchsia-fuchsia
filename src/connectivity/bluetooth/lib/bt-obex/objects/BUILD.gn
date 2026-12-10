@@ -2,43 +2,12 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/dist/resource.gni")
-
-# GN copy of the Bazel test "bt-obex-objects-tests", while the library is used
-# in both build systems. bazel2gn can't translate
-# fuchsia_package_resource_group() yet.
-resource("objects-test-files") {
-  testonly = true
-  sources = [
-    "test/bad_sample.xml",
-    "test/bad_sample_folder_listing_1.xml",
-    "test/bad_sample_folder_listing_2.xml",
-    "test/bad_sample_folder_listing_3.xml",
-    "test/bad_sample_folder_listing_4.xml",
-    "test/bad_sample_folder_listing_5.xml",
-    "test/bad_sample_folder_listing_6.xml",
-    "test/bad_sample_folder_listing_7.xml",
-    "test/bad_sample_folder_listing_8.xml",
-    "test/sample_folder_listing_1.xml",
-    "test/sample_folder_listing_2.xml",
-    "test/sample_folder_listing_3.xml",
-  ]
-  outputs = [ "data/{{source_file_part}}" ]
-}
-
-fuchsia_unittest_package("bt-obex-objects-tests") {
-  package_name = "bt-obex-objects-tests-gn"
-  component_name = "bt-obex-objects-tests"
-  deps = [
-    ":objects-test-files",
-    ":objects_test",
-  ]
-}
-
 group("tests") {
   testonly = true
-  deps = [ ":bt-obex-objects-tests" ]
+  deps = [
+    ":bt-obex-objects-tests",
+    ":objects_test($host_toolchain)",
+  ]
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -87,20 +56,39 @@ rustc_library("objects") {
     "//third_party/rust_crates:xml",
   ]
 }
-if (is_fuchsia) {
-  rustc_test("objects_test") {
-    sources = [
-      "src/error.rs",
-      "src/folder_listing.rs",
-      "src/lib.rs",
-    ]
-    edition = "2024"
-    deps = [
-             "//third_party/rust_crates:bitflags",
-             "//third_party/rust_crates:chrono",
-             "//third_party/rust_crates:thiserror",
-             "//third_party/rust_crates:xml",
-           ] + [ "//src/lib/fuchsia" ]
-    configs += [ "//build/config/rust/lints:deny_unused_results" ]
-  }
+
+rustc_test("objects_test") {
+  sources = [
+    "src/error.rs",
+    "src/folder_listing.rs",
+    "src/lib.rs",
+  ]
+  edition = "2024"
+  deps = [
+    "//third_party/rust_crates:bitflags",
+    "//third_party/rust_crates:chrono",
+    "//third_party/rust_crates:thiserror",
+    "//third_party/rust_crates:xml",
+  ]
+  configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  inputs = [
+    "test/bad_sample.xml",
+    "test/bad_sample_folder_listing_1.xml",
+    "test/bad_sample_folder_listing_2.xml",
+    "test/bad_sample_folder_listing_3.xml",
+    "test/bad_sample_folder_listing_4.xml",
+    "test/bad_sample_folder_listing_5.xml",
+    "test/bad_sample_folder_listing_6.xml",
+    "test/bad_sample_folder_listing_7.xml",
+    "test/bad_sample_folder_listing_8.xml",
+    "test/sample_folder_listing_1.xml",
+    "test/sample_folder_listing_2.xml",
+    "test/sample_folder_listing_3.xml",
+  ]
+}
+
+fuchsia_unittest_package("bt-obex-objects-tests") {
+  package_name = "bt-obex-objects-tests-gn"
+  component_name = "bt-obex-objects-tests"
+  deps = [ ":objects_test" ]
 }

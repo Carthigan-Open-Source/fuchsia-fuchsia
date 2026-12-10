@@ -7,7 +7,8 @@ mod legacy;
 pub use legacy::ObjectKeyDataV54;
 pub use legacy::{
     EncryptionKeyV56, EncryptionKeysV56, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59, ObjectValueV62,
+    ObjectItemV63, ObjectItemV65, ObjectKeyV54, ObjectKindV59, ObjectValueV56, ObjectValueV59,
+    ObjectValueV62, ObjectValueV65,
 };
 
 // TODO(https://fxbug.dev/294069602): need validation after deserialization.
@@ -1149,14 +1150,14 @@ impl std::ops::Deref for EncryptionKeys {
 /// ObjectValue is the value of an item in the object store.
 /// Note that the tree stores deltas on objects, so these values describe deltas. Unless specified
 /// otherwise, a value indicates an insert/replace mutation.
-pub type ObjectValue = ObjectValueV65;
+pub type ObjectValue = ObjectValueV66;
 impl Value for ObjectValue {
     const DELETED_MARKER: Self = Self::None;
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, TypeFingerprint, Versioned)]
 #[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
-pub enum ObjectValueV65 {
+pub enum ObjectValueV66 {
     /// Some keys have no value (this often indicates a tombstone of some sort).  Records with this
     /// value are always filtered when a major compaction is performed, so the meaning must be the
     /// same as if the item was not present.
@@ -1186,6 +1187,9 @@ pub enum ObjectValueV65 {
     /// An attribute associated with a verified file object. |size| is the size of the attribute
     /// in bytes.
     VerifiedAttribute { size: u64, fsverity_metadata: FsverityMetadataV50 },
+    /// A `BLOB_METADATA` attribute. `size` is the size of the attribute in bytes;
+    /// `uncompressed_size` is the blob's uncompressed size in bytes.
+    BlobMetadataAttribute { size: u64, uncompressed_size: u64 },
 }
 
 /// Storage for a pair of related byte and node values.
@@ -1205,14 +1209,16 @@ impl BytesAndNodes {
 impl std::ops::Add for BytesAndNodes {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self { bytes: self.bytes + rhs.bytes, nodes: self.nodes + rhs.nodes }
+        Self {
+            bytes: self.bytes.saturating_add(rhs.bytes),
+            nodes: self.nodes.saturating_add(rhs.nodes),
+        }
     }
 }
 
 impl std::ops::AddAssign for BytesAndNodes {
     fn add_assign(&mut self, rhs: Self) {
-        self.bytes += rhs.bytes;
-        self.nodes += rhs.nodes;
+        *self = *self + rhs;
     }
 }
 
@@ -1257,6 +1263,10 @@ impl ObjectValue {
     /// Creates an ObjectValue for an object attribute of a verified file.
     pub fn verified_attribute(size: u64, fsverity_metadata: FsverityMetadata) -> ObjectValue {
         ObjectValue::VerifiedAttribute { size, fsverity_metadata }
+    }
+    /// Creates an ObjectValue for a `BLOB_METADATA` attribute.
+    pub fn blob_metadata_attribute(size: u64, uncompressed_size: u64) -> ObjectValue {
+        ObjectValue::BlobMetadataAttribute { size, uncompressed_size }
     }
     /// Creates an ObjectValue for an insertion/replacement of an object extent.
     pub fn extent(device_offset: u64, key_id: u64) -> ObjectValue {
@@ -1329,9 +1339,9 @@ impl ObjectValue {
     }
 }
 
-pub type ObjectItem = ObjectItemV65;
+pub type ObjectItem = ObjectItemV66;
 
-pub type ObjectItemV65 = Item<ObjectKeyV63, ObjectValueV65>;
+pub type ObjectItemV66 = Item<ObjectKeyV63, ObjectValueV66>;
 
 impl ObjectItem {
     pub fn is_tombstone(&self) -> bool {
@@ -1481,13 +1491,13 @@ mod tests {
         // as part of a LATEST_VERSION bump, regenerate the expected hashes below.
         assert_eq!(
             &ObjectKey::object(100).fuzzy_hash().collect::<Vec<_>>()[..],
-            &[11885326717398844384]
+            &[5931462324302496567]
         );
         assert_eq!(
             &ObjectKey::extent(1, AttributeId::DATA, 0..2 * 1024 * 1024)
                 .fuzzy_hash()
                 .collect::<Vec<_>>()[..],
-            &[11090579907097549012, 2814892992701560424]
+            &[5251403548286073836, 9248183239202234216]
         );
     }
 
@@ -1605,5 +1615,28 @@ mod tests {
         let mut buf = Vec::new();
         bincode::serialize_into(&mut buf, &key).expect("serialize succeeds");
         assert!(bincode::deserialize::<EncryptionKey>(&buf).is_err());
+    }
+
+    #[test]
+    fn test_bytes_and_nodes_saturating_add() {
+        use super::BytesAndNodes;
+
+        let max = BytesAndNodes { bytes: i64::MAX, nodes: i64::MAX };
+        let one = BytesAndNodes { bytes: 1, nodes: 1 };
+        assert_eq!(max + one, max);
+        let mut assigned = max;
+        assigned += one;
+        assert_eq!(assigned, max);
+
+        let min = BytesAndNodes { bytes: i64::MIN, nodes: i64::MIN };
+        let neg_one = BytesAndNodes { bytes: -1, nodes: -1 };
+        assert_eq!(min + neg_one, min);
+        let mut assigned_min = min;
+        assigned_min += neg_one;
+        assert_eq!(assigned_min, min);
+
+        let a = BytesAndNodes { bytes: 100, nodes: -5 };
+        let b = BytesAndNodes { bytes: -40, nodes: 12 };
+        assert_eq!(a + b, BytesAndNodes { bytes: 60, nodes: 7 });
     }
 }

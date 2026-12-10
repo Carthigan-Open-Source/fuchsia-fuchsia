@@ -1,0 +1,169 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#ifndef SRC_STORAGE_F2FS_TEST_UNIT_TEST_ENV_H_
+#define SRC_STORAGE_F2FS_TEST_UNIT_TEST_ENV_H_
+
+#include <lib/async-loop/cpp/loop.h>
+#include <lib/async-loop/default.h>
+
+#include <memory>
+#include <string_view>
+#include <utility>
+
+#include <gtest/gtest.h>
+
+#include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/fsck.h"
+#include "src/storage/f2fs/test/unit/unit_lib.h"
+
+namespace f2fs {
+
+// An open vnode. It closes the vnode when it goes out of scope.
+template <typename T>
+class OpenVnode {
+ public:
+  OpenVnode() = default;
+  explicit OpenVnode(fbl::RefPtr<T> vnode) : vnode_(std::move(vnode)) {}
+  OpenVnode(const OpenVnode &) = delete;
+  OpenVnode &operator=(const OpenVnode &) = delete;
+  OpenVnode(OpenVnode &&other) noexcept : vnode_(std::move(other.vnode_)) {}
+  OpenVnode &operator=(OpenVnode &&other) noexcept {
+    if (this != &other) {
+      Close();
+      vnode_ = std::move(other.vnode_);
+    }
+    return *this;
+  }
+  ~OpenVnode() { Close(); }
+
+  void Close() {
+    if (vnode_) {
+      EXPECT_EQ(vnode_->Close(), ZX_OK);
+      vnode_.reset();
+    }
+  }
+
+  explicit operator bool() const { return static_cast<bool>(vnode_); }
+  T *get() const { return vnode_.get(); }
+  T *operator->() const { return vnode_.get(); }
+  T &operator*() const { return *vnode_; }
+
+ private:
+  fbl::RefPtr<T> vnode_;
+};
+
+struct TestEnvOptions {
+  // It sets |option| of |mount_options| to |value|.
+  TestEnvOptions &SetMountOption(MountOption option, size_t value) {
+    EXPECT_EQ(mount_options.SetValue(option, value), ZX_OK);
+    return *this;
+  }
+
+  uint64_t block_count = kDefaultSectorCount;
+  uint32_t block_size = kDefaultSectorSize;
+  bool supports_trim = true;
+  MkfsOptions mkfs_options;
+  MountOptions mount_options;
+  // It mounts f2fs when F2fsTestEnv is created.
+  bool mount = true;
+  // It runs fsck on the device when F2fsTestEnv goes out of scope.
+  bool fsck_on_exit = true;
+};
+
+// A f2fs instance on a fake block device. It formats the device and mounts f2fs when it is
+// created. It unmounts f2fs and runs fsck when it goes out of scope with the device.
+class F2fsTestEnv {
+ public:
+  explicit F2fsTestEnv(TestEnvOptions options = {});
+  F2fsTestEnv(const F2fsTestEnv &) = delete;
+  F2fsTestEnv &operator=(const F2fsTestEnv &) = delete;
+  ~F2fsTestEnv();
+
+  // They are available while f2fs is mounted.
+  F2fs &fs();
+  Dir &root();
+
+  void Mount();
+  // It writes a checkpoint, and unmounts f2fs.
+  void Unmount();
+  // It unmounts f2fs, and mounts it again.
+  void Remount();
+  // It unmounts f2fs as if the device lost power. The device keeps only what f2fs wrote.
+  void PowerCut();
+  // It runs fsck on the device that f2fs does not mount.
+  zx_status_t Fsck(const FsckOptions &options = {});
+
+  // The block device, which is available while f2fs does not mount it.
+  BcacheMapper &device();
+  // It gives the block device away. PutDevice() gets it back.
+  std::unique_ptr<BcacheMapper> TakeDevice();
+  void PutDevice(std::unique_ptr<BcacheMapper> device);
+
+  // It skips fsck when F2fsTestEnv goes out of scope.
+  void DisableFsck() { options_.fsck_on_exit = false; }
+
+  // The loop that the vfs of f2fs runs on.
+  async::Loop &loop() { return loop_; }
+
+  bool is_mounted() const { return static_cast<bool>(fs_); }
+  MountOptions &mount_options() { return options_.mount_options; }
+
+  OpenVnode<File> CreateFile(Dir &parent, std::string_view name);
+  OpenVnode<Dir> CreateDir(Dir &parent, std::string_view name);
+  // They open |name| in |parent|. It should exist as a file for OpenFile(), and as a directory
+  // for OpenDir().
+  OpenVnode<File> OpenFile(Dir &parent, std::string_view name);
+  OpenVnode<Dir> OpenDir(Dir &parent, std::string_view name);
+
+ private:
+  void Format();
+
+  TestEnvOptions options_;
+  async::Loop loop_{&kAsyncLoopConfigAttachToCurrentThread};
+  std::unique_ptr<BcacheMapper> bc_;
+  std::unique_ptr<F2fs> fs_;
+  fbl::RefPtr<Dir> root_;
+};
+
+// A fixture for the tests that follow the sequence of F2fsTestEnv. A test starts with f2fs
+// mounted on a new filesystem, and f2fs is unmounted and checked by fsck after the test.
+class F2fsTest : public testing::Test {
+ protected:
+  explicit F2fsTest(TestEnvOptions options = {}) : env_(std::move(options)) {}
+
+  F2fs &fs() { return env_.fs(); }
+  Dir &root() { return env_.root(); }
+
+  F2fsTestEnv env_;
+};
+
+// A fixture for the tests that work on a file in the root directory.
+class F2fsFileTest : public F2fsTest {
+ protected:
+  static constexpr std::string_view kFileName = "file";
+
+  explicit F2fsFileTest(TestEnvOptions options = {})
+      : F2fsTest(std::move(options)), file_(env_.CreateFile(root(), kFileName)) {}
+
+  File &file() { return *file_; }
+
+  LockedPage GetLockedPage(pgoff_t index) {
+    LockedPage page;
+    ZX_ASSERT(file().GrabLockedPage(index, &page) == ZX_OK);
+    return page;
+  }
+
+  fbl::RefPtr<Page> GetPage(pgoff_t index) {
+    zx::result pages = file().GrabPages(index, index + 1);
+    ZX_ASSERT(pages.is_ok());
+    return pages->front();
+  }
+
+  OpenVnode<File> file_;
+};
+
+}  // namespace f2fs
+
+#endif  // SRC_STORAGE_F2FS_TEST_UNIT_TEST_ENV_H_

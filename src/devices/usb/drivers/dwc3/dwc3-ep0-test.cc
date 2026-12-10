@@ -3901,24 +3901,26 @@ TEST_F(ControlWriteStatusInterlockTest,
 
   auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
   auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
 
-  dut_.RunInEnvironmentTypeContext(
-      [depstartxfer_count, dependxfer_count, cmdact_stuck](Environment& env) {
-        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
-        reg.SetWriteCallback([depstartxfer_count, dependxfer_count](uint64_t val_raw) {
-          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
-          if (cmdtyp == DEPCMD::DEPSTRTXFER) {
-            depstartxfer_count->fetch_add(1);
-          } else if (cmdtyp == DEPCMD::DEPENDXFER) {
-            dependxfer_count->fetch_add(1);
-          }
-        });
-        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
-          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
-        });
-      });
+  dut_.RunInEnvironmentTypeContext([depstartxfer_count, dependxfer_count,
+                                    cmdact_stuck](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetWriteCallback([depstartxfer_count, dependxfer_count, cmdact_stuck](uint64_t val_raw) {
+      const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+        if (depstartxfer_count->fetch_add(1) == 0) {
+          cmdact_stuck->store(true);
+        }
+      } else if (cmdtyp == DEPCMD::DEPENDXFER) {
+        dependxfer_count->fetch_add(1);
+      }
+    });
+    reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+      return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+    });
+  });
 
   uint64_t failures_before = 0;
   dut_.RunInDriverContext([&failures_before](Dwc3& drv) {
@@ -3977,24 +3979,26 @@ TEST_F(ControlWriteStatusInterlockTest,
 
   auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
   auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
 
-  dut_.RunInEnvironmentTypeContext(
-      [depstartxfer_count, dependxfer_count, cmdact_stuck](Environment& env) {
-        auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
-        reg.SetWriteCallback([depstartxfer_count, dependxfer_count](uint64_t val_raw) {
-          const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
-          if (cmdtyp == DEPCMD::DEPSTRTXFER) {
-            depstartxfer_count->fetch_add(1);
-          } else if (cmdtyp == DEPCMD::DEPENDXFER) {
-            dependxfer_count->fetch_add(1);
-          }
-        });
-        reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
-          return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
-        });
-      });
+  dut_.RunInEnvironmentTypeContext([depstartxfer_count, dependxfer_count,
+                                    cmdact_stuck](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetWriteCallback([depstartxfer_count, dependxfer_count, cmdact_stuck](uint64_t val_raw) {
+      const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
+      if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+        if (depstartxfer_count->fetch_add(1) == 0) {
+          cmdact_stuck->store(true);
+        }
+      } else if (cmdtyp == DEPCMD::DEPENDXFER) {
+        dependxfer_count->fetch_add(1);
+      }
+    });
+    reg.SetReadCallback([cmdact_stuck]() -> uint32_t {
+      return DEPCMD::Get(0).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+    });
+  });
 
   uint64_t failures_before = 0;
   dut_.RunInDriverContext([&failures_before](Dwc3& drv) {
@@ -4029,19 +4033,52 @@ TEST_F(ControlWriteStatusInterlockTest,
   EXPECT_EQ(depstartxfer_count->load(), 2u);
 }
 
+TEST_F(ControlWriteStatusInterlockTest, Ep0SkippedSetupStartDoesNotIncrementSyncFailedStartEvents) {
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    Dwc3TestHelper::HandleEpTransferStartedEvent(drv, 0, 1);
+    Dwc3TestHelper::Ep0Reset(drv);
+    Dwc3TestHelper::SetEp0OutEnabled(drv, true);
+    Dwc3TestHelper::SetEp0InEnabled(drv, true);
+    ASSERT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    ASSERT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+  });
+
+  auto depstartxfer_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
+  dut_.RunInEnvironmentTypeContext([depstartxfer_writes](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
+    reg.SetReadCallback(
+        []() -> uint32_t { return DEPCMD::Get(0).FromValue(0).set_CMDACT(1).reg_value(); });
+    reg.SetWriteCallback([depstartxfer_writes](uint64_t) { depstartxfer_writes->fetch_add(1); });
+  });
+
+  dut_.RunInDriverContext([](Dwc3& drv) {
+    const uint64_t failures_before = Dwc3TestHelper::GetEpCommandFailures(drv, 0);
+    EXPECT_STATUS(Dwc3TestHelper::Ep0QueueSetup(drv), ZX_ERR_BAD_STATE);
+    EXPECT_EQ(Dwc3TestHelper::GetEp0State(drv), Dwc3TestHelper::State::None);
+    EXPECT_EQ(Dwc3TestHelper::GetEpTransferState(drv, 0), Dwc3TestHelper::TransferState::kIdle);
+    EXPECT_EQ(Dwc3TestHelper::GetEpQueuedTrbs(drv, 0), 0u);
+    EXPECT_TRUE(Dwc3TestHelper::IsSharedFifoEmpty(drv));
+    EXPECT_EQ(Dwc3TestHelper::GetEp0Endpoint(drv, 0).sync_failed_start_events, 0u);
+    EXPECT_EQ(Dwc3TestHelper::GetEpCommandFailures(drv, 0), failures_before + 1);
+  });
+  EXPECT_EQ(depstartxfer_writes->load(), 0u);
+}
+
 TEST_F(ControlWriteStatusInterlockTest, Ep0DataOutStartTimeoutKeepsStartingStateAndDoesNotStall) {
   auto depstartxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
   auto stall_count = std::make_shared<std::atomic<uint32_t>>(0);
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto cleanup_depcmd0 = DeferClearDepcmdCallbacks(0);
 
   dut_.RunInEnvironmentTypeContext(
       [depstartxfer_count, stall_count, cmdact_stuck](Environment& env) {
         auto& reg = env.reg_region()[DEPCMD::Get(0).addr()];
-        reg.SetWriteCallback([depstartxfer_count, stall_count](uint64_t val_raw) {
+        reg.SetWriteCallback([depstartxfer_count, stall_count, cmdact_stuck](uint64_t val_raw) {
           const uint32_t cmdtyp = DEPCMD::Get(0).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP();
           if (cmdtyp == DEPCMD::DEPSTRTXFER) {
             depstartxfer_count->fetch_add(1);
+            cmdact_stuck->store(true);
           } else if (cmdtyp == DEPCMD::DEPSSTALL) {
             stall_count->fetch_add(1);
           }

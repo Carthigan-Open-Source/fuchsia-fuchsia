@@ -35,6 +35,7 @@ source_set("no_ddk") {
   deps += [
     "//sdk/lib/fdio",
     "//src/lib/ddk",
+    "//zircon/system/public",
     "//zircon/system/ulib/zx",
   ]
   if (is_fuchsia) {

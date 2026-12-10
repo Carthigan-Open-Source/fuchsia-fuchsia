@@ -38,7 +38,7 @@ rustc_library("seq_lock") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/perf:*",
     "//src/starnix/modules/selinuxfs:*",
   ]
   with_unit_tests = true
@@ -54,8 +54,4 @@ fuchsia_unittest_package("seq_lock_tests") {
   package_name = "seq_lock_tests-gn"
   component_name = "seq_lock_tests"
   deps = [ ":seq_lock_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

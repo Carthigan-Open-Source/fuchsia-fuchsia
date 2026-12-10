@@ -24,9 +24,6 @@
 extern "C" {
 bool rust_vm_page_list_has_no_page_or_ref(const VmPageList* list);
 bool rust_vm_page_list_has_no_page_ref_or_marker(const VmPageList* list);
-bool rust_vm_page_list_is_offset_in_interval(const VmPageList* list, uint64_t offset);
-VmPageOrMarker* rust_vm_page_list_batch_inserter_lookup_or_allocate(
-    VmPageList::BatchInserter* inserter, uint64_t offset);
 }  // extern "C"
 
 // Trampolines into the Rust `VmPageListNode` slab allocator. The contracts of these functions are
@@ -73,25 +70,8 @@ VmPageList& VmPageList::operator=(VmPageList&& other) {
   return *this;
 }
 
-VmPageOrMarker* VmPageList::BatchInserter::LookupOrAllocate(uint64_t offset) {
-  return rust_vm_page_list_batch_inserter_lookup_or_allocate(this, offset);
-}
-
 bool VmPageList::HasNoPageOrRef() const { return rust_vm_page_list_has_no_page_or_ref(this); }
 
 bool VmPageList::HasNoPageRefOrMarker() const {
   return rust_vm_page_list_has_no_page_ref_or_marker(this);
 }
-
-bool VmPageList::IsOffsetInInterval(uint64_t offset) const {
-  return rust_vm_page_list_is_offset_in_interval(this, offset);
-}
-
-// Trampoline into the Rust VmPageSpliceList implementation, which likewise shares the layout of
-// the C++ class, so `this` is passed through directly. Its contract is documented at its
-// definition in vm_page_list.rs.
-extern "C" {
-void rust_vm_page_splice_list_destroy(VmPageSpliceList* list);
-}  // extern "C"
-
-VmPageSpliceList::~VmPageSpliceList() { rust_vm_page_splice_list_destroy(this); }

@@ -82,7 +82,6 @@ fx_package(
 fx_test(
     name = "expectation-example-component-package",
     package = ":expectation-example-component-package.package",
-    visibility = ["//src/lib/testing/expectation:__pkg__"],
 )
 
 # Exercises direct `.json5` `expectations` as well as `select()` on both

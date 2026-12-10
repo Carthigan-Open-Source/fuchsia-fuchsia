@@ -14,7 +14,7 @@
 #include "src/storage/lib/vfs/cpp/shared_mutex.h"
 
 namespace f2fs {
-static CursegType GetSegmentType2(Page &page, PageType p_type) {
+static CursegType GetSegmentType2(PageType p_type) {
   if (p_type == PageType::kData) {
     return CursegType::kCursegHotData;
   } else {
@@ -60,7 +60,7 @@ static CursegType GetSegmentType6(Page &page, PageType p_type) {
 CursegType GetSegmentType(Page &page, PageType p_type, size_t num_logs) {
   switch (num_logs) {
     case 2:
-      return GetSegmentType2(page, p_type);
+      return GetSegmentType2(p_type);
     case 4:
       return GetSegmentType4(page, p_type);
     case 6:
@@ -332,20 +332,6 @@ bool SegmentManager::NeedInplaceUpdate(bool is_dir) {
   }
   return NeedSSR() && Utilization() > kMinIpuUtil;
 }
-
-#if 0  // porting needed
-// This function is used for only debugging.
-// NOTE: In future, we have to remove this function.
-void SegmentManager::VerifyBlockAddr(block_t blk_addr) {
-  SuperblockInfo &superblock_info = fs_->GetSuperblockInfo();
-  SmInfo *sm_info = GetSmInfo(&superblock_info);
-  block_t total_blks = sm_info->segment_count << superblock_info.GetLogBlocksPerSeg();
-  [[maybe_unused]] block_t start_addr = sm_info->seg0_blkaddr;
-  [[maybe_unused]] block_t end_addr = start_addr + total_blks - 1;
-  ZX_ASSERT(!(blk_addr < start_addr));
-  ZX_ASSERT(!(blk_addr > end_addr));
-}
-#endif
 
 // Summary block is always treated as invalid block
 void SegmentManager::CheckBlockCount(uint32_t segno, SitEntry &raw_sit) {
@@ -1476,10 +1462,6 @@ zx_status_t SegmentManager::BuildSitInfo() {
   sit_i->sit_bitmap.Reset(GetBitSize(bitmap_size));
   CloneBits(sit_i->sit_bitmap, superblock_info_.GetSitBitmap(), 0, GetBitSize(bitmap_size));
 
-#if 0  // porting needed
-  /* init SIT information */
-  // sit_i->s_ops = &default_salloc_ops;
-#endif
   auto cur_time = time(nullptr);
 
   sit_i->sit_base_addr = LeToCpu(raw_super.sit_blkaddr);

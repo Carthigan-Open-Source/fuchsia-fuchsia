@@ -104,7 +104,7 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateTrustedFlatland(
 
   instance->loop = std::make_shared<utils::UnownedDispatcherHolder>(executor_.dispatcher());
 
-  if (!config.skips_present_credits) {
+  if (!config.skips_on_next_frame_begin) {
     all_clients_opt_out_present_info_ = false;
   }
 
@@ -159,9 +159,9 @@ std::optional<scheduling::SessionId> FlatlandManager::CreateUntrustedFlatland(
   });
 
   // TODO(https://fxbug.dev/491886218): Address the edge case where the only Flatland connection(s)
-  // that require present credits, get disconnected but we continue to compute
-  // FuturePresentationInfo for no reason.
-  if (!config.skips_present_credits) {
+  // that receive `OnNextFrameBegin` get disconnected, but we continue to compute
+  // `FuturePresentationInfo` for no reason.
+  if (!config.skips_on_next_frame_begin) {
     all_clients_opt_out_present_info_ = false;
   }
 
@@ -306,8 +306,9 @@ void FlatlandManager::SendHintsToStartRendering() {
       continue;
     }
 
-    // Skip sessions who aren't using present credits.
-    if (instance_kv->second->impl->config().skips_present_credits) {
+    // Skip sessions that opt out of `OnNextFrameBegin`.
+    const FlatlandConfig& config = instance_kv->second->impl->config();
+    if (config.skips_on_next_frame_begin) {
       continue;
     }
 

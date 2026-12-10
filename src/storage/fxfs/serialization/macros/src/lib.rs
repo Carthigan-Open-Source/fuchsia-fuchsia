@@ -26,6 +26,13 @@ use syn::{
 /// - Explicit Rust enum discriminant values are ignored; variants are encoded using 0-based
 ///   declaration order, matching `serde` and `bincode`.
 ///
+/// # Per-variant size bounds on enums
+/// For every non-skipped variant of a derived enum, an inherent `const` named
+/// `<SCREAMING_SNAKE_VARIANT>_SERIALIZED_SIZE_BOUNDS: SerializedSizeBounds` (matching the enum's
+/// visibility) is generated with the variant's serialized size bounds including its 1-byte
+/// discriminant (for example, `ObjectValueV66::EXTENT_SERIALIZED_SIZE_BOUNDS` or
+/// `JournalRecordV66::DATA_CHECKSUMS_SERIALIZED_SIZE_BOUNDS`).
+///
 /// # Supported `#[fxfs_serialize(...)]` attributes
 /// - On enum variants: `#[fxfs_serialize(skip)]` reserves the variant's discriminant index without
 ///   allowing the variant to be serialized or deserialized.
@@ -35,14 +42,25 @@ use syn::{
 ///     of varints.
 ///   - `#[fxfs_serialize(with = "fixed_slice")]`: encodes a `Vec<T>` or `Box<[T]>` of multi-byte
 ///     integers or arrays thereof as fixed-width little-endian elements with a single bulk copy.
+///     May be combined with `min_length` and/or `max_length`.
+///   - `#[fxfs_serialize(min_length = <usize const expr>, max_length = <usize const expr>)]`:
+///     enforces `min_length <= len <= max_length` (either bound may be omitted, defaulting to `0`
+///     and `usize::MAX`) during serialization and deserialization for any type implementing
+///     `::fxfs_serialization::bounded::BoundedLength` (such as `String`, `Vec<T>`, `Box<[T]>`, or
+///     `CasefoldString`), or for a `with = "fixed_slice"` field, tightening
+///     `SERIALIZED_SIZE_BOUNDS`, keeping varint wire encoding unchanged, and recording the bounds
+///     in the field's fingerprint (`Bounded<T,MIN..=MAX>`, `Bounded<T,MIN..>`, or
+///     `Bounded<T,..=MAX>`). Cannot be combined with `with = "fixed"` or custom `with` modules.
 ///   - `#[fxfs_serialize(with = "path::to::mod")]`: delegates field serialization, deserialization,
 ///     size calculation, and fingerprinting to functions in `path::to::mod`. The module must
 ///     expose:
+///     - `const fn serialized_size_bounds<T>() -> SerializedSizeBounds`
 ///     - `serialize_into<W: Writer>(value: &T, writer: &mut W) -> Result<(), SerializeError>`
 ///     - `deserialize_from<R: Reader>(reader: &mut R) -> Result<T, DeserializeError>`
 ///     - `serialized_size(value: &T) -> u64`
 ///     - `fingerprint<T>() -> String` (invoked as `path::to::mod::fingerprint::<FieldType>()`, so
-///       `fingerprint` must accept one type parameter even for monomorphic adapters)
+///       `serialized_size_bounds` and `fingerprint` each accept one type parameter even for
+///       monomorphic adapters)
 #[proc_macro_derive(FxfsSerialization, attributes(fxfs_serialize))]
 pub fn derive_fxfs_serialization(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -62,34 +80,56 @@ fn derive_fxfs_serialization_impl(input: &DeriveInput) -> syn::Result<TokenStrea
     }
 }
 
-/// Kind of `#[fxfs_serialize(with = "...")]` encoding on a field.
-enum WithAttr {
-    /// `with = "fixed"` (`::fxfs_serialization::fixed`).
-    Fixed(syn::Path),
-    /// `with = "fixed_slice"` (`::fxfs_serialization::fixed_slice`).
-    FixedSlice(syn::Path),
-    /// Custom module path `with = "path::to::mod"`.
+/// Validated `#[fxfs_serialize(...)]` encoding for a struct or enum variant field.
+enum FieldEncoding {
+    /// Default `FxfsSerialization` encoding with no length bounds.
+    Default,
+    /// Default `BoundedLength` encoding with at least one of `min_length` / `max_length`.
+    Bounded(LengthBounds),
+    /// Fixed-width little-endian scalar/array encoding (`with = "fixed"`).
+    Fixed,
+    /// Fixed-width little-endian slice encoding (`with = "fixed_slice"`), optionally
+    /// length-bounded.
+    FixedSlice(Option<LengthBounds>),
+    /// Custom encoding module (`with = "path::to::mod"`).
     Custom(syn::Path),
 }
 
-impl WithAttr {
-    /// Returns the module path providing the field serialization functions.
-    fn mod_path(&self) -> &syn::Path {
-        match self {
-            Self::Fixed(p) | Self::FixedSlice(p) | Self::Custom(p) => p,
-        }
+/// Validated `min_length` / `max_length` const-expression bounds on a field.
+struct LengthBounds {
+    /// Optional compile-time minimum length selected via `#[fxfs_serialize(min_length = ...)]`.
+    min_length: Option<syn::Expr>,
+    /// Optional compile-time maximum length selected via `#[fxfs_serialize(max_length = ...)]`.
+    max_length: Option<syn::Expr>,
+}
+
+impl LengthBounds {
+    /// Returns `(min_len, max_len)` const-generic argument tokens, defaulting omitted bounds to
+    /// `0usize` and `usize::MAX`.
+    fn tokens(&self) -> (TokenStream, TokenStream) {
+        let min_len = match &self.min_length {
+            Some(expr) => quote! { { #expr } },
+            None => quote! { 0usize },
+        };
+        let max_len = match &self.max_length {
+            Some(expr) => quote! { { #expr } },
+            None => quote! { { ::core::primitive::usize::MAX } },
+        };
+        (min_len, max_len)
     }
 }
 
-/// Parsed `#[fxfs_serialize(...)]` attributes on a struct or enum variant field.
-struct FieldAttrs {
-    /// Optional encoding override selected via `#[fxfs_serialize(with = "...")]`.
-    with: Option<WithAttr>,
-}
+/// Parses and validates `#[fxfs_serialize(...)]` attributes on a struct or enum variant field.
+fn parse_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldEncoding> {
+    enum RawWith {
+        Fixed,
+        FixedSlice,
+        Custom(syn::Path),
+    }
 
-/// Parses `#[fxfs_serialize(...)]` attributes on a struct or enum variant field.
-fn parse_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
     let mut with = None;
+    let mut min_length = None;
+    let mut max_length = None;
     for attr in attrs {
         if attr.path().is_ident("fxfs_serialize") {
             let mut parsed_any = false;
@@ -102,13 +142,25 @@ fn parse_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
                     let value = meta.value()?;
                     let s: syn::LitStr = value.parse()?;
                     let parsed = match s.value().as_str() {
-                        "fixed" => WithAttr::Fixed(syn::parse_quote!(::fxfs_serialization::fixed)),
-                        "fixed_slice" => WithAttr::FixedSlice(syn::parse_quote!(
-                            ::fxfs_serialization::fixed_slice
-                        )),
-                        _ => WithAttr::Custom(s.parse::<syn::Path>()?),
+                        "fixed" => RawWith::Fixed,
+                        "fixed_slice" => RawWith::FixedSlice,
+                        _ => RawWith::Custom(s.parse::<syn::Path>()?),
                     };
                     with = Some(parsed);
+                } else if meta.path.is_ident("min_length") {
+                    if min_length.is_some() {
+                        return Err(meta.error("duplicate `min_length` attribute"));
+                    }
+                    let value = meta.value()?;
+                    let expr: syn::Expr = value.parse()?;
+                    min_length = Some(expr);
+                } else if meta.path.is_ident("max_length") {
+                    if max_length.is_some() {
+                        return Err(meta.error("duplicate `max_length` attribute"));
+                    }
+                    let value = meta.value()?;
+                    let expr: syn::Expr = value.parse()?;
+                    max_length = Some(expr);
                 } else {
                     return Err(meta.error("unrecognized fxfs_serialize attribute"));
                 }
@@ -122,7 +174,29 @@ fn parse_field_attrs(attrs: &[syn::Attribute]) -> syn::Result<FieldAttrs> {
             }
         }
     }
-    Ok(FieldAttrs { with })
+    let length_bounds = if min_length.is_some() || max_length.is_some() {
+        Some(LengthBounds { min_length, max_length })
+    } else {
+        None
+    };
+    match (with, length_bounds) {
+        (None, None) => Ok(FieldEncoding::Default),
+        (None, Some(bounds)) => Ok(FieldEncoding::Bounded(bounds)),
+        (Some(RawWith::Fixed), None) => Ok(FieldEncoding::Fixed),
+        (Some(RawWith::FixedSlice), bounds) => Ok(FieldEncoding::FixedSlice(bounds)),
+        (Some(RawWith::Custom(path)), None) => Ok(FieldEncoding::Custom(path)),
+        (Some(RawWith::Fixed | RawWith::Custom(_)), Some(bounds)) => {
+            let expr = bounds
+                .min_length
+                .as_ref()
+                .or(bounds.max_length.as_ref())
+                .expect("LengthBounds has at least one bound");
+            Err(syn::Error::new_spanned(
+                expr,
+                "`min_length`/`max_length` can only be combined with `with = \"fixed_slice\"`",
+            ))
+        }
+    }
 }
 
 /// Generated expressions for a single field.
@@ -130,14 +204,15 @@ struct FieldCalls {
     serialize_stmt: TokenStream,
     deserialize_expr: TokenStream,
     size_expr: TokenStream,
+    size_bounds_expr: TokenStream,
     fp_expr: TokenStream,
 }
 
 /// Builds the serialization, deserialization, size, and fingerprint expressions for a field of
 /// type `ty` accessed via `access`.
-fn field_calls(ty: &syn::Type, access: TokenStream, attrs: &FieldAttrs) -> FieldCalls {
-    match &attrs.with {
-        None => FieldCalls {
+fn field_calls(ty: &syn::Type, access: TokenStream, encoding: &FieldEncoding) -> FieldCalls {
+    match encoding {
+        FieldEncoding::Default => FieldCalls {
             serialize_stmt: quote! {
                 <#ty as ::fxfs_serialization::FxfsSerialization>::serialize_into(
                     #access,
@@ -150,12 +225,90 @@ fn field_calls(ty: &syn::Type, access: TokenStream, attrs: &FieldAttrs) -> Field
             size_expr: quote! {
                 <#ty as ::fxfs_serialization::FxfsSerialization>::serialized_size(#access)
             },
+            size_bounds_expr: quote! {
+                <#ty as ::fxfs_serialization::FxfsSerialization>::SERIALIZED_SIZE_BOUNDS
+            },
             fp_expr: quote! {
                 <#ty as ::fxfs_serialization::FxfsSerialization>::fingerprint()
             },
         },
-        Some(with_attr) => {
-            let mod_path = with_attr.mod_path();
+        FieldEncoding::Bounded(bounds) => {
+            let (min_len, max_len) = bounds.tokens();
+            FieldCalls {
+                serialize_stmt: quote! {
+                    <#ty as ::fxfs_serialization::bounded::BoundedLength>::serialize_bounded::<
+                        #min_len,
+                        #max_len,
+                        _,
+                    >(#access, __writer)?;
+                },
+                deserialize_expr: quote! {
+                    <#ty as ::fxfs_serialization::bounded::BoundedLength>::deserialize_bounded::<
+                        #min_len,
+                        #max_len,
+                        _,
+                    >(__reader)?
+                },
+                size_expr: quote! {
+                    <#ty as ::fxfs_serialization::FxfsSerialization>::serialized_size(#access)
+                },
+                size_bounds_expr: quote! {
+                    ::fxfs_serialization::bounded::serialized_size_bounds::<
+                        #ty,
+                        #min_len,
+                        #max_len,
+                    >()
+                },
+                fp_expr: quote! {
+                    ::fxfs_serialization::bounded::fingerprint::<#ty, #min_len, #max_len>()
+                },
+            }
+        }
+        FieldEncoding::FixedSlice(Some(bounds)) => {
+            let (min_len, max_len) = bounds.tokens();
+            FieldCalls {
+                serialize_stmt: quote! {
+                    ::fxfs_serialization::fixed_slice::serialize_into_bounded::<
+                        #ty,
+                        #min_len,
+                        #max_len,
+                        _,
+                    >(#access, __writer)?;
+                },
+                deserialize_expr: quote! {
+                    ::fxfs_serialization::fixed_slice::deserialize_from_bounded::<
+                        #ty,
+                        #min_len,
+                        #max_len,
+                        _,
+                    >(__reader)?
+                },
+                size_expr: quote! {
+                    ::fxfs_serialization::fixed_slice::serialized_size(#access)
+                },
+                size_bounds_expr: quote! {
+                    ::fxfs_serialization::fixed_slice::serialized_size_bounds_bounded::<
+                        #ty,
+                        #min_len,
+                        #max_len,
+                    >()
+                },
+                fp_expr: quote! {
+                    ::fxfs_serialization::fixed_slice::fingerprint_bounded::<
+                        #ty,
+                        #min_len,
+                        #max_len,
+                    >()
+                },
+            }
+        }
+        FieldEncoding::Fixed | FieldEncoding::FixedSlice(None) | FieldEncoding::Custom(_) => {
+            let mod_path = match encoding {
+                FieldEncoding::Fixed => quote! { ::fxfs_serialization::fixed },
+                FieldEncoding::FixedSlice(None) => quote! { ::fxfs_serialization::fixed_slice },
+                FieldEncoding::Custom(path) => quote! { #path },
+                _ => unreachable!(),
+            };
             FieldCalls {
                 serialize_stmt: quote! {
                     #mod_path::serialize_into(#access, __writer)?;
@@ -165,6 +318,9 @@ fn field_calls(ty: &syn::Type, access: TokenStream, attrs: &FieldAttrs) -> Field
                 },
                 size_expr: quote! {
                     #mod_path::serialized_size(#access)
+                },
+                size_bounds_expr: quote! {
+                    #mod_path::serialized_size_bounds::<#ty>()
                 },
                 fp_expr: quote! {
                     #mod_path::fingerprint::<#ty>()
@@ -259,35 +415,43 @@ fn type_uses_any_param(ty: &Type, declared: &HashSet<Ident>) -> bool {
     !found.is_empty()
 }
 
-/// Records the trait bounds required for a single field of type `ty` with attributes `attrs`.
+/// Records the trait bounds required for a single field of type `ty` with encoding `encoding`.
 ///
-/// - Fields without `with` add `FxfsSerialization` bounds to any referenced declared type params.
+/// - Fields without `with` add `FxfsSerialization` bounds to any referenced declared type params
+///   (or a `BoundedLength` where-clause predicate when `min_length`/`max_length` is set).
 /// - Fields with `with = "fixed"` or `with = "fixed_slice"` whose type references a declared type
 ///   param add a where-clause predicate for `Fixed` or `FixedSlice` on `ty` instead.
 /// - Fields with a custom `with` module add no automatic bounds so foreign types can be adapted.
 fn record_field_bounds(
     ty: &Type,
-    attrs: &FieldAttrs,
+    encoding: &FieldEncoding,
     declared: &HashSet<Ident>,
     bounds: &mut TraitBounds,
 ) {
-    match &attrs.with {
-        None => collect_type_params(ty, declared, &mut bounds.fxfs_params),
-        Some(WithAttr::Fixed(_)) => {
+    match encoding {
+        FieldEncoding::Fixed => {
             if type_uses_any_param(ty, declared) {
                 bounds
                     .extra_predicates
                     .push(syn::parse_quote!(#ty: ::fxfs_serialization::fixed::Fixed));
             }
         }
-        Some(WithAttr::FixedSlice(_)) => {
+        FieldEncoding::FixedSlice(_) => {
             if type_uses_any_param(ty, declared) {
                 bounds
                     .extra_predicates
                     .push(syn::parse_quote!(#ty: ::fxfs_serialization::fixed_slice::FixedSlice));
             }
         }
-        Some(WithAttr::Custom(_)) => {}
+        FieldEncoding::Custom(_) => {}
+        FieldEncoding::Bounded(_) => {
+            if type_uses_any_param(ty, declared) {
+                bounds
+                    .extra_predicates
+                    .push(syn::parse_quote!(#ty: ::fxfs_serialization::bounded::BoundedLength));
+            }
+        }
+        FieldEncoding::Default => collect_type_params(ty, declared, &mut bounds.fxfs_params),
     }
 }
 
@@ -333,6 +497,8 @@ struct ProcessedFields {
     construct_expr: TokenStream,
     /// Expressions computing the serialized byte size of each field.
     size_exprs: Vec<TokenStream>,
+    /// Expressions computing the compile-time [`SerializedSizeBounds`] of each field.
+    size_bounds_exprs: Vec<TokenStream>,
     /// Statements that append each field's fingerprint fragment (`name:Type` for named fields or
     /// `Type` for unnamed fields) to `__s`.
     fp_fields: Vec<TokenStream>,
@@ -364,6 +530,7 @@ fn process_fields(
     let mut serialize_stmts = Vec::new();
     let mut deser_inits = Vec::new();
     let mut size_exprs = Vec::new();
+    let mut size_bounds_exprs = Vec::new();
     let mut fp_fields = Vec::new();
 
     match fields {
@@ -371,15 +538,20 @@ fn process_fields(
             for (i, field) in named.named.iter().enumerate() {
                 let name = field.ident.as_ref().unwrap();
                 let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
-                let attrs = parse_field_attrs(&field.attrs)?;
-                record_field_bounds(&field.ty, &attrs, declared, bounds);
+                let encoding = parse_field_attrs(&field.attrs)?;
+                record_field_bounds(&field.ty, &encoding, declared, bounds);
                 let access = if is_struct {
                     quote! { &self.#name }
                 } else {
                     quote! { #bind }
                 };
-                let FieldCalls { serialize_stmt, deserialize_expr, size_expr, fp_expr } =
-                    field_calls(&field.ty, access, &attrs);
+                let FieldCalls {
+                    serialize_stmt,
+                    deserialize_expr,
+                    size_expr,
+                    size_bounds_expr,
+                    fp_expr,
+                } = field_calls(&field.ty, access, &encoding);
 
                 patterns.push(quote! { #name: ref #bind });
                 serialize_stmts.push(serialize_stmt);
@@ -387,6 +559,7 @@ fn process_fields(
                     #name: #deserialize_expr
                 });
                 size_exprs.push(size_expr);
+                size_bounds_exprs.push(size_bounds_expr);
                 let name_prefix = format!("{name}:");
                 fp_fields.push(quote! {
                     __s.push_str(#name_prefix);
@@ -394,36 +567,57 @@ fn process_fields(
                 });
             }
             let construct_expr = quote! { #ctor_path { #(#deser_inits),* } };
-            Ok(ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields })
+            Ok(ProcessedFields {
+                patterns,
+                serialize_stmts,
+                construct_expr,
+                size_exprs,
+                size_bounds_exprs,
+                fp_fields,
+            })
         }
         Fields::Unnamed(unnamed) => {
             for (i, field) in unnamed.unnamed.iter().enumerate() {
                 let idx = Index::from(i);
                 let bind = Ident::new(&format!("__f{i}"), proc_macro2::Span::call_site());
-                let attrs = parse_field_attrs(&field.attrs)?;
-                record_field_bounds(&field.ty, &attrs, declared, bounds);
+                let encoding = parse_field_attrs(&field.attrs)?;
+                record_field_bounds(&field.ty, &encoding, declared, bounds);
                 let access = if is_struct {
                     quote! { &self.#idx }
                 } else {
                     quote! { #bind }
                 };
-                let FieldCalls { serialize_stmt, deserialize_expr, size_expr, fp_expr } =
-                    field_calls(&field.ty, access, &attrs);
+                let FieldCalls {
+                    serialize_stmt,
+                    deserialize_expr,
+                    size_expr,
+                    size_bounds_expr,
+                    fp_expr,
+                } = field_calls(&field.ty, access, &encoding);
 
                 patterns.push(quote! { ref #bind });
                 serialize_stmts.push(serialize_stmt);
                 deser_inits.push(deserialize_expr);
                 size_exprs.push(size_expr);
+                size_bounds_exprs.push(size_bounds_expr);
                 fp_fields.push(quote! { __s.push_str(&#fp_expr); });
             }
             let construct_expr = quote! { #ctor_path(#(#deser_inits),*) };
-            Ok(ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields })
+            Ok(ProcessedFields {
+                patterns,
+                serialize_stmts,
+                construct_expr,
+                size_exprs,
+                size_bounds_exprs,
+                fp_fields,
+            })
         }
         Fields::Unit => Ok(ProcessedFields {
             patterns,
             serialize_stmts,
             construct_expr: ctor_path,
             size_exprs,
+            size_bounds_exprs,
             fp_fields,
         }),
     }
@@ -436,8 +630,14 @@ fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStr
     let declared = declared_type_params(&input.generics);
     let mut bounds = TraitBounds::default();
 
-    let ProcessedFields { serialize_stmts, construct_expr, size_exprs, fp_fields, .. } =
-        process_fields(&data.fields, quote! { Self }, true, &declared, &mut bounds)?;
+    let ProcessedFields {
+        serialize_stmts,
+        construct_expr,
+        size_exprs,
+        size_bounds_exprs,
+        fp_fields,
+        ..
+    } = process_fields(&data.fields, quote! { Self }, true, &declared, &mut bounds)?;
 
     let generics = add_trait_bounds(input.generics.clone(), bounds);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
@@ -462,6 +662,9 @@ fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStr
         impl #impl_generics ::fxfs_serialization::FxfsSerialization
             for #ident #ty_generics #where_clause
         {
+            const SERIALIZED_SIZE_BOUNDS: ::fxfs_serialization::SerializedSizeBounds =
+                ::fxfs_serialization::SerializedSizeBounds::ZERO #(.add(#size_bounds_exprs))*;
+
             #[inline]
             fn serialize_into<__FxfsWriter: ::fxfs_serialization::Writer>(
                 &self,
@@ -480,7 +683,14 @@ fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStr
 
             #[inline]
             fn serialized_size(&self) -> u64 {
-                #size_body
+                if let ::core::option::Option::Some(__fixed) =
+                    <Self as ::fxfs_serialization::FxfsSerialization>::SERIALIZED_SIZE_BOUNDS
+                        .fixed_size()
+                {
+                    __fixed as u64
+                } else {
+                    #size_body
+                }
             }
 
             fn fingerprint() -> ::std::string::String {
@@ -490,11 +700,33 @@ fn handle_struct(input: &DeriveInput, data: &DataStruct) -> syn::Result<TokenStr
     })
 }
 
+/// Returns the `SCREAMING_SNAKE_CASE` `*_SERIALIZED_SIZE_BOUNDS` constant name for enum variant
+/// `var_name`, stripping any `r#` raw-identifier prefix and preserving leading underscores before
+/// delegating to `heck`.
+///
+/// Preserving leading underscores prevents `heck` from turning valid Rust identifiers like `_64Bit`
+/// or `_0` into invalid leading-digit identifiers (`64BIT_...`) that would panic in `Ident::new`,
+/// and avoids collisions between variants such as `Foo` and `_Foo`.
+fn variant_size_bounds_const_name(var_name: &Ident) -> String {
+    let raw = var_name.to_string();
+    let stripped = raw.strip_prefix("r#").unwrap_or(&raw);
+    let leading_underscores = stripped.len() - stripped.trim_start_matches('_').len();
+    format!(
+        "{}{}_SERIALIZED_SIZE_BOUNDS",
+        &stripped[..leading_underscores],
+        heck::AsShoutySnakeCase(&stripped[leading_underscores..]),
+    )
+}
+
 /// Generates the `FxfsSerialization` implementation for an enum.
 ///
 /// Enum variants are numbered sequentially (`0u8`, `1u8`, ...) in declaration order up to tag
 /// `250` (at most 251 variants) and encoded as a single `u8` tag followed by the variant's fields,
 /// matching single-byte `bincode` `u32` varint tags without varint decoding overhead.
+///
+/// For each non-skipped variant, an inherent `<SCREAMING_SNAKE_VARIANT>_SERIALIZED_SIZE_BOUNDS`
+/// associated constant (matching the enum's visibility) is also generated with the variant's
+/// serialized size bounds including its 1-byte discriminant.
 ///
 /// Variants annotated with `#[fxfs_serialize(skip)]` retain their position in the discriminant
 /// sequence so that subsequent variants keep their on-disk tags, but attempting to serialize or
@@ -510,12 +742,16 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
         ));
     }
     let ident = &input.ident;
+    let vis = &input.vis;
     let declared = declared_type_params(&input.generics);
     let mut bounds = TraitBounds::default();
 
     let mut serialize_arms = Vec::new();
     let mut deserialize_arms = Vec::new();
     let mut size_arms = Vec::new();
+    let mut variant_const_idents = Vec::new();
+    let mut variant_bounds_consts = Vec::new();
+    let mut seen_const_names = HashSet::new();
     let mut variant_fps: Vec<Option<TokenStream>> = Vec::new();
 
     for (tag, variant) in data.variants.iter().enumerate() {
@@ -572,14 +808,42 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
             continue;
         }
 
-        let ProcessedFields { patterns, serialize_stmts, construct_expr, size_exprs, fp_fields } =
-            process_fields(
-                &variant.fields,
-                quote! { Self::#var_name },
-                false,
-                &declared,
-                &mut bounds,
-            )?;
+        let ProcessedFields {
+            patterns,
+            serialize_stmts,
+            construct_expr,
+            size_exprs,
+            size_bounds_exprs,
+            fp_fields,
+        } = process_fields(
+            &variant.fields,
+            quote! { Self::#var_name },
+            false,
+            &declared,
+            &mut bounds,
+        )?;
+        let const_name = variant_size_bounds_const_name(var_name);
+        if !seen_const_names.insert(const_name.clone()) {
+            return Err(syn::Error::new_spanned(
+                var_name,
+                format!("duplicate generated variant size-bounds constant `{const_name}`"),
+            ));
+        }
+        let const_ident = Ident::new(&const_name, var_name.span());
+        let doc = format!(
+            concat!(
+                "Serialized size bounds of the `{}::{}` variant ",
+                "(including its 1-byte discriminant).",
+            ),
+            ident, var_name,
+        );
+        variant_bounds_consts.push(quote! {
+            #[doc = #doc]
+            #vis const #const_ident: ::fxfs_serialization::SerializedSizeBounds =
+                ::fxfs_serialization::SerializedSizeBounds::fixed(1)
+                    #(.add(#size_bounds_exprs))*;
+        });
+        variant_const_idents.push(const_ident);
 
         let pat = match &variant.fields {
             Fields::Unit => quote! { Self::#var_name },
@@ -624,6 +888,23 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
     let generics = add_trait_bounds(input.generics.clone(), bounds);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
+    let size_bounds_const = match variant_const_idents.as_slice() {
+        [] => quote! { ::fxfs_serialization::SerializedSizeBounds::unbounded(1) },
+        [first, rest @ ..] => quote! {
+            Self::#first #(.union(Self::#rest))*
+        },
+    };
+    let variant_bounds_impl = if variant_bounds_consts.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #[allow(dead_code)]
+            impl #impl_generics #ident #ty_generics #where_clause {
+                #(#variant_bounds_consts)*
+            }
+        }
+    };
+
     // Trailing skipped variants do not affect earlier variant tags and are omitted from the
     // fingerprint to match `type-fprint`.
     while matches!(variant_fps.last(), Some(None)) {
@@ -642,10 +923,15 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
     };
 
     Ok(quote! {
+        #variant_bounds_impl
+
         #[automatically_derived]
         impl #impl_generics ::fxfs_serialization::FxfsSerialization
             for #ident #ty_generics #where_clause
         {
+            const SERIALIZED_SIZE_BOUNDS: ::fxfs_serialization::SerializedSizeBounds =
+                #size_bounds_const;
+
             #[inline]
             fn serialize_into<__FxfsWriter: ::fxfs_serialization::Writer>(
                 &self,
@@ -673,8 +959,15 @@ fn handle_enum(input: &DeriveInput, data: &DataEnum) -> syn::Result<TokenStream>
 
             #[inline]
             fn serialized_size(&self) -> u64 {
-                match *self {
-                    #(#size_arms)*
+                if let ::core::option::Option::Some(__fixed) =
+                    <Self as ::fxfs_serialization::FxfsSerialization>::SERIALIZED_SIZE_BOUNDS
+                        .fixed_size()
+                {
+                    __fixed as u64
+                } else {
+                    match *self {
+                        #(#size_arms)*
+                    }
                 }
             }
 
@@ -857,6 +1150,126 @@ mod tests {
             }
         });
         assert!(err.contains("duplicate `with` attribute"), "unexpected error: {err}");
+
+        let err = derive_err(quote! {
+            struct DupMinLenAttr {
+                #[fxfs_serialize(min_length = 1, min_length = 2)]
+                x: String,
+            }
+        });
+        assert!(err.contains("duplicate `min_length` attribute"), "unexpected error: {err}");
+
+        let err = derive_err(quote! {
+            struct DupMaxLenAttr {
+                #[fxfs_serialize(max_length = 10, max_length = 20)]
+                x: String,
+            }
+        });
+        assert!(err.contains("duplicate `max_length` attribute"), "unexpected error: {err}");
+
+        let err = derive_err(quote! {
+            struct WithFixedAndMaxLen {
+                #[fxfs_serialize(with = "fixed", max_length = 10)]
+                x: u64,
+            }
+        });
+        assert!(
+            err.contains(
+                "`min_length`/`max_length` can only be combined with `with = \"fixed_slice\"`"
+            ),
+            "unexpected error: {err}"
+        );
+
+        let err = derive_err(quote! {
+            struct WithCustomAndMinLen {
+                #[fxfs_serialize(with = "my_mod")]
+                #[fxfs_serialize(min_length = 1)]
+                x: Vec<u32>,
+            }
+        });
+        assert!(
+            err.contains(
+                "`min_length`/`max_length` can only be combined with `with = \"fixed_slice\"`"
+            ),
+            "unexpected error: {err}"
+        );
+
+        // Colliding generated SCREAMING_SNAKE_CASE variant size-bounds constant names fail cleanly.
+        let err = derive_err(quote! {
+            enum CollidingVariants {
+                IOError,
+                IoError,
+            }
+        });
+        assert!(
+            err.contains(
+                "duplicate generated variant size-bounds constant `IO_ERROR_SERIALIZED_SIZE_BOUNDS`"
+            ),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_variant_size_bounds_const_name() {
+        let name = |s: &str| {
+            let ident: Ident = syn::parse_str(s).unwrap();
+            variant_size_bounds_const_name(&ident)
+        };
+        assert_eq!(name("None"), "NONE_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("VerifiedAttribute"), "VERIFIED_ATTRIBUTE_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(
+            name("EncryptedCasefoldChild"),
+            "ENCRYPTED_CASEFOLD_CHILD_SERIALIZED_SIZE_BOUNDS"
+        );
+        assert_eq!(name("OverwritePartial"), "OVERWRITE_PARTIAL_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("DataChecksums"), "DATA_CHECKSUMS_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("Sha256"), "SHA256_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("Sha512"), "SHA512_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("F2fs"), "F2FS_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("FscryptInoLblk32File"), "FSCRYPT_INO_LBLK32_FILE_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("IOError"), "IO_ERROR_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("UTF8String"), "UTF8_STRING_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("r#Match"), "MATCH_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("_64Bit"), "_64BIT_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("_0"), "_0_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("_Foo"), "_FOO_SERIALIZED_SIZE_BOUNDS");
+        assert_eq!(name("__"), "___SERIALIZED_SIZE_BOUNDS");
+
+        // Ensure macro expansion succeeds without panicking in `Ident::new` for leading-underscore
+        // variants (including digit-prefixed stems and `Foo` / `_Foo` pairs).
+        let parsed: DeriveInput = syn::parse2(quote! {
+            enum UnderscoreVariants {
+                _64Bit,
+                _0(u32),
+                Foo,
+                _Foo,
+                __,
+            }
+        })
+        .unwrap();
+        assert!(derive_fxfs_serialization_impl(&parsed).is_ok());
+    }
+
+    #[test]
+    fn test_length_bound_const_exprs_accepted() {
+        let parsed: DeriveInput = syn::parse2(quote! {
+            struct BoundedFields {
+                #[fxfs_serialize(min_length = 1, max_length = 255)]
+                both: String,
+                #[fxfs_serialize(min_length = 1)]
+                min_only: String,
+                #[fxfs_serialize(max_length = MAX_XATTR_NAME_SIZE)]
+                max_only: Vec<u8>,
+                #[fxfs_serialize(min_length = 1, max_length = fio::MAX_PATH_LENGTH as usize)]
+                cast_expr: Box<[u8]>,
+                #[fxfs_serialize(with = "fixed_slice", max_length = 501)]
+                fixed_slice_max: Vec<u64>,
+                #[fxfs_serialize(with = "fixed_slice", min_length = 1, max_length = 8)]
+                fixed_slice_both: Box<[u32]>,
+            }
+        })
+        .unwrap();
+        assert!(derive_fxfs_serialization_impl(&parsed).is_ok());
     }
 
     #[test]

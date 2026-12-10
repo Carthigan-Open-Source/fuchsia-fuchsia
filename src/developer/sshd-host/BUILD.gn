@@ -82,12 +82,16 @@ if (is_fuchsia) {
       ":sshd_constants",
       "//sdk/lib/syslog/cpp",
       "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/zx",
     ]
     visibility = [
       ":*",
       "//src/developer/vsock-sshd-host:*",
     ]
-    public_deps = [ "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp" ]
+    public_deps = [
+      "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+      "//src/zircon/lib/zircon",
+    ]
   }
 }
 if (is_fuchsia) {
@@ -98,16 +102,21 @@ if (is_fuchsia) {
       ":authorized_keys",
       ":sshd_constants",
       "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/fdio",
-      "//sdk/lib/fit",
     ]
     public_deps = [
       "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
       "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+      "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
       "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
       "//sdk/lib/async",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/component/incoming/cpp",
+      "//sdk/lib/fidl/cpp/wire",
+      "//sdk/lib/fit",
+      "//sdk/lib/syslog/cpp",
       "//src/lib/fsl",
       "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zx",
@@ -121,8 +130,10 @@ if (is_fuchsia) {
     deps = [
       ":authorized_keys",
       ":lib",
+      "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
+      "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/fdio",
       "//sdk/lib/syslog/cpp",
     ]
@@ -138,12 +149,19 @@ if (is_fuchsia) {
       ":sshd_constants",
       "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
       "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp_testing",
+      "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+      "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+      "//sdk/fidl/fuchsia.component.resolution:fuchsia.component.resolution_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async-loop:async-loop-default",
       "//sdk/lib/sys/cpp",
       "//sdk/lib/sys/cpp/testing:cpp",
       "//src/lib/fxl/test:gtest_main",
       "//src/lib/testing/loop_fixture",
+      "//src/zircon/lib/zircon",
+      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zx",
     ]
     testonly = true

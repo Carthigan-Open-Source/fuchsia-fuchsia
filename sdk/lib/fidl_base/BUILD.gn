@@ -38,9 +38,10 @@ source_set("fidl_txn_header") {
   public_configs = [ ":fidl_base.config" ]
   visibility = [
     ":*",
+    "//sdk/lib/ld:*",
     "//zircon/system/ulib/ldmsg/*",
   ]
-  public_deps = [ "//src/zircon/lib/zircon" ]
+  public_deps = [ "//src/zircon/lib/zircon:headers" ]
 }
 
 sdk_source_set("fidl_base") {

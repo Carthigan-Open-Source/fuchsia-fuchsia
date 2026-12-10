@@ -48,6 +48,9 @@ zx_library("synchronous-executor") {
     "//src/devices/usb/drivers/usb-hub:*",
     "//src/devices/usb/drivers/xhci:*",
   ]
-  public_deps = [ "//sdk/lib/fit-promise" ]
+  public_deps = [
+    "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
+  ]
   sdk = "source"
 }

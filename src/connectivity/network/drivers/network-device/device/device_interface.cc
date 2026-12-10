@@ -290,6 +290,14 @@ zx_status_t DeviceInterface::Init(std::unique_ptr<NetworkDeviceImplBinder>&& bin
     return tx_queue.status_value();
   }
   tx_queue_ = std::move(tx_queue.value());
+  // From here on the queues' threads are running. ~TxQueue and ~RxQueue assert (in release builds
+  // too) that JoinThread was called, so the failures below must stop them before returning.
+  auto join_queues = fit::defer([this] {
+    if (rx_queue_) {
+      rx_queue_->JoinThread();
+    }
+    tx_queue_->JoinThread();
+  });
 
   zx::result rx_queue = RxQueue::Create(this);
   if (rx_queue.is_error()) {
@@ -311,6 +319,11 @@ zx_status_t DeviceInterface::Init(std::unique_ptr<NetworkDeviceImplBinder>&& bin
     LOGF_ERROR("init: CreateEndpoints failed: %s", endpoints.status_string());
     return endpoints.status_value();
   }
+  // TODO(https://fxbug.dev/592668228): Once the bindings below exist, their callbacks capture
+  // `this` and must run before this object can be destroyed, which an error return does not wait
+  // for. Until that is handled, a failure from here on keeps asserting in the queues' destructors
+  // rather than risk a use-after-free.
+  join_queues.cancel();
   ifc_binding_ = fdf::BindServer(
       dispatchers_.ifc_->get(), std::move(endpoints->server), this,
       [this](DeviceInterface*, fidl::UnbindInfo, fdf::ServerEnd<netdriver::NetworkDeviceIfc>) {

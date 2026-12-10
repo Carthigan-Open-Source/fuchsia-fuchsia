@@ -44,23 +44,25 @@ Flags:
 }
 
 type testsharderFlags struct {
-	buildDir                    string
-	checkoutDir                 string
-	outputFile                  string
-	modifiersPath               string
-	affectedTestsPath           string
-	affectedTestsMaxAttempts    int
-	affectedOnly                bool
-	skipUnaffected              bool
-	preserveTestOrder           bool
-	productBundleOverride       string
-	testsharderParamsFile       string
-	depsFile                    string
-	ignoreMultiplyIsolatedLimit bool
-	allowedDeviceTypes          flagmisc.StringsValue
-	allowedHostDeviceTypes      flagmisc.StringsValue
-	botDimensionsOverride       flagmisc.StringMapValue
-	randomOrderInShardsSeed     uint64
+	buildDir                             string
+	checkoutDir                          string
+	outputFile                           string
+	modifiersPath                        string
+	affectedTestsPath                    string
+	affectedTestsMaxAttempts             int
+	affectedOnly                         bool
+	skipUnaffected                       bool
+	preserveTestOrder                    bool
+	productBundleOverride                string
+	testsharderParamsFile                string
+	depsFile                             string
+	ignoreMultiplyIsolatedLimit          bool
+	allowedDeviceTypes                   flagmisc.StringsValue
+	allowedHostDeviceTypes               flagmisc.StringsValue
+	botDimensionsOverride                flagmisc.StringMapValue
+	randomOrderInShardsSeed              uint64
+	randomShardPartitioningSeed          uint64
+	randomShardPartitioningJitterPercent int
 }
 
 func parseFlags() testsharderFlags {
@@ -82,6 +84,8 @@ func parseFlags() testsharderFlags {
 	flag.Var(&flags.allowedHostDeviceTypes, "allowed-host-device-type", "the host device types to run tests on.")
 	flag.Var(&flags.botDimensionsOverride, "bot-dimension", "swarming dimension of the bot to run tests on: id, pool, etc. Set a key-value pair (e.g., -bot-dimension key=value). Can be repeated.")
 	flag.Uint64Var(&flags.randomOrderInShardsSeed, "random-order-in-shards-seed", 0, "seed for randomizing test order within shards (0 means no randomization)")
+	flag.Uint64Var(&flags.randomShardPartitioningSeed, "random-shard-partitioning-seed", 0, "seed for randomizing the division of tests into shards (0 means no randomization)")
+	flag.IntVar(&flags.randomShardPartitioningJitterPercent, "random-shard-partitioning-jitter-percent", 15, "percentage of jitter to apply to test durations when randomizing shard partitioning (0 to 100)")
 
 	flag.Usage = usage
 
@@ -191,6 +195,10 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		return fmt.Errorf("--preserve-order only has effect if used with both --affected-only and --skip-unaffected.")
 	} else if flags.preserveTestOrder && (flags.affectedTestsPath != "" || flags.modifiersPath == "") {
 		return fmt.Errorf("--preserve-order only has effect when used with the --modifiers file")
+	}
+
+	if flags.randomShardPartitioningJitterPercent < 0 || flags.randomShardPartitioningJitterPercent > 100 {
+		return fmt.Errorf("-random-shard-partitioning-jitter-percent must be between 0 and 100, got %d", flags.randomShardPartitioningJitterPercent)
 	}
 
 	perTestTimeout := params.PerTestTimeout.AsDuration()
@@ -376,7 +384,7 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		maxShardsPerEnv = 1
 	}
 	var newTargetDuration time.Duration
-	shards, newTargetDuration = testsharder.WithTargetDuration(shards, targetDuration, int(params.TargetTestCount), int(params.MaxShardSize), maxShardsPerEnv, testDurations)
+	shards, newTargetDuration = testsharder.WithTargetDuration(shards, targetDuration, int(params.TargetTestCount), int(params.MaxShardSize), maxShardsPerEnv, testDurations, flags.randomShardPartitioningSeed, flags.randomShardPartitioningJitterPercent)
 
 	// Add the multiplied shards back into the list of shards to run.
 	if newTargetDuration > targetDuration {
@@ -440,7 +448,7 @@ func execute(ctx context.Context, flags testsharderFlags, params *proto.Params, 
 		if pbPath == "" {
 			return fmt.Errorf("product bundle %s is not included in the product_bundles.json manifest", s.ProductBundle)
 		}
-		if err := testsharder.AddImageDeps(ctx, s, flags.buildDir, pbPath, ffxPath); err != nil {
+		if err := testsharder.AddImageDeps(ctx, s, flags.buildDir, pbPath, ffxPath, params.UseStaticBootloader); err != nil {
 			return err
 		}
 	}

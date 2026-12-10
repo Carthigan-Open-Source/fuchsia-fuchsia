@@ -13,10 +13,7 @@ load(
     "@fuchsia_rules_common//packages:providers.bzl",
     "FuchsiaPackageInfo",
     "PackagedRuntimeInfo",
-)
-load(
-    "//build/bazel/rules/packages:providers.bzl",
-    "BinaryRuntimeInfo",
+    "TransitionedBinaryInfo",
 )
 
 visibility("private")
@@ -35,14 +32,19 @@ def _uninstrumented_binary_runtime_info_test_impl(ctx):
 
     asserts.true(
         env,
-        BinaryRuntimeInfo in target,
-        "Expected BinaryRuntimeInfo on fx_cc_binary(disable_instrumentation = True).",
+        TransitionedBinaryInfo in target,
+        "Expected TransitionedBinaryInfo on fx_cc_binary(disable_instrumentation = True).",
     )
-    runtime_info = target[BinaryRuntimeInfo]
+    packaging_info = target[TransitionedBinaryInfo].packaging_info
+    asserts.true(
+        env,
+        packaging_info != None,
+        "Expected TransitionedBinaryInfo.packaging_info on fx_cc_binary(disable_instrumentation = True).",
+    )
     asserts.equals(
         env,
         "lib",
-        runtime_info.shared_lib_dest,
+        packaging_info.shared_lib_dest,
         "Expected uninstrumented shared_lib_dest 'lib' under outer ASan config.",
     )
     if env.failures:
@@ -97,6 +99,15 @@ def _uninstrumented_packaged_binary_test_impl(ctx):
     ]
     all_dests = binary_unstripped_dests + runtime_unstripped_dests + runtime_resource_dests
 
+    if ctx.attr.expected_bin_dest:
+        asserts.true(
+            env,
+            ctx.attr.expected_bin_dest in binary_unstripped_dests,
+            "Expected '{}' in FuchsiaUnstrippedBinariesInfo, got: {}".format(
+                ctx.attr.expected_bin_dest,
+                binary_unstripped_dests,
+            ),
+        )
     asserts.true(
         env,
         "lib/ld.so.1" in runtime_unstripped_dests,
@@ -107,12 +118,16 @@ def _uninstrumented_packaged_binary_test_impl(ctx):
         "lib/libc++.so.2" in runtime_resource_dests,
         "Expected uninstrumented lib/libc++.so.2 in runtime package resources, got: {}".format(runtime_resource_dests),
     )
-    asan_dests = [d for d in all_dests if "asan" in d]
+    sanitizer_dests = [
+        d
+        for d in all_dests
+        if any([tag in d for tag in ("asan", "hwasan", "ubsan")])
+    ]
     asserts.equals(
         env,
         [],
-        asan_dests,
-        "Expected no ASan runtime paths for uninstrumented fx_packaged_binary, got: {}".format(asan_dests),
+        sanitizer_dests,
+        "Expected no sanitizer runtime paths for uninstrumented fx_packaged_binary, got: {}".format(sanitizer_dests),
     )
     if env.failures:
         fail("\n".join(env.failures))
@@ -120,6 +135,9 @@ def _uninstrumented_packaged_binary_test_impl(ctx):
 
 uninstrumented_packaged_binary_test = analysistest.make(
     _uninstrumented_packaged_binary_test_impl,
+    attrs = {
+        "expected_bin_dest": attr.string(default = ""),
+    },
     config_settings = {
         _PLATFORMS_FLAG: _TEST_PLATFORM,
         _ENABLED_FEATURES_FLAG: ["asan"],

@@ -27,22 +27,34 @@ use starnix_core::vfs::{
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
-    OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
+    OverlayFsCopyUpParentLock, OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
+    WriteProofToken,
 };
 use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTSUP, Errno};
+use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTEMPTY, ENOTSUP, Errno};
 use starnix_uapi::file_mode::{FileMode, mode};
+use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 // Name and value for the xattr used to mark opaque directories in the upper FS.
 // See https://docs.kernel.org/filesystems/overlayfs.html#whiteouts-and-opaque-directories
 const OPAQUE_DIR_XATTR: &str = "trusted.overlay.opaque";
 const OPAQUE_DIR_XATTR_VALUE: &[u8] = b"y";
+
+/// Clones an underlying node's [`FsNodeInfo`] for the outer overlay node, clearing
+/// `pending_time_access_update` so the outer node does not retain a stale flag owned by the
+/// underlying node.
+fn clone_overlay_node_info(info: &FsNodeInfo) -> FsNodeInfo {
+    let mut cloned = info.clone();
+    cloned.pending_time_access_update = false;
+    cloned
+}
 
 #[derive(Clone)]
 struct DirEntryInfo {
@@ -222,6 +234,10 @@ struct OverlayNode {
     // `init_fs_node_for_child()` so copy-up promotion and `forget()` can update `stack.node_cache`.
     fs_node: OnceCell<WeakFsNodeHandle>,
 
+    // Serializes concurrent sibling copy-ups' `{ snapshot -> rename -> restore }` sequence on this
+    // parent directory so one sibling does not snapshot another's transient post-rename timestamps.
+    copy_up_parent_lock: LockDepMutex<(), OverlayFsCopyUpParentLock>,
+
     parent: Option<Arc<OverlayNode>>,
 }
 
@@ -245,6 +261,7 @@ impl OverlayNode {
             lower,
             upper_is_opaque: OnceCell::new(),
             fs_node: OnceCell::new(),
+            copy_up_parent_lock: LockDepMutex::new(()),
             parent,
         })
     }
@@ -266,7 +283,7 @@ impl OverlayNode {
         let entry = upper.as_ref().or(lower.as_ref()).expect("expect either lower or upper node");
         let underlying_node = &entry.entry().node;
         let ino = underlying_node.ino;
-        let info = underlying_node.info().clone();
+        let info = clone_overlay_node_info(&underlying_node.info());
         let flags = if underlying_node.has_no_privileges() {
             FsNodeFlags::HAS_NO_PRIVILEGES
         } else {
@@ -314,10 +331,9 @@ impl OverlayNode {
             let parent = self.parent.as_ref().expect("Parent is expected when upper is missing");
             let parent_upper = parent.ensure_upper(current_task, fs)?;
             let name = lower.entry.local_name(&RcuReadScope::new()).to_owned();
-            let info = {
-                let info = lower.entry.node.info();
-                info.clone()
-            };
+            let info = self
+                .as_mounter(current_task, || lower.entry.node.fetch_and_refresh_info(current_task))?
+                .clone();
             let cred = info.cred();
 
             let link_path = if info.mode.is_lnk() {
@@ -336,7 +352,7 @@ impl OverlayNode {
             let copy_up_creds = Arc::new(copy_up_creds);
             let mut staged_upper_node = None;
             let res = self.as_mounter(current_task, || {
-                self.stack.create_upper_entry(
+                self.stack.create_upper_entry_with_rename(
                     current_task,
                     parent_upper,
                     name.as_ref(),
@@ -362,44 +378,50 @@ impl OverlayNode {
                         })
                     },
                     |entry| {
-                        if link_path.is_none() {
-                            if info.mode.is_reg() {
-                                copy_file_content(current_task, lower, entry)?;
-                                if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
-                                    entry.entry().node.fetch_and_refresh_info(current_task)?;
-                                }
+                        let mut copy_up_attr_flags =
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY;
+                        if info.mode.is_reg() {
+                            copy_file_content(current_task, lower, entry)?;
+                            if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                                // Writing the copied payload can clear SUID/SGID on the backing
+                                // filesystem even if cached metadata still carries them.
+                                copy_up_attr_flags |= FsNodeAttrFlags::MODE;
                             }
-                            entry.entry().node.update_attributes(
-                                current_task,
-                                /* force = */ false,
-                                |node_info| {
-                                    node_info.uid = cred.uid;
-                                    node_info.gid = cred.gid;
+                        }
+                        entry.entry().node.update_attributes(
+                            current_task,
+                            copy_up_attr_flags,
+                            |node_info| {
+                                node_info.uid = cred.uid;
+                                node_info.gid = cred.gid;
+                                if link_path.is_none() {
                                     node_info.mode = info.mode;
-                                    Ok(())
-                                },
-                            )?;
-                            if info.mode.is_reg() {
-                                match lower.entry.node.get_xattr(
-                                    current_task,
-                                    &lower.mount,
-                                    XATTR_NAME_CAPS.to_bytes().into(),
-                                    usize::MAX,
-                                ) {
-                                    Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
-                                        current_task,
-                                        entry.mount(),
-                                        XATTR_NAME_CAPS.to_bytes().into(),
-                                        &caps,
-                                        XattrOp::Set,
-                                    )?,
-                                    Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
-                                    // Nothing to copy if the attribute is not set on the lower
-                                    // node, or if the lower filesystem does not support extended
-                                    // attributes.
-                                    Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
-                                    Err(err) => return Err(err),
                                 }
+                                node_info.time_access = info.time_access;
+                                node_info.time_modify = info.time_modify;
+                                Ok(())
+                            },
+                        )?;
+                        if info.mode.is_reg() {
+                            match lower.entry.node.get_xattr(
+                                current_task,
+                                &lower.mount,
+                                XATTR_NAME_CAPS.to_bytes().into(),
+                                usize::MAX,
+                            ) {
+                                Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
+                                    current_task,
+                                    entry.mount(),
+                                    XATTR_NAME_CAPS.to_bytes().into(),
+                                    &caps,
+                                    XattrOp::Set,
+                                )?,
+                                Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
+                                // Nothing to copy if the attribute is not set on the lower
+                                // node, or if the lower filesystem does not support extended
+                                // attributes.
+                                Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
+                                Err(err) => return Err(err),
                             }
                         }
                         if !info.mode.is_dir()
@@ -410,6 +432,38 @@ impl OverlayNode {
                             // outer `FsNode`.
                             self.stack.node_cache.insert(&entry.entry().node, outer);
                             staged_upper_node = Some(entry.entry().node.clone());
+                        }
+                        Ok(())
+                    },
+                    |rename| {
+                        // Serialize sibling copy-ups' `{ snapshot -> rename -> restore }` sequence
+                        // on `parent` so concurrent sibling copy-ups cannot snapshot a sibling's
+                        // transient post-rename `parent_upper` timestamps.
+                        // TODO(https://fxbug.dev/591937934): Concurrent non-copy-up mutations
+                        // directly modifying `parent_upper` can still interleave with this
+                        // best-effort restore.
+                        let _parent_copy_up_guard = parent.copy_up_parent_lock.lock();
+                        let parent_upper_times = parent_upper
+                            .entry()
+                            .node
+                            .fetch_and_refresh_info(current_task)
+                            .ok()
+                            .map(|parent_info| (parent_info.time_access, parent_info.time_modify));
+                        rename()?;
+                        if let Some((parent_atime, parent_mtime)) = parent_upper_times {
+                            // Linking the staged entry into `parent_upper` advances
+                            // `parent_upper`'s timestamps on the backing filesystem. Restore them
+                            // on a best-effort basis to match Linux overlayfs, still enforcing the
+                            // mounter's `dir { setattr }` check without failing copy-up if denied.
+                            let _ = parent_upper.entry().node.update_attributes(
+                                current_task,
+                                FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                                |node_info| {
+                                    node_info.time_access = parent_atime;
+                                    node_info.time_modify = parent_mtime;
+                                    Ok(())
+                                },
+                            );
                         }
                         Ok(())
                     },
@@ -906,8 +960,9 @@ impl FsNodeOps for OverlayNodeOps {
             // Work-around to ensure that mounter `getattr` access is required when a caller tries
             // to `stat()` a file.
             security::check_fs_node_getattr_access(current_task, underlying_node)?;
-            let real_info =
-                underlying_node.fetch_and_refresh_info_with_flags(current_task, flags)?.clone();
+            let real_info = clone_overlay_node_info(
+                &*underlying_node.fetch_and_refresh_info_with_flags(current_task, flags)?,
+            );
             let mut lock = info.write();
             *lock = real_info;
             Ok(LockDepWriteGuard::downgrade(lock))
@@ -927,42 +982,77 @@ impl FsNodeOps for OverlayNodeOps {
         current_task: &CurrentTask,
         new_info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
+        // Outer `FsNode::update_attributes` already verified mounter access via
+        // `OverlayNodeOps::check_setattr_access`; pass `FORCE` so we do not run the mounter's
+        // SELinux check (and emit duplicate audit records) a second time on `upper`.
+        const FORWARDED_ATTRS: FsNodeAttrFlags = FsNodeAttrFlags::TIME_MODIFY
+            .union(FsNodeAttrFlags::TIME_ACCESS)
+            .union(FsNodeAttrFlags::TIMES_NOW)
+            .union(FsNodeAttrFlags::MODE)
+            .union(FsNodeAttrFlags::UID)
+            .union(FsNodeAttrFlags::GID)
+            .union(FsNodeAttrFlags::RDEV);
+        let forwarded = (has & FORWARDED_ATTRS) | FsNodeAttrFlags::FORCE;
         self.node.as_mounter(current_task, || {
             let upper = self.node.ensure_upper(current_task, &node.fs())?.entry();
-            upper.node.update_attributes_with_flags(
-                current_task,
-                has & (FsNodeAttrFlags::FORCE
-                    | FsNodeAttrFlags::MODE
-                    | FsNodeAttrFlags::UID
-                    | FsNodeAttrFlags::GID
-                    | FsNodeAttrFlags::RDEV
-                    | FsNodeAttrFlags::TIME_ACCESS
-                    | FsNodeAttrFlags::TIME_MODIFY
-                    | FsNodeAttrFlags::TIMES_NOW),
-                |info| {
-                    if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
-                        info.time_modify = new_info.time_modify;
-                    }
-                    if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
-                        info.time_access = new_info.time_access;
-                    }
-                    if has.contains(FsNodeAttrFlags::MODE) {
-                        info.mode = new_info.mode;
-                    }
-                    if has.contains(FsNodeAttrFlags::UID) {
-                        info.uid = new_info.uid;
-                    }
-                    if has.contains(FsNodeAttrFlags::GID) {
-                        info.gid = new_info.gid;
-                    }
-                    if has.contains(FsNodeAttrFlags::RDEV) {
-                        info.rdev = new_info.rdev;
-                    }
-                    Ok(())
-                },
-            )
+            upper.node.update_attributes(current_task, forwarded, |info| {
+                if has.contains(FsNodeAttrFlags::TIME_MODIFY) {
+                    info.time_modify = new_info.time_modify;
+                }
+                if has.contains(FsNodeAttrFlags::TIME_ACCESS) {
+                    info.time_access = new_info.time_access;
+                }
+                if has.contains(FsNodeAttrFlags::MODE) {
+                    info.mode = new_info.mode;
+                }
+                if has.contains(FsNodeAttrFlags::UID) {
+                    info.uid = new_info.uid;
+                }
+                if has.contains(FsNodeAttrFlags::GID) {
+                    info.gid = new_info.gid;
+                }
+                if has.contains(FsNodeAttrFlags::RDEV) {
+                    info.rdev = new_info.rdev;
+                }
+                Ok(())
+            })
         })
+    }
+
+    fn update_atime(&self, _node: &FsNode) {
+        // Check `upper` first so lower-only reads avoid mount/superblock checks. Skip forwarding
+        // when either `upper`'s mount (e.g. a read-only bind mount) or `upper_fs`'s superblock is
+        // read-only, while keeping Linux's behavior of not inheriting `upper`'s `NOATIME` (and
+        // keeping `MountInfo::detached()` upper mounts working, since `detached()` only sets
+        // `NOATIME`).
+        if let Some(upper) = self.node.upper.get() {
+            if upper.mount().flags().contains(MountFlags::RDONLY)
+                || self
+                    .node
+                    .stack
+                    .upper_fs
+                    .options
+                    .flags
+                    .load(Ordering::Acquire)
+                    .contains(FileSystemFlags::RDONLY)
+            {
+                return;
+            }
+            upper.entry().node.ops().update_atime(&upper.entry().node);
+        }
+    }
+
+    fn update_ctime(&self, node: &FsNode) {
+        // Mirror `upper`'s already-updated `time_status_change` instead of sampling the clock a
+        // second time, so `overlay` never jumps ahead of `upper` and steps backwards on refresh.
+        if let Some(upper) = self.node.upper.get() {
+            let upper_ctime = upper.entry().node.info().time_status_change;
+            node.set_ctime(upper_ctime);
+        } else {
+            node.default_update_ctime();
+        }
     }
 
     fn append_lock_read<'a>(
@@ -987,27 +1077,21 @@ impl FsNodeOps for OverlayNodeOps {
         })
     }
 
-    fn check_truncate_access(
+    fn check_setattr_access(
         &self,
         node: &FsNode,
         current_task: &CurrentTask,
+        has: FsNodeAttrFlags,
         file: Option<&FileObject>,
         audit_context: security::Auditable<'_>,
     ) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
             if let Some(upper) = self.node.upper.get() {
-                upper.entry().node.check_truncate_access(current_task, file, audit_context)
+                upper.entry().node.check_setattr_access(current_task, has, file, audit_context)
             } else {
-                // Verify mounter write access against the overlay node without triggering copy-up
-                // on denial; if allowed, `append_lock_write()` copies the file up before
-                // truncation.
-                security::check_fs_node_setattr_access(
-                    current_task,
-                    node,
-                    FsNodeAttrFlags::SIZE,
-                    file,
-                    audit_context,
-                )
+                // Verify mounter access against the overlay node without triggering copy-up on
+                // denial; if allowed, the operation copies the file up before mutating it.
+                security::check_fs_node_setattr_access(current_task, node, has, file, audit_context)
             }
         })
     }
@@ -1245,6 +1329,15 @@ impl OverlayFile {
         std::mem::drop(upper_file);
         Ok(result)
     }
+
+    /// Returns the backing `FileHandle` to sync, or `Ok(None)` if the file has not been promoted
+    /// to the upper layer (skipping read-only lower layers, matching Linux overlayfs).
+    fn file_for_sync(&self, current_task: &CurrentTask) -> Result<Option<FileHandle>, Errno> {
+        if self.node.upper.get().is_none() {
+            return Ok(None);
+        }
+        self.backing_file(current_task).map(Some)
+    }
 }
 
 impl FileOps for OverlayFile {
@@ -1302,8 +1395,8 @@ impl FileOps for OverlayFile {
         // 3. Copy updated upper attributes (including size and any upper mode changes) back onto
         //    the overlay node even if the upper `fallocate` returns an error.
         let copy_upper_attr = || {
-            let real_info = upper_file.node().info().clone();
-            file.node().update_info(|info| *info = real_info);
+            let real_info = clone_overlay_node_info(&upper_file.node().info());
+            file.node().update_info(|info| **info = real_info);
             if upper_file.node().has_no_privileges() {
                 file.node().set_has_no_privileges_if_not_suid_or_sgid();
             }
@@ -1322,8 +1415,19 @@ impl FileOps for OverlayFile {
 
     fn sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
         self.node.as_mounter(current_task, || {
-            let file = self.backing_file(current_task)?;
-            file.ops().sync(&file, current_task)
+            if let Some(backing) = self.file_for_sync(current_task)? {
+                backing.ops().sync(&backing, current_task)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn data_sync(&self, _file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
+        self.node.as_mounter(current_task, || {
+            if let Some(backing) = self.file_for_sync(current_task)? {
+                backing.ops().data_sync(&backing, current_task)?;
+            }
+            Ok(())
         })
     }
 
@@ -1346,12 +1450,13 @@ impl FileOps for OverlayFile {
             // Note that the VMO returned here will not be updated if the file is promoted to upper
             // FS later. This is consistent with OverlayFS behavior on Linux, see
             // https://docs.kernel.org/filesystems/overlayfs.html#non-standard-behavior .
-            file.ops().get_memory(&file, current_task, length, prot)
+            file.get_memory(current_task, length, prot)
         })
     }
 
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        self.state.read().file().ops().supports_shared_mmap_write_upgrade()
+        let file = self.state.read().file().clone();
+        file.supports_shared_mmap_write_upgrade()
     }
 }
 
@@ -1485,7 +1590,7 @@ impl OverlayStack {
         });
 
         let root_node = OverlayNode::new(stack.clone(), Some(lower), Some(upper), None);
-        let root_info = root_node.main_entry().entry().node.info().clone();
+        let root_info = clone_overlay_node_info(&root_node.main_entry().entry().node.info());
         let fs = FileSystem::new(kernel, CacheMode::Uncached, OverlayFs { stack }, options)?;
         let root_ino = fs.allocate_ino();
         fs.create_root_with_info(root_ino, OverlayNodeOps { node: root_node }, root_info);
@@ -1596,6 +1701,30 @@ impl OverlayStack {
         FCreate: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
         FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
     {
+        self.create_upper_entry_with_rename(
+            current_task,
+            target_dir,
+            name,
+            try_create,
+            do_init,
+            |rename| rename(),
+        )
+    }
+
+    fn create_upper_entry_with_rename<FCreate, FInit, FRename>(
+        &self,
+        current_task: &CurrentTask,
+        target_dir: &ActiveEntry,
+        name: &FsStr,
+        try_create: FCreate,
+        do_init: FInit,
+        around_rename: FRename,
+    ) -> Result<ActiveEntry, Errno>
+    where
+        FCreate: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
+        FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
+        FRename: FnOnce(&mut dyn FnMut() -> Result<(), Errno>) -> Result<(), Errno>,
+    {
         let mut rng = rand::rng();
         let (temp_name, entry) = loop {
             let x: u64 = rng.random();
@@ -1609,16 +1738,19 @@ impl OverlayStack {
 
         do_init(&entry)
             .and_then(|()| {
-                DirEntry::rename(
-                    current_task,
-                    self.work.entry(),
-                    self.work.mount(),
-                    temp_name.as_ref(),
-                    target_dir.entry(),
-                    target_dir.mount(),
-                    name,
-                    RenameFlags::REPLACE_ANY,
-                )
+                let mut do_rename = || {
+                    DirEntry::rename(
+                        current_task,
+                        self.work.entry(),
+                        self.work.mount(),
+                        temp_name.as_ref(),
+                        target_dir.entry(),
+                        target_dir.mount(),
+                        name,
+                        RenameFlags::REPLACE_ANY,
+                    )
+                };
+                around_rename(&mut do_rename)
             })
             .map_err(|e| {
                 // Remove the temp entry in case of a failure.
@@ -1671,6 +1803,20 @@ impl OverlayStack {
         name: &FsStr,
         dir: ActiveEntry,
     ) -> Result<(), Errno> {
+        // Attempt `rmdir` directly first so an already-empty directory can be removed without
+        // opening or reading it.
+        match parent.entry().unlink(
+            current_task,
+            parent.mount(),
+            name,
+            UnlinkKind::Directory,
+            DirectoryMode::AllowAny,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.code, ENOTEMPTY | EEXIST) => {}
+            Err(err) => return Err(err),
+        }
+
         // Walk the subtree before modifying anything so any nested submount aborts cleanly with
         // `EBUSY` before partial unlinking, recording directories in pre-order (unlinked bottom-up
         // via `.rev()`).
@@ -1733,7 +1879,7 @@ impl OverlayStack {
             if work.entry().node.fetch_and_refresh_info(current_task)?.mode != mode!(IFDIR, 0o000) {
                 work.entry().node.update_attributes(
                     current_task,
-                    /* force = */ false,
+                    FsNodeAttrFlags::empty(),
                     |node_info| {
                         node_info.mode = mode!(IFDIR, 0o000);
                         Ok(())
@@ -1790,6 +1936,10 @@ impl FileSystemOps for OverlayFs {
 
     fn name(&self) -> &'static FsStr {
         "overlay".into()
+    }
+
+    fn manages_timestamps(&self) -> bool {
+        self.stack.upper_fs.manages_timestamps()
     }
 
     fn is_storage_backed(&self) -> bool {
@@ -1934,18 +2084,29 @@ mod test {
     use fidl_fuchsia_io as fio;
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
     use starnix_core::fs::fuchsia::RemoteFs;
-    use starnix_core::testing::spawn_kernel_and_run;
+    use starnix_core::mm::syscalls::do_mmap;
+    use starnix_core::mm::{PAGE_SIZE, ProtectionFlags};
+    use starnix_core::task::KernelFeatures;
+    use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
+    use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
+    use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
     use starnix_core::vfs::{
-        FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_dataless,
-        fileops_impl_noop_sync, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+        FdFlags, FdNumber, FsNodeAttributesUpdate, LookupContext, Mount, Namespace, NamespaceNode,
+        SymlinkMode, TimeUpdateType, WhatToMount, fileops_impl_dataless, fileops_impl_noop_sync,
+        fileops_impl_seekless, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
         fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::resource_limits::Resource;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::signals::SIGXFSZ;
-    use starnix_uapi::{VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, rlimit};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use starnix_uapi::user_address::UserAddress;
+    use starnix_uapi::{
+        MAP_SHARED, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, VFS_CAP_FLAGS_EFFECTIVE,
+        VFS_CAP_REVISION_2, rlimit, uid_t,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -1999,21 +2160,108 @@ mod test {
         file
     }
 
-    #[::fuchsia::test]
-    async fn test_close_flushes_upper_file() {
-        let (fixture, remote, commits, _hooks) = new_fxfs().await;
-        spawn_kernel_and_run(async move |current_task| {
-            let root = Namespace::new(new_overlay(current_task, remote)).root();
-            let file = write_new_file(current_task, &root);
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+    struct FlushCountingFile {
+        flushes: Arc<AtomicUsize>,
+    }
 
-            let commits_before = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert!(commits.load(Ordering::SeqCst) > commits_before);
-        })
+    impl FileOps for FlushCountingFile {
+        fileops_impl_dataless!();
+        fileops_impl_noop_sync!();
+        fileops_impl_seekless!();
+
+        fn flush(&self, _file: &FileObject, current_task: &CurrentTask) {
+            assert_eq!(current_task.current_creds().euid, 0);
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct FlushCountingNode {
+        flushes: Arc<AtomicUsize>,
+    }
+
+    impl FsNodeOps for FlushCountingNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(FlushCountingFile { flushes: self.flushes.clone() }))
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_does_not_flush_upper_file_until_syncfs() {
+        let (fixture, remote, commits, _hooks) = new_fxfs().await;
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let overlay = new_overlay(current_task, remote);
+                let root = Namespace::new(overlay.clone()).root();
+                let file = write_new_file(current_task, &root);
+                let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+
+                let commits_before = commits.load(Ordering::SeqCst);
+                current_task.files().close(fd).expect("close failed");
+                current_task.trigger_delayed_releaser();
+                assert_eq!(commits.load(Ordering::SeqCst), commits_before);
+
+                overlay.sync(current_task).expect("syncfs failed");
+                assert!(commits.load(Ordering::SeqCst) > commits_before);
+            },
+            // Keep the DirEntry and RemoteNode cached across close(fd) (as in production
+            // containers) rather than immediately dropping the fuchsia.io/File channel and
+            // triggering Fxfs's PreClose flush.
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
+        )
         .await;
         fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_close_forwards_flush_to_backing_file() {
+        spawn_kernel_and_run(async move |current_task| {
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let lower = TmpFs::new_fs(current_task.kernel());
+            lower
+                .root()
+                .create_entry(current_task, &MountInfo::detached(), "file".into(), |dir, _, _| {
+                    Ok(dir.fs().create_node(
+                        dir.fs().allocate_ino(),
+                        FlushCountingNode { flushes: flushes.clone() },
+                        FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                    ))
+                })
+                .expect("create_entry failed");
+
+            let overlay = OverlayStack::wrap_fs_in_writable_layer(current_task, lower)
+                .expect("wrap_fs_in_writable_layer");
+            let root = Namespace::new(overlay).root();
+            let file = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup failed")
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open failed");
+            let fd1 =
+                current_task.add_file(file.clone(), FdFlags::empty()).expect("add_file failed");
+            let fd2 = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+
+            // Switch to non-root credentials before closing to verify OverlayFile::flush forwards
+            // under the mounter's credentials via as_mounter.
+            current_task.set_creds(Credentials::with_ids(1000, 1000));
+
+            assert_eq!(flushes.load(Ordering::SeqCst), 0);
+            // Closing fd1 while fd2 stays open exercises per-fd flush before final release.
+            current_task.files().close(fd1).expect("close fd1 failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(flushes.load(Ordering::SeqCst), 1);
+
+            current_task.files().close(fd2).expect("close fd2 failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(flushes.load(Ordering::SeqCst), 2);
+        })
+        .await;
     }
 
     // These rely on Fxfs flushing all file data on directory sync.
@@ -2824,5 +3072,3142 @@ mod test {
             }
         })
         .await;
+    }
+
+    struct RecordingSyncCounts {
+        sync_count: AtomicUsize,
+        data_sync_count: AtomicUsize,
+        fail_sync: AtomicBool,
+        // Acquiring an OverlayFsStateLock inside sync/data_sync panics under LockDep if
+        // OverlayFile still holds its own OverlayFsStateLock across delegation.
+        state_lock_probe: LockDepMutex<(), OverlayFsStateLock>,
+    }
+
+    impl RecordingSyncCounts {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                sync_count: AtomicUsize::new(0),
+                data_sync_count: AtomicUsize::new(0),
+                fail_sync: AtomicBool::new(false),
+                state_lock_probe: LockDepMutex::new(()),
+            })
+        }
+
+        fn record_sync(&self, count: &AtomicUsize) -> Result<(), Errno> {
+            let _guard = self.state_lock_probe.lock();
+            count.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return error!(EIO);
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingSyncFile {
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FileOps for RecordingSyncFile {
+        fileops_impl_seekable!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(data.drain())
+        }
+
+        fn sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.counts.record_sync(&self.counts.sync_count)
+        }
+
+        fn data_sync(&self, _file: &FileObject, _current_task: &CurrentTask) -> Result<(), Errno> {
+            self.counts.record_sync(&self.counts.data_sync_count)
+        }
+    }
+
+    struct RecordingSyncNode {
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FsNodeOps for RecordingSyncNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(RecordingSyncFile { counts: self.counts.clone() }))
+        }
+    }
+
+    struct RecordingSyncFs;
+
+    impl FileSystemOps for RecordingSyncFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(statfs::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "recording_sync".into()
+        }
+
+        fn rename(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            _context: &mut RenameContext<'_>,
+            _old_name: &FsStr,
+            _new_name: &FsStr,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    struct RecordingSyncDir {
+        file_name: Option<&'static str>,
+        counts: Arc<RecordingSyncCounts>,
+    }
+
+    impl FsNodeOps for RecordingSyncDir {
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(ENOTSUP)
+        }
+
+        fn lookup(
+            &self,
+            entry: &DirEntry,
+            _current_task: &CurrentTask,
+            name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            if self.file_name.is_some_and(|file_name| name == file_name) {
+                let fs = entry.node.fs();
+                Ok(fs.create_node(
+                    fs.allocate_ino(),
+                    RecordingSyncNode { counts: self.counts.clone() },
+                    FsNodeInfo::new(mode!(IFREG, 0o666), FsCred::root()),
+                ))
+            } else {
+                error!(ENOENT)
+            }
+        }
+
+        fn mknod(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            _dev: DeviceId,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let fs = node.fs();
+            Ok(fs.create_node(
+                fs.allocate_ino(),
+                RecordingSyncNode { counts: self.counts.clone() },
+                FsNodeInfo::new(mode, owner),
+            ))
+        }
+
+        fn mkdir(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _mode: FileMode,
+            _owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(EROFS)
+        }
+
+        fn create_symlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _target: &FsStr,
+            _owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(EROFS)
+        }
+
+        fn unlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _child: &FsNodeHandle,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    #[::fuchsia::test]
+    async fn test_sync_and_data_sync_forward_and_skip_lower() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let lower_counts = RecordingSyncCounts::new();
+            let counts = RecordingSyncCounts::new();
+            let lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                RecordingSyncFs,
+                FileSystemOptions::default(),
+            )
+            .expect("lower_fs");
+            let upper_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                RecordingSyncFs,
+                FileSystemOptions::default(),
+            )
+            .expect("upper_fs");
+            let lower_node = lower_fs.create_node(
+                lower_fs.allocate_ino(),
+                RecordingSyncDir { file_name: Some("lower_file"), counts: lower_counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let upper_node = upper_fs.create_node(
+                upper_fs.allocate_ino(),
+                RecordingSyncDir { file_name: Some("file"), counts: counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let work_node = upper_fs.create_node(
+                upper_fs.allocate_ino(),
+                RecordingSyncDir { file_name: None, counts: counts.clone() },
+                FsNodeInfo::new(mode!(IFDIR, 0o755), FsCred::root()),
+            );
+            let lower = ActiveEntry {
+                entry: DirEntry::new(lower_node, None, "lower".into()),
+                mount: MountInfo::detached(),
+            };
+            let upper = ActiveEntry {
+                entry: DirEntry::new(upper_node, None, "upper".into()),
+                mount: MountInfo::detached(),
+            };
+            let work = ActiveEntry {
+                entry: DirEntry::new(work_node, None, "work".into()),
+                mount: MountInfo::detached(),
+            };
+
+            let overlay = OverlayStack::build_fs(
+                kernel,
+                lower,
+                upper,
+                || Ok(work),
+                current_task.current_creds().clone(),
+                FileSystemOptions::default(),
+            )
+            .expect("build_fs");
+            let root = Namespace::new(overlay).root();
+
+            // Unpromoted lower files skip syncing the lower layer even when it would fail.
+            lower_counts.fail_sync.store(true, Ordering::SeqCst);
+            let lower_entry = root
+                .lookup_child(current_task, &mut LookupContext::default(), "lower_file".into())
+                .expect("lookup lower_file");
+            let lower_file_for_sync =
+                lower_entry.open(current_task, OpenFlags::RDONLY).expect("open lower for sync");
+            let lower_file_for_data_sync = lower_entry
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open lower for data_sync");
+            lower_file_for_sync.sync(current_task).expect("sync lower");
+            lower_file_for_data_sync.data_sync(current_task).expect("data_sync lower");
+            assert_eq!(lower_counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_counts.data_sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 0);
+
+            // Opening for write triggers copy-up (which calls data_sync on the new upper file).
+            // Existing O_RDONLY handles promote on sync() and data_sync() and flush the upper file.
+            let _writer = lower_entry.open(current_task, OpenFlags::WRONLY).expect("copy up");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 1);
+
+            lower_file_for_sync.sync(current_task).expect("sync promoted");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 1);
+
+            lower_file_for_data_sync.data_sync(current_task).expect("data_sync promoted");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(lower_counts.sync_count.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_counts.data_sync_count.load(Ordering::SeqCst), 0);
+
+            // Upper files forward sync and data_sync separately without holding OverlayFsStateLock.
+            let entry = root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup_child");
+            let file = entry.open(current_task, OpenFlags::RDWR).expect("open");
+            file.sync(current_task).expect("sync");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 2);
+
+            file.data_sync(current_task).expect("data_sync");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 2);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 3);
+
+            // Verify upper sync/data_sync errors propagate back.
+            counts.fail_sync.store(true, Ordering::SeqCst);
+            assert_eq!(file.sync(current_task), error!(EIO));
+            assert_eq!(file.data_sync(current_task), error!(EIO));
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 3);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 4);
+
+            counts.fail_sync.store(false, Ordering::SeqCst);
+            let sync_file =
+                entry.open(current_task, OpenFlags::RDWR | OpenFlags::SYNC).expect("open O_SYNC");
+            sync_file.write(current_task, &mut VecInputBuffer::new(b"hi")).expect("write O_SYNC");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 4);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 4);
+
+            let dsync_file =
+                entry.open(current_task, OpenFlags::RDWR | OpenFlags::DSYNC).expect("open O_DSYNC");
+            dsync_file.write(current_task, &mut VecInputBuffer::new(b"hi")).expect("write O_DSYNC");
+            assert_eq!(counts.sync_count.load(Ordering::SeqCst), 4);
+            assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 5);
+        })
+        .await;
+    }
+
+    struct ManagedTimestampsFs;
+    impl FileSystemOps for ManagedTimestampsFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(Default::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "managed_timestamps".into()
+        }
+
+        fn manages_timestamps(&self) -> bool {
+            true
+        }
+    }
+
+    struct RecordingUpperNode {
+        recorded: Arc<starnix_sync::Mutex<Vec<FsNodeAttrFlags>>>,
+    }
+    impl FsNodeOps for RecordingUpperNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(EIO)
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            self.recorded.lock().push(has);
+            Ok(())
+        }
+    }
+
+    fn mount_managed_upper_overlay(
+        current_task: &CurrentTask,
+        initial_info: FsNodeInfo,
+    ) -> (
+        FileSystemHandle,
+        NamespaceNode,
+        FsNodeHandle,
+        Arc<starnix_sync::Mutex<Vec<FsNodeAttrFlags>>>,
+    ) {
+        let kernel = current_task.kernel();
+        let upper_fs = FileSystem::new(
+            kernel,
+            CacheMode::Uncached,
+            ManagedTimestampsFs,
+            FileSystemOptions::default(),
+        )
+        .expect("create managed upper fs");
+        let recorded = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+        let upper_node = upper_fs.create_node_and_allocate_node_id(
+            RecordingUpperNode { recorded: recorded.clone() },
+            initial_info,
+        );
+        let upper_root_dir = SimpleDirectory::new();
+        upper_root_dir.edit(&upper_fs, |dir| {
+            dir.node("file".into(), upper_node.clone());
+        });
+        upper_fs.create_root(upper_fs.allocate_ino(), upper_root_dir);
+
+        let lower_fs = TmpFs::new_fs(kernel);
+        let lower_root = Namespace::new(lower_fs).root();
+        let upper_active =
+            ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
+        let overlay_fs = OverlayStack::build_fs(
+            kernel,
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            upper_active.clone(),
+            || Ok(upper_active),
+            Credentials::root(),
+            FileSystemOptions::default(),
+        )
+        .expect("build_fs with managed upper");
+        let overlay_root = Namespace::new(overlay_fs.clone()).root();
+        let overlay_file = overlay_root
+            .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+            .expect("lookup file");
+        (overlay_fs, overlay_file, upper_node, recorded)
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_manages_timestamps_delegates_to_upper() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let (_, _, tmpfs_overlay) = mount_tmpfs_overlay(current_task);
+            assert!(!tmpfs_overlay.manages_timestamps());
+
+            // `OverlayFs::manages_timestamps()` follows `upper_fs`, not `lower_fs`: when
+            // `lower_fs` manages timestamps but `upper_fs` is `TmpFs`, it remains `false`.
+            let managed_lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                ManagedTimestampsFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create managed lower fs");
+            managed_lower_fs.create_root(managed_lower_fs.allocate_ino(), SimpleDirectory::new());
+            let managed_lower_overlay_fs =
+                OverlayStack::wrap_fs_in_writable_layer(current_task, managed_lower_fs)
+                    .expect("wrap managed lower fs");
+            assert!(!managed_lower_overlay_fs.manages_timestamps());
+
+            // When `upper_fs` manages timestamps, `OverlayFs::manages_timestamps()` returns `true`
+            // and `overlay_node` skips local `ctime`/`mtime` updates, leaving sentinel timestamps
+            // untouched.
+            let (overlay_fs, overlay_file, _upper_node, _recorded) = mount_managed_upper_overlay(
+                current_task,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 1000 }),
+            );
+            assert!(overlay_fs.manages_timestamps());
+            let overlay_node = &overlay_file.entry.node;
+
+            let sentinel_mtime = zx::Instant::from_nanos(11);
+            let sentinel_ctime = zx::Instant::from_nanos(22);
+            overlay_node.update_info(|info| {
+                info.time_modify = sentinel_mtime;
+                info.time_status_change = sentinel_ctime;
+            });
+            overlay_node.update_ctime_mtime();
+            assert_eq!(overlay_node.info().time_modify, sentinel_mtime);
+            assert_eq!(overlay_node.info().time_status_change, sentinel_ctime);
+            overlay_node.update_ctime();
+            assert_eq!(overlay_node.info().time_status_change, sentinel_ctime);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_update_attributes_forwards_flags_to_upper() {
+        spawn_kernel_and_run(async move |current_task| {
+            let target_atime = zx::Instant::from_nanos(200);
+            let target_mtime = zx::Instant::from_nanos(300);
+            let mut initial_info =
+                FsNodeInfo::new(mode!(IFREG, 0o4755), FsCred { uid: 1000, gid: 1000 });
+            initial_info.time_access = target_atime;
+            initial_info.time_modify = target_mtime;
+            let (_overlay_fs, overlay_file, upper_node, recorded) =
+                mount_managed_upper_overlay(current_task, initial_info);
+            let overlay_node = &overlay_file.entry.node;
+
+            // Forwarding `uid` + matching SUID `mode` preserves `FsNodeAttrFlags::MODE` on upper.
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2000),
+                        mode: Some(FileMode::from_bits(0o4755)),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay uid + same mode update");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::UID | FsNodeAttrFlags::MODE]);
+            assert_eq!(upper_node.info().uid, 2000);
+            assert_eq!(upper_node.info().mode, mode!(IFREG, 0o4755));
+
+            // Timestamp updates matching the cached timestamps on both `overlay_node` and
+            // `upper_node` still reach `upper_node.ops().update_attributes` end-to-end.
+            recorded.lock().clear();
+            assert_eq!(overlay_node.info().time_access, target_atime);
+            assert_eq!(overlay_node.info().time_modify, target_mtime);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(target_atime),
+                        mtime: Some(target_mtime),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed cached timestamp update");
+            assert_eq!(
+                *recorded.lock(),
+                vec![FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY]
+            );
+
+            // An `mtime`-only `set_attributes` leaves `pending_time_access_update` intact on both
+            // `overlay_node` and `upper_node`.
+            let mtime_after_set_attrs = zx::Instant::from_nanos(350);
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        mtime: Some(mtime_after_set_attrs),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed mtime-only set_attributes");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_MODIFY]);
+            assert_eq!(upper_node.info().time_modify, mtime_after_set_attrs);
+            assert!(overlay_node.info().pending_time_access_update);
+            assert!(upper_node.info().pending_time_access_update);
+
+            // Explicit `atime` forwarded through overlayfs clears `pending_time_access_update` on
+            // both `overlay_node` and `upper_node`.
+            let atime_after_set_attrs = zx::Instant::from_nanos(400);
+            recorded.lock().clear();
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(atime_after_set_attrs),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed atime clears pending flag");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_ACCESS]);
+            assert_eq!(upper_node.info().time_access, atime_after_set_attrs);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+
+            // `utimensat(2)` (`update_atime_mtime`) with `Omit` for `atime` forwards only
+            // `TIME_MODIFY` and leaves `pending_time_access_update` intact.
+            let mtime_only_utimens = zx::Instant::from_nanos(450);
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(mtime_only_utimens),
+                )
+                .expect("overlay update_atime_mtime mtime only");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_MODIFY]);
+            assert_eq!(upper_node.info().time_modify, mtime_only_utimens);
+            assert!(overlay_node.info().pending_time_access_update);
+            assert!(upper_node.info().pending_time_access_update);
+
+            // `utimensat(2)` (`update_atime_mtime`) with distinct explicit timestamps forwards both
+            // flags, updates `upper_node`'s timestamps, and clears `pending_time_access_update`.
+            let updated_atime = zx::Instant::from_nanos(500);
+            let updated_mtime = zx::Instant::from_nanos(600);
+            recorded.lock().clear();
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Time(updated_atime),
+                    TimeUpdateType::Time(updated_mtime),
+                )
+                .expect("overlay update_atime_mtime explicit");
+            assert_eq!(
+                *recorded.lock(),
+                vec![FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY]
+            );
+            assert_eq!(upper_node.info().time_access, updated_atime);
+            assert_eq!(upper_node.info().time_modify, updated_mtime);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+
+            // Current-time `update_atime_mtime` preserves `TIMES_NOW` and clears
+            // `pending_time_access_update` on both `overlay_node` and `upper_node`.
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Now,
+                    TimeUpdateType::Now,
+                )
+                .expect("overlay update_atime_mtime now");
+            assert_eq!(
+                *recorded.lock(),
+                vec![
+                    FsNodeAttrFlags::TIME_ACCESS
+                        | FsNodeAttrFlags::TIME_MODIFY
+                        | FsNodeAttrFlags::TIMES_NOW,
+                ]
+            );
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_write_and_truncate_timestamps() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            let file_entry = overlay_root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                .expect("create file");
+            let overlay_node = &file_entry.entry.node;
+            let upper_node = OverlayNode::from_fs_node(overlay_node)
+                .expect("overlay")
+                .upper
+                .get()
+                .expect("upper")
+                .entry()
+                .node
+                .clone();
+            let file = file_entry.open(current_task, OpenFlags::RDWR).expect("open file");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("initial write");
+
+            // Writes and truncates surface Fxfs timestamps across `fetch_and_refresh_info()`.
+            let old_atime = zx::Instant::from_nanos(1_000_000_000);
+            let old_mtime = zx::Instant::from_nanos(2_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(old_atime),
+                    TimeUpdateType::Time(old_mtime),
+                )
+                .expect("set old timestamps");
+            let ctime_before_write = {
+                let info = overlay_node.fetch_and_refresh_info(current_task).expect("refresh");
+                assert_eq!(info.time_access, old_atime);
+                assert_eq!(info.time_modify, old_mtime);
+                info.time_status_change
+            };
+
+            file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("second write");
+            assert_eq!(overlay_node.info().time_modify, old_mtime);
+            assert_eq!(overlay_node.info().time_status_change, ctime_before_write);
+            {
+                let info =
+                    overlay_node.fetch_and_refresh_info(current_task).expect("refresh after write");
+                let upper_info =
+                    upper_node.fetch_and_refresh_info(current_task).expect("upper refresh");
+                assert!(info.time_modify > old_mtime);
+                assert_eq!(info.time_modify, upper_info.time_modify);
+                assert_eq!(info.time_status_change, upper_info.time_status_change);
+            }
+
+            let old_mtime_2 = zx::Instant::from_nanos(3_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(old_mtime_2),
+                )
+                .expect("set old mtime before truncate");
+            let ctime_before_truncate = {
+                let info = overlay_node.fetch_and_refresh_info(current_task).expect("refresh");
+                assert_eq!(info.time_modify, old_mtime_2);
+                info.time_status_change
+            };
+            overlay_node.truncate(current_task, &file_entry.mount, 2).expect("truncate");
+            assert_eq!(overlay_node.info().time_modify, old_mtime_2);
+            assert_eq!(overlay_node.info().time_status_change, ctime_before_truncate);
+            {
+                let info = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after truncate");
+                let upper_info =
+                    upper_node.fetch_and_refresh_info(current_task).expect("upper refresh");
+                assert!(info.time_modify > old_mtime_2);
+                assert_eq!(info.time_modify, upper_info.time_modify);
+                assert_eq!(info.time_status_change, upper_info.time_status_change);
+            }
+
+            // Reading through the overlay updates `upper_node`'s `pending_time_access_update`
+            // directly, and an explicit `atime` update clears it so a subsequent refresh preserves
+            // the explicit `atime` instead of flushing `PENDING_ACCESS_TIME_UPDATE` on Fxfs.
+            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(upper_node.info().pending_time_access_update);
+
+            let explicit_atime = zx::Instant::from_nanos(4_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(explicit_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set explicit atime");
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+            {
+                let info = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after explicit atime");
+                assert_eq!(info.time_access, explicit_atime);
+                assert!(!info.pending_time_access_update);
+            }
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    fn set_atime_mtime(
+        current_task: &CurrentTask,
+        node: &NamespaceNode,
+        atime_nanos: i64,
+        mtime_nanos: i64,
+    ) {
+        node.entry
+            .node
+            .update_atime_mtime(
+                current_task,
+                &node.mount,
+                TimeUpdateType::Time(zx::Instant::from_nanos(atime_nanos)),
+                TimeUpdateType::Time(zx::Instant::from_nanos(mtime_nanos)),
+            )
+            .expect("set atime/mtime");
+    }
+
+    fn assert_atime_mtime(
+        current_task: &CurrentTask,
+        node: &NamespaceNode,
+        expected_atime_nanos: i64,
+        expected_mtime_nanos: i64,
+    ) {
+        let info = node.entry.node.fetch_and_refresh_info(current_task).expect("refresh info");
+        assert_eq!(info.time_access, zx::Instant::from_nanos(expected_atime_nanos));
+        assert_eq!(info.time_modify, zx::Instant::from_nanos(expected_mtime_nanos));
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_preserves_timestamps() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+
+            const LOWER_ATIME: i64 = 1_000_000_000;
+            const LOWER_MTIME: i64 = 2_000_000_000;
+            const NEW_MTIME: i64 = 3_000_000_000;
+
+            // Copy-up via `utimensat(UTIME_OMIT, ...)` preserves `lower`'s `atime`.
+            let lower_utimens = lower_root
+                .create_node(current_task, "utimens".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower utimens");
+            set_atime_mtime(current_task, &lower_utimens, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_utimens = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "utimens".into())
+                .expect("lookup utimens");
+            overlay_utimens
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_utimens.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(NEW_MTIME)),
+                )
+                .expect("copy-up utimensat");
+            assert_atime_mtime(current_task, &overlay_utimens, LOWER_ATIME, NEW_MTIME);
+
+            // Copy-up via `chmod()` preserves both `lower`'s `atime` and `mtime`.
+            let lower_chmod = lower_root
+                .create_node(current_task, "chmod".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower chmod");
+            set_atime_mtime(current_task, &lower_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "chmod".into())
+                .expect("lookup chmod");
+            overlay_chmod
+                .entry
+                .node
+                .chmod(current_task, &overlay_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod");
+            assert_atime_mtime(current_task, &overlay_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            // Copy-up of a symlink via `utimensat(UTIME_OMIT, ...)` preserves `lower`'s `atime`.
+            let lower_symlink = lower_root
+                .create_symlink(current_task, "symlink".into(), "target".into())
+                .expect("create lower symlink");
+            set_atime_mtime(current_task, &lower_symlink, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_symlink = overlay_root
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    "symlink".into(),
+                )
+                .expect("lookup symlink");
+            overlay_symlink
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_symlink.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(NEW_MTIME)),
+                )
+                .expect("copy-up symlink utimensat");
+            assert_atime_mtime(current_task, &overlay_symlink, LOWER_ATIME, NEW_MTIME);
+
+            // Copy-up of children inside a lower directory preserves both the newly copied-up
+            // parent directory's and an already-upper parent directory's `atime`/`mtime`.
+            const PARENT_ATIME: i64 = 4_000_000_000;
+            const PARENT_MTIME: i64 = 5_000_000_000;
+            let lower_parent = lower_root
+                .create_node(current_task, "parent_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create lower parent_dir");
+            for child_name in ["child1", "child2"] {
+                let lower_child = lower_parent
+                    .create_node(
+                        current_task,
+                        child_name.into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create lower child");
+                set_atime_mtime(current_task, &lower_child, LOWER_ATIME, LOWER_MTIME);
+            }
+            set_atime_mtime(current_task, &lower_parent, PARENT_ATIME, PARENT_MTIME);
+
+            let overlay_parent = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "parent_dir".into())
+                .expect("lookup parent_dir");
+            for child_name in ["child1", "child2"] {
+                let overlay_child = overlay_parent
+                    .lookup_child(current_task, &mut LookupContext::default(), child_name.into())
+                    .expect("lookup child");
+                overlay_child
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_child.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up child via chmod");
+                assert_atime_mtime(current_task, &overlay_parent, PARENT_ATIME, PARENT_MTIME);
+                assert_atime_mtime(current_task, &overlay_child, LOWER_ATIME, LOWER_MTIME);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_refreshes_stale_lower_info() {
+        spawn_kernel_and_run(async move |current_task| {
+            struct StaleLowerFs;
+            impl FileSystemOps for StaleLowerFs {
+                fn statfs(
+                    &self,
+                    _fs: &FileSystem,
+                    _current_task: &CurrentTask,
+                ) -> Result<statfs, Errno> {
+                    Ok(Default::default())
+                }
+
+                fn name(&self) -> &'static FsStr {
+                    "stale_lower".into()
+                }
+            }
+
+            struct StaleLowerFileOps;
+            impl FileOps for StaleLowerFileOps {
+                fileops_impl_seekless!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    Ok(0)
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    error!(EROFS)
+                }
+            }
+
+            struct StaleLowerNode {
+                refreshes: Arc<AtomicUsize>,
+                refreshed_atime_nanos: i64,
+                refreshed_mtime_nanos: i64,
+            }
+            impl FsNodeOps for StaleLowerNode {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(StaleLowerFileOps))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    self.refreshes.fetch_add(1, Ordering::SeqCst);
+                    let mut lock = info.write();
+                    lock.time_access = zx::Instant::from_nanos(self.refreshed_atime_nanos);
+                    lock.time_modify = zx::Instant::from_nanos(self.refreshed_mtime_nanos);
+                    Ok(LockDepWriteGuard::downgrade(lock))
+                }
+            }
+
+            let kernel = current_task.kernel();
+            const STALE_ATIME: i64 = 1_000_000_000;
+            const STALE_MTIME: i64 = 2_000_000_000;
+            const REFRESHED_ATIME: i64 = 11_000_000_000;
+            const REFRESHED_MTIME: i64 = 22_000_000_000;
+            let refreshes = Arc::new(AtomicUsize::new(0));
+
+            let lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Permanent,
+                StaleLowerFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create stale lower fs");
+            let mut lower_info = FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root());
+            lower_info.time_access = zx::Instant::from_nanos(STALE_ATIME);
+            lower_info.time_modify = zx::Instant::from_nanos(STALE_MTIME);
+            let lower_node = lower_fs.create_node_and_allocate_node_id(
+                StaleLowerNode {
+                    refreshes: refreshes.clone(),
+                    refreshed_atime_nanos: REFRESHED_ATIME,
+                    refreshed_mtime_nanos: REFRESHED_MTIME,
+                },
+                lower_info,
+            );
+            let lower_dir = SimpleDirectory::new();
+            lower_dir.edit(&lower_fs, |dir| {
+                dir.node("file".into(), lower_node.clone());
+            });
+            lower_fs.create_root(lower_fs.allocate_ino(), lower_dir);
+
+            let overlay_fs = OverlayStack::wrap_fs_in_writable_layer(current_task, lower_fs)
+                .expect("wrap stale lower fs");
+            let overlay_root = Namespace::new(overlay_fs).root();
+            let overlay_file = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup stale lower file");
+
+            // Before copy-up, `lower_node` has stale cached timestamps and has not been refreshed.
+            assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_node.info().time_access, zx::Instant::from_nanos(STALE_ATIME));
+            assert_eq!(lower_node.info().time_modify, zx::Instant::from_nanos(STALE_MTIME));
+
+            // Copy-up via `chmod()` must refresh `lower_node` first and persist the refreshed
+            // timestamps onto `upper`.
+            overlay_file
+                .entry
+                .node
+                .chmod(current_task, &overlay_file.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod");
+            assert!(refreshes.load(Ordering::SeqCst) >= 1);
+            assert_atime_mtime(current_task, &overlay_file, REFRESHED_ATIME, REFRESHED_MTIME);
+        })
+        .await;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CopyUpEvent {
+        Write(usize),
+        RefreshChild,
+        CheckChildSetattrAccess(FsNodeAttrFlags),
+        UpdateAttributes(FsNodeAttrFlags),
+        RefreshParent,
+        Rename,
+        CheckParentSetattrAccess(FsNodeAttrFlags),
+        UpdateParentAttributes(FsNodeAttrFlags),
+    }
+
+    struct RecordingCopyUpState {
+        events: starnix_sync::Mutex<Vec<CopyUpEvent>>,
+        deny_parent_setattr: AtomicBool,
+        initial_atime_nanos: i64,
+        initial_mtime_nanos: i64,
+        backing_mtime: Option<AtomicI64>,
+        rename_transient_mtime: Option<i64>,
+        on_child_update_attributes: Option<Box<dyn Fn() + Send + Sync>>,
+        on_parent_check_setattr: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    struct SinkFileOps {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FileOps for SinkFileOps {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let written = data.drain();
+            self.state.events.lock().push(CopyUpEvent::Write(written));
+            Ok(written)
+        }
+    }
+
+    struct RecordingCopyUpNode {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FsNodeOps for RecordingCopyUpNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(SinkFileOps { state: self.state.clone() }))
+        }
+
+        fn fetch_and_refresh_info<'a>(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+            _flags: StatxFlags,
+        ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+            self.state.events.lock().push(CopyUpEvent::RefreshChild);
+            Ok(info.read())
+        }
+
+        fn check_setattr_access(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            has: FsNodeAttrFlags,
+            _file: Option<&FileObject>,
+            _audit_context: security::Auditable<'_>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::CheckChildSetattrAccess(has));
+            Ok(())
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::UpdateAttributes(has));
+            if let Some(hook) = &self.state.on_child_update_attributes {
+                hook();
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingCopyUpDir {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FsNodeOps for RecordingCopyUpDir {
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(EIO)
+        }
+
+        fn lookup(
+            &self,
+            _entry: &DirEntry,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(ENOENT)
+        }
+
+        fn fetch_and_refresh_info<'a>(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+            _flags: StatxFlags,
+        ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+            // Read simulated backing metadata and record `RefreshParent` before acquiring
+            // `info.write()`, mirroring backing filesystems like `RemoteFs` that query metadata
+            // before taking the node info write lock.
+            let refreshed_mtime =
+                self.state.backing_mtime.as_ref().map(|m| m.load(Ordering::SeqCst));
+            self.state.events.lock().push(CopyUpEvent::RefreshParent);
+            if let Some(mtime) = refreshed_mtime {
+                let mut lock = info.write();
+                lock.time_modify = zx::Instant::from_nanos(mtime);
+                Ok(LockDepWriteGuard::downgrade(lock))
+            } else {
+                Ok(info.read())
+            }
+        }
+
+        fn check_setattr_access(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            has: FsNodeAttrFlags,
+            _file: Option<&FileObject>,
+            _audit_context: security::Auditable<'_>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::CheckParentSetattrAccess(has));
+            if let Some(hook) = &self.state.on_parent_check_setattr {
+                hook();
+            }
+            if self.state.deny_parent_setattr.load(Ordering::SeqCst) {
+                return error!(EACCES);
+            }
+            Ok(())
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            if has.contains(FsNodeAttrFlags::TIME_MODIFY)
+                && let Some(backing_mtime) = &self.state.backing_mtime
+            {
+                backing_mtime.store(info.time_modify.into_nanos(), Ordering::SeqCst);
+            }
+            self.state.events.lock().push(CopyUpEvent::UpdateParentAttributes(has));
+            Ok(())
+        }
+
+        fn mknod(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            dev: DeviceId,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(mode, owner);
+            info.rdev = dev;
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpNode { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn mkdir(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(mode, owner);
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpDir { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn create_symlink(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _target: &FsStr,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner);
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpNode { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn unlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _child: &FsNodeHandle,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    struct RecordingCopyUpFs {
+        state: Arc<RecordingCopyUpState>,
+        manages_timestamps: bool,
+    }
+    impl FileSystemOps for RecordingCopyUpFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(Default::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "recording_copy_up".into()
+        }
+
+        fn manages_timestamps(&self) -> bool {
+            self.manages_timestamps
+        }
+
+        fn rename(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            _context: &mut RenameContext<'_>,
+            _old_name: &FsStr,
+            _new_name: &FsStr,
+        ) -> Result<(), Errno> {
+            if let Some(transient_mtime) = self.state.rename_transient_mtime
+                && let Some(backing_mtime) = &self.state.backing_mtime
+            {
+                backing_mtime.store(transient_mtime, Ordering::SeqCst);
+            }
+            self.state.events.lock().push(CopyUpEvent::Rename);
+            Ok(())
+        }
+    }
+
+    fn mount_recording_copy_up_overlay(
+        current_task: &CurrentTask,
+        state: Arc<RecordingCopyUpState>,
+        manages_timestamps: bool,
+        lower_root: NamespaceNode,
+    ) -> NamespaceNode {
+        let kernel = current_task.kernel();
+        let upper_fs = FileSystem::new(
+            kernel,
+            CacheMode::Permanent,
+            RecordingCopyUpFs { state: state.clone(), manages_timestamps },
+            FileSystemOptions::default(),
+        )
+        .expect("create recording upper fs");
+        upper_fs.create_root(upper_fs.allocate_ino(), RecordingCopyUpDir { state });
+        let upper_ns_root = Namespace::new(upper_fs).root();
+        let upper_dir = upper_ns_root
+            .create_node(current_task, "upper".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create upper dir");
+        let work_dir = upper_ns_root
+            .create_node(current_task, "work".into(), mode!(IFDIR, 0o700), DeviceId::NONE)
+            .expect("create work dir");
+        let overlay_fs = OverlayStack::build_fs(
+            kernel,
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            ActiveEntry { entry: upper_dir.entry, mount: upper_dir.mount },
+            || Ok(ActiveEntry { entry: work_dir.entry, mount: work_dir.mount }),
+            Credentials::root(),
+            FileSystemOptions::default(),
+        )
+        .expect("build recording overlay fs");
+        Namespace::new(overlay_fs).root()
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_forwards_timestamp_flags_when_cached_match() {
+        spawn_kernel_and_run(async move |current_task| {
+            const LOWER_PAYLOAD: &[u8] = b"lower_payload";
+            const MATCHING_ATIME: i64 = 10_000_000_000;
+            const MATCHING_MTIME: i64 = 20_000_000_000;
+            let kernel = current_task.kernel();
+
+            // Verify copy-up ordering, unconditional timestamp/SUID-SGID flag forwarding (whether
+            // or not `upper_fs.manages_timestamps()` is true) even when cached attributes match,
+            // non-`FORCE` `check_setattr_access` on both child and parent, and best-effort
+            // `parent_upper` restoration.
+            for manages_timestamps in [false, true] {
+                let state = Arc::new(RecordingCopyUpState {
+                    events: starnix_sync::Mutex::new(Vec::new()),
+                    deny_parent_setattr: AtomicBool::new(false),
+                    initial_atime_nanos: MATCHING_ATIME,
+                    initial_mtime_nanos: MATCHING_MTIME,
+                    backing_mtime: None,
+                    rename_transient_mtime: None,
+                    on_child_update_attributes: None,
+                    on_parent_check_setattr: None,
+                });
+                let events = &state.events;
+                let deny_parent_setattr = &state.deny_parent_setattr;
+
+                let lower_fs = TmpFs::new_fs(kernel);
+                let lower_root = Namespace::new(lower_fs).root();
+                for (name, mode) in [
+                    ("reg", mode!(IFREG, 0o644)),
+                    ("suid_reg", mode!(IFREG, 0o6755)),
+                    ("reg_parent_denied", mode!(IFREG, 0o644)),
+                ] {
+                    let lower_reg = lower_root
+                        .create_node(current_task, name.into(), mode, DeviceId::NONE)
+                        .expect("create lower reg");
+                    let lower_reg_handle =
+                        lower_reg.open(current_task, OpenFlags::RDWR).expect("open lower reg");
+                    lower_reg_handle
+                        .write(current_task, &mut VecInputBuffer::new(LOWER_PAYLOAD))
+                        .expect("write lower reg payload");
+                    drop(lower_reg_handle);
+                    if mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                        lower_reg
+                            .entry
+                            .node
+                            .chmod(current_task, &lower_reg.mount, mode)
+                            .expect("restore suid/sgid mode after lower write");
+                    }
+                    set_atime_mtime(current_task, &lower_reg, MATCHING_ATIME, MATCHING_MTIME);
+                }
+
+                let lower_lnk = lower_root
+                    .create_symlink(current_task, "lnk".into(), "target".into())
+                    .expect("create lower lnk");
+                set_atime_mtime(current_task, &lower_lnk, MATCHING_ATIME, MATCHING_MTIME);
+
+                let overlay_root = mount_recording_copy_up_overlay(
+                    current_task,
+                    state.clone(),
+                    manages_timestamps,
+                    lower_root,
+                );
+
+                events.lock().clear();
+                let overlay_reg = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "reg".into())
+                    .expect("lookup reg");
+                overlay_reg
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_reg.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up reg via chmod");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                    ],
+                    "expected payload copy, child check+timestamps, parent refresh, rename, parent check+restore, and mode for reg (manages_timestamps={manages_timestamps})"
+                );
+
+                // SUID/SGID regular file copy-up forwards `MODE` alongside timestamps without an
+                // extra child `fetch_and_refresh_info()` round-trip.
+                events.lock().clear();
+                let overlay_suid = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "suid_reg".into())
+                    .expect("lookup suid_reg");
+                let new_mtime = zx::Instant::from_nanos(30_000_000_000);
+                overlay_suid
+                    .entry
+                    .node
+                    .update_atime_mtime(
+                        current_task,
+                        &overlay_suid.mount,
+                        TimeUpdateType::Omit,
+                        TimeUpdateType::Time(new_mtime),
+                    )
+                    .expect("copy-up suid_reg via utimensat");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::MODE
+                                | FsNodeAttrFlags::TIME_ACCESS
+                                | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::MODE
+                                | FsNodeAttrFlags::TIME_ACCESS
+                                | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
+                    ],
+                    "expected MODE + timestamps check/update without child refresh for suid_reg (manages_timestamps={manages_timestamps})"
+                );
+
+                events.lock().clear();
+                let overlay_lnk = overlay_root
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::new(SymlinkMode::NoFollow),
+                        "lnk".into(),
+                    )
+                    .expect("lookup lnk");
+                overlay_lnk
+                    .entry
+                    .node
+                    .update_atime_mtime(
+                        current_task,
+                        &overlay_lnk.mount,
+                        TimeUpdateType::Omit,
+                        TimeUpdateType::Time(new_mtime),
+                    )
+                    .expect("copy-up lnk via utimensat");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
+                    ],
+                    "expected copy-up child check+timestamps, parent refresh, rename, and parent check+restore for lnk (manages_timestamps={manages_timestamps})"
+                );
+
+                // When `parent_upper`'s `check_setattr_access` denies the restore, copy-up still
+                // succeeds on a best-effort basis without updating `parent_upper`.
+                deny_parent_setattr.store(true, Ordering::SeqCst);
+                events.lock().clear();
+                let overlay_denied = overlay_root
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::default(),
+                        "reg_parent_denied".into(),
+                    )
+                    .expect("lookup reg_parent_denied");
+                overlay_denied
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_denied.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up reg_parent_denied succeeds when parent setattr is denied");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                    ],
+                    "expected best-effort copy-up success when parent check_setattr_access returns EACCES (manages_timestamps={manages_timestamps})"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_copy_up_preserves_timestamps() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            // Copy-up onto Fxfs upper preserves `lower`'s `atime` and `mtime` even after
+            // `copy_file_content()` writes non-empty data to Fxfs.
+            let lower_dir = current_task
+                .fs()
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                .expect("lookup /lower");
+            const LOWER_ATIME: i64 = 6_000_000_000;
+            const LOWER_MTIME: i64 = 7_000_000_000;
+            const COPY_NEW_MTIME: i64 = 8_000_000_000;
+            for name in ["copy_utimens", "copy_chmod"] {
+                let lower_entry = lower_dir
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create lower");
+                let lower_handle =
+                    lower_entry.open(current_task, OpenFlags::RDWR).expect("open lower");
+                lower_handle
+                    .write(current_task, &mut VecInputBuffer::new(b"lower_payload"))
+                    .expect("write lower payload");
+                drop(lower_handle);
+                set_atime_mtime(current_task, &lower_entry, LOWER_ATIME, LOWER_MTIME);
+            }
+
+            let copy_utimens = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "copy_utimens".into())
+                .expect("lookup copy_utimens");
+            copy_utimens
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &copy_utimens.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(COPY_NEW_MTIME)),
+                )
+                .expect("copy-up utimens on fxfs");
+            assert_atime_mtime(current_task, &copy_utimens, LOWER_ATIME, COPY_NEW_MTIME);
+
+            let copy_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "copy_chmod".into())
+                .expect("lookup copy_chmod");
+            copy_chmod
+                .entry
+                .node
+                .chmod(current_task, &copy_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod on fxfs");
+            assert_atime_mtime(current_task, &copy_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            // Copying up children inside a lower directory onto Fxfs preserves `parent_dir`'s
+            // `atime` and `mtime` across both the initial copy-up of `parent_dir` (`child1`) and
+            // a subsequent copy-up into the already-upper Fxfs directory (`child2`), even though
+            // linking each staged child advances `parent_upper`'s on-disk `mtime` on Fxfs.
+            const PARENT_ATIME: i64 = 9_000_000_000;
+            const PARENT_MTIME: i64 = 10_000_000_000;
+            let lower_parent = lower_dir
+                .create_node(current_task, "parent_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create lower parent_dir");
+            for child_name in ["child1", "child2", "child3"] {
+                let lower_child = lower_parent
+                    .create_node(
+                        current_task,
+                        child_name.into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create lower child");
+                let lower_child_handle =
+                    lower_child.open(current_task, OpenFlags::RDWR).expect("open lower child");
+                lower_child_handle
+                    .write(current_task, &mut VecInputBuffer::new(b"nested_payload"))
+                    .expect("write lower child payload");
+                drop(lower_child_handle);
+                set_atime_mtime(current_task, &lower_child, LOWER_ATIME, LOWER_MTIME);
+            }
+            set_atime_mtime(current_task, &lower_parent, PARENT_ATIME, PARENT_MTIME);
+
+            let overlay_parent = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "parent_dir".into())
+                .expect("lookup parent_dir on fxfs");
+            for child_name in ["child1", "child2"] {
+                let overlay_child = overlay_parent
+                    .lookup_child(current_task, &mut LookupContext::default(), child_name.into())
+                    .expect("lookup child on fxfs");
+                overlay_child
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_child.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up child on fxfs");
+                assert_atime_mtime(current_task, &overlay_parent, PARENT_ATIME, PARENT_MTIME);
+                assert_atime_mtime(current_task, &overlay_child, LOWER_ATIME, LOWER_MTIME);
+            }
+
+            // Creating a new upper sibling advances `parent_upper`'s on-disk `mtime` on Fxfs while
+            // leaving `parent_upper`'s cached `info()` stale at `PARENT_MTIME` (because Fxfs
+            // manages its own timestamps). Copying up `child3` must refresh `parent_upper` before
+            // snapshotting so it preserves Fxfs's newer `mtime` instead of rolling back to the
+            // stale cached `PARENT_MTIME`.
+            overlay_parent
+                .create_node(
+                    current_task,
+                    "upper_sibling".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create upper_sibling in parent_dir");
+            let parent_upper_node = OverlayNode::from_fs_node(&overlay_parent.entry.node)
+                .expect("overlay parent")
+                .upper
+                .get()
+                .expect("parent upper")
+                .entry()
+                .node
+                .clone();
+            assert_eq!(parent_upper_node.info().time_modify, zx::Instant::from_nanos(PARENT_MTIME));
+
+            let overlay_child3 = overlay_parent
+                .lookup_child(current_task, &mut LookupContext::default(), "child3".into())
+                .expect("lookup child3 on fxfs");
+            overlay_child3
+                .entry
+                .node
+                .chmod(current_task, &overlay_child3.mount, mode!(IFREG, 0o600))
+                .expect("copy-up child3 on fxfs");
+            assert_atime_mtime(current_task, &overlay_child3, LOWER_ATIME, LOWER_MTIME);
+            let refreshed_parent = overlay_parent
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh parent_dir after child3 copy-up");
+            assert!(
+                refreshed_parent.time_modify > zx::Instant::from_nanos(PARENT_MTIME),
+                "expected parent_dir mtime to reflect upper_sibling creation rather than stale cached PARENT_MTIME"
+            );
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_concurrent_sibling_copy_up_preserves_parent_timestamps() {
+        spawn_kernel_and_run(async move |current_task| {
+            const PAYLOAD: &[u8] = b"sibling_payload";
+            const PARENT_ATIME: i64 = 10_000_000_000;
+            const PARENT_MTIME: i64 = 20_000_000_000;
+            const TRANSIENT_MTIME: i64 = 99_000_000_000;
+            const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+            let child_updates = Arc::new(AtomicUsize::new(0));
+            let first_check = Arc::new(AtomicBool::new(true));
+            let (child1_in_restore_tx, child1_in_restore_rx) = std::sync::mpsc::channel();
+            let (child2_ready_tx, child2_ready_rx) = std::sync::mpsc::channel();
+            let child1_in_restore_tx = starnix_sync::Mutex::new(Some(child1_in_restore_tx));
+            let child2_ready_tx = starnix_sync::Mutex::new(Some(child2_ready_tx));
+            let child2_ready_rx = starnix_sync::Mutex::new(Some(child2_ready_rx));
+
+            let state = Arc::new(RecordingCopyUpState {
+                events: starnix_sync::Mutex::new(Vec::new()),
+                deny_parent_setattr: AtomicBool::new(false),
+                initial_atime_nanos: PARENT_ATIME,
+                initial_mtime_nanos: PARENT_MTIME,
+                backing_mtime: Some(AtomicI64::new(PARENT_MTIME)),
+                rename_transient_mtime: Some(TRANSIENT_MTIME),
+                on_child_update_attributes: Some(Box::new(move || {
+                    // Signal thread 1 on the second child's copy-up `update_attributes()`, right
+                    // before thread 2 reaches `parent.copy_up_parent_lock`.
+                    if child_updates.fetch_add(1, Ordering::SeqCst) == 1
+                        && let Some(tx) = child2_ready_tx.lock().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })),
+                on_parent_check_setattr: Some(Box::new(move || {
+                    if first_check.swap(false, Ordering::SeqCst) {
+                        if let Some(tx) = child1_in_restore_tx.lock().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = child2_ready_rx.lock().take() {
+                            rx.recv_timeout(TIMEOUT)
+                                .expect("child2 should reach pre-lock point before timeout");
+                        }
+                        // Give thread 2 time to reach `parent.copy_up_parent_lock` (or race into
+                        // `fetch_and_refresh_info` if serialization regressed).
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                })),
+            });
+
+            let kernel = current_task.kernel();
+            let lower_fs = TmpFs::new_fs(kernel);
+            let lower_root = Namespace::new(lower_fs).root();
+            for name in ["child1", "child2"] {
+                let lower_child = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create lower child");
+                let h = lower_child.open(current_task, OpenFlags::RDWR).expect("open lower child");
+                h.write(current_task, &mut VecInputBuffer::new(PAYLOAD)).expect("write payload");
+                drop(h);
+            }
+
+            let overlay_root =
+                mount_recording_copy_up_overlay(current_task, state.clone(), true, lower_root);
+            let overlay_child1 = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "child1".into())
+                .expect("lookup child1");
+            let overlay_child2 = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "child2".into())
+                .expect("lookup child2");
+
+            state.events.lock().clear();
+            state.backing_mtime.as_ref().unwrap().store(PARENT_MTIME, Ordering::SeqCst);
+
+            let (child2_done, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |task: &CurrentTask| {
+                    child1_in_restore_rx
+                        .recv_timeout(TIMEOUT)
+                        .expect("wait for child1 restore window");
+                    overlay_child2.entry.node.chmod(
+                        task,
+                        &overlay_child2.mount,
+                        mode!(IFREG, 0o600),
+                    )
+                })
+                .build_with_sync_result();
+            kernel.kthreads.spawner().spawn_from_request(req);
+
+            overlay_child1
+                .entry
+                .node
+                .chmod(current_task, &overlay_child1.mount, mode!(IFREG, 0o600))
+                .expect("copy-up child1");
+            child2_done().expect("join child2 thread").expect("copy-up child2");
+
+            assert_eq!(
+                state.backing_mtime.as_ref().unwrap().load(Ordering::SeqCst),
+                PARENT_MTIME,
+                "concurrent sibling copy-up must not persist transient post-rename mtime"
+            );
+            let parent_events: Vec<_> = state
+                .events
+                .lock()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        CopyUpEvent::RefreshParent
+                            | CopyUpEvent::Rename
+                            | CopyUpEvent::CheckParentSetattrAccess(_)
+                            | CopyUpEvent::UpdateParentAttributes(_)
+                    )
+                })
+                .cloned()
+                .collect();
+            let parent_flags = FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY;
+            assert_eq!(
+                parent_events,
+                vec![
+                    CopyUpEvent::RefreshParent,
+                    CopyUpEvent::Rename,
+                    CopyUpEvent::CheckParentSetattrAccess(parent_flags),
+                    CopyUpEvent::UpdateParentAttributes(parent_flags),
+                    CopyUpEvent::RefreshParent,
+                    CopyUpEvent::Rename,
+                    CopyUpEvent::CheckParentSetattrAccess(parent_flags),
+                    CopyUpEvent::UpdateParentAttributes(parent_flags),
+                ],
+                "expected sibling copy-ups to serialize snapshot -> rename -> restore per parent"
+            );
+        })
+        .await;
+    }
+
+    fn mmap_page(
+        current_task: &CurrentTask,
+        fd: FdNumber,
+        prot: u32,
+        flags: u32,
+    ) -> Result<UserAddress, Errno> {
+        do_mmap(current_task, UserAddress::default(), *PAGE_SIZE as usize, prot, flags, fd, 0)
+    }
+
+    fn protect_page(
+        current_task: &CurrentTask,
+        addr: UserAddress,
+        prot: ProtectionFlags,
+    ) -> Result<(), Errno> {
+        current_task.mm().unwrap().protect(current_task, addr, *PAGE_SIZE as usize, prot)
+    }
+
+    fn unmap_page(current_task: &CurrentTask, addr: UserAddress) {
+        current_task.mm().unwrap().unmap(addr, *PAGE_SIZE as usize).expect("unmap");
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_file_get_memory_and_write_upgrade() {
+        spawn_kernel_and_run(async move |current_task| {
+            // 1. An `O_RDWR` `OverlayFile` backed by an `O_RDONLY` lower file reports
+            // `supports_shared_mmap_write_upgrade() == false`, rejects `get_memory(WRITE)` with
+            // `EACCES`, drops `WriteMapping` on `MAP_SHARED | PROT_READ`, and disallows
+            // `mprotect(PROT_WRITE)`.
+            let (lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+            let lower_node = lower_root
+                .create_node(current_task, "ro_lower".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create ro_lower");
+            let lower_rw = lower_node.open(current_task, OpenFlags::RDWR).expect("open lower RW");
+            lower_rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            drop(lower_rw);
+            let lower_ro = lower_node.open(current_task, OpenFlags::RDONLY).expect("open lower RO");
+
+            let overlay_entry = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "ro_lower".into())
+                .expect("lookup ro_lower");
+            let overlay_node =
+                OverlayNode::from_fs_node(&overlay_entry.entry.node).expect("OverlayNode").clone();
+            let rw_over_ro = FileObject::new(
+                current_task,
+                Box::new(OverlayFile {
+                    node: overlay_node.clone(),
+                    flags: OpenFlags::RDWR,
+                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_ro)),
+                }),
+                overlay_entry.clone(),
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new rw_over_ro");
+            rw_over_ro.node().write_guard_state.lock().enable_sealing(SealFlags::empty());
+            assert!(!rw_over_ro.supports_shared_mmap_write_upgrade());
+            assert_eq!(
+                rw_over_ro.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+            rw_over_ro
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("RO get_memory on overlay");
+
+            let rw_over_ro_fd =
+                current_task.add_file(rw_over_ro.clone(), FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, rw_over_ro_fd, PROT_READ | PROT_WRITE, MAP_SHARED),
+                error!(EACCES)
+            );
+            let addr = mmap_page(current_task, rw_over_ro_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED on overlay over RO lower");
+            assert_eq!(
+                rw_over_ro.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
+            assert_eq!(
+                protect_page(current_task, addr, ProtectionFlags::READ | ProtectionFlags::WRITE),
+                error!(EACCES)
+            );
+            unmap_page(current_task, addr);
+
+            // 2. An `O_RDWR` `OverlayFile` backed by an `O_WRONLY` lower file rejects
+            // `MAP_SHARED` with `PROT_NONE`, `PROT_READ`, `PROT_WRITE`, and `PROT_EXEC` with
+            // `EACCES`. Use a separate lower/overlay node so the `SealFlags::WRITE` check above
+            // does not mask `EACCES` with `EPERM`.
+            let wo_lower_node = lower_root
+                .create_node(current_task, "wo_lower".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create wo_lower");
+            let wo_lower_rw =
+                wo_lower_node.open(current_task, OpenFlags::RDWR).expect("open wo_lower RW");
+            wo_lower_rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            drop(wo_lower_rw);
+            let lower_wo =
+                wo_lower_node.open(current_task, OpenFlags::WRONLY).expect("open wo_lower WO");
+            let wo_overlay_entry = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "wo_lower".into())
+                .expect("lookup wo_lower");
+            let wo_overlay_node = OverlayNode::from_fs_node(&wo_overlay_entry.entry.node)
+                .expect("OverlayNode")
+                .clone();
+            let rw_over_wo = FileObject::new(
+                current_task,
+                Box::new(OverlayFile {
+                    node: wo_overlay_node,
+                    flags: OpenFlags::RDWR,
+                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_wo)),
+                }),
+                wo_overlay_entry,
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new rw_over_wo");
+            assert!(!rw_over_wo.supports_shared_mmap_write_upgrade());
+            let rw_over_wo_fd =
+                current_task.add_file(rw_over_wo, FdFlags::empty()).expect("add_file");
+            for prot in [PROT_NONE, PROT_READ, PROT_WRITE, PROT_EXEC] {
+                assert_eq!(
+                    mmap_page(current_task, rw_over_wo_fd, prot, MAP_SHARED),
+                    error!(EACCES),
+                    "expected overlay over O_WRONLY lower prot={prot:#x} to fail with EACCES"
+                );
+            }
+
+            // 3. An `OverlayFile` on an exec-capable mount backed by a lower file opened from a
+            // `MountpointFlags::NOEXEC` mount rejects `get_memory(READ | EXEC)` and
+            // `MAP_SHARED | PROT_EXEC` with `EPERM`, and blocks `mprotect(PROT_READ | PROT_EXEC)`
+            // with `EACCES`, proving `OverlayFile::get_memory()` routes through
+            // `file.get_memory(...)`.
+            let noexec_mount = {
+                let mounts = current_task.kernel().mounts_lock();
+                Mount::new(
+                    &mounts,
+                    WhatToMount::Fs(lower_node.entry.node.fs()),
+                    MountpointFlags::NOEXEC,
+                )
+                .expect("mount noexec lower tmpfs")
+            };
+            let lower_noexec = NamespaceNode::new(noexec_mount, lower_node.entry.clone())
+                .open(current_task, OpenFlags::RDONLY)
+                .expect("open lower on NOEXEC mount");
+            assert!(!lower_noexec.can_exec());
+            let over_noexec = FileObject::new(
+                current_task,
+                Box::new(OverlayFile {
+                    node: overlay_node,
+                    flags: OpenFlags::RDONLY,
+                    state: LockDepRwLock::new(OverlayFileState::Lower(lower_noexec)),
+                }),
+                overlay_entry,
+                OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new over_noexec");
+            assert!(over_noexec.can_exec());
+            assert_eq!(
+                over_noexec
+                    .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
+                    .unwrap_err(),
+                errno!(EPERM)
+            );
+            over_noexec
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("RO get_memory on overlay over NOEXEC lower");
+            let over_noexec_fd =
+                current_task.add_file(over_noexec, FdFlags::empty()).expect("add_file");
+            assert_eq!(
+                mmap_page(current_task, over_noexec_fd, PROT_READ | PROT_EXEC, MAP_SHARED),
+                error!(EPERM)
+            );
+            let noexec_addr = mmap_page(current_task, over_noexec_fd, PROT_READ, MAP_SHARED)
+                .expect("PROT_READ MAP_SHARED on overlay over NOEXEC lower");
+            assert_eq!(
+                protect_page(
+                    current_task,
+                    noexec_addr,
+                    ProtectionFlags::READ | ProtectionFlags::EXEC,
+                ),
+                error!(EACCES)
+            );
+            unmap_page(current_task, noexec_addr);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_stacked_overlay_file_get_memory_and_write_upgrade() {
+        spawn_kernel_and_run(async move |current_task| {
+            // A 2-layer stacked `OverlayFs` delegates `get_memory()` and
+            // `supports_shared_mmap_write_upgrade()` cleanly across both `OverlayFile` layers
+            // without `OverlayFsStateLock` LockDep recursion. Resolve `"stacked"` on `overlay1`
+            // and attach it directly to `overlay2` to avoid `DirEntry`'s pre-existing single
+            // `DirEntryChildrenRecursiveLevel` lockdep level during stacked directory lookup.
+            let base_fs = TmpFs::new_fs(current_task.kernel());
+            let base_root = Namespace::new(base_fs.clone()).root();
+            let base_file = base_root
+                .create_node(current_task, "stacked".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create stacked")
+                .open(current_task, OpenFlags::RDWR)
+                .expect("open base RW");
+            base_file.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            drop(base_file);
+
+            let overlay1 = OverlayStack::wrap_fs_in_writable_layer(current_task, base_fs)
+                .expect("wrap layer 1");
+            let overlay2 = OverlayStack::wrap_fs_in_writable_layer(current_task, overlay1.clone())
+                .expect("wrap layer 2");
+            let overlay1_entry = Namespace::new(overlay1)
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "stacked".into())
+                .expect("lookup stacked in layer 1");
+            let overlay2_root_node =
+                OverlayNode::from_fs_node(&overlay2.root().node).expect("overlay2 root").clone();
+            let stacked_node = overlay2_root_node.init_fs_node_for_child(
+                &overlay2.root().node,
+                Some(ActiveEntry {
+                    entry: overlay1_entry.entry.clone(),
+                    mount: overlay1_entry.mount.clone(),
+                }),
+                None,
+            );
+            let stacked_dir_entry = DirEntry::new(
+                stacked_node.clone(),
+                Some(overlay2.root().clone()),
+                "stacked".into(),
+            );
+
+            // 1. Read-only open spans two `OverlayFileState::Lower` layers.
+            let stacked_ro = stacked_dir_entry
+                .open_anonymous(current_task, OpenFlags::RDONLY)
+                .expect("open stacked RO");
+            assert!(!stacked_ro.supports_shared_mmap_write_upgrade());
+            stacked_ro
+                .get_memory(current_task, None, ProtectionFlags::READ)
+                .expect("stacked RO get_memory(READ)");
+            assert_eq!(
+                stacked_ro.get_memory(current_task, None, ProtectionFlags::WRITE).unwrap_err(),
+                errno!(EACCES)
+            );
+
+            // 2. An outer `O_RDWR` `OverlayFile` backed by an inner `O_RDWR` `OverlayFile`
+            // verifies positive `supports_shared_mmap_write_upgrade()` and `get_memory(WRITE)`
+            // delegation across both `OverlayFile` layers without `OverlayFsStateLock` recursion.
+            let inner_rw =
+                overlay1_entry.open(current_task, OpenFlags::RDWR).expect("open layer 1 RW");
+            let stacked_overlay_node =
+                OverlayNode::from_fs_node(&stacked_node).expect("stacked OverlayNode").clone();
+            let stacked_rw_two_layer = FileObject::new(
+                current_task,
+                Box::new(OverlayFile {
+                    node: stacked_overlay_node,
+                    flags: OpenFlags::RDWR,
+                    state: LockDepRwLock::new(OverlayFileState::Lower(inner_rw)),
+                }),
+                NamespaceNode::new_anonymous(stacked_dir_entry.clone()),
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new stacked_rw_two_layer");
+            assert!(stacked_rw_two_layer.supports_shared_mmap_write_upgrade());
+            let rw_two_layer_mem = stacked_rw_two_layer
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("stacked two-layer RW get_memory(READ|WRITE)");
+            assert!(rw_two_layer_mem.get_rights().contains(zx::Rights::WRITE));
+
+            // 3. Opening `O_RDWR` on the outer overlay copies up into layer 2's upper tmpfs.
+            let stacked_rw = stacked_dir_entry
+                .open_anonymous(current_task, OpenFlags::RDWR)
+                .expect("open stacked RW");
+            assert!(stacked_rw.supports_shared_mmap_write_upgrade());
+            let rw_mem = stacked_rw
+                .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::WRITE)
+                .expect("stacked RW get_memory(READ|WRITE)");
+            assert!(rw_mem.get_rights().contains(zx::Rights::WRITE));
+        })
+        .await;
+    }
+
+    fn upper_node(node: &FsNodeHandle) -> FsNodeHandle {
+        OverlayNode::from_fs_node(node)
+            .expect("overlay")
+            .upper
+            .get()
+            .expect("upper")
+            .entry()
+            .node
+            .clone()
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_upper_read_updates_upper_atime_directly() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (_lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+
+            let file_entry = overlay_root
+                .create_node(current_task, "upper_file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create upper_file");
+            let overlay_node = &file_entry.entry.node;
+            let upper = upper_node(overlay_node);
+
+            let file = file_entry.open(current_task, OpenFlags::RDWR).expect("open upper_file");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+
+            const OLD_ATIME: i64 = 1_000_000_000;
+            const OLD_MTIME: i64 = 2_000_000_000;
+            let old_atime = zx::Instant::from_nanos(OLD_ATIME);
+            set_atime_mtime(current_task, &file_entry, OLD_ATIME, OLD_MTIME);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper.info().pending_time_access_update);
+
+            // Reading updates `upper` directly while keeping `pending_time_access_update`
+            // clear on the outer node.
+            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            let read_atime = upper.info().time_access;
+            assert!(read_atime > old_atime);
+            assert!(upper.info().pending_time_access_update);
+            assert!(!overlay_node.info().pending_time_access_update);
+
+            // `AT_STATX_DONT_SYNC` observes the read-updated `atime` from `upper` without
+            // copying `upper`'s pending flag onto the outer node.
+            {
+                let dont_sync = overlay_node
+                    .fetch_and_refresh_info_with_flags(current_task, StatxFlags::AT_STATX_DONT_SYNC)
+                    .expect("dont_sync refresh");
+                assert_eq!(dont_sync.time_access, read_atime);
+                assert!(!dont_sync.pending_time_access_update);
+            }
+            assert!(upper.info().pending_time_access_update);
+
+            // `fallocate()` preserves the read-updated `atime` on both layers and keeps the outer
+            // pending flag clear.
+            file.fallocate(current_task, FallocMode::Allocate { keep_size: false }, 0, 4096)
+                .expect("fallocate");
+            assert_eq!(overlay_node.info().time_access, read_atime);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert_eq!(upper.info().time_access, read_atime);
+            assert!(upper.info().pending_time_access_update);
+
+            // Syncing refresh preserves `read_atime` and keeps the outer pending flag clear.
+            {
+                let synced = overlay_node.fetch_and_refresh_info(current_task).expect("sync");
+                assert_eq!(synced.time_access, read_atime);
+                assert!(!synced.pending_time_access_update);
+            }
+
+            // Explicit `utimensat` clears `upper`'s pending flag and persists across refresh.
+            let explicit_atime = zx::Instant::from_nanos(3_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(explicit_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set explicit atime");
+            assert!(!upper.info().pending_time_access_update);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert_eq!(
+                overlay_node.fetch_and_refresh_info(current_task).expect("refresh").time_access,
+                explicit_atime
+            );
+
+            // After remounting `upper_fs` read-only, reading through the writable overlay mount
+            // skips forwarding `atime` updates so `upper` neither mutates `atime` nor queues
+            // `pending_time_access_update`.
+            upper
+                .fs()
+                .reconfigure(current_task, FileSystemFlags::RDONLY, &MountParams::default())
+                .expect("remount upper_fs read-only");
+            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+                .expect("read after upper_fs ro remount");
+            assert_eq!(upper.info().time_access, explicit_atime);
+            assert!(!upper.info().pending_time_access_update);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert_eq!(
+                overlay_node.fetch_and_refresh_info(current_task).expect("refresh").time_access,
+                explicit_atime
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_upper_mount_flags_noatime_and_rdonly_bind() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let lower_fs = TmpFs::new_fs(kernel);
+            let upper_fs = TmpFs::new_fs(kernel);
+
+            // Mount `upper_fs` with `MountpointFlags::NOATIME` and populate `upperdir/file`.
+            let upper_noatime_ns =
+                Namespace::new_with_flags(upper_fs.clone(), MountpointFlags::NOATIME);
+            let upper_noatime_root = upper_noatime_ns.root();
+            let upperdir = upper_noatime_root
+                .create_node(current_task, "upper".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create upperdir");
+            let workdir = upper_noatime_root
+                .create_node(current_task, "work".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create workdir");
+            let upper_file = upperdir
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create upper file");
+            let handle = upper_file.open(current_task, OpenFlags::RDWR).expect("open upper file");
+            handle.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+            drop(handle);
+
+            const OLD_ATIME: i64 = 1_000_000_000;
+            const OLD_MTIME: i64 = 2_000_000_000;
+            let old_atime = zx::Instant::from_nanos(OLD_ATIME);
+            set_atime_mtime(current_task, &upper_file, OLD_ATIME, OLD_MTIME);
+
+            // 1. Mounting `upperdir` with `MountpointFlags::NOATIME` does not suppress `atime`
+            //    updates when reading through a writable overlay mount.
+            assert!(upperdir.mount.flags().contains(MountFlags::NOATIME));
+            assert!(!upperdir.mount.flags().contains(MountFlags::RDONLY));
+            let noatime_overlay_fs = OverlayStack::build_fs(
+                kernel,
+                ActiveEntry { entry: lower_fs.root().clone(), mount: MountInfo::detached() },
+                ActiveEntry { entry: upperdir.entry.clone(), mount: upperdir.mount.clone() },
+                || Ok(ActiveEntry { entry: workdir.entry.clone(), mount: workdir.mount.clone() }),
+                Arc::clone(&current_task.current_creds()),
+                FileSystemOptions::default(),
+            )
+            .expect("build overlay over noatime upper");
+            let noatime_overlay_root = Namespace::new(noatime_overlay_fs).root();
+            let overlay_file = noatime_overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup overlay file");
+            let f = overlay_file.open(current_task, OpenFlags::RDONLY).expect("open overlay file");
+            f.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert!(
+                upper_file.entry.node.info().time_access > old_atime,
+                "upper NOATIME mount flag must not suppress overlay atime updates"
+            );
+            assert!(upper_file.entry.node.info().pending_time_access_update);
+            assert!(!overlay_file.entry.node.info().pending_time_access_update);
+
+            // 2. Mounting `upperdir` on a read-only bind mount (`MountpointFlags::RDONLY`) over a
+            //    still-writable `upper_fs` superblock skips `atime` forwarding.
+            set_atime_mtime(current_task, &upper_file, OLD_ATIME, OLD_MTIME);
+            assert!(!upper_file.entry.node.info().pending_time_access_update);
+            assert!(
+                !upper_fs.options.flags.load(Ordering::Acquire).contains(FileSystemFlags::RDONLY)
+            );
+            let upper_ro_ns = Namespace::new_with_flags(upper_fs.clone(), MountpointFlags::RDONLY);
+            let upper_ro_root = upper_ro_ns.root();
+            let upperdir_ro = upper_ro_root
+                .lookup_child(current_task, &mut LookupContext::default(), "upper".into())
+                .expect("lookup ro upperdir");
+            let workdir_ro = upper_ro_root
+                .lookup_child(current_task, &mut LookupContext::default(), "work".into())
+                .expect("lookup ro workdir");
+            assert!(upperdir_ro.mount.flags().contains(MountFlags::RDONLY));
+            let ro_bind_overlay_fs = OverlayStack::build_fs(
+                kernel,
+                ActiveEntry { entry: lower_fs.root().clone(), mount: MountInfo::detached() },
+                ActiveEntry { entry: upperdir_ro.entry.clone(), mount: upperdir_ro.mount.clone() },
+                || {
+                    Ok(ActiveEntry {
+                        entry: workdir_ro.entry.clone(),
+                        mount: workdir_ro.mount.clone(),
+                    })
+                },
+                Arc::clone(&current_task.current_creds()),
+                FileSystemOptions::default(),
+            )
+            .expect("build overlay over rdonly-bind upper");
+            let ro_bind_overlay_root = Namespace::new(ro_bind_overlay_fs).root();
+            let ro_overlay_file = ro_bind_overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup ro overlay file");
+            let ro_f =
+                ro_overlay_file.open(current_task, OpenFlags::RDONLY).expect("open ro overlay");
+            ro_f.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert_eq!(
+                upper_file.entry.node.info().time_access,
+                old_atime,
+                "read-only upper bind mount must suppress atime forwarding"
+            );
+            assert!(!upper_file.entry.node.info().pending_time_access_update);
+            assert!(!ro_overlay_file.entry.node.info().pending_time_access_update);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_lower_read_leaves_atime_unchanged_until_upper() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+            const OLD_ATIME: i64 = 1_000_000_000;
+            const OLD_MTIME: i64 = 2_000_000_000;
+            let old_atime = zx::Instant::from_nanos(OLD_ATIME);
+
+            let lower_chmod_ref = lower_root
+                .create_node(
+                    current_task,
+                    "lower_chmod".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create lower_chmod");
+            let h = lower_chmod_ref.open(current_task, OpenFlags::RDWR).expect("open lower");
+            h.write(current_task, &mut VecInputBuffer::new(b"payload")).expect("write");
+            drop(h);
+            set_atime_mtime(current_task, &lower_chmod_ref, OLD_ATIME, OLD_MTIME);
+
+            // Reading a lower-only file leaves `atime` unchanged across `AT_STATX_DONT_SYNC`,
+            // syncing refresh, and `chmod()` copy-up (without copying up on read). Reading again
+            // through the same already-open `O_RDONLY` handle after copy-up updates `upper`.
+            let overlay_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "lower_chmod".into())
+                .expect("lookup overlay lower_chmod");
+            let read_handle =
+                overlay_chmod.open(current_task, OpenFlags::RDONLY).expect("open lower_chmod");
+            read_handle.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert_eq!(overlay_chmod.entry.node.info().time_access, old_atime);
+            assert!(!overlay_chmod.entry.node.info().pending_time_access_update);
+            assert_eq!(lower_chmod_ref.entry.node.info().time_access, old_atime);
+            assert!(
+                OverlayNode::from_fs_node(&overlay_chmod.entry.node)
+                    .expect("overlay")
+                    .upper
+                    .get()
+                    .is_none()
+            );
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info_with_flags(current_task, StatxFlags::AT_STATX_DONT_SYNC)
+                    .expect("dont_sync")
+                    .time_access,
+                old_atime
+            );
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("sync")
+                    .time_access,
+                old_atime
+            );
+            overlay_chmod
+                .entry
+                .node
+                .chmod(current_task, &overlay_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up via chmod");
+            let upper_chmod = upper_node(&overlay_chmod.entry.node);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after chmod")
+                    .time_access,
+                old_atime
+            );
+            assert_eq!(upper_chmod.info().time_access, old_atime);
+            assert!(!upper_chmod.info().pending_time_access_update);
+
+            // Re-reading through the already-open `O_RDONLY` handle after copy-up now advances
+            // `upper`'s `atime`.
+            read_handle
+                .read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+                .expect("read after copy-up");
+            let post_copyup_atime = upper_chmod.info().time_access;
+            assert!(post_copyup_atime > old_atime);
+            assert!(upper_chmod.info().pending_time_access_update);
+            assert!(!overlay_chmod.entry.node.info().pending_time_access_update);
+            assert_eq!(
+                overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after post-copy-up read")
+                    .time_access,
+                post_copyup_atime
+            );
+            assert_eq!(lower_chmod_ref.entry.node.info().time_access, old_atime);
+            drop(read_handle);
+
+            // Lower-only directory `update_atime()` also leaves `atime` unchanged without copying
+            // up.
+            let lower_dir = lower_root
+                .create_node(current_task, "lower_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create lower_dir");
+            set_atime_mtime(current_task, &lower_dir, OLD_ATIME, OLD_MTIME);
+            let overlay_dir = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "lower_dir".into())
+                .expect("lookup overlay lower_dir");
+            overlay_dir.update_atime();
+            assert_eq!(overlay_dir.entry.node.info().time_access, old_atime);
+            assert!(!overlay_dir.entry.node.info().pending_time_access_update);
+            assert_eq!(lower_dir.entry.node.info().time_access, old_atime);
+            assert!(
+                OverlayNode::from_fs_node(&overlay_dir.entry.node)
+                    .expect("overlay")
+                    .upper
+                    .get()
+                    .is_none()
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_concurrent_dir_handles_atime() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (_lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+
+            let dir_initial = overlay_root
+                .create_node(current_task, "dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create dir");
+            let _child = dir_initial
+                .create_node(current_task, "child".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create child");
+            let upper_dir = upper_node(&dir_initial.entry.node);
+
+            let old_atime = zx::Instant::from_nanos(1_000_000_000);
+            dir_initial
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &dir_initial.mount,
+                    TimeUpdateType::Time(old_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set old dir atime");
+            drop(dir_initial);
+            current_task.trigger_delayed_releaser();
+
+            // Open two concurrent distinct outer directory nodes sharing `upper_dir` (e.g.
+            // bypassing `DirEntry` deduplication via `OverlayNodeOps::lookup` under
+            // `CacheMode::Uncached`).
+            let dir1 = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "dir".into())
+                .expect("lookup dir1");
+            let dir2_node = overlay_root
+                .entry
+                .node
+                .ops()
+                .lookup(&overlay_root.entry, current_task, "dir".into())
+                .expect("lookup dir2_node");
+            assert!(!Arc::ptr_eq(&dir1.entry.node, &dir2_node));
+
+            // Updating `atime` via `dir1` writes directly to `upper_dir`.
+            dir1.update_atime();
+            let dir_read_atime = upper_dir.info().time_access;
+            assert!(dir_read_atime > old_atime);
+            assert!(upper_dir.info().pending_time_access_update);
+            assert!(!dir1.entry.node.info().pending_time_access_update);
+
+            // A transient lookup/traversal through `/dir/child` (creating and forgetting a third
+            // distinct outer directory node) must not drop `upper_dir`'s pending `atime`.
+            {
+                let transient_dir = overlay_root
+                    .entry
+                    .node
+                    .ops()
+                    .lookup(&overlay_root.entry, current_task, "dir".into())
+                    .expect("lookup transient dir");
+                assert!(!Arc::ptr_eq(&dir1.entry.node, &transient_dir));
+                let transient_dir_entry = DirEntry::new_unrooted(transient_dir);
+                let _transient_child = transient_dir_entry
+                    .node
+                    .ops()
+                    .lookup(&transient_dir_entry, current_task, "child".into())
+                    .expect("lookup transient child");
+            }
+            current_task.trigger_delayed_releaser();
+            assert_eq!(upper_dir.info().time_access, dir_read_atime);
+            assert!(upper_dir.info().pending_time_access_update);
+
+            // An explicit `atime` update on `dir2_node` clears `upper_dir`'s pending flag, and
+            // later refreshing or forgetting `dir1` must not clobber `dir2_node`'s explicit
+            // `atime`.
+            let explicit_atime = zx::Instant::from_nanos(4_000_000_000);
+            dir2_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_root.mount,
+                    TimeUpdateType::Time(explicit_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set explicit dir2 atime");
+            assert_eq!(upper_dir.info().time_access, explicit_atime);
+            assert!(!upper_dir.info().pending_time_access_update);
+
+            assert_eq!(
+                dir1.entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh dir1")
+                    .time_access,
+                explicit_atime
+            );
+            drop(dir1);
+            current_task.trigger_delayed_releaser();
+            assert_eq!(upper_dir.info().time_access, explicit_atime);
+            assert!(!upper_dir.info().pending_time_access_update);
+            assert_eq!(
+                dir2_node.fetch_and_refresh_info(current_task).expect("refresh dir2").time_access,
+                explicit_atime
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_lower_pending_atime_not_copied_on_copy_up() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            let overlay_root = Namespace::new(overlay.clone()).root();
+            let lower_dir = current_task
+                .fs()
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                .expect("lookup /lower");
+
+            // Create lower `TmpFs` files whose `pending_time_access_update` is already `true`
+            // (e.g. from being read before overlay lookup), with explicit past timestamps.
+            const LOWER_ATIME: i64 = 6_000_000_000;
+            const LOWER_MTIME: i64 = 7_000_000_000;
+            let lower_atime = zx::Instant::from_nanos(LOWER_ATIME);
+            let lower_mtime = zx::Instant::from_nanos(LOWER_MTIME);
+            for name in ["pending_chmod", "pending_utimens"] {
+                let lower = lower_dir
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create lower");
+                set_atime_mtime(current_task, &lower, LOWER_ATIME, LOWER_MTIME);
+                lower.entry.node.update_info(|info| {
+                    info.pending_time_access_update = true;
+                });
+                assert!(lower.entry.node.info().pending_time_access_update);
+            }
+
+            // Copy-up without reading through the overlay must not propagate `lower`'s
+            // `pending_time_access_update` onto Fxfs and overwrite `lower_atime`.
+            let overlay_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "pending_chmod".into())
+                .expect("lookup pending_chmod");
+            assert!(!overlay_chmod.entry.node.info().pending_time_access_update);
+            overlay_chmod
+                .entry
+                .node
+                .chmod(current_task, &overlay_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod");
+            {
+                assert!(!upper_node(&overlay_chmod.entry.node).info().pending_time_access_update);
+                let info = overlay_chmod
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh pending_chmod");
+                assert_eq!(info.time_access, lower_atime);
+                assert_eq!(info.time_modify, lower_mtime);
+                assert!(!info.pending_time_access_update);
+            }
+
+            let overlay_utimens = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "pending_utimens".into())
+                .expect("lookup pending_utimens");
+            assert!(!overlay_utimens.entry.node.info().pending_time_access_update);
+            let new_mtime = zx::Instant::from_nanos(8_000_000_000);
+            overlay_utimens
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_utimens.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(new_mtime),
+                )
+                .expect("copy-up utimens");
+            {
+                assert!(!upper_node(&overlay_utimens.entry.node).info().pending_time_access_update);
+                let info = overlay_utimens
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh pending_utimens");
+                assert_eq!(info.time_access, lower_atime);
+                assert_eq!(info.time_modify, new_mtime);
+                assert!(!info.pending_time_access_update);
+            }
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_pending_atime() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        let (server2, client2) = zx::Channel::create();
+        fixture.root().clone(server2.into()).expect("clone fxfs root");
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            // 1. Reading updates `upper`'s pending `atime` directly; dirtying `upper` with an
+            // `mtime`-only update keeps `upper.pending_time_access_update` set, and syncing
+            // `fetch_and_refresh_info()` flushes `PENDING_ACCESS_TIME_UPDATE` to Fxfs.
+            let file_entry = overlay_root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                .expect("create file");
+            let overlay_node = &file_entry.entry.node;
+            let upper = upper_node(overlay_node);
+            let file = file_entry.open(current_task, OpenFlags::RDWR).expect("open file");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write");
+
+            let explicit_atime = zx::Instant::from_nanos(4_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(explicit_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set explicit atime");
+
+            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(upper.info().pending_time_access_update);
+
+            let mtime_only = zx::Instant::from_nanos(5_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(mtime_only),
+                )
+                .expect("mtime-only update to dirty upper");
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(upper.info().pending_time_access_update);
+            {
+                let info = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh flushes pending atime");
+                assert!(info.time_access > explicit_atime);
+                assert_eq!(info.time_modify, mtime_only);
+                assert!(!info.pending_time_access_update);
+            }
+            assert!(!upper.info().pending_time_access_update);
+
+            // 2. Forgetting an upper-backed overlay node after `read_at()` (without an intervening
+            // `stat()`) drops `upper`'s `RemoteNode`, flushing `PENDING_ACCESS_TIME_UPDATE` to Fxfs.
+            let forget_past_atime = zx::Instant::from_nanos(9_000_000_000);
+            {
+                let forget_entry = overlay_root
+                    .create_node(
+                        current_task,
+                        "forget_file".into(),
+                        mode!(IFREG, 0o666),
+                        DeviceId::NONE,
+                    )
+                    .expect("create forget_file");
+                let forget_handle =
+                    forget_entry.open(current_task, OpenFlags::RDWR).expect("open forget_file");
+                forget_handle
+                    .write(current_task, &mut VecInputBuffer::new(b"x"))
+                    .expect("write forget_file");
+                forget_entry
+                    .entry
+                    .node
+                    .update_atime_mtime(
+                        current_task,
+                        &forget_entry.mount,
+                        TimeUpdateType::Time(forget_past_atime),
+                        TimeUpdateType::Omit,
+                    )
+                    .expect("set past atime on forget_file");
+                assert_eq!(
+                    forget_entry
+                        .entry
+                        .node
+                        .fetch_and_refresh_info(current_task)
+                        .expect("refresh forget_file")
+                        .time_access,
+                    forget_past_atime
+                );
+                let forget_upper = upper_node(&forget_entry.entry.node);
+                assert!(!forget_upper.info().pending_time_access_update);
+                forget_handle
+                    .read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+                    .expect("read forget_file");
+                assert!(!forget_entry.entry.node.info().pending_time_access_update);
+                assert!(forget_upper.info().pending_time_access_update);
+            }
+            // First pass forgets the overlay node (dropping the upper entry); second pass forgets
+            // the upper `RemoteNode` (flushing `PENDING_ACCESS_TIME_UPDATE` to Fxfs).
+            current_task.trigger_delayed_releaser();
+            current_task.trigger_delayed_releaser();
+
+            // 3. Reading a lower-only file leaves `atime` unchanged across `chmod()` copy-up;
+            // reading again through the same already-open `O_RDONLY` handle after copy-up updates
+            // `upper` and persists across eviction on Fxfs.
+            let lower_dir = current_task
+                .fs()
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                .expect("lookup /lower");
+            const LOWER_PAST_ATIME: i64 = 3_000_000_000;
+            let lower_past_atime = zx::Instant::from_nanos(LOWER_PAST_ATIME);
+            let lower_entry = lower_dir
+                .create_node(
+                    current_task,
+                    "lower_read_copyup".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create lower_read_copyup");
+            let lower_h = lower_entry.open(current_task, OpenFlags::RDWR).expect("open lower");
+            lower_h.write(current_task, &mut VecInputBuffer::new(b"lower_data")).expect("write");
+            drop(lower_h);
+            set_atime_mtime(current_task, &lower_entry, LOWER_PAST_ATIME, LOWER_PAST_ATIME);
+
+            {
+                let copyup_entry = overlay_root
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::default(),
+                        "lower_read_copyup".into(),
+                    )
+                    .expect("lookup lower_read_copyup");
+                let ro = copyup_entry.open(current_task, OpenFlags::RDONLY).expect("open ro");
+                ro.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+                assert_eq!(copyup_entry.entry.node.info().time_access, lower_past_atime);
+                copyup_entry
+                    .entry
+                    .node
+                    .chmod(current_task, &copyup_entry.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up chmod");
+                assert_eq!(
+                    copyup_entry
+                        .entry
+                        .node
+                        .fetch_and_refresh_info(current_task)
+                        .expect("refresh after chmod")
+                        .time_access,
+                    lower_past_atime
+                );
+                let copyup_upper = upper_node(&copyup_entry.entry.node);
+                assert!(!copyup_upper.info().pending_time_access_update);
+
+                // Re-reading through the same already-open `O_RDONLY` handle after copy-up marks
+                // `upper` pending; dropping and forgetting flushes `PENDING_ACCESS_TIME_UPDATE` to
+                // Fxfs.
+                ro.read_at(current_task, 0, &mut VecOutputBuffer::new(16))
+                    .expect("read after copy-up");
+                assert!(!copyup_entry.entry.node.info().pending_time_access_update);
+                assert!(copyup_upper.info().pending_time_access_update);
+            }
+            current_task.trigger_delayed_releaser();
+            current_task.trigger_delayed_releaser();
+
+            let remote2 = RemoteFs::new_fs(
+                current_task.kernel(),
+                client2,
+                Default::default(),
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .expect("open fresh remote2");
+            let remote2_upper = Namespace::new(remote2)
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "upper".into())
+                .expect("lookup upper");
+            let persisted_forget = remote2_upper
+                .lookup_child(current_task, &mut LookupContext::default(), "forget_file".into())
+                .expect("lookup forget_file");
+            assert!(
+                persisted_forget
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh persisted forget_file")
+                    .time_access
+                    > forget_past_atime
+            );
+            let persisted_copyup = remote2_upper
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::default(),
+                    "lower_read_copyup".into(),
+                )
+                .expect("lookup lower_read_copyup");
+            assert!(
+                persisted_copyup
+                    .entry
+                    .node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh persisted lower_read_copyup")
+                    .time_access
+                    > lower_past_atime
+            );
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_noop_chown_killpriv_ctime_persists_across_refresh() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, upper_root, overlay_root) =
+                new_tmpfs_overlay(current_task, Credentials::root());
+            let overlay_file = overlay_root
+                .create_node(current_task, "cap_file".into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                .expect("create overlay file");
+            let upper_file = upper_root
+                .lookup_child(current_task, &mut LookupContext::default(), "cap_file".into())
+                .expect("lookup upper file");
+            let overlay_node = &overlay_file.entry.node;
+            let upper_node = &upper_file.entry.node;
+            let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let sentinel_ctime = zx::Instant::from_nanos(1);
+            let uid = overlay_node.info().uid;
+
+            let assert_upper_op_updates_ctime =
+                |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                    overlay_node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
+                    upper_node.update_info(|info| {
+                        info.time_status_change = sentinel_ctime;
+                    });
+
+                    op().expect(label);
+                    let upper_ctime = upper_node.info().time_status_change;
+                    assert_ne!(upper_ctime, sentinel_ctime, "{label}: upper ctime");
+                    assert_eq!(
+                        overlay_node.info().time_status_change,
+                        upper_ctime,
+                        "{label}: overlay ctime before refresh"
+                    );
+                    assert_eq!(
+                        overlay_node
+                            .fetch_and_refresh_info(current_task)
+                            .expect(label)
+                            .time_status_change,
+                        upper_ctime,
+                        "{label}: overlay ctime after refresh"
+                    );
+                };
+
+            let assert_upper_noop_killpriv_updates_ctime =
+                |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                    assert_upper_op_updates_ctime(
+                        &format!("{label}: set security.capability"),
+                        &|| {
+                            overlay_node.set_xattr(
+                                current_task,
+                                &overlay_file.mount,
+                                cap_name,
+                                &cap_bytes,
+                                XattrOp::Create,
+                            )
+                        },
+                    );
+                    assert_upper_op_updates_ctime(label, op);
+                    assert_eq!(
+                        overlay_node.get_xattr(current_task, &overlay_file.mount, cap_name, 4096),
+                        error!(ENODATA),
+                        "{label}"
+                    );
+                };
+
+            // No-op `set_attributes`, `chown`, `clear_privilege_bits`, and direct `remove_xattr`
+            // on an existing upper file (as well as setting `security.capability`) bump `ctime` on
+            // both the overlay node (before refresh) and the unmanaged `TmpFs` upper node so
+            // `fetch_and_refresh_info()` does not revert `ctime`.
+            assert_upper_noop_killpriv_updates_ctime("noop uid set_attributes on overlay", &|| {
+                overlay_node.set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate { owner: Some(uid), ..Default::default() },
+                )
+            });
+            assert_upper_noop_killpriv_updates_ctime("noop chown on overlay", &|| {
+                overlay_node.chown(current_task, &overlay_file.mount, Some(uid), None)
+            });
+            assert_upper_noop_killpriv_updates_ctime("direct remove_xattr on overlay", &|| {
+                overlay_node.remove_xattr(current_task, &overlay_file.mount, cap_name)
+            });
+            assert_upper_noop_killpriv_updates_ctime("clear_privilege_bits on overlay", &|| {
+                overlay_node.clear_privilege_bits(current_task)
+            });
+
+            // Direct `set_xattr` and `remove_xattr` on a user.* attribute also update `ctime` on
+            // both `overlay_node` (immediately before refresh) and `upper_node`.
+            let user_xattr: &FsStr = "user.overlay_ctime".into();
+            assert_upper_op_updates_ctime("overlay set_xattr user.*", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &overlay_file.mount,
+                    user_xattr,
+                    b"v1",
+                    XattrOp::Create,
+                )
+            });
+            assert_upper_op_updates_ctime("overlay remove_xattr user.*", &|| {
+                overlay_node.remove_xattr(current_task, &overlay_file.mount, user_xattr)
+            });
+
+            // Starting from a `lower_root` file carrying `security.capability` (with no `upper`
+            // entry yet), both no-op `chown` and no-op `set_attributes` copy up the file, strip
+            // `security.capability` from upper while leaving lower intact, and persist the updated
+            // `ctime` across `fetch_and_refresh_info()`.
+            let lower_cases: [(
+                &str,
+                fn(&FsNode, &CurrentTask, &MountInfo, uid_t) -> Result<(), Errno>,
+            ); 2] = [
+                ("lower_cap_file_chown", |node, task, mount, owner_uid| {
+                    node.chown(task, mount, Some(owner_uid), None)
+                }),
+                ("lower_cap_file_set_attrs", |node, task, mount, owner_uid| {
+                    node.set_attributes(
+                        task,
+                        mount,
+                        FsNodeAttributesUpdate { owner: Some(owner_uid), ..Default::default() },
+                    )
+                }),
+            ];
+            for (name, op) in lower_cases {
+                let lower_file = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                    .expect(name);
+                lower_file
+                    .entry
+                    .node
+                    .set_xattr(
+                        current_task,
+                        &lower_file.mount,
+                        cap_name,
+                        &cap_bytes,
+                        XattrOp::Create,
+                    )
+                    .expect(name);
+                assert_eq!(
+                    upper_root
+                        .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                        .err(),
+                    Some(errno!(ENOENT)),
+                    "{name}: should start without upper entry"
+                );
+
+                let lower_overlay_file = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect(name);
+                let lower_overlay_node = &lower_overlay_file.entry.node;
+                let owner_uid = lower_overlay_node.info().uid;
+                lower_file.entry.node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+                lower_overlay_node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+
+                op(lower_overlay_node, current_task, &lower_overlay_file.mount, owner_uid)
+                    .expect(name);
+
+                let copied_upper = upper_root
+                    .lookup_child(current_task, &mut LookupContext::default(), name.into())
+                    .expect(name);
+                assert_eq!(
+                    lower_overlay_node.get_xattr(
+                        current_task,
+                        &lower_overlay_file.mount,
+                        cap_name,
+                        4096,
+                    ),
+                    error!(ENODATA),
+                    "{name}"
+                );
+                assert_eq!(
+                    lower_file.entry.node.get_xattr(
+                        current_task,
+                        &lower_file.mount,
+                        cap_name,
+                        4096,
+                    ),
+                    Ok(ValueOrSize::Value(cap_bytes.clone().into())),
+                    "{name}: lower xattr should remain intact"
+                );
+                let copied_upper_ctime = copied_upper.entry.node.info().time_status_change;
+                assert_ne!(copied_upper_ctime, sentinel_ctime, "{name}");
+                assert_eq!(
+                    lower_overlay_node.info().time_status_change,
+                    copied_upper_ctime,
+                    "{name}: overlay ctime before refresh"
+                );
+                let refreshed =
+                    lower_overlay_node.fetch_and_refresh_info(current_task).expect(name);
+                assert_eq!(refreshed.time_status_change, copied_upper_ctime, "{name}");
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_xattr_and_killpriv_ctime() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            let file_entry = overlay_root
+                .create_node(current_task, "fxfs_xattr".into(), mode!(IFREG, 0o755), DeviceId::NONE)
+                .expect("create fxfs_xattr");
+            let overlay_node = &file_entry.entry.node;
+            let upper = upper_node(overlay_node);
+            let uid = overlay_node.info().uid;
+            let cap_name: &FsStr = XATTR_NAME_CAPS.to_bytes().into();
+            let cap_bytes = cap_v2_bytes(CAP_NET_RAW);
+            let user_xattr: &FsStr = "user.fxfs_ctime".into();
+            let sentinel_ctime = zx::Instant::from_nanos(1);
+
+            let initial_ctime = overlay_node
+                .fetch_and_refresh_info(current_task)
+                .expect("initial refresh")
+                .time_status_change;
+            assert_ne!(initial_ctime, sentinel_ctime);
+
+            // With `upper_fs.manages_timestamps() == true`, Starnix's VFS `FsNode::update_ctime()`
+            // must not overwrite cached `ctime` locally on either `overlay_node` or `upper`.
+            let assert_fxfs_xattr_op = |label: &str, op: &dyn Fn() -> Result<(), Errno>| {
+                overlay_node.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+                upper.update_info(|info| {
+                    info.time_status_change = sentinel_ctime;
+                });
+
+                op().expect(label);
+                assert_eq!(
+                    overlay_node.info().time_status_change,
+                    sentinel_ctime,
+                    "{label}: VFS must not locally overwrite overlay ctime when upper manages timestamps"
+                );
+                assert_eq!(
+                    upper.info().time_status_change,
+                    sentinel_ctime,
+                    "{label}: VFS must not locally overwrite upper ctime when upper manages timestamps"
+                );
+                let refreshed = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect(label)
+                    .time_status_change;
+                // TODO(https://fxbug.dev/595543696): Once Fxfs updates `change_time` on
+                // `SetExtendedAttribute`/`RemoveExtendedAttribute`, flip this to assert
+                // advancement instead of equality with `initial_ctime`.
+                assert_eq!(
+                    refreshed, initial_ctime,
+                    "{label}: Fxfs currently leaves change_time unchanged on xattr operations"
+                );
+            };
+
+            assert_fxfs_xattr_op("fxfs set_xattr user.*", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    user_xattr,
+                    b"v1",
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs remove_xattr user.*", &|| {
+                overlay_node.remove_xattr(current_task, &file_entry.mount, user_xattr)
+            });
+
+            // Setting and stripping `security.capability` via `clear_privilege_bits` and no-op
+            // `chown` follow the same VFS gating on Fxfs-backed OverlayFs.
+            assert_fxfs_xattr_op("fxfs set security.capability for clear_privilege_bits", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    cap_name,
+                    &cap_bytes,
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs clear_privilege_bits", &|| {
+                overlay_node.clear_privilege_bits(current_task)
+            });
+            assert_eq!(
+                overlay_node.get_xattr(current_task, &file_entry.mount, cap_name, 4096),
+                error!(ENODATA)
+            );
+
+            assert_fxfs_xattr_op("fxfs set security.capability for noop chown", &|| {
+                overlay_node.set_xattr(
+                    current_task,
+                    &file_entry.mount,
+                    cap_name,
+                    &cap_bytes,
+                    XattrOp::Create,
+                )
+            });
+            assert_fxfs_xattr_op("fxfs noop chown killpriv", &|| {
+                overlay_node.chown(current_task, &file_entry.mount, Some(uid), None)
+            });
+            assert_eq!(
+                overlay_node.get_xattr(current_task, &file_entry.mount, cap_name, 4096),
+                error!(ENODATA)
+            );
+        })
+        .await;
+        fixture.close().await;
     }
 }

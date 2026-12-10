@@ -289,8 +289,4 @@ fuchsia_unittest_package("wlan-common-tests") {
   package_name = "wlan-common-tests-gn"
   component_name = "wlan-common-tests"
   deps = [ ":wlan-common_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

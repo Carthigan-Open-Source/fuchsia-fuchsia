@@ -104,9 +104,4 @@ fuchsia_unittest_package("tests") {
   package_name = "fake_clock_test-gn"
   component_name = "fake_clock_test"
   deps = [ ":fake_clock_svc_test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-    "//src/lib/fake-clock:*",
-  ]
 }

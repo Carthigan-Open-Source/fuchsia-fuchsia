@@ -29,10 +29,8 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
         "//sdk/lib/fit",
         "//sdk/lib/memory_barriers",
-        # GN `bind_library()` generates `:fuchsia.amlogic.platform.sysmem.heap_cpp`, while Bazel uses `_cc`.
-        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp
-        # GN `bind_library()` generates `:fuchsia.sysmem.heap_cpp`, while Bazel uses `_cc`.
-        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cc",  # @bazel2gn:path_overwrite://src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp
+        "//src/sysmem/bind/fuchsia.amlogic.platform.sysmem.heap:fuchsia.amlogic.platform.sysmem.heap_cpp",
+        "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_cpp",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/sysmem-version",
     ],

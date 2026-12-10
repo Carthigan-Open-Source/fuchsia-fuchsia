@@ -19,6 +19,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include "src/lib/unwinder/fuchsia.h"
@@ -30,36 +31,35 @@ namespace profiler {
 constexpr size_t kDefaultStackCaptureSize = fuchsia_cpu_profiler::kDefaultStackSize;
 constexpr size_t kMaxStackCaptureSize = 4096ul * 16;  // 64 kib
 
-#if defined(__aarch64__)
-// CPSR/SPSR M[4]: set when a thread is executing in AArch32 mode.
-constexpr uint64_t kCpsrArch32Mask = uint64_t{1} << 4;
-#endif
-
-template <typename T>
-bool IsAarch32(const T& state) {
-#ifdef __aarch64__
-  return state.cpsr & kCpsrArch32Mask;
-#else
-  return false;
-#endif
-}
-
 zx::result<> StackSampler::Start(size_t buffer_size_mb) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (zx::result<> res = WatchTargets(); res.is_error()) {
-    return res;
-  }
-  (void)targets_.ForEachProcess([](std::span<const zx_koid_t>, const ProcessTarget& p) {
-    (void)RefreshMappings(p);
-    return zx::ok();
-  });
+  WatchTargets();
 
-  return zx::make_result(sample_task_.Post(dispatcher_));
+  if (zx_status_t status = sample_task_.Post(dispatcher_); status != ZX_OK) {
+    StopWatching();
+    return zx::error(status);
+  }
+  return zx::ok();
 }
 
 zx::result<> StackSampler::Stop() {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  return zx::make_result(sample_task_.Cancel());
+  zx_status_t cancel_status = sample_task_.Cancel();
+  // Always stop the base sampler so watchers are torn down even if Cancel() failed.
+  zx::result<> base_res = Sampler::Stop();
+  if (cancel_status != ZX_OK) {
+    return zx::error(cancel_status);
+  }
+  return base_res;
+}
+
+void StackSampler::WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p) {
+  Sampler::WatchProcess(job_path, p);
+  // Populate cached mappings for processes added either before Start() or mid-session via
+  // AddTarget() when no new threads triggered AddThread().
+  if (p.cached_mappings.empty()) {
+    (void)RefreshMappings(p);
+  }
 }
 
 void StackSampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid,
@@ -132,16 +132,10 @@ zx::result<> StackSampler::RefreshMappings(const ProcessTarget& target) {
 }
 
 uint64_t StackSampler::GetRestrictedSP(const zx_restricted_state_t& restricted_state) {
-#if defined(__aarch64__)
-  // On targets running in aarch32 mode, the stack pointer is stored in x13 rather than sp.
-  if (IsAarch32(restricted_state)) {
-    return restricted_state.x[13];
-  }
+#if defined(__aarch64__) || defined(__riscv)
   return restricted_state.sp;
 #elif defined(__x86_64__)
   return restricted_state.rsp;
-#elif defined(__riscv)
-  return restricted_state.sp;
 #else
 #error "unsupported architecture"
 #endif
@@ -253,18 +247,8 @@ void StackSampler::CollectSamples(async_dispatcher_t* dispatcher, async::TaskBas
       unwinder::Registers registers = unwinder::FromFuchsiaRegisters(regs);
 
       uint64_t sp = 0;
-#ifdef __aarch64__
-      // For a thread executing in AArch32 mode (CPSR M[4] set), the stack
-      // pointer is R13, reported in r[13]; the sp field holds SP_EL0, which
-      // AArch32 execution never updates and is therefore stale.
-      if (IsAarch32(regs)) {
-        sp = regs.r[13];
-      } else
-#endif
-      {
-        if (registers.GetSP(sp).has_err()) {
-          continue;
-        }
+      if (registers.GetSP(sp).has_err()) {
+        continue;
       }
 
       BufferedStackMemory stack_memory(target.handle.borrow(), {}, target.cached_mappings);

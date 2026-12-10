@@ -63,10 +63,6 @@ if (is_host) {
       "producer_test.go",
     ]
     embed = [ ":tap" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:gopkg.in/yaml.v2" ]
   }
 }

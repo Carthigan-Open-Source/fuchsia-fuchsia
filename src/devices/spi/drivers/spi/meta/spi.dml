@@ -16,35 +16,33 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.power.PowerTokenService" },
-        { service: "fuchsia.hardware.spi.Service" },
+        {
+            service: "fuchsia.hardware.spi.Service",
+            constraints: {
+                cs: { type: "uint32" },
+                id: { type: "uint32" },
+                max_frequency_hz: { type: "uint32" },
+                cs_polarity_high: { type: "bool" },
+                word_length_bits: { type: "uint8" },
+                is_bus_controller: { type: "bool" },
+                clock_polarity_high: { type: "bool" },
+            },
+            required: [ "cs" ],
+        },
         {
             driver_config: "fuchsia.hardware.spi.businfo.SpiBusMetadata",
-            defs: {
-                SpiChannel: {
-                    type: "object",
-                    properties: {
-                        cs: { type: "uint32" },
-                        id: { type: "uint32" },
-                        max_frequency_hz: { type: "uint32" },
-                        cs_polarity_high: { type: "bool" },
-                        word_length_bits: { type: "uint8" },
-                        is_bus_controller: { type: "bool" },
-                        clock_polarity_high: { type: "bool" },
-                    },
-                    required: [ "cs" ],
-                },
-            },
             properties: {
                 bus_id: { type: "provider_id" },
                 channels: {
                     type: "vector",
                     max_count: "MAX",
-                    element: { ref: "#/SpiChannel" },
+                    element: { ref: "fuchsia.hardware.spi.Service/constraints" },
                 },
             },
             required: [ "channels" ],
         },
         { service: "fuchsia.hardware.spi.TestService" },
+        { devfs_class: "spi" },
     ],
     use: [
         {

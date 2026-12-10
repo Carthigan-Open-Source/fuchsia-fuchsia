@@ -101,6 +101,10 @@ zx::result<> RequestProcessor::ClearSlotLocked(RequestSlot &request_slot) {
     }
   }
 
+  if (request_slot.stalled) {
+    ZX_DEBUG_ASSERT(stalled_slot_count_ > 0);
+    --stalled_slot_count_;
+  }
   uint8_t slot_num = slots_.GetSlotNum(request_slot);
   request_slot.Reset(SlotState::kFree);
   const bool was_allocated = (allocated_slots_mask_ & (1u << slot_num)) != 0;

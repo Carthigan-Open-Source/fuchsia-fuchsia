@@ -118,8 +118,4 @@ fuchsia_unittest_package("process-resolver-unittests") {
   package_name = "process-resolver-unittests-gn"
   component_name = "process-resolver-unittests"
   deps = [ ":process_resolver_bin_test" ]
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

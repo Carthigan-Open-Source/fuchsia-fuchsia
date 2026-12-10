@@ -1,0 +1,478 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//src/lib/testing/expectation/rules:fx_test_component_with_expectations.bzl",
+    "fx_component_manifest_with_expectations",
+    "fx_test_component_with_expectations",
+)
+load(
+    "//src/lib/testing/sharding/rules:fx_sharded_test_package.bzl",
+    "fx_sharded_test_package",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+_COMMON_TEST_SUBPACKAGES = [
+    # some tests run the DHCP client along with the hermetic netstack.
+    "//src/connectivity/network/dhcpv4/client/bindings:package",
+    # netemul-sandbox is used to create hermetic test realms.
+    "//src/connectivity/network/testing/netemul/service:package",
+]
+
+_NON_LOG_LESS_SUBPACKAGES = _COMMON_TEST_SUBPACKAGES + [
+    # Netstack3 is under test.
+    "//src/connectivity/network/netstack3:package-debug",
+]
+
+_LOG_LESS_SUBPACKAGES = _COMMON_TEST_SUBPACKAGES + [
+    # `:package-debug-less-logs` is used instead of `:package-debug` to avoid
+    # forcing DEBUG logs to be included, which are too verbose and cause some
+    # longer suites to time out.
+    "//src/connectivity/network/netstack3:package-debug-less-logs",
+]
+
+_NON_SHARDED_INCLUDES = [
+    "//sdk/lib/syslog:client.shard",
+    "//src/connectivity/network/tests/integration/common:client.shard",
+    "//src/lib/testing/expectation:meta/client.shard",
+]
+
+_SHARDED_INCLUDES = [
+    "//sdk/lib/syslog:client.shard",
+    "//src/connectivity/network/tests/integration/common:client.shard",
+    "//src/lib/testing/sharding:meta/client_with_expectations.shard",
+]
+
+# debug
+fx_packaged_binary(
+    name = "debug_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/debug:debug",
+    binary_name = "netstack_debug_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-debug-fidl-test_manifest",
+    component_name = "netstack-debug-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-debug-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-debug-fidl-test_component",
+    compiled_manifest = ":netstack-debug-fidl-test_manifest",
+    expectations = "expectations/debug.json5",
+    deps = [":debug_packaged"],
+)
+
+fx_package(
+    name = "netstack-debug-fidl-test.package",
+    package_name = "netstack-debug-fidl-test",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-debug-fidl-test_component"],
+)
+
+fx_test(
+    name = "netstack-debug-fidl-test",
+    package = ":netstack-debug-fidl-test.package",
+)
+
+# interfaces
+fx_packaged_binary(
+    name = "interfaces_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/interfaces:interfaces",
+    binary_name = "netstack_interfaces_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-interfaces-fidl-test_manifest",
+    component_name = "netstack-interfaces-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-interfaces-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-interfaces-fidl-test-no-err-logs_component",
+    compiled_manifest = ":netstack-interfaces-fidl-test_manifest",
+    expectations = "expectations/interfaces.json5",
+    treatment_of_cases_with_error_logs = "SKIP_CASES_WITH_ERROR_LOGS",
+    deps = [":interfaces_packaged"],
+)
+
+fx_package(
+    name = "netstack-interfaces-fidl-test-no-err-logs.package",
+    package_name = "netstack-interfaces-fidl-test-no-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-interfaces-fidl-test-no-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-interfaces-fidl-test-no-err-logs",
+    package = ":netstack-interfaces-fidl-test-no-err-logs.package",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-interfaces-fidl-test-with-err-logs_component",
+    compiled_manifest = ":netstack-interfaces-fidl-test_manifest",
+    expectations = "expectations/interfaces.json5",
+    treatment_of_cases_with_error_logs = "RUN_ONLY_CASES_WITH_ERROR_LOGS",
+    deps = [":interfaces_packaged"],
+)
+
+fx_package(
+    name = "netstack-interfaces-fidl-test-with-err-logs.package",
+    package_name = "netstack-interfaces-fidl-test-with-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-interfaces-fidl-test-with-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-interfaces-fidl-test-with-err-logs",
+    max_log_severity = "ERROR",
+    package = ":netstack-interfaces-fidl-test-with-err-logs.package",
+)
+
+# interfaces-admin
+fx_packaged_binary(
+    name = "interfaces-admin_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/interfaces-admin:interfaces-admin",
+    binary_name = "netstack_interfaces_admin_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-interfaces-admin-fidl-test_manifest",
+    component_name = "netstack-interfaces-admin-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-interfaces-admin-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-interfaces-admin-fidl-test-no-err-logs_component",
+    compiled_manifest = ":netstack-interfaces-admin-fidl-test_manifest",
+    expectations = "expectations/interfaces-admin.json5",
+    treatment_of_cases_with_error_logs = "SKIP_CASES_WITH_ERROR_LOGS",
+    deps = [":interfaces-admin_packaged"],
+)
+
+fx_package(
+    name = "netstack-interfaces-admin-fidl-test-no-err-logs.package",
+    package_name = "netstack-interfaces-admin-fidl-test-no-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-interfaces-admin-fidl-test-no-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-interfaces-admin-fidl-test-no-err-logs",
+    package = ":netstack-interfaces-admin-fidl-test-no-err-logs.package",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-interfaces-admin-fidl-test-with-err-logs_component",
+    compiled_manifest = ":netstack-interfaces-admin-fidl-test_manifest",
+    expectations = "expectations/interfaces-admin.json5",
+    treatment_of_cases_with_error_logs = "RUN_ONLY_CASES_WITH_ERROR_LOGS",
+    deps = [":interfaces-admin_packaged"],
+)
+
+fx_package(
+    name = "netstack-interfaces-admin-fidl-test-with-err-logs.package",
+    package_name = "netstack-interfaces-admin-fidl-test-with-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-interfaces-admin-fidl-test-with-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-interfaces-admin-fidl-test-with-err-logs",
+    max_log_severity = "ERROR",
+    package = ":netstack-interfaces-admin-fidl-test-with-err-logs.package",
+)
+
+# ndp
+fx_packaged_binary(
+    name = "ndp_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/ndp:ndp",
+    binary_name = "netstack_ndp_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-ndp-fidl-test_manifest",
+    component_name = "netstack-ndp-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-ndp-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-ndp-fidl-test_component",
+    compiled_manifest = ":netstack-ndp-fidl-test_manifest",
+    expectations = "expectations/ndp.json5",
+    deps = [":ndp_packaged"],
+)
+
+fx_package(
+    name = "netstack-ndp-fidl-test.package",
+    package_name = "netstack-ndp-fidl-test",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-ndp-fidl-test_component"],
+)
+
+fx_test(
+    name = "netstack-ndp-fidl-test",
+    package = ":netstack-ndp-fidl-test.package",
+)
+
+# routes
+fx_packaged_binary(
+    name = "routes_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/routes:routes",
+    binary_name = "netstack_routes_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-routes-fidl-test_manifest",
+    component_name = "netstack-routes-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-routes-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-routes-fidl-test-no-err-logs_component",
+    compiled_manifest = ":netstack-routes-fidl-test_manifest",
+    expectations = "expectations/routes.json5",
+    treatment_of_cases_with_error_logs = "SKIP_CASES_WITH_ERROR_LOGS",
+    deps = [":routes_packaged"],
+)
+
+fx_package(
+    name = "netstack-routes-fidl-test-no-err-logs.package",
+    package_name = "netstack-routes-fidl-test-no-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-routes-fidl-test-no-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-routes-fidl-test-no-err-logs",
+    package = ":netstack-routes-fidl-test-no-err-logs.package",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-routes-fidl-test-with-err-logs_component",
+    compiled_manifest = ":netstack-routes-fidl-test_manifest",
+    expectations = "expectations/routes.json5",
+    treatment_of_cases_with_error_logs = "RUN_ONLY_CASES_WITH_ERROR_LOGS",
+    deps = [":routes_packaged"],
+)
+
+fx_package(
+    name = "netstack-routes-fidl-test-with-err-logs.package",
+    package_name = "netstack-routes-fidl-test-with-err-logs",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-routes-fidl-test-with-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-routes-fidl-test-with-err-logs",
+    max_log_severity = "ERROR",
+    package = ":netstack-routes-fidl-test-with-err-logs.package",
+)
+
+# routes-admin
+fx_packaged_binary(
+    name = "routes-admin_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/routes-admin:routes-admin",
+    binary_name = "netstack_routes_admin_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-routes-admin-fidl-test_manifest",
+    component_name = "netstack-routes-admin-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-routes-admin-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-routes-admin-fidl-test-no-err-logs_component",
+    compiled_manifest = ":netstack-routes-admin-fidl-test_manifest",
+    expectations = "expectations/routes-admin.json5",
+    treatment_of_cases_with_error_logs = "SKIP_CASES_WITH_ERROR_LOGS",
+    deps = [":routes-admin_packaged"],
+)
+
+fx_package(
+    name = "netstack-routes-admin-fidl-test-no-err-logs.package",
+    package_name = "netstack-routes-admin-fidl-test-no-err-logs",
+    testonly = True,
+    subpackages = _LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-routes-admin-fidl-test-no-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-routes-admin-fidl-test-no-err-logs",
+    package = ":netstack-routes-admin-fidl-test-no-err-logs.package",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-routes-admin-fidl-test-with-err-logs_component",
+    compiled_manifest = ":netstack-routes-admin-fidl-test_manifest",
+    expectations = "expectations/routes-admin.json5",
+    treatment_of_cases_with_error_logs = "RUN_ONLY_CASES_WITH_ERROR_LOGS",
+    deps = [":routes-admin_packaged"],
+)
+
+fx_package(
+    name = "netstack-routes-admin-fidl-test-with-err-logs.package",
+    package_name = "netstack-routes-admin-fidl-test-with-err-logs",
+    testonly = True,
+    subpackages = _LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-routes-admin-fidl-test-with-err-logs_component"],
+)
+
+fx_test(
+    name = "netstack-routes-admin-fidl-test-with-err-logs",
+    max_log_severity = "ERROR",
+    package = ":netstack-routes-admin-fidl-test-with-err-logs.package",
+)
+
+# settings
+fx_packaged_binary(
+    name = "settings_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/settings:settings",
+    binary_name = "netstack_settings_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-settings-fidl-test_manifest",
+    component_name = "netstack-settings-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-settings-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-settings-fidl-test_component",
+    compiled_manifest = ":netstack-settings-fidl-test_manifest",
+    expectations = "expectations/settings.json5",
+    deps = [":settings_packaged"],
+)
+
+fx_package(
+    name = "netstack-settings-fidl-test.package",
+    package_name = "netstack-settings-fidl-test",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-settings-fidl-test_component"],
+)
+
+fx_test(
+    name = "netstack-settings-fidl-test",
+    package = ":netstack-settings-fidl-test.package",
+)
+
+# sockets
+fx_packaged_binary(
+    name = "sockets_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/sockets:sockets",
+    binary_name = "netstack_sockets_fidl_test",
+)
+
+fx_component_manifest_with_expectations(
+    name = "netstack-sockets-fidl-test_manifest",
+    component_name = "netstack-sockets-fidl-test",
+    includes = _NON_SHARDED_INCLUDES,
+    manifest = "meta/netstack-sockets-fidl-test.cml",
+)
+
+fx_test_component_with_expectations(
+    name = "netstack-sockets-fidl-test_component",
+    compiled_manifest = ":netstack-sockets-fidl-test_manifest",
+    expectations = "expectations/sockets.json5",
+    deps = [":sockets_packaged"],
+)
+
+fx_package(
+    name = "netstack-sockets-fidl-test.package",
+    package_name = "netstack-sockets-fidl-test",
+    testonly = True,
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    test_components = [":netstack-sockets-fidl-test_component"],
+)
+
+fx_test(
+    name = "netstack-sockets-fidl-test",
+    package = ":netstack-sockets-fidl-test.package",
+)
+
+# filter
+fx_packaged_binary(
+    name = "filter_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/filter:filter",
+    binary_name = "netstack_filter_fidl_test",
+)
+
+fx_sharded_test_package(
+    name = "netstack-filter-fidl-tests",
+    component_name = "netstack-filter-fidl-test",
+    expectations = "expectations/filter.json5",
+    includes = _SHARDED_INCLUDES,
+    manifest = "meta/netstack-filter-fidl-test.cml",
+    num_shards = 15,
+    # Matches the first two '::'-delimited parts of the test name, or just the
+    # whole name if there are no occurrences of '::'. For example, from
+    # "ingress::drop_incoming_local_ingress_v4::incoming_interface_device_class"
+    # matches "ingress::drop_incoming_local_ingress_v4", and matches all of
+    # "drop_controller_removes_resources".
+    shard_part_regex = "([^::]+(?:::[^::]+)?).*",
+    subpackages = _LOG_LESS_SUBPACKAGES,
+    deps = [":filter_packaged"],
+)
+
+fx_test(
+    name = "netstack-filter-fidl-tests_test",
+    package = ":netstack-filter-fidl-tests",
+)
+
+# neighbor
+fx_packaged_binary(
+    name = "neighbor_packaged",
+    testonly = True,
+    binary = "//src/connectivity/network/tests/fidl/neighbor:neighbor",
+    binary_name = "netstack_neighbor_fidl_test",
+)
+
+fx_sharded_test_package(
+    name = "netstack-neighbor-fidl-tests",
+    component_name = "netstack-neighbor-fidl-test",
+    expectations = "expectations/neighbor.json5",
+    includes = _SHARDED_INCLUDES,
+    manifest = "meta/netstack-neighbor-fidl-test.cml",
+    num_shards = 4,
+    # Matches up to the first ':', which for our purposes is the same as until
+    # the first "::".
+    shard_part_regex = "([^:]+)",
+    subpackages = _NON_LOG_LESS_SUBPACKAGES,
+    deps = [":neighbor_packaged"],
+)
+
+fx_test(
+    name = "netstack-neighbor-fidl-tests_test",
+    package = ":netstack-neighbor-fidl-tests",
+)

@@ -67,6 +67,7 @@
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/locks.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/proto.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/stats.h"
+#include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/wme_rx_err_backoff.h"
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/workqueue.h"
 #include "src/devices/lib/broadcom/commands.h"
 #include "third_party/bcmdhd/crossdriver/bcmwifi_channels.h"
@@ -2398,8 +2399,11 @@ static zx::result<brcmu_chan> brcmf_get_channel_info(brcmf_if* ifp) {
   return chanspec_to_channel(&ifp->drvr->config->d11inf, chanspec);
 }
 
-// Log driver and FW packet counters along with current channel and signal strength
-static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
+// Log driver and FW packet counters along with current channel and signal strength.
+// Only a periodic poll may deauth, count toward the WME RX error backoff or advance
+// client_stats_log_count. The last call for a connection (|periodic_poll| false) covers a partial
+// interval and does none of these.
+static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg, bool periodic_poll) {
   struct net_device* ndev = cfg_to_ndev(cfg);
   struct brcmf_if* ifp = ndev_to_if(ndev);
   struct brcmf_cfg80211_profile* prof = ndev_to_prof(ndev);
@@ -2502,19 +2506,17 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
     ifp->drvr->device->GetInspect()->LogRxFreeze();
   }
 
-  // Setting attempt_deauth will cause the system to deauth the connection, if it is within the
-  // allowed window of time.
-  bool attempt_deauth = false;
-  std::optional<fuchsia_wlan_ieee80211::ReasonCode> deauth_reason_code;
+  // Set only on a periodic poll.
+  bool attempt_rx_freeze_deauth = false;
+  bool attempt_wme_rx_err_deauth = false;
 
   // The reason for using larger or equal here is to make sure the deauth can be triggered again
   // after the limitation time passes.
   constexpr int kFreezeThreshold = BRCMF_RX_FREEZE_THRESHOLD / BRCMF_CONNECT_LOG_DUR;
-  if (ndev->stats.rx_freeze_count >= kFreezeThreshold) {
+  if (periodic_poll && ndev->stats.rx_freeze_count >= kFreezeThreshold) {
     BRCMF_ERR("No rx frames received in %zu seconds, attempting deauth.",
               static_cast<size_t>(BRCMF_RX_FREEZE_THRESHOLD) / ZX_SEC(1));
-    attempt_deauth = true;
-    deauth_reason_code = fuchsia_wlan_ieee80211::ReasonCode::kFwRxStalled;
+    attempt_rx_freeze_deauth = true;
   }
 
   BRCMF_INFO("Driver Stats: Rx - Good: %d Bad: %d; Tx - Sent to FW: %d Conf: %d Drop: %d Bad: %d",
@@ -2547,6 +2549,13 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
     ndev->stats.wme_total_rx_pkts_prev = wme_total_rx_pkts;
     ndev->stats.wme_rx_bad_pkts_prev = wme_rx_bad_pkts;
 
+    // Bad polls on a previous BSSID must not count towards a deauth on this one.
+    if (periodic_poll &&
+        memcmp(ndev->stats.high_wme_rx_error_rate_bssid, prof->bssid, ETH_ALEN) != 0) {
+      ndev->stats.high_wme_rx_error_rate_count = 0;
+      memcpy(ndev->stats.high_wme_rx_error_rate_bssid, prof->bssid, ETH_ALEN);
+    }
+
     if (wme_periodic_rx_err_rate >= BRCMF_WME_BAD_PKT_THRESHOLD) {
       BRCMF_WARN("wme rx error rate %.2f%% greater than threshold of %.2f%%.",
                  wme_periodic_rx_err_rate * 100, BRCMF_WME_BAD_PKT_THRESHOLD * 100);
@@ -2555,15 +2564,14 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
       ndev->stats.high_wme_rx_error_rate_count = 0;
     }
 
-    if (ndev->stats.high_wme_rx_error_rate_count >=
-        (BRCMF_HIGH_WME_RX_ERROR_RATE_PERIOD_THRESHOLD / BRCMF_CONNECT_LOG_DUR)) {
+    constexpr int kHighWmeRxErrPeriodThreshold =
+        BRCMF_HIGH_WME_RX_ERROR_RATE_PERIOD_THRESHOLD / BRCMF_CONNECT_LOG_DUR;
+    if (ndev->stats.high_wme_rx_error_rate_count >= kHighWmeRxErrPeriodThreshold) {
       // Log excessive wme rx error indicent to inspect
       ifp->drvr->device->GetInspect()->LogHighWmeRxErrorRate();
-      BRCMF_ERR("wme rx error rate has been greater than %.2f%% for %ld, attempting deauth.",
-                BRCMF_WME_BAD_PKT_THRESHOLD * 100,
-                BRCMF_HIGH_WME_RX_ERROR_RATE_PERIOD_THRESHOLD / ZX_SEC(1));
-      attempt_deauth = true;
-      deauth_reason_code = fuchsia_wlan_ieee80211::ReasonCode::kFwHighWmeRxErrRate;
+      attempt_wme_rx_err_deauth = periodic_poll;
+    } else if (periodic_poll) {
+      ndev->wme_rx_err_backoff.CountCleanPoll(prof->bssid);
     }
 
     BRCMF_INFO("WME counters - Rx: %d; Rx Bad: %d; Tx: %d; Tx Bad: %d", wme_rx_good_pkts,
@@ -2583,36 +2591,55 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
                wme_cnt.tx_failed[AC_BK].packets);
   }
 
-  if (attempt_deauth && !deauth_reason_code.has_value()) {
-    BRCMF_WARN("deauth not triggered, since reason code is not set.");
-  } else if (attempt_deauth) {
-    // Trigger a deauth, unless we have exceeded our maximum deauth rate
+  // A driver deauth does not clear ndev->stats, so restart both counts here. The new connection
+  // must then reach a threshold on its own before the next deauth.
+  auto reset_deauth_counts = [ndev]() {
+    ndev->stats.rx_freeze_count = 0;
+    ndev->stats.high_wme_rx_error_rate_count = 0;
+  };
+
+  // Copy the BSSID before any deauth. Once SME is told of a disconnect it can start a new
+  // connection, which overwrites prof->bssid from another thread. SME has already been told by
+  // the last call for a connection, so only a periodic poll reads prof->bssid.
+  uint8_t bssid[ETH_ALEN] = {};
+  if (periodic_poll) {
+    memcpy(bssid, prof->bssid, ETH_ALEN);
+  }
+
+  uint32_t current_log_count = ndev->client_stats_log_count;
+  bool deauth_triggered = false;
+  if (attempt_rx_freeze_deauth) {
+    // Trigger an rx freeze deauth, unless we have exceeded our maximum deauth rate
     // of BRCMF_MAX_DEAUTHS_PER_HOUR.
-    bool deauth_allowed = false;
-    uint32_t current_log_count = ndev->client_stats_log_count;
-
-    std::list<uint32_t>* deauth_times = &ndev->deauth_trigger_times;
-
-    if (deauth_times->size() < BRCMF_MAX_DEAUTHS_PER_HOUR) {
-      // Our total number of deauth's is less than the per-hour limit
-      deauth_allowed = true;
-    } else {
-      uint32_t oldest_deauth_time = deauth_times->front();
-      if ((current_log_count - oldest_deauth_time) > ZX_HOUR(1) / BRCMF_CONNECT_LOG_DUR) {
-        // It has been more than an hour since our oldest recorded deauth
-        deauth_allowed = true;
-        deauth_times->pop_front();
-      }
-    }
-
-    if (deauth_allowed) {
+    if (wlan::brcmfmac::TryRecordHourlyDeauth(ndev->rx_freeze_deauth_trigger_times,
+                                              current_log_count)) {
       // Deauthenticate
       BRCMF_WARN("we are within allowed limit of %d deauths per hour, triggering deauth",
                  BRCMF_MAX_DEAUTHS_PER_HOUR);
-      // Reset the rx freeze count when deauth is triggered, waiting for the next trigger.
-      ndev->stats.rx_freeze_count = 0;
-      brcmf_link_down(ifp->vif, deauth_reason_code.value(), BRCMF_E_DEAUTH, prof->bssid);
-      deauth_times->push_back(current_log_count);
+      reset_deauth_counts();
+      brcmf_link_down(ifp->vif, fuchsia_wlan_ieee80211::ReasonCode::kFwRxStalled, BRCMF_E_DEAUTH,
+                      bssid);
+      deauth_triggered = true;
+    }
+  }
+
+  if (attempt_wme_rx_err_deauth) {
+    const uint32_t trigger_count =
+        ndev->wme_rx_err_backoff.TryRecordDeauth(bssid, current_log_count, deauth_triggered);
+    if (trigger_count > 0) {
+      constexpr uint32_t kConnectLogSecs = BRCMF_CONNECT_LOG_DUR / ZX_SEC(1);
+      const uint32_t next_backoff_mins =
+          (wlan::brcmfmac::WmeRxErrBackoff::BackoffLogCounts(trigger_count) * kConnectLogSecs) /
+          60U;
+      BRCMF_ERR(
+          "wme rx error rate has been greater than %.2f%% for %ld seconds, triggering deauth "
+          "(count %u, next backoff %u min).",
+          BRCMF_WME_BAD_PKT_THRESHOLD * 100,
+          BRCMF_HIGH_WME_RX_ERROR_RATE_PERIOD_THRESHOLD / ZX_SEC(1), trigger_count,
+          next_backoff_mins);
+      reset_deauth_counts();
+      brcmf_link_down(ifp->vif, fuchsia_wlan_ieee80211::ReasonCode::kFwHighWmeRxErrRate,
+                      BRCMF_E_DEAUTH, bssid);
     }
   }
 
@@ -2693,7 +2720,9 @@ static void brcmf_log_client_stats(struct brcmf_cfg80211_info* cfg) {
           parsed->rxundec_mcst.value_or(0));
     }
   }
-  ndev->client_stats_log_count++;
+  if (periodic_poll) {
+    ndev->client_stats_log_count++;
+  }
 }
 
 // Cleanup after a disconnect, or after a disconnect timeout.
@@ -2729,7 +2758,7 @@ static void brcmf_disconnect_done(struct brcmf_cfg80211_info* cfg) {
   if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFG)) {
     cfg->signal_report_timer->Stop();
     // Log the client stats one last time before clearing out the counters
-    brcmf_log_client_stats(cfg);
+    brcmf_log_client_stats(cfg, /*periodic_poll=*/false);
     ndev->stats = {};
     bcme_status_t fw_err;
     zx_status_t status = brcmf_fil_iovar_data_get(ifp, "reset_cnts", nullptr, 0, &fw_err);
@@ -2768,6 +2797,18 @@ static zx_status_t brcmf_get_rssi_snr(net_device* ndev, int8_t* rssi_dbm, int8_t
   *rssi_dbm = clamp_to_type<int8_t>(rssi);
   *snr_db = clamp_to_type<int8_t>(snr);
   return status;
+}
+
+static std::optional<uint32_t> brcmf_get_rx_rate_500kbps(net_device* ndev, const uint8_t* bssid) {
+  struct brcmf_sta_info_le sta_info = {};
+  if (brcmf_cfg80211_get_station(ndev, bssid, &sta_info) != ZX_OK) {
+    return std::nullopt;
+  }
+  // Firmware reports rx_rate in kbps, with 0 meaning that no rx rate is available.
+  if (sta_info.rx_rate == 0) {
+    return std::nullopt;
+  }
+  return sta_info.rx_rate / 500;
 }
 
 static void cfg80211_signal_ind(net_device* ndev) {
@@ -2809,14 +2850,10 @@ static void cfg80211_signal_ind(net_device* ndev) {
                    brcmf_fil_get_errstr(fw_err));
       }
 
-      // Query sta_info to obtain Rx rate
-      struct brcmf_sta_info_le sta_info = {};
-      if (brcmf_cfg80211_get_station(ndev, ifp->vif->profile.bssid, &sta_info) == ZX_OK) {
-        // Firmware reports rx_rate in kbps, with 0 meaning that no rx rate is available. Leave the
-        // rx rate unset if it's unavailable.
-        if (sta_info.rx_rate != 0) {
-          builder.rx_rate_500kbps(sta_info.rx_rate / 500);
-        }
+      if (std::optional<uint32_t> rx_rate =
+              brcmf_get_rx_rate_500kbps(ndev, ifp->vif->profile.bssid);
+          rx_rate.has_value()) {
+        builder.rx_rate_500kbps(*rx_rate);
       }
 
       // Store the value in ndev (dumped out when link goes down)
@@ -2831,7 +2868,7 @@ static void cfg80211_signal_ind(net_device* ndev) {
     cfg->connect_log_cnt++;
     if (cfg->connect_log_cnt >= BRCMF_CONNECT_LOG_COUNT) {
       // Log the stats
-      brcmf_log_client_stats(cfg);
+      brcmf_log_client_stats(cfg, /*periodic_poll=*/true);
       cfg->connect_log_cnt = 0;
     }
   } else if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFG)) {
@@ -5199,6 +5236,13 @@ void brcmf_if_query(net_device* ndev, fuchsia_wlan_fullmac::WlanFullmacImplQuery
     return;
   }
   list = (struct brcmf_chanspec_list*)pbuf;
+  // |count| is provided by firmware. Reject lists that don't fit in |pbuf|.
+  constexpr size_t kMaxChanspecs = (BRCMF_DCMD_MEDLEN - offsetof(brcmf_chanspec_list, element)) /
+                                   sizeof(brcmf_chanspec_list::element[0]);
+  if (list->count > kMaxChanspecs) {
+    BRCMF_ERR("Invalid chanspec count %u, max %zu", list->count, kMaxChanspecs);
+    return;
+  }
   for (uint32_t i = 0; i < list->count; i++) {
     const chanspec_t chspec = static_cast<chanspec_t>(list->element[i]);
     const auto ch = chanspec_to_channel(&cfg->d11inf, chspec);
@@ -5953,6 +5997,11 @@ zx_status_t brcmf_if_get_signal_report(net_device* ndev,
   } else {
     BRCMF_INFO("Failed to get rate: %s, fw err %s", zx_status_get_string(status),
                brcmf_fil_get_errstr(fw_err));
+  }
+
+  if (std::optional<uint32_t> rx_rate = brcmf_get_rx_rate_500kbps(ndev, ifp->vif->profile.bssid);
+      rx_rate.has_value()) {
+    connection_signal_report_builder.rx_rate_500kbps(*rx_rate);
   }
 
   const auto channel_info_result = brcmf_get_channel_info(ifp);

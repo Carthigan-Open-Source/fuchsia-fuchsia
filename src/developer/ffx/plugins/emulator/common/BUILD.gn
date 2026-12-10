@@ -76,9 +76,5 @@ if (is_host) {
              "//third_party/rust_crates:shared_child",
              "//third_party/rust_crates:signal-hook",
            ] + [ "//third_party/rust_crates:libc" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

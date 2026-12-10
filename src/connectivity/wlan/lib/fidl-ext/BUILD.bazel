@@ -41,5 +41,4 @@ rustc_test(
 fx_unittest_package(
     name = "wlan-fidl-ext-tests",
     unit_tests = [":wlan-fidl-ext_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

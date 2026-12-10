@@ -109,7 +109,9 @@ codebase and diff:
     - **Reject** (`confidence` 51-79) if the proposed rewrite is subjective
       naming/style preference, compresses clear multi-step code into dense
       one-liners ("code golf"), or demands sweeping edits across unrelated
-      callers outside the change's blast radius.
+      callers outside the change's blast radius (small mechanical updates to
+      private callers or unit tests in the same file or a paired test file are
+      fine).
 
 ## Step 3: Score confidence (0-100) and assign verdict
 

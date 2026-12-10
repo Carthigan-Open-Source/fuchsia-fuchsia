@@ -590,3 +590,40 @@ async fn open_file_as_node_reference() {
         .expect_err("calling a file-specific method on a node reference is not be allowed");
     assert!(err.is_closed());
 }
+
+#[fuchsia::test]
+async fn open_with_embedded_nul_fails() {
+    let harness = TestHarness::new().await;
+    let entries = vec![directory("dir", vec![file(TEST_FILE, vec![])])];
+    let dir = harness.get_directory(entries, harness.dir_rights.all_flags());
+
+    for bad_path in ["\0", "a\0b", "dir/a\0b", "nonexistent/a\0b"] {
+        let status = dir
+            .open_node::<fio::NodeMarker>(bad_path, fio::Flags::empty(), None)
+            .await
+            .expect_err("open with embedded NUL should fail");
+        assert_eq!(status, zx::Status::INVALID_ARGS, "path={bad_path:?}");
+
+        if harness.config.supports_modify_directory {
+            let status = dir
+                .open_node::<fio::FileMarker>(
+                    bad_path,
+                    fio::Flags::PROTOCOL_FILE | fio::Flags::FLAG_MAYBE_CREATE,
+                    None,
+                )
+                .await
+                .expect_err("creating file with embedded NUL should fail");
+            assert_eq!(status, zx::Status::INVALID_ARGS, "path={bad_path:?}");
+
+            let status = dir
+                .open_node::<fio::DirectoryMarker>(
+                    bad_path,
+                    fio::Flags::PROTOCOL_DIRECTORY | fio::Flags::FLAG_MUST_CREATE,
+                    None,
+                )
+                .await
+                .expect_err("creating directory with embedded NUL should fail");
+            assert_eq!(status, zx::Status::INVALID_ARGS, "path={bad_path:?}");
+        }
+    }
+}

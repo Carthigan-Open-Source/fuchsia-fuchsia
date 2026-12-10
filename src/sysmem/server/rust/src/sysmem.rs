@@ -14,7 +14,6 @@ use bind_fuchsia_sysmem_heap as sysmem_heap;
 use fidl::endpoints::{ClientEnd, Proxy as _, SynchronousProxy as _};
 use fidl_fuchsia_hardware_sysmem as fhw_sysmem;
 use fidl_fuchsia_kernel as fkernel;
-use fidl_fuchsia_scheduler as fscheduler;
 #[allow(deprecated)]
 use fidl_fuchsia_sysmem as fsysmem;
 use fidl_fuchsia_sysmem2 as fsysmem2;
@@ -23,6 +22,7 @@ use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_component::server::ServiceFs;
 use fuchsia_inspect as inspect;
 use futures::StreamExt as _;
+use futures::channel::oneshot;
 
 use crate::allocator;
 use crate::contiguous_pooled_memory_allocator::{
@@ -42,7 +42,13 @@ use crate::metrics::{SysmemMetrics, UnusedPageCheckMetricDimensionEvent};
 use crate::protected_ranges::{ProtectedRangesCoreControl, Range};
 use crate::snapshot_annotation::SnapshotAnnotationRegister;
 use crate::usage_pixel_format_cost::UsagePixelFormatCost;
-use crate::utils::check_round_up_u64;
+use crate::utils::{check_round_up_u64, set_thread_role};
+use crate::vmo_zeroing_pool::{
+    DEFAULT_VMO_ZEROING_WORKERS, VmoCommitCancel, VmoCommitMode, VmoCommitOutcome, VmoZeroingPool,
+};
+
+/// Scheduler role applied to sysmem's main loop thread.
+const SYSMEM_LOOP_THREAD_ROLE: &str = "fuchsia.sysmem.loop";
 
 const LOG_ALL_COLLECTIONS_PERIODICALLY: bool = false;
 const LOG_ALL_COLLECTIONS_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(20);
@@ -63,7 +69,8 @@ const MAX_UNFOUND_TOKEN_COUNT: usize = 8;
 /// Arguments controlling which real-system capabilities [`crate::SysmemServer::create`] acquires.
 ///
 /// Production (`main.rs`) enables the four real-system capability flags (leaving
-/// `disable_inspect_and_config` `false`); unit tests default all fields to `false`.
+/// `disable_inspect_and_config` `false`); unit tests default boolean flags to `false` and
+/// optional overrides to `None`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CreateArgs {
     /// Whether to obtain a real `zx::Bti` from the platform/IOMMU for contiguous and protected
@@ -85,6 +92,18 @@ pub struct CreateArgs {
     /// for a `SecureMem` driver to register (useful for in-process fuzzing where no `SecureMem`
     /// driver will ever connect).
     pub fail_secure_required_immediately: bool,
+    /// Optional cap on the maximum single-collection allocation size in bytes (defaults to
+    /// `u64::MAX` when `None`). Useful for in-process fuzzing so eagerly committed VMOs stay
+    /// bounded.
+    pub max_allocation_size: Option<u64>,
+    /// Optional override for whether non-CPU Vulkan/display System RAM allocations eagerly commit
+    /// (when `None`, uses structured config `fuchsia.sysmem.EagerCommitNonCpuGfx`, which defaults
+    /// to `false`).
+    pub eager_commit_non_cpu_gfx: Option<bool>,
+    /// Optional override for the maximum number of background VMO-zeroing worker threads (when
+    /// `None`, uses structured config `fuchsia.sysmem.VmoZeroingWorkerCount`, which defaults to
+    /// `4`, clamped to `[1, num_cpus]`).
+    pub vmo_zeroing_worker_count: Option<u32>,
 }
 
 /// Thin newtype implementing [`zx::AsHandleRef`] for `Rc<P>` where `P: SynchronousProxy`,
@@ -247,8 +266,16 @@ struct SecureMemState {
     _sync_proxy: Option<Rc<fsysmem2::SecureMemSynchronousProxy>>,
 }
 
-/// Top-level sysmem service instance running single-threaded on `fuchsia_async::LocalExecutor`.
+/// Top-level sysmem service instance.
+///
+/// All FIDL request handling and state mutation run single-threaded on
+/// `fuchsia_async::LocalExecutor`. Eager VMO commits are offloaded to a lazily-spawned background
+/// `VmoZeroingPool` that [`Sysmem::shutdown`] and `Drop` synchronously join.
 pub struct Sysmem {
+    // Drop-order invariant: `vmo_zeroing_pool` MUST be declared before `scope` so that even if
+    // `Sysmem` is dropped directly without `Sysmem::shutdown()`, all worker threads are stopped
+    // and joined (populating every in-flight `oneshot::Receiver`) before `scope` aborts tasks.
+    vmo_zeroing_pool: Option<VmoZeroingPool>,
     scope: fasync::Scope,
     // Held to keep the backing Inspect VMO alive for the lifetime of `Sysmem`.
     _inspector: inspect::Inspector,
@@ -316,7 +343,10 @@ impl Sysmem {
             // event-loop work, so apply the `fuchsia.sysmem.loop` role (which carries the tuned
             // deadline/affinity profile on products with deadline profiles and priority 28 in
             // bringup.profiles).
-            Self::set_thread_role("fuchsia.sysmem.loop")?;
+            if let Err(err) = set_thread_role(SYSMEM_LOOP_THREAD_ROLE) {
+                log::error!("failed to set {SYSMEM_LOOP_THREAD_ROLE} role on main loop: {err}");
+                return Err(err.status());
+            }
         }
 
         let inspector = if create_args.disable_inspect_and_config {
@@ -379,6 +409,8 @@ impl Sysmem {
         }
 
         let mut protected_ranges_disable_dynamic = false;
+        let mut eager_commit_non_cpu_gfx = false;
+        let mut vmo_zeroing_worker_count = DEFAULT_VMO_ZEROING_WORKERS;
         let maybe_config = if create_args.expect_structured_config {
             let config = sysmem_config::Config::take_from_startup_handle();
             if config.contiguous_memory_size >= 0 {
@@ -398,9 +430,21 @@ impl Sysmem {
                 protected_memory_size = -i64::from(config.protected_memory_size_percent);
             }
             protected_ranges_disable_dynamic = config.protected_ranges_disable_dynamic;
+            eager_commit_non_cpu_gfx = config.eager_commit_non_cpu_gfx;
+            vmo_zeroing_worker_count = config.vmo_zeroing_worker_count as usize;
             Some(config)
         } else {
             None
+        };
+        if let Some(override_wc) = create_args.eager_commit_non_cpu_gfx {
+            eager_commit_non_cpu_gfx = override_wc;
+        }
+        if let Some(override_workers) = create_args.vmo_zeroing_worker_count {
+            vmo_zeroing_worker_count = override_workers as usize;
+        }
+        let settings = SysmemSettings {
+            max_allocation_size: create_args.max_allocation_size.unwrap_or(u64::MAX),
+            eager_commit_non_cpu_gfx,
         };
 
         // Negative values represent a percentage of physical RAM.
@@ -445,8 +489,10 @@ impl Sysmem {
         }
 
         let scope = fasync::Scope::new_with_name("sysmem");
+        let vmo_zeroing_pool = Some(VmoZeroingPool::new(vmo_zeroing_worker_count, None));
 
         let sysmem = Rc::new(RefCell::new(Self {
+            vmo_zeroing_pool,
             scope,
             _inspector: inspector,
             _inspect_controller: inspect_controller,
@@ -465,7 +511,7 @@ impl Sysmem {
             pending_protected_allocator: None,
             logical_buffer_collections: HashMap::new(),
             vmo_koids: HashMap::new(),
-            settings: SysmemSettings::default(),
+            settings,
             snapshot_annotation_register: Some(snapshot_annotation_register),
             metrics,
             protected_ranges_disable_dynamic,
@@ -1296,8 +1342,9 @@ impl Sysmem {
         Ok(())
     }
 
-    /// Force-fails all active collections and drops all server tasks cleanly (primarily for unit
-    /// test teardown).
+    /// Force-fails all active collections, synchronously stops and joins any background
+    /// VMO-zeroing worker threads, and aborts all server tasks cleanly (primarily for unit test
+    /// teardown).
     pub fn shutdown(sysmem: &Rc<RefCell<Self>>) {
         // Snapshot live collections into a `Vec` and drop `sysmem.borrow()` before iterating
         // because `LogicalBufferCollection::fail` borrows `Sysmem` and can mutate
@@ -1309,6 +1356,7 @@ impl Sysmem {
         }
         let (
             old_scope,
+            old_vmo_zeroing_pool,
             old_inspect_controller,
             old_log_collections_task,
             old_metrics,
@@ -1328,6 +1376,7 @@ impl Sysmem {
             s.snapshot_annotation_register = None;
             (
                 std::mem::replace(&mut s.scope, fasync::Scope::new_with_name("sysmem-shutdown")),
+                s.vmo_zeroing_pool.take(),
                 s._inspect_controller.take(),
                 s._log_collections_task.take(),
                 std::mem::replace(&mut s.metrics, SysmemMetrics::new()),
@@ -1339,6 +1388,13 @@ impl Sysmem {
                 s.pending_protected_allocator.take(),
             )
         };
+        // Stop and join off-thread VMO zeroing workers BEFORE dropping `old_scope` and allocators
+        // so no worker thread outlives `Sysmem::shutdown`, and so every in-flight `oneshot`
+        // receiver is already populated before `drop(old_scope)` marks scope tasks `ABORTED`.
+        // `fuchsia_async::Scope::drop()` aborts tasks asynchronously; `PendingEagerCommitTask::drop`
+        // then drains `rx.try_recv()` and returns all pending VMOs to `MemoryAllocator::delete`
+        // when the executor drops the aborted task.
+        drop(old_vmo_zeroing_pool);
         // Notify allocators of forced server shutdown (quarantining any active protected-range
         // PMTs without unpinning) BEFORE dropping `old_scope`, so any `LogicalBufferCollection`
         // teardown triggered by dropping tasks sees `is_ready == false` and does not dereference
@@ -1392,37 +1448,6 @@ impl Sysmem {
         live.sort_by_key(|c| c.borrow().create_time_monotonic());
         for c in live {
             c.borrow().log_summary(indent);
-        }
-    }
-
-    fn set_thread_role(role_name: &str) -> Result<(), zx::Status> {
-        let role_manager =
-            connect_to_protocol_sync::<fscheduler::RoleManagerMarker>().map_err(|err| {
-                log::error!("failed to connect to fuchsia.scheduler.RoleManager: {err:?}");
-                zx::Status::INTERNAL
-            })?;
-        let thr_dup =
-            fuchsia_runtime::with_thread_self(|thr| thr.duplicate_handle(zx::Rights::SAME_RIGHTS))
-                .map_err(|status| {
-                    log::error!("failed to duplicate thread handle for {role_name}: {status}");
-                    status
-                })?;
-        let req = fscheduler::RoleManagerSetRoleRequest {
-            target: Some(fscheduler::RoleTarget::Thread(thr_dup)),
-            role: Some(fscheduler::RoleName { role: role_name.to_string() }),
-            ..Default::default()
-        };
-        match role_manager.set_role(req, zx::MonotonicInstant::INFINITE) {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(status_raw)) => {
-                let status = zx::Status::err_from_raw(status_raw);
-                log::error!("role_manager->SetRole() failed for thread {role_name}: {status}");
-                Err(zx::Status::INTERNAL)
-            }
-            Err(err) => {
-                log::error!("role_manager->SetRole() FIDL failed for thread {role_name}: {err:?}");
-                Err(zx::Status::INTERNAL)
-            }
         }
     }
 
@@ -1722,6 +1747,21 @@ impl SysmemHost for Sysmem {
     fn find_vmo_koid(&self, koid: zx::Koid) -> Option<VmoKoidEntry> {
         self.vmo_koids.get(&koid).cloned()
     }
+
+    fn commit_vmos(
+        &self,
+        vmos: Vec<zx::Vmo>,
+        size_bytes: u64,
+        mode: VmoCommitMode,
+    ) -> (oneshot::Receiver<VmoCommitOutcome>, VmoCommitCancel) {
+        if let Some(pool) = &self.vmo_zeroing_pool {
+            pool.submit(vmos, size_bytes, mode)
+        } else {
+            let (reply, rx) = oneshot::channel();
+            let _ = reply.send(VmoCommitOutcome { vmos, result: Err(zx::Status::CANCELED) });
+            (rx, VmoCommitCancel::noop())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1969,7 +2009,9 @@ mod tests {
     async fn max_size() {
         let env = TestSysmem::new();
         let page_size = u64::from(zx::system_get_page_size());
-        env.sysmem.borrow_mut().set_settings(SysmemSettings { max_allocation_size: page_size });
+        env.sysmem
+            .borrow_mut()
+            .set_settings(SysmemSettings { max_allocation_size: page_size, ..Default::default() });
 
         let coll = env.allocate_non_shared();
         coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
@@ -3831,5 +3873,384 @@ mod tests {
         assert!(!hw_proxy.is_closed());
         assert!(!env.sysmem.borrow().is_allocator_present_for_testing(&heap));
         assert!(env.sysmem.borrow().is_secure_allocator_present_for_testing(&heap));
+    }
+
+    #[fuchsia::test]
+    async fn create_args_max_allocation_size_caps_allocations() {
+        let page_size = u64::from(zx::system_get_page_size());
+        let sysmem = Sysmem::create(CreateArgs {
+            max_allocation_size: Some(page_size),
+            ..Default::default()
+        })
+        .expect("Sysmem::create");
+        let env = TestSysmem { sysmem };
+        let coll = env.allocate_non_shared();
+        let wait_fut = coll.wait_for_all_buffers_allocated();
+        coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+            constraints: Some(fsysmem2::BufferCollectionConstraints {
+                min_buffer_count: Some(1),
+                usage: Some(fsysmem2::BufferUsage {
+                    cpu: Some(fsysmem2::CPU_USAGE_READ),
+                    ..Default::default()
+                }),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    min_size_bytes: Some(page_size * 2),
+                    cpu_domain_supported: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = wait_fut.await;
+        assert!(
+            matches!(
+                res,
+                Ok(Err(fsysmem2::Error::NoMemory))
+                    | Err(fidl::Error::ClientChannelClosed {
+                        epitaph: fidl::Epitaph::Explicit(Err(zx::Status::INTERNAL)),
+                        ..
+                    })
+            ),
+            "expected NoMemory (or INTERNAL epitaph after auto-fail), got {res:?}"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn real_vmo_zeroing_pool_eager_commit_and_shutdown() {
+        let page_size = u64::from(zx::system_get_page_size());
+        // Independent kernel probe (decoupled from production `SUPPORTS_NON_CONTIGUOUS_WC_SLICE`).
+        let kernel_supports_wc_slice = zx::Vmo::create(page_size).is_ok_and(|v| {
+            v.set_cache_policy(zx::CachePolicy::WriteCombining).is_ok()
+                && v.create_child(zx::VmoChildOptions::SLICE, 0, page_size).is_ok()
+        });
+        let expected_policy = if kernel_supports_wc_slice {
+            zx::CachePolicy::WriteCombining
+        } else {
+            zx::CachePolicy::Cached
+        };
+
+        let sysmem = Sysmem::create(CreateArgs {
+            eager_commit_non_cpu_gfx: Some(true),
+            ..Default::default()
+        })
+        .expect("Sysmem::create");
+        let expected_default_workers =
+            DEFAULT_VMO_ZEROING_WORKERS.clamp(1, (zx::system_get_num_cpus() as usize).max(1));
+        assert_eq!(
+            sysmem.borrow().vmo_zeroing_pool.as_ref().unwrap().max_workers(),
+            expected_default_workers
+        );
+        let env = TestSysmem { sysmem };
+
+        // 1. 1-buffer and multi-buffer non-CPU display+vulkan allocations through real
+        //    `VmoZeroingPool` (exercising both `count < workers` and fan-out).
+        for buffer_count in [1u32, 4u32] {
+            let coll = env.allocate_non_shared();
+            coll.set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    min_buffer_count: Some(buffer_count),
+                    usage: Some(fsysmem2::BufferUsage {
+                        display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                        vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(page_size * 2),
+                        ram_domain_supported: Some(true),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+            let resp =
+                coll.wait_for_all_buffers_allocated().await.unwrap().expect("alloc succeeded");
+            let bci = resp.buffer_collection_info.unwrap();
+            let bs = bci.settings.as_ref().unwrap().buffer_settings.as_ref().unwrap();
+            assert_eq!(bs.coherency_domain, Some(fsysmem2::CoherencyDomain::Ram));
+            let buffers = bci.buffers.unwrap();
+            assert_eq!(buffers.len(), buffer_count as usize);
+            let lbc = env
+                .sysmem
+                .borrow()
+                .logical_buffer_collections
+                .values()
+                .filter_map(Weak::upgrade)
+                .find(|lbc| {
+                    let b = lbc.borrow();
+                    b.parent_vmo_info(buffer_count - 1).is_some()
+                        && b.parent_vmo_info(buffer_count).is_none()
+                })
+                .expect("live LogicalBufferCollection for current buffer_count");
+            for (i, buf) in buffers.into_iter().enumerate() {
+                let info = buf.vmo.unwrap().info().unwrap();
+                assert_eq!(info.cache_policy(), expected_policy);
+                assert!(info.size_bytes >= page_size * 2);
+                let parent_info = lbc.borrow().parent_vmo_info(i as u32).unwrap();
+                assert_eq!(parent_info.populated_bytes, parent_info.size_bytes);
+                assert!(parent_info.size_bytes >= page_size * 2);
+            }
+            drop(lbc);
+        }
+
+        // Verify explicit `vmo_zeroing_worker_count` override (clamped to `[1, num_cpus]`).
+        {
+            let custom_sysmem = Sysmem::create(CreateArgs {
+                vmo_zeroing_worker_count: Some(2),
+                ..Default::default()
+            })
+            .expect("Sysmem::create");
+            let expected_custom = 2usize.clamp(1, (zx::system_get_num_cpus() as usize).max(1));
+            assert_eq!(
+                custom_sysmem.borrow().vmo_zeroing_pool.as_ref().unwrap().max_workers(),
+                expected_custom
+            );
+            Sysmem::shutdown(&custom_sysmem);
+        }
+
+        // 2. Calling `Sysmem::commit_vmos()` after `Sysmem::shutdown()` returns every VMO with
+        //    `Err(zx::Status::CANCELED)`.
+        Sysmem::shutdown(&env.sysmem);
+        let vmos: Vec<zx::Vmo> = (0..2).map(|_| zx::Vmo::create(page_size).unwrap()).collect();
+        let expected_koids: Vec<zx::Koid> = vmos.iter().map(|v| v.koid().unwrap()).collect();
+        let (rx, _cancel) =
+            env.sysmem.borrow().commit_vmos(vmos, page_size, VmoCommitMode::WriteCombining);
+        let outcome = rx.await.unwrap();
+        assert_eq!(outcome.result, Err(zx::Status::CANCELED));
+        let actual_koids: Vec<zx::Koid> = outcome.vmos.iter().map(|v| v.koid().unwrap()).collect();
+        assert_eq!(actual_koids, expected_koids);
+
+        // 3. `Sysmem::shutdown()` right after starting an eager commit with a counting allocator
+        //    must return every allocated VMO to `MemoryAllocator::delete()`.
+        struct CountingRamAlloc {
+            inner: SystemRamMemoryAllocator,
+            alloc_count: Rc<std::cell::Cell<usize>>,
+            delete_count: Rc<std::cell::Cell<usize>>,
+        }
+        impl MemoryAllocator for CountingRamAlloc {
+            fn allocate(
+                &mut self,
+                raw_vmo_size: u64,
+                min_physical_alignment: Option<u64>,
+                settings: &fsysmem2::SingleBufferSettings,
+                name: Option<&str>,
+                buffer_collection_id: u64,
+                buffer_index: u32,
+            ) -> Result<zx::Vmo, zx::Status> {
+                let vmo = self.inner.allocate(
+                    raw_vmo_size,
+                    min_physical_alignment,
+                    settings,
+                    name,
+                    buffer_collection_id,
+                    buffer_index,
+                )?;
+                self.alloc_count.set(self.alloc_count.get() + 1);
+                Ok(vmo)
+            }
+            fn delete(&mut self, parent_vmo: zx::Vmo) {
+                self.delete_count.set(self.delete_count.get() + 1);
+                self.inner.delete(parent_vmo);
+            }
+            fn heap_properties(&self) -> &fhw_sysmem::HeapProperties {
+                self.inner.heap_properties()
+            }
+            fn add_destroy_callback(&mut self, key: u64, callback: Box<dyn FnOnce()>) {
+                self.inner.add_destroy_callback(key, callback);
+            }
+            fn remove_destroy_callback(&mut self, key: u64) {
+                self.inner.remove_destroy_callback(key);
+            }
+            fn is_empty(&self) -> bool {
+                self.inner.is_empty()
+            }
+            fn id(&self) -> u64 {
+                self.inner.id()
+            }
+        }
+
+        let sysmem2 = Sysmem::create(CreateArgs {
+            eager_commit_non_cpu_gfx: Some(true),
+            ..Default::default()
+        })
+        .expect("Sysmem::create");
+        let alloc_count = Rc::new(std::cell::Cell::new(0));
+        let delete_count = Rc::new(std::cell::Cell::new(0));
+        {
+            let mut s = sysmem2.borrow_mut();
+            let counting: Rc<RefCell<dyn MemoryAllocator>> =
+                Rc::new(RefCell::new(CountingRamAlloc {
+                    inner: SystemRamMemoryAllocator::new(&*s),
+                    alloc_count: Rc::clone(&alloc_count),
+                    delete_count: Rc::clone(&delete_count),
+                }));
+            s.allocators.insert(HeapKey::new(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0), counting);
+            // Use a 0-worker pool so the submitted eager-commit batch stays queued deterministically
+            // until `Sysmem::shutdown()` drains it (avoiding a race where real workers finish and
+            // `PendingEagerCommit::finish()` moves the VMOs into `TrackedParentVmo` before
+            // `coll2.sync().await` returns).
+            s.vmo_zeroing_pool = Some(VmoZeroingPool::new_with_worker_count_for_testing(
+                0, /*thread_role=*/ None,
+            ));
+        }
+        let env2 = TestSysmem { sysmem: sysmem2 };
+        let coll2 = env2.allocate_non_shared();
+        coll2
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    min_buffer_count: Some(4),
+                    usage: Some(fsysmem2::BufferUsage {
+                        display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                        vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(page_size * 16),
+                        ram_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        // Sync guarantees `SetConstraints` has been processed and raw VMOs were allocated and
+        // submitted to `VmoZeroingPool` before we invoke `Sysmem::shutdown()`.
+        coll2.sync().await.unwrap();
+        assert_eq!(alloc_count.get(), 4);
+        assert_eq!(delete_count.get(), 0);
+        Sysmem::shutdown(&env2.sysmem);
+        drop(coll2);
+        // Yield so the executor drops any asynchronously aborted `old_scope` tasks (which runs
+        // `PendingEagerCommitTask::drop()` -> `MemoryAllocator::delete()`).
+        for _ in 0..100 {
+            if delete_count.get() == 4 {
+                break;
+            }
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    std::task::Poll::Ready(())
+                } else {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
+        }
+        assert_eq!(delete_count.get(), 4);
+    }
+
+    #[fuchsia::test]
+    async fn get_vmo_info_vmo_settings_to_check_distinguishes_write_combining() {
+        let page_size = u64::from(zx::system_get_page_size());
+        let sysmem = Sysmem::create(CreateArgs {
+            eager_commit_non_cpu_gfx: Some(true),
+            ..Default::default()
+        })
+        .expect("Sysmem::create");
+        let env = TestSysmem { sysmem };
+        let alloc = env.connect_v2();
+
+        // Collection A: display + CPU -> Ram domain, Cached (`is_write_combining == false`).
+        let coll_a = env.allocate_non_shared();
+        coll_a
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    min_buffer_count: Some(1),
+                    usage: Some(fsysmem2::BufferUsage {
+                        display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                        cpu: Some(fsysmem2::CPU_USAGE_READ),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(page_size),
+                        ram_domain_supported: Some(true),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci_a = coll_a
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .unwrap()
+            .buffer_collection_info
+            .unwrap();
+        let vmo_a = bci_a.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+
+        // Collection B: display + Vulkan (cpu == 0) -> identical `SingleBufferSettings` (Ram
+        // domain, same size), but `WriteCombining`.
+        let coll_b = env.allocate_non_shared();
+        coll_b
+            .set_constraints(fsysmem2::BufferCollectionSetConstraintsRequest {
+                constraints: Some(fsysmem2::BufferCollectionConstraints {
+                    min_buffer_count: Some(1),
+                    usage: Some(fsysmem2::BufferUsage {
+                        display: Some(fsysmem2::DISPLAY_USAGE_LAYER),
+                        vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+                        ..Default::default()
+                    }),
+                    buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                        min_size_bytes: Some(page_size),
+                        ram_domain_supported: Some(true),
+                        cpu_domain_supported: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        let bci_b = coll_b
+            .wait_for_all_buffers_allocated()
+            .await
+            .unwrap()
+            .unwrap()
+            .buffer_collection_info
+            .unwrap();
+        assert_eq!(bci_a.settings, bci_b.settings);
+        let vmo_b = bci_b.buffers.unwrap().into_iter().next().unwrap().vmo.unwrap();
+
+        // Ensure collection B has `is_write_combining == true` even on pre-Zircon-slice kernels so
+        // this test is deterministic across kernel versions.
+        let b_koid = vmo_b.koid().unwrap();
+        let b_entry = env.sysmem.borrow().find_vmo_koid(b_koid).unwrap();
+        b_entry.collection.upgrade().unwrap().borrow_mut().set_is_write_combining_for_testing(true);
+
+        // Comparing `vmo_a` against itself matches, while comparing `vmo_a` (Cached) against
+        // `vmo_b` (WriteCombining) must return `vmo_settings_match == Some(false)`.
+        let self_resp = alloc
+            .get_vmo_info(fsysmem2::AllocatorGetVmoInfoRequest {
+                vmo: Some(vmo_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()),
+                vmo_settings_to_check: Some(
+                    vmo_a.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(self_resp.vmo_settings_match, Some(true));
+
+        let diff_resp = alloc
+            .get_vmo_info(fsysmem2::AllocatorGetVmoInfoRequest {
+                vmo: Some(vmo_a),
+                vmo_settings_to_check: Some(vmo_b),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff_resp.vmo_settings_match, Some(false));
     }
 }

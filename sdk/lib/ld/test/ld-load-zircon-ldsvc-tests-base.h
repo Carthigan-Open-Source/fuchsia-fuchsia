@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,23 @@ namespace ld::testing {
 // in test cases.
 class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
  public:
+  // Prime the mock loader service so TakeLdsvc() returns a live channel even
+  // when no expectations are registered, to verify no requests are sent.
+  void LdsvcInit() { std::ignore = mock_.client(); }
+
+  // Force LdsvcExpectConfig() to expect Config() even when no dependencies
+  // were registered with Needed() / NeededViaLoadSet().  This is needed only
+  // for legacy musl tests, where early_init() sends Config() unconditionally.
+  void LdsvcExpectConfigAlways() { expect_config_always_ = true; }
+
   // Optionally expect the dynamic linker to send a Config(config) message.
+  // When no dependencies will be requested via the loader service, ld-startup
+  // foregoes sending Config(), so this does nothing unless Needed() /
+  // NeededViaLoadSet() has primed dependencies or LdsvcExpectConfigAlways()
+  // was called.  So this must be called after all the test's Needed() /
+  // NeededViaLoadSet() calls, and before LdsvcExpectNeeded() consumes them.
   void LdsvcExpectConfig(std::optional<std::string_view> config) {
-    if (config) {
+    if (config && (expect_config_always_ || has_needed())) {
       mock_.ExpectConfig(*config);
     }
   }
@@ -45,6 +60,10 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
   void LdsvcExpectDependency(std::string_view name) { mock_.ExpectDependency(name); }
 
   zx::channel TakeLdsvc() { return mock_.TakeLdsvc(); }
+
+  // Unlike MockLoaderServiceForTest::BorrowLdsvc(), this lazily initializes
+  // and starts the mock loader server if not already started.
+  zx::unowned_channel BorrowLdsvc() { return mock_.client().channel().borrow(); }
 
   zx::vmo GetLibVmo(std::string_view name) { return mock_.GetVmo(name); }
 
@@ -105,12 +124,15 @@ class LdLoadZirconLdsvcTestsBase : public LdLoadTestsBase {
     }
   }
 
+  bool has_needed() const { return has_needed_libs() || !needed_vmos_.empty(); }
+
   MockLoaderServiceForTest& mock() { return mock_; }
 
  private:
   MockLoaderServiceForTest mock_;
   std::vector<std::string> args_, env_;
   std::vector<std::pair<std::string, zx::vmo>> needed_vmos_;
+  bool expect_config_always_ = false;
 };
 
 }  // namespace ld::testing

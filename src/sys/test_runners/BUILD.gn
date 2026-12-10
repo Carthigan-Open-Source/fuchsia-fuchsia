@@ -292,8 +292,4 @@ fuchsia_unittest_package("test-runner-test-lib-unit-tests") {
   package_name = "test-runner-test-lib-unit-tests-gn"
   component_name = "test-runner-test-lib-unit-tests"
   deps = [ ":test_lib_test" ]
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

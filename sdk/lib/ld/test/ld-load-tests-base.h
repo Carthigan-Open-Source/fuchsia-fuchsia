@@ -93,6 +93,7 @@ class LdLoadTestsBase {
     ExpectLog(std::move(os).str());
   }
 
+  bool has_needed_libs() const { return !needed_libs_.empty(); }
   std::vector<NeededLib> TakeNeededLibs() { return std::exchange(needed_libs_, {}); }
 
  private:

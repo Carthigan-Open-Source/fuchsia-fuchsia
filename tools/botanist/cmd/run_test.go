@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -442,6 +443,14 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 	timeoutErr := sshutil.ConnectionError{
 		Err: fmt.Errorf("timed out trying to connect to ssh after 2m0s: %w", context.DeadlineExceeded),
 	}
+	writeMockDMC := func(t *testing.T, script string) {
+		t.Helper()
+		dmcPath := filepath.Join(t.TempDir(), "dmc")
+		if err := os.WriteFile(dmcPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("failed to write mock dmc script: %v", err)
+		}
+		t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+	}
 
 	t.Run("recovers via serial reboot on timeout", func(t *testing.T) {
 		t.Setenv(testrunnerconstants.DMCPathEnvKey, "")
@@ -519,14 +528,8 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 	})
 
 	t.Run("falls back to dmc power cycle when serial reboot fails", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		dmcArgsFile := filepath.Join(tmpDir, "dmc_args.txt")
-		dmcPath := filepath.Join(tmpDir, "dmc")
-		dmcScript := fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\n", dmcArgsFile)
-		if err := os.WriteFile(dmcPath, []byte(dmcScript), 0o755); err != nil {
-			t.Fatalf("failed to write mock dmc script: %v", err)
-		}
-		t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+		dmcArgsFile := filepath.Join(t.TempDir(), "dmc_args.txt")
+		writeMockDMC(t, fmt.Sprintf("#!/bin/sh\necho \"$@\" > %q\n", dmcArgsFile))
 
 		target := &MockTarget{
 			serialSocketPath: "/tmp/nonexistent-%s.sock",
@@ -567,12 +570,7 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 	})
 
 	t.Run("aborts when all recovery mechanisms fail", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		dmcPath := filepath.Join(tmpDir, "dmc")
-		if err := os.WriteFile(dmcPath, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatalf("failed to write failing dmc script: %v", err)
-		}
-		t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+		writeMockDMC(t, "#!/bin/sh\nexit 1\n")
 
 		target := &MockTarget{
 			serialSocketPath: "/tmp/nonexistent-%s.sock",
@@ -625,12 +623,7 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 	})
 
 	t.Run("aborts after second timeout without further retries", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		dmcPath := filepath.Join(tmpDir, "dmc")
-		if err := os.WriteFile(dmcPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-			t.Fatalf("failed to write mock dmc script: %v", err)
-		}
-		t.Setenv(testrunnerconstants.DMCPathEnvKey, dmcPath)
+		writeMockDMC(t, "#!/bin/sh\nexit 0\n")
 
 		target := &MockTarget{
 			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
@@ -649,6 +642,67 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 		target.mu.Unlock()
 		if sshCalls != 2 {
 			t.Fatalf("expected exactly 2 SSHClient attempts, got %d", sshCalls)
+		}
+	})
+
+	t.Run("preserves initial timeout error when post-reboot retry fails with auth error", func(t *testing.T) {
+		writeMockDMC(t, "#!/bin/sh\nexit 0\n")
+
+		authErr := errors.New(`cannot connect to address "[fe80::1%eth0]:22": ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain`)
+		target := &MockTarget{
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				if attempt == 1 {
+					return nil, timeoutErr
+				}
+				return nil, authErr
+			},
+		}
+
+		cmd := &RunCommand{}
+		_, err := cmd.connectToSSH(context.Background(), target)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("expected initial timeout error to be preserved via errors.Is, got %v", err)
+		}
+		if errors.Is(err, authErr) {
+			t.Errorf("expected post-reboot auth error not to unwrap via errors.Is, got %v", err)
+		}
+		wantErr := fmt.Sprintf("%s (post-reboot retry failed: %s)", timeoutErr, authErr)
+		if err == nil || err.Error() != wantErr {
+			t.Errorf("got error %q, want %q", err, wantErr)
+		}
+
+		target.mu.Lock()
+		sshCalls := target.sshClientCalls
+		target.mu.Unlock()
+		if sshCalls != 2 {
+			t.Fatalf("expected 2 SSHClient attempts, got %d", sshCalls)
+		}
+	})
+
+	t.Run("does not reboot or retry when netboot is enabled", func(t *testing.T) {
+		dmcMarker := filepath.Join(t.TempDir(), "dmc_called")
+		writeMockDMC(t, fmt.Sprintf("#!/bin/sh\ntouch %q\n", dmcMarker))
+
+		target := &MockTarget{
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				return nil, timeoutErr
+			},
+		}
+
+		cmd := &RunCommand{netboot: true}
+		_, err := cmd.connectToSSH(context.Background(), target)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("expected context.DeadlineExceeded error, got %v", err)
+		}
+		if _, statErr := os.Stat(dmcMarker); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("expected dmc not to be invoked when netboot is enabled, stat err = %v", statErr)
+		}
+
+		target.mu.Lock()
+		sshCalls := target.sshClientCalls
+		target.mu.Unlock()
+		if sshCalls != 1 {
+			t.Fatalf("expected 1 SSHClient attempt when netboot is enabled, got %d", sshCalls)
 		}
 	})
 
@@ -699,6 +753,132 @@ func TestConnectToSSHRetryOnTimeout(t *testing.T) {
 			t.Errorf("expected 1 SSHClient attempt when parent context is canceled, got %d", sshCalls)
 		}
 	})
+}
+
+func TestDispatchTestsSerialDiagnosticsOnSSHFailure(t *testing.T) {
+	timeoutErr := sshutil.ConnectionError{
+		Err: fmt.Errorf("timed out trying to connect to ssh after 2m0s: %w", context.DeadlineExceeded),
+	}
+	authErr := errors.New(`cannot connect to address "[fe80::1%eth0]:22": ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain`)
+	connRefusedErr := errors.New(`cannot connect to address "[fe80::1%eth0]:22": dial tcp [fe80::1%eth0]:22: connect: connection refused`)
+
+	tests := []struct {
+		name            string
+		sshClientFunc   func(attempt int) (*sshutil.Client, error)
+		acceptReboot    bool
+		wantSerialConns int32
+		wantSkipLog     bool
+		wantErrSubstr   string
+	}{
+		{
+			name: "skips diagnostics on direct SSH auth error",
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				return nil, authErr
+			},
+			wantSerialConns: 0,
+			wantSkipLog:     true,
+			wantErrSubstr:   "unable to authenticate",
+		},
+		{
+			name: "skips diagnostics on post-reboot SSH auth error",
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				if attempt == 1 {
+					return nil, timeoutErr
+				}
+				return nil, authErr
+			},
+			acceptReboot:    true,
+			wantSerialConns: 1,
+			wantSkipLog:     true,
+			wantErrSubstr:   "post-reboot retry failed:",
+		},
+		{
+			name: "runs diagnostics on SSH timeout after reboot",
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				return nil, timeoutErr
+			},
+			acceptReboot:    true,
+			wantSerialConns: 2,
+			wantSkipLog:     false,
+			wantErrSubstr:   "post-reboot retry failed:",
+		},
+		{
+			name: "runs diagnostics on non-auth SSH error",
+			sshClientFunc: func(attempt int) (*sshutil.Client, error) {
+				return nil, connRefusedErr
+			},
+			wantSerialConns: 1,
+			wantSkipLog:     false,
+			wantErrSubstr:   "connection refused",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(testrunnerconstants.DMCPathEnvKey, "")
+
+			socketPath := targets.CreateSocketPath("serial")
+			listener, err := net.Listen("unix", socketPath)
+			if err != nil {
+				t.Fatalf("net.Listen(unix, %q) failed: %v", socketPath, err)
+			}
+			done := make(chan struct{})
+			var serialConns atomic.Int32
+			go func() {
+				defer close(done)
+				for {
+					conn, acceptErr := listener.Accept()
+					if acceptErr != nil {
+						return
+					}
+					n := serialConns.Add(1)
+					if tc.acceptReboot && n == 1 {
+						// Respond to rebootOverSerial's cursor probe so dm reboot succeeds.
+						_, _ = conn.Write([]byte("$ "))
+						_, _ = io.Copy(io.Discard, conn)
+					}
+					_ = conn.Close()
+				}
+			}()
+			t.Cleanup(func() {
+				_ = listener.Close()
+				<-done
+				_ = os.Remove(socketPath)
+			})
+
+			target := &MockTarget{
+				serialSocketPath: socketPath,
+				sshClientFunc:    tc.sshClientFunc,
+			}
+			cmd := &RunCommand{
+				expectsSSH:        true,
+				productBundles:    "test-bundles",
+				productBundleName: "test-bundle-name",
+			}
+
+			var logBuf bytes.Buffer
+			logCtx := logger.WithLogger(t.Context(), logger.NewLogger(logger.InfoLevel, color.NewColor(color.ColorNever), &logBuf, &logBuf, ""))
+			ctx, cancel := context.WithCancel(logCtx)
+			defer cancel()
+			eg, egCtx := errgroup.WithContext(ctx)
+
+			cmd.dispatchTests(egCtx, cancel, eg, nil, []targets.FuchsiaTarget{target}, target, nil, "tests.json", make(botanist.Experiments))
+			err = eg.Wait()
+			if err == nil {
+				t.Fatal("expected dispatchTests to return an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if got := serialConns.Load(); got != tc.wantSerialConns {
+				t.Errorf("serial socket connections = %d, want %d", got, tc.wantSerialConns)
+			}
+			gotSkipLog := strings.Contains(logBuf.String(), "skipping serial hang diagnostics")
+			if gotSkipLog != tc.wantSkipLog {
+				t.Errorf("skip log present = %t, want %t (logs: %s)", gotSkipLog, tc.wantSkipLog, logBuf.String())
+			}
+		})
+	}
 }
 
 func TestExecuteSkipSetupPropagatesTestrunnerError(t *testing.T) {

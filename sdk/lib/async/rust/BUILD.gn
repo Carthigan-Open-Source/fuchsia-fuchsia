@@ -75,7 +75,7 @@ if (is_fuchsia) {
       "src/on_signals.rs",
     ]
     edition = "2024"
-    link_deps = [ "//sdk/lib/async" ]
+    link_deps = [ "//sdk/lib/async" ] + [ "//src/devices/bin/driver_runtime" ]
     deps = [
              "//sdk/lib/async/rust/dispatcher",
              "//sdk/lib/async/rust/sys",

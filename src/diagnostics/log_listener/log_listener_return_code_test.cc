@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -157,11 +158,10 @@ TEST(LogListenerReturnCode, NoCrashWhenStdioClosed) {
     }
     fdio_spawn_action_t action = {
         .action = FDIO_SPAWN_ACTION_ADD_NS_ENTRY,
-        .ns =
-            {
-                .prefix = flat_ns->path[i],
-                .handle = flat_ns->handle[i],
-            },
+        .ns = {
+            .prefix = flat_ns->path[i],
+            .handle = flat_ns->handle[i],
+        },
     };
     flat_ns->handle[i] = ZX_HANDLE_INVALID;  // Transfer ownership
     actions.push_back(action);
@@ -170,33 +170,30 @@ TEST(LogListenerReturnCode, NoCrashWhenStdioClosed) {
   // Add our mock /svc
   fdio_spawn_action_t svc_action = {
       .action = FDIO_SPAWN_ACTION_ADD_NS_ENTRY,
-      .ns =
-          {
-              .prefix = "/svc",
-              .handle = svc_local->TakeChannel().release(),
-          },
+      .ns = {
+          .prefix = "/svc",
+          .handle = svc_local->TakeChannel().release(),
+      },
   };
   actions.push_back(svc_action);
 
   // Add stdout/stderr pipes
   fdio_spawn_action_t stdout_action = {
       .action = FDIO_SPAWN_ACTION_TRANSFER_FD,
-      .fd =
-          {
-              .local_fd = stdout_pipe[1],
-              .target_fd = STDOUT_FILENO,
-          },
+      .fd = {
+          .local_fd = stdout_pipe[1],
+          .target_fd = STDOUT_FILENO,
+      },
   };
   actions.push_back(stdout_action);
 
   // Note: We don't close the read end of stderr_pipe immediately, so we can capture panic logs.
   fdio_spawn_action_t stderr_action = {
       .action = FDIO_SPAWN_ACTION_TRANSFER_FD,
-      .fd =
-          {
-              .local_fd = stderr_pipe[1],
-              .target_fd = STDERR_FILENO,
-          },
+      .fd = {
+          .local_fd = stderr_pipe[1],
+          .target_fd = STDERR_FILENO,
+      },
   };
   actions.push_back(stderr_action);
 
@@ -256,4 +253,40 @@ TEST(LogListenerReturnCode, NoCrashWhenStdioClosed) {
 
   // It should exit with 0 (clean exit after ignoring BrokenPipe on stdout)
   EXPECT_EQ(0, proc_info.return_code);
+}
+
+TEST(LogListenerReturnCode, LogcatArgv0Dispatch) {
+  int stdout_pipe[2];
+  ASSERT_EQ(0, pipe(stdout_pipe));
+
+  fdio_spawn_action_t action = {
+      .action = FDIO_SPAWN_ACTION_TRANSFER_FD,
+      .fd = {
+          .local_fd = stdout_pipe[1],
+          .target_fd = STDOUT_FILENO,
+      },
+  };
+
+  uint32_t flags = FDIO_SPAWN_CLONE_ALL & ~FDIO_SPAWN_CLONE_STDIO;
+  const char* argv[] = {"logcat", "--help", nullptr};
+  zx::process process;
+  char err_msg[FDIO_SPAWN_ERR_MSG_MAX_LENGTH];
+  zx_status_t status = fdio_spawn_etc(ZX_HANDLE_INVALID, flags, kLogListenerPath, argv, nullptr, 1,
+                                      &action, process.reset_and_get_address(), err_msg);
+  ASSERT_EQ(ZX_OK, status) << err_msg;
+
+  std::string output;
+  char buf[512];
+  ssize_t n;
+  while ((n = read(stdout_pipe[0], buf, sizeof(buf))) > 0) {
+    output.append(buf, n);
+  }
+  close(stdout_pipe[0]);
+
+  ASSERT_EQ(ZX_OK, process.wait_one(ZX_TASK_TERMINATED, zx::time::infinite(), nullptr));
+  zx_info_process_t proc_info;
+  ASSERT_EQ(ZX_OK,
+            process.get_info(ZX_INFO_PROCESS, &proc_info, sizeof(proc_info), nullptr, nullptr));
+  EXPECT_EQ(0, proc_info.return_code);
+  EXPECT_NE(output.find("-d, --dump"), std::string::npos) << output;
 }

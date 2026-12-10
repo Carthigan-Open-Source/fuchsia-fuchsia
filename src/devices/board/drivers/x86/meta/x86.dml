@@ -28,6 +28,7 @@
         },
         {
             protocol: [
+                "fuchsia.driver.framework.CompositeNodeManager",
                 "fuchsia.kernel.IommuResource",
                 "fuchsia.kernel.IoportResource",
                 "fuchsia.kernel.IrqResource",

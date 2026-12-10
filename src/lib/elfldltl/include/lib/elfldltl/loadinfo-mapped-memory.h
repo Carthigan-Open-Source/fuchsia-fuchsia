@@ -24,11 +24,15 @@ namespace elfldltl {
 // LoadInfoMappedMemory translates a file-relative memory address `ptr` into
 // the exact segment offset to read from in the underlying Memory object.
 template <class LoadInfo, class Memory>
-class LoadInfoMappedMemory : public DirectMemory {
+class LoadInfoMappedMemory {
  public:
+  using size_type = LoadInfo::size_type;
+
   LoadInfoMappedMemory(const LoadInfoMappedMemory&) = default;
 
   LoadInfoMappedMemory(const LoadInfo& load_info, Memory& mem) : load_info_(load_info), mem_(mem) {}
+
+  constexpr size_type base() const { return load_info_.vaddr_start(); }
 
   template <typename T>
   std::optional<std::span<const T>> ReadArray(uintptr_t ptr, size_t count) {
@@ -41,10 +45,8 @@ class LoadInfoMappedMemory : public DirectMemory {
   }
 
  private:
-  using size_type = typename LoadInfo::size_type;
-
   // Locate the segment that contains the `ptr` value in its `vaddr` range.
-  // `read_underyling` calculates the target offset to begin to read from using
+  // `read_underlying` calculates the target offset to begin to read from using
   // the segment's offset value, ensuring the `request_count` is within bounds.
   template <typename T>
   std::optional<std::span<const T>> ReadArrayImpl(uintptr_t ptr, std::optional<size_t> count) {

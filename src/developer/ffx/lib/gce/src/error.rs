@@ -34,10 +34,16 @@ pub enum GceError {
     )]
     MissingSetting { name: &'static str, param: &'static str },
 
+    /// A `gce.*` configuration setting or CLI flag has an unsupported or malformed value.
+    #[error("Invalid value '{value}' for `{key}`. Expected {expected}.")]
+    InvalidConfig { key: &'static str, value: String, expected: &'static str },
+
     /// There are no Google Cloud credentials to authenticate API calls with.
     #[error(
-        "No Google Cloud credentials found. Run `ffx auth generate` or \
-         `gcloud auth application-default login`."
+        "No Google Cloud credentials found. Run `ffx auth generate`, \
+         `gcloud auth application-default login`, or configure \
+         `ffx config set gce.auth_mode metadata` when running in an environment \
+         with a GCE metadata server."
     )]
     MissingCredentials,
 
@@ -47,6 +53,14 @@ pub enum GceError {
          run `ffx auth generate`."
     )]
     AccessToken(#[source] gcs::error::GcsError),
+
+    /// The GCE metadata server could not supply an access token.
+    #[error(
+        "Failed to obtain Google Cloud access token from metadata server ({url}): {detail}. \
+         Verify that the metadata server is reachable (or set `GCE_METADATA_HOST`), or switch \
+         to user credentials with `ffx config set gce.auth_mode user`."
+    )]
+    MetadataAuth { url: String, detail: String },
 
     /// A project, zone, or instance name is not a legal GCE identifier.
     #[error(transparent)]
@@ -301,5 +315,33 @@ mod tests {
 
         // Errors with no I/O cause must not report one.
         assert!(GceError::MissingCredentials.io_cause().is_none());
+    }
+
+    #[fuchsia::test]
+    fn test_config_and_metadata_auth_errors() {
+        let missing = GceError::MissingCredentials.to_string();
+        assert!(missing.contains("ffx auth generate"), "{missing}");
+        assert!(missing.contains("gcloud auth application-default login"), "{missing}");
+        assert!(missing.contains("gce.auth_mode metadata"), "{missing}");
+
+        let invalid = GceError::InvalidConfig {
+            key: "gce.auth_mode",
+            value: "invalid".to_string(),
+            expected: "\"user\" or \"metadata\"",
+        }
+        .to_string();
+        assert!(invalid.contains("gce.auth_mode"), "{invalid}");
+        assert!(invalid.contains("invalid"), "{invalid}");
+
+        let metadata = GceError::MetadataAuth {
+            url:
+                "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+                    .to_string(),
+            detail: "connection refused".to_string(),
+        }
+        .to_string();
+        assert!(metadata.contains("GCE_METADATA_HOST"), "{metadata}");
+        assert!(metadata.contains("gce.auth_mode user"), "{metadata}");
+        assert!(metadata.contains("connection refused"), "{metadata}");
     }
 }

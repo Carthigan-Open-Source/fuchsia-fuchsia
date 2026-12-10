@@ -48,5 +48,4 @@ fx_unittest_package(
     name = "guest-config-tests",
     max_log_severity = "ERROR",
     unit_tests = [":unittests"],
-    visibility = ["//src/virtualization:__pkg__"],
 )

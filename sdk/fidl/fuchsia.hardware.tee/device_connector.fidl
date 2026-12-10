@@ -30,3 +30,27 @@ closed protocol DeviceConnector {
 service Service {
     device_connector client_end:DeviceConnector;
 };
+
+/// Restricted protocol used by peer drivers (such as video decoders and securemem)
+/// that must connect directly to the TEE driver because they run in the driver
+/// framework and cannot route through the TEE Manager in `core`.
+///
+/// Unlike `DeviceConnector`, this protocol omits `service_provider` (disallowing
+/// caller-supplied REE-FS storage backing) and `ConnectToDeviceInfo`, and the TEE
+/// driver restricts connections to the board-configured
+/// `TeeMetadata.driver_allowed_trusted_apps` allowlist.
+closed protocol DriverConnector {
+    /// Requests an `Application` connection from the TEE driver for an allowlisted
+    /// trusted application without supplying a `Provider`.
+    ///
+    /// Closes `application_request` with `ZX_ERR_ACCESS_DENIED` if `application_uuid`
+    /// is not allowlisted, or `ZX_ERR_UNAVAILABLE` if the driver is shutting down.
+    strict ConnectToApplication(resource struct {
+        application_uuid tee.Uuid;
+        application_request server_end:tee.Application;
+    });
+};
+
+service DriverService {
+    driver_connector client_end:DriverConnector;
+};

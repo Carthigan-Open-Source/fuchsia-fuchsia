@@ -30,5 +30,4 @@ rustc_test(
 fx_unittest_package(
     name = "wep-deprecated-tests",
     unit_tests = [":wep_deprecated_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

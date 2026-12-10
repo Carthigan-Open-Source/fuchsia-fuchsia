@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import pathlib
+import sys
 import tempfile
 import typing
 import unittest
@@ -524,8 +525,7 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
             usb_socket_path="/run/user/1234/ffx,usb.sock",
         )
         device_env = environment.DeviceEnvironment(
-            address="usb:cid",
-            port="4",
+            target_address=environment.CidAddress(transport="usb", cid=4),
             name="fuchsia-iris",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -734,8 +734,7 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
         """Test classification and path execution for pure device and other test types."""
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
         device_env = environment.DeviceEnvironment(
-            address="127.0.0.1",
-            port="39259",
+            target_address=environment.NetworkAddress("127.0.0.1", 39259),
             name="fuchsia-target",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -774,58 +773,24 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
 
     @parameterized.expand(
         (
-            ("ipv4_with_port", "127.0.0.1", "39259", "127.0.0.1:39259"),
-            ("ipv4_without_port", "127.0.0.1", "", "127.0.0.1"),
             (
-                "bracketed_ipv6_with_scope_and_port",
-                "[fe80::1%eth0]",
-                "8022",
-                "[fe80::1%eth0]:8022",
+                "ipv4_with_port",
+                environment.NetworkAddress("127.0.0.1", 39259),
+                "127.0.0.1:39259",
             ),
-            (
-                "bracketed_ipv6_without_port",
-                "[fe80::1%eth0]",
-                "",
-                "[fe80::1%eth0]",
-            ),
-            (
-                "unbracketed_ipv6_with_port",
-                "fe80::1",
-                "8022",
-                "[fe80::1]:8022",
-            ),
-            (
-                "unbracketed_ipv6_with_scope_and_port",
-                "fe80::1%eth0",
-                "8022",
-                "[fe80::1%eth0]:8022",
-            ),
-            ("unbracketed_ipv6_without_port", "fe80::1", "", "fe80::1"),
-            (
-                "unbracketed_ipv6_with_scope_without_port",
-                "fe80::1%eth0",
-                "",
-                "fe80::1%eth0",
-            ),
-            ("hostname_with_port", "localhost", "8022", "localhost:8022"),
-            ("hostname_without_port", "localhost", "", "localhost"),
-            ("usb_cid", "usb:cid", "3", "usb:cid:3"),
-            ("usb_cid_22", "usb:cid", "22", "usb:cid:22"),
-            ("vsock_cid", "vsock:cid", "4", "vsock:cid:4"),
+            ("usb_cid", environment.CidAddress("usb", 3), "usb:cid:3"),
         )
     )
     def test_pure_device_test_environment_device_addr(
         self,
         _name: str,
-        address: str,
-        port: str,
+        target_address: environment.TargetAddress,
         expected_target_addr: str,
     ) -> None:
         """Test that pure device tests with path set FUCHSIA_DEVICE_ADDR to a complete TargetAddr."""
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
         device_env = environment.DeviceEnvironment(
-            address=address,
-            port=port,
+            target_address=target_address,
             name="fuchsia-target",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -873,8 +838,7 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
         """Test that E2E tests are not treated as pure device tests and preserve split address and port env vars."""
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
         device_env = environment.DeviceEnvironment(
-            address="127.0.0.1",
-            port="39259",
+            target_address=environment.NetworkAddress("127.0.0.1", 39259),
             name="fuchsia-emulator",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -915,6 +879,64 @@ class TestExecution(unittest.IsolatedAsyncioTestCase):
                 "FUCHSIA_SSH_PORT": "39259",
                 "FUCHSIA_SSH_KEY": "/path/to/fuchsia_ed25519",
                 "FUCHSIA_NODENAME": "fuchsia-emulator",
+            },
+        )
+
+    @parameterized.expand(
+        (
+            ("usb_cid", "usb:cid:3", "fuchsia-be3e-9e8a-7f7a"),
+            ("vsock_cid", "vsock:cid:5", "fuchsia-vsock-target"),
+        )
+    )
+    def test_e2e_environment_preserves_cid_addr_without_ssh_port(
+        self,
+        _name: str,
+        target_addr: str,
+        nodename: str,
+    ) -> None:
+        """Test that E2E tests preserve full usb:cid/vsock:cid addresses and clear FUCHSIA_SSH_PORT."""
+        exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
+        target_address = execution._parse_device_address(target_addr)
+        device_env = environment.DeviceEnvironment(
+            target_address=target_address,
+            name=nodename,
+            private_key_path="/path/to/fuchsia_ed25519",
+        )
+        test = execution.TestExecution(
+            test_list_file.Test(
+                tests_json_file.TestEntry(
+                    tests_json_file.TestSection(
+                        "foo",
+                        "//foo",
+                        "linux",
+                        path="host_x64/foo_e2e",
+                    ),
+                    environments=[
+                        tests_json_file.EnvironmentEntry(
+                            dimensions=tests_json_file.DimensionsEntry(
+                                device_type="Iris"
+                            )
+                        )
+                    ],
+                ),
+                test_list_file.TestListEntry("foo", [], execution=None),
+            ),
+            exec_env,
+            args.parse_args([]),
+            device_env=device_env,
+        )
+
+        self.assertTrue(test._test.is_e2e_test())
+        env = test.environment()
+        assert env is not None
+        self.assertDictEqual(
+            env,
+            {
+                "CWD": "/out/fuchsia",
+                "FUCHSIA_DEVICE_ADDR": target_addr,
+                "FUCHSIA_SSH_PORT": None,
+                "FUCHSIA_SSH_KEY": "/path/to/fuchsia_ed25519",
+                "FUCHSIA_NODENAME": nodename,
             },
         )
 
@@ -1685,8 +1707,7 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
             self._env
         )
         expected_device_subset = {
-            "address": "127.0.0.1",
-            "port": "6000",
+            "target_address": environment.NetworkAddress("127.0.0.1", 6000),
             "name": "foo-bar",
             "private_key_path": self._ssh_key_file,
         }
@@ -1709,8 +1730,7 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
             self._env
         )
         expected_device_ipv6_subset = {
-            "address": "[::1]",
-            "port": "6000",
+            "target_address": environment.NetworkAddress("[::1]", 6000),
             "name": "foo-bar",
             "private_key_path": self._ssh_key_file,
         }
@@ -1954,8 +1974,10 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
                 dev_env = await execution.get_device_environment_from_exec_env(
                     exec_env, recorder
                 )
-                self.assertEqual(dev_env.address, "[fe80::1%eth0]")
-                self.assertEqual(dev_env.port, "8022")
+                self.assertEqual(
+                    dev_env.target_address,
+                    environment.NetworkAddress("[fe80::1%eth0]", 8022),
+                )
                 self.assertEqual(dev_env.private_key_path, tf.name)
 
     async def test_get_device_ssh_address_parses_unbracketed_ipv6_and_default_port(
@@ -2017,78 +2039,116 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
                 dev_env = await execution.get_device_environment_from_exec_env(
                     exec_env, recorder
                 )
-                self.assertEqual(dev_env.address, "fe80::1")
-                self.assertEqual(dev_env.port, "22")
+                self.assertEqual(
+                    dev_env.target_address,
+                    environment.NetworkAddress("fe80::1", 22),
+                )
 
     @parameterized.expand(
         [
             (
                 "bracketed_ipv6_with_port",
                 "[fe80::1%eth0]:8022",
-                "[fe80::1%eth0]",
-                "8022",
+                environment.NetworkAddress("[fe80::1%eth0]", 8022),
             ),
-            ("bracketed_ipv6_default_port", "[fe80::1]", "[fe80::1]", "22"),
+            (
+                "bracketed_ipv6_default_port",
+                "[fe80::1]",
+                environment.NetworkAddress("[fe80::1]", 22),
+            ),
             (
                 "bracketed_ipv6_explicit_standard_port",
                 "[fe80::1]:22",
-                "[fe80::1]",
-                "22",
+                environment.NetworkAddress("[fe80::1]", 22),
             ),
-            ("bracketed_loopback_with_port", "[::1]:8022", "[::1]", "8022"),
-            ("bracketed_loopback_default_port", "[::1]", "[::1]", "22"),
+            (
+                "bracketed_loopback_with_port",
+                "[::1]:8022",
+                environment.NetworkAddress("[::1]", 8022),
+            ),
+            (
+                "bracketed_loopback_default_port",
+                "[::1]",
+                environment.NetworkAddress("[::1]", 22),
+            ),
             (
                 "bracketed_global_unicast_with_port",
                 "[2001:db8::1]:53",
-                "[2001:db8::1]",
-                "53",
+                environment.NetworkAddress("[2001:db8::1]", 53),
             ),
             (
                 "bracketed_full_ipv6_with_port",
                 "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]:8022",
-                "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]",
-                "8022",
+                environment.NetworkAddress(
+                    "[2001:0db8:85a3:0000:0000:8a2e:0370:7334]", 8022
+                ),
             ),
             (
                 "bracketed_ipv4_mapped_ipv6",
                 "[::ffff:192.0.2.1]:8022",
-                "[::ffff:192.0.2.1]",
-                "8022",
+                environment.NetworkAddress("[::ffff:192.0.2.1]", 8022),
             ),
-            ("bracketed_unspecified_ipv6", "[::]:22", "[::]", "22"),
-            ("unbracketed_link_local", "fe80::1", "fe80::1", "22"),
+            (
+                "bracketed_unspecified_ipv6",
+                "[::]:22",
+                environment.NetworkAddress("[::]", 22),
+            ),
+            (
+                "unbracketed_link_local",
+                "fe80::1",
+                environment.NetworkAddress("fe80::1", 22),
+            ),
             (
                 "unbracketed_link_local_with_scope",
                 "fe80::1%eth0",
-                "fe80::1%eth0",
-                "22",
+                environment.NetworkAddress("fe80::1%eth0", 22),
             ),
-            ("unbracketed_loopback", "::1", "::1", "22"),
-            ("unbracketed_global_unicast", "2001:db8::1", "2001:db8::1", "22"),
+            (
+                "unbracketed_loopback",
+                "::1",
+                environment.NetworkAddress("::1", 22),
+            ),
+            (
+                "unbracketed_global_unicast",
+                "2001:db8::1",
+                environment.NetworkAddress("2001:db8::1", 22),
+            ),
             (
                 "unbracketed_full_ipv6",
                 "2001:db8:85a3:8d3:1319:8a2e:370:7348",
-                "2001:db8:85a3:8d3:1319:8a2e:370:7348",
-                "22",
+                environment.NetworkAddress(
+                    "2001:db8:85a3:8d3:1319:8a2e:370:7348", 22
+                ),
             ),
-            ("ipv4_with_port", "192.168.1.1:8022", "192.168.1.1", "8022"),
-            ("ipv4_loopback_with_port", "127.0.0.1:22", "127.0.0.1", "22"),
-            ("hostname_with_port", "localhost:8022", "localhost", "8022"),
-            ("usb_cid", "usb:cid:3", "usb:cid", "3"),
-            ("vsock_cid", "vsock:cid:4", "vsock:cid", "4"),
+            (
+                "ipv4_with_port",
+                "192.168.1.1:8022",
+                environment.NetworkAddress("192.168.1.1", 8022),
+            ),
+            (
+                "ipv4_loopback_with_port",
+                "127.0.0.1:22",
+                environment.NetworkAddress("127.0.0.1", 22),
+            ),
+            (
+                "hostname_with_port",
+                "localhost:8022",
+                environment.NetworkAddress("localhost", 8022),
+            ),
+            ("usb_cid", "usb:cid:3", environment.CidAddress("usb", 3)),
+            ("vsock_cid", "vsock:cid:4", environment.CidAddress("vsock", 4)),
         ]
     )
     def test_parse_device_address_valid(
         self,
         _name: str,
         target_line: str,
-        expected_ip: str,
-        expected_port: str,
+        expected_address: environment.TargetAddress,
     ) -> None:
         """Test _parse_device_address parses various valid address formats correctly."""
-        ip, port = execution._parse_device_address(target_line)
-        self.assertEqual(ip, expected_ip)
-        self.assertEqual(port, expected_port)
+        self.assertEqual(
+            execution._parse_device_address(target_line), expected_address
+        )
 
     @parameterized.expand(
         (
@@ -2116,10 +2176,8 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         expected_formatted: str,
     ) -> None:
         """Test parsed device addresses format back into valid ffx target addresses."""
-        ip, port = execution._parse_device_address(target_line)
-        self.assertEqual(
-            execution._format_target_address(ip, port), expected_formatted
-        )
+        target_addr = execution._parse_device_address(target_line)
+        self.assertEqual(target_addr.ffx_target(), expected_formatted)
 
     @parameterized.expand(
         [
@@ -2127,6 +2185,7 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
             ("empty_bracket", "[]:22"),
             ("empty_port_after_colon", "[fe80::1]:"),
             ("non_numeric_port", "[fe80::1]:abc"),
+            ("port_non_ascii_digit", "127.0.0.1:²"),
             ("port_zero", "[fe80::1]:0"),
             ("port_too_large", "[fe80::1]:65536"),
             ("negative_port", "[fe80::1]:-1"),
@@ -2140,7 +2199,10 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
             ("missing_host_before_colon", ":8022"),
             ("no_colon_no_ipv6", "nohost"),
             ("usb_cid_non_numeric", "usb:cid:abc"),
+            ("usb_cid_non_ascii_digit", "usb:cid:²"),
             ("usb_cid_empty", "usb:cid:"),
+            ("usb_cid_extra_colon", "usb:cid:3:4"),
+            ("vsock_cid_non_ascii_digit", "vsock:cid:²"),
         ]
     )
     def test_parse_device_address_invalid(
@@ -2151,6 +2213,58 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         """Test _parse_device_address rejects malformed addresses and invalid ports."""
         with self.assertRaises(execution.DeviceConfigError):
             execution._parse_device_address(target_line)
+
+    @mock.patch.object(command.AsyncCommand, "create", autospec=True)
+    async def test_run_command_logs_none_env_as_unset(
+        self, mock_create: mock.AsyncMock
+    ) -> None:
+        """Test run_command logs None env entries as <UNSET> while forwarding them."""
+        mock_cmd = mock.create_autospec(command.AsyncCommand, instance=True)
+        mock_cmd.run_to_completion = mock.AsyncMock(
+            return_value=command.CommandOutput(
+                stdout="",
+                stderr="",
+                return_code=0,
+                runtime=0.1,
+                wrapper_return_code=None,
+            )
+        )
+        mock_create.return_value = mock_cmd
+        recorder = mock.create_autospec(event.EventRecorder, instance=True)
+        env_overlay = {
+            "FUCHSIA_DEVICE_ADDR": "usb:cid:3",
+            "FUCHSIA_SSH_PORT": None,
+            "SECRET_API_KEY": "secret",
+        }
+
+        await execution.run_command(
+            "my_cmd",
+            recorder=recorder,
+            env=env_overlay,
+        )
+
+        mock_create.assert_awaited_once_with(
+            "my_cmd",
+            symbolizer_args=None,
+            env={
+                "FUCHSIA_DEVICE_ADDR": "usb:cid:3",
+                "FUCHSIA_SSH_PORT": None,
+                "SECRET_API_KEY": "secret",
+            },
+            timeout=None,
+            input_bytes=None,
+        )
+        recorder.emit_program_start.assert_called_once_with(
+            "my_cmd",
+            [],
+            {
+                "FUCHSIA_DEVICE_ADDR": "usb:cid:3",
+                "FUCHSIA_SSH_PORT": "<UNSET>",
+                "SECRET_API_KEY": "<REDACTED>",
+            },
+            parent=None,
+            quiet_mode=False,
+        )
 
     @mock.patch("async_utils.command.AsyncCommand.create")
     async def test_command_abort_waits_for_process_exit_without_sleeping_full_timeout(
@@ -2188,6 +2302,155 @@ class TestExecutionUtils(unittest.IsolatedAsyncioTestCase):
         mock_cmd.kill.assert_not_called()
         for call in recorder.emit_warning_message.call_args_list:
             self.assertNotIn("did not terminate in time", call[0][0])
+
+    async def test_run_command_cancel_terminates_and_awaits_real_subprocess(
+        self,
+    ) -> None:
+        """Cancelling run_command terminates and reaps the subprocess before propagating CancelledError."""
+        created_cmds: list[command.AsyncCommand] = []
+        started_event = asyncio.Event()
+        real_create = command.AsyncCommand.create
+
+        async def wrapped_create(
+            *cmd_args: typing.Any, **cmd_kwargs: typing.Any
+        ) -> command.AsyncCommand:
+            cmd = await real_create(*cmd_args, **cmd_kwargs)
+            created_cmds.append(cmd)
+            started_event.set()
+            return cmd
+
+        recorder = event.EventRecorder()
+        recorder.emit_init()
+        with mock.patch.object(
+            command.AsyncCommand,
+            "create",
+            autospec=True,
+            side_effect=wrapped_create,
+        ):
+            streamed_stderr: list[bytes] = []
+            stderr_seen = asyncio.Event()
+
+            def on_event(current_event: command.CommandEvent) -> None:
+                if isinstance(current_event, command.StderrEvent):
+                    streamed_stderr.append(current_event.text)
+                    stderr_seen.set()
+
+            task = asyncio.create_task(
+                execution.run_command(
+                    sys.executable,
+                    "-c",
+                    "import sys, time; sys.stderr.write('ready\\n'); sys.stderr.flush(); time.sleep(60)",
+                    recorder=recorder,
+                    on_event=on_event,
+                )
+            )
+            await asyncio.wait_for(started_event.wait(), timeout=5.0)
+            await asyncio.wait_for(stderr_seen.wait(), timeout=5.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(streamed_stderr, [b"ready\n"])
+        self.assertEqual(len(created_cmds), 1)
+        proc = created_cmds[0]._process
+        self.assertIsNotNone(proc.returncode)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(proc.pid, 0)
+
+        recorder.emit_end()
+        events = [e async for e in recorder.iter()]
+        self.assertTrue(
+            any(
+                e.ending and e.payload and e.payload.program_termination
+                for e in events
+            ),
+            events,
+        )
+
+    @parameterized.expand(
+        [
+            ("terminate_times_out", 0.05, False),
+            ("second_cancellation", 30.0, True),
+        ]
+    )
+    async def test_run_command_cancel_escalates_to_kill(
+        self,
+        _name: str,
+        terminate_timeout: float,
+        cancel_twice: bool,
+    ) -> None:
+        """Cancelling run_command escalates from terminate() to kill() on timeout or second cancel."""
+        events_order: list[str] = []
+        streamed_events: list[command.CommandEvent] = []
+        started_event = asyncio.Event()
+        terminated_event = asyncio.Event()
+        killed_event = asyncio.Event()
+
+        mock_cmd = mock.create_autospec(command.AsyncCommand, instance=True)
+        mock_cmd._done_iterating = False
+        mock_cmd._runner_task = None
+
+        def on_terminate() -> None:
+            events_order.append("terminate")
+            terminated_event.set()
+
+        def on_kill() -> None:
+            events_order.append("kill")
+            killed_event.set()
+
+        mock_cmd.terminate.side_effect = on_terminate
+        mock_cmd.kill.side_effect = on_kill
+
+        async def fake_run_to_completion(
+            callback: typing.Callable[[command.CommandEvent], None]
+            | None = None,
+        ) -> command.CommandOutput:
+            if not started_event.is_set():
+                started_event.set()
+                await asyncio.Future()
+            await killed_event.wait()
+            if callback is not None:
+                callback(command.StderrEvent(text=b"drained stderr\n"))
+            events_order.append("reaped")
+            mock_cmd._done_iterating = True
+            return command.CommandOutput("", "drained stderr\n", -9, 0.01, None)
+
+        mock_cmd.run_to_completion.side_effect = fake_run_to_completion
+
+        with (
+            mock.patch.object(
+                command.AsyncCommand,
+                "create",
+                autospec=True,
+                return_value=mock_cmd,
+            ),
+            mock.patch.object(
+                execution,
+                "_CANCEL_TERMINATE_TIMEOUT_SECONDS",
+                terminate_timeout,
+            ),
+            mock.patch.object(execution, "_CANCEL_KILL_TIMEOUT_SECONDS", 1.0),
+        ):
+            task = asyncio.create_task(
+                execution.run_command("my_cmd", on_event=streamed_events.append)
+            )
+            await asyncio.wait_for(started_event.wait(), timeout=2.0)
+            task.cancel()
+            if cancel_twice:
+                await asyncio.wait_for(terminated_event.wait(), timeout=2.0)
+                task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+        self.assertSequenceEqual(events_order, ["terminate", "kill", "reaped"])
+        self.assertTrue(
+            any(
+                isinstance(e, command.StderrEvent)
+                and e.text == b"drained stderr\n"
+                for e in streamed_events
+            ),
+            streamed_events,
+        )
 
     def test_is_host_test(self) -> None:
         """Test that TestExecution.is_host_test returns True for a pure host test."""
@@ -2693,8 +2956,7 @@ class TestHostTestFiltering(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
         device_env = environment.DeviceEnvironment(
-            address="127.0.0.1",
-            port="22",
+            target_address=environment.NetworkAddress("127.0.0.1", 22),
             name="fuchsia-dut",
             private_key_path="/path/to/key",
         )
@@ -3413,8 +3675,7 @@ class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
             usb_socket_path="/tmp/usb.sock",
         )
         device_env = environment.DeviceEnvironment(
-            address="127.0.0.1",
-            port="39259",
+            target_address=environment.NetworkAddress("127.0.0.1", 39259),
             name="fuchsia-target",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -3461,8 +3722,7 @@ class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
         exec_env = _make_exec_env("/fuchsia", "/out/fuchsia")
         flags = args.parse_args(["--no-use-package-hash"])
         device_env = environment.DeviceEnvironment(
-            address="127.0.0.1",
-            port="39259",
+            target_address=environment.NetworkAddress("127.0.0.1", 39259),
             name="my-target",
             private_key_path="/path/to/fuchsia_ed25519",
         )
@@ -3733,7 +3993,7 @@ class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
             exec_env,
             flags,
             device_env=environment.DeviceEnvironment(
-                "127.0.0.1", "8022", "dev1", "/key"
+                environment.NetworkAddress("127.0.0.1", 8022), "dev1", "/key"
             ),
             package_resolution_cache=cache,
         )
@@ -3742,7 +4002,7 @@ class TestPackagePreResolution(unittest.IsolatedAsyncioTestCase):
             exec_env,
             flags,
             device_env=environment.DeviceEnvironment(
-                "127.0.0.1", "8023", "dev2", "/key"
+                environment.NetworkAddress("127.0.0.1", 8023), "dev2", "/key"
             ),
             package_resolution_cache=cache,
         )

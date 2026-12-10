@@ -16,5 +16,4 @@ rustc_test(
 fx_unittest_package(
     name = "stdout-test",
     unit_tests = [":stdout_test"],
-    visibility = ["//examples:__pkg__"],
 )

@@ -38,7 +38,6 @@ rustc_library(
 host_rustc_test(
     name = "android_config_test",
     crate = ":android_config",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:pretty_assertions",
         "//third_party/rust_crates/vendor:tempfile",

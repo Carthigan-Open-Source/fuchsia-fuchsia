@@ -111,7 +111,7 @@ Promoting sched_scan_test from FYI to postsubmit CI. The test has
 achieved 300 consecutive passing runs in the last 90 days across all
 builders.
 
-Test History: https://luci-milo.appspot.com/ui/test/turquoise/host_x64%2Fobj%2Fsrc%2Fconnectivity%2Fwlan%2Ftests%2Fwlanix%2Fsched_scan_test.sh-for-testing-wlan-wlanix.sorrel
+Test History: https://luci-milo.appspot.com/ui/test/turquoise/host_x64%2Fobj%2Fsrc%2Fconnectivity%2Fwlan%2Ftests%2Fwlanix%2Fsched_scan_test.sh-for-testing-wlan-wlanix.iris
 Passing Runs: 300/300
 Average Runtime (last 20 runs): 18.2s
 

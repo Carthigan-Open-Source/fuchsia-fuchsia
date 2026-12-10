@@ -65,6 +65,7 @@ use fidl_fuchsia_net_multicast_admin as fnet_multicast_admin;
 use fidl_fuchsia_net_multicast_ext::FidlMulticastAdminIpExt;
 use fidl_fuchsia_net_routes as fnet_routes;
 use fidl_fuchsia_net_routes_admin as fnet_routes_admin;
+use fidl_fuchsia_time_alarms as falarms;
 use fuchsia_async as fasync;
 use fuchsia_inspect::health::Reporter as _;
 use futures::channel::{mpsc, oneshot};
@@ -132,7 +133,7 @@ use netstack3_core::{
     BootTimer, CoreTxMetadata, DeferredResourceRemovalContext, EventContext, InstantBindingsTypes,
     InstantContext, IpExt, MatcherBindingsTypes, MonotonicTimer, RngContext, StackState,
     StackStateBuilder, TimerBindingsTypes, TimerContext, TimerId, TimerType,
-    TxMetadataBindingsTypes, neighbor,
+    TxMetadataBindingsTypes, WakeTimer, neighbor,
 };
 
 pub(crate) use inspect::InspectPublisher;
@@ -427,6 +428,7 @@ impl Default for GlobalConfig {
 pub(crate) struct BindingsCtxInner {
     timers: timers::TimerDispatcher<TimerId<BindingsCtx>, MonotonicTimer>,
     boot_timers: timers::TimerDispatcher<TimerId<BindingsCtx>, BootTimer>,
+    wake_timers: timers::TimerDispatcher<TimerId<BindingsCtx>, WakeTimer>,
     devices: Devices<DeviceId<BindingsCtx>>,
     routes: routes::ChangeSink,
     ndp_ra_sink: ndp_watcher::WorkerRouterAdvertisementSink,
@@ -457,6 +459,7 @@ impl BindingsCtxInner {
         Self {
             timers: Default::default(),
             boot_timers: Default::default(),
+            wake_timers: Default::default(),
             devices: Default::default(),
             routes: routes_change_sink,
             ndp_ra_sink,
@@ -616,6 +619,32 @@ impl TimerContext<BootTimer> for BindingsCtx {
     }
 
     fn unique_timer_id(&self, timer: &Self::Timer<BootTimer>) -> Self::UniqueTimerId {
+        timer.unique_id()
+    }
+}
+
+impl TimerContext<WakeTimer> for BindingsCtx {
+    fn new_timer(&mut self, id: Self::DispatchId) -> Self::Timer<WakeTimer> {
+        self.wake_timers.new_timer(id)
+    }
+
+    fn schedule_timer_instant(
+        &mut self,
+        time: Self::BootInstant,
+        timer: &mut Self::Timer<WakeTimer>,
+    ) -> Option<Self::BootInstant> {
+        timer.schedule(time).map(Into::into)
+    }
+
+    fn cancel_timer(&mut self, timer: &mut Self::Timer<WakeTimer>) -> Option<Self::BootInstant> {
+        timer.cancel().map(Into::into)
+    }
+
+    fn scheduled_instant(&self, timer: &mut Self::Timer<WakeTimer>) -> Option<Self::BootInstant> {
+        timer.scheduled_time().map(Into::into)
+    }
+
+    fn unique_timer_id(&self, timer: &Self::Timer<WakeTimer>) -> Self::UniqueTimerId {
         timer.unique_id()
     }
 }
@@ -1420,6 +1449,8 @@ impl NetstackSeed {
         let level1_workers = fasync::Scope::new_with_name("workers/1");
         let level2_workers = fasync::Scope::new_with_name("workers/2");
 
+        let suspend_enabled = netstack.ctx.bindings_ctx().config.suspend_enabled;
+
         // Start servicing timers.
         let mut timer_handler_ctx = netstack.ctx.clone();
         let _: fasync::JoinHandle<()> = netstack.ctx.bindings_ctx().timers.spawn(
@@ -1435,6 +1466,18 @@ impl NetstackSeed {
                 boot_timer_handler_ctx.api().handle_timer(dispatch, timer);
             },
         );
+        let wake_alarms = suspend_enabled.then(|| {
+            fuchsia_component::client::connect_to_protocol::<falarms::WakeAlarmsMarker>()
+                .expect("failed to connect to WakeAlarms")
+        });
+        let mut wake_timer_handler_ctx = netstack.ctx.clone();
+        let (_wake_timer_handle, wake_timer_suspend_handle): (fasync::JoinHandle<()>, _) = netstack
+            .ctx
+            .bindings_ctx()
+            .wake_timers
+            .spawn_wake(level1_workers.as_handle(), wake_alarms, move |dispatch, timer| {
+                wake_timer_handler_ctx.api().handle_timer(dispatch, timer);
+            });
 
         let (dispatchers_v4, dispatchers_v6) = routes_change_runner.update_dispatchers();
 
@@ -1459,14 +1502,14 @@ impl NetstackSeed {
             .spawn_new_guard_assert_cancelled(resource_removal_worker.run())
             .expect("scope cancelled");
 
-        let suspend_enabled = netstack.ctx.bindings_ctx().config.suspend_enabled;
         let suspend_blocker_stream = suspend_blocker_source.into_stream(suspend_enabled);
         // We don't need to join the power worker task, it should be resilient
         // to being dropped alongside the other level2 workers.
-        let _: fasync::JoinHandle<()> = level2_workers.spawn(
-            power_worker
-                .run(suspend_blocker_stream, netstack.ctx.bindings_ctx().wake_groups.clone()),
-        );
+        let _: fasync::JoinHandle<()> = level2_workers.spawn(power_worker.run(
+            suspend_blocker_stream,
+            netstack.ctx.bindings_ctx().wake_groups.clone(),
+            wake_timer_suspend_handle,
+        ));
 
         netstack.add_default_rule::<Ipv4>().await;
         netstack.add_default_rule::<Ipv6>().await;
@@ -1786,6 +1829,7 @@ impl NetstackSeed {
         // Stop the timer dispatchers.
         ctx.bindings_ctx().timers.stop();
         ctx.bindings_ctx().boot_timers.stop();
+        ctx.bindings_ctx().wake_timers.stop();
         // Stop the interfaces watcher worker.
         std::mem::drop(interfaces_watcher_sink);
         // Stop the ndp watcher worker.

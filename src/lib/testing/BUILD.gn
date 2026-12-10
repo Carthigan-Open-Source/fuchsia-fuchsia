@@ -25,5 +25,6 @@ group("tests") {
     "predicates:tests",
     "sharding:tests",
     "temp_test_env:tests",
+    "test_list:test_list_test($host_toolchain)",
   ]
 }

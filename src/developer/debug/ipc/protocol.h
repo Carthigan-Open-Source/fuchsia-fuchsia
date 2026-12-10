@@ -783,13 +783,11 @@ struct NotifyException {
   // Otherwise this is just an empty vector.
   std::vector<MemoryBlock> memory_blocks;
 
-  // A job only exception means that we received an exception while attached to a job's exception
-  // channel, instead of the typical process exception channel. In this attach state, we need to
-  // inform the client to be very careful with the actions it takes after receiving this
-  // notification, since the backend will drop the exception handle immediately after sending this
-  // notification, meaning the thread will be in an unknown state by the time the client receives
-  // this and decides what to do. Things like syncing threads, frames, or requesting modules is
-  // invalid after receiving an exception from a job.
+  // Legacy flag previously set for exceptions caught on an exclusive job exception channel, where
+  // the backend dropped the exception handle immediately after notifying the client. Job-only
+  // attachments now catch exceptions interactively on JOB_DEBUGGER channels and hold the thread's
+  // exception handle like process exceptions, so debug_agent leaves this false. Retained for wire
+  // compatibility.
   bool job_only = false;
 
   void Serialize(Serializer& ser, uint32_t ver) {

@@ -238,3 +238,24 @@ async fn symlink_openable_pipeline_fails_not_dir() {
     let info = symlink.describe().await.expect("describe failed");
     assert_eq!(info.target.as_deref(), Some(TEST_SYMLINK_TARGET));
 }
+
+#[fuchsia::test]
+async fn create_symlink_with_embedded_nul_fails() {
+    let harness = TestHarness::new().await;
+    if !harness.config.supports_symlinks || !harness.config.supports_modify_directory {
+        return;
+    }
+
+    let dir = harness.get_directory(vec![], harness.dir_rights.all_flags());
+    for bad_name in ["\0", "a\0b"] {
+        let status = dir
+            .create_symlink(bad_name, TEST_SYMLINK_TARGET, None)
+            .await
+            .expect("create_symlink fidl failed");
+        assert_eq!(
+            status.expect_err("create_symlink with embedded NUL succeeded"),
+            zx::Status::INVALID_ARGS.into_raw(),
+            "name={bad_name:?}"
+        );
+    }
+}

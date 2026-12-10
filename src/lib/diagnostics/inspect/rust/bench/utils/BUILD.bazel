@@ -43,5 +43,4 @@ rustc_test(
 fx_unittest_package(
     name = "inspect-bench-utils-unittests",
     unit_tests = [":fuchsia_inspect_bench_utils_test"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
 )

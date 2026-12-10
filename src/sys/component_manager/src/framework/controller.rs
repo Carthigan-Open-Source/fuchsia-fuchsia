@@ -45,6 +45,8 @@ pub async fn serve_controller(
                     return Ok(());
                 };
                 let res: Result<(), fcomponent::Error> = async {
+                    // `start_exclusive` checks this too, but checking it first avoids setting up
+                    // an execution controller that would just be discarded.
                     if component.is_started().await {
                         return Err(fcomponent::Error::InstanceAlreadyStarted);
                     }
@@ -63,8 +65,15 @@ pub async fn serve_controller(
                         args,
                     )?;
 
+                    // If something else (such as a capability being opened) starts the component
+                    // first, this fails with `InstanceAlreadyStarted` instead of silently
+                    // discarding `args` and `execution_controller`.
                     if let Err(err) = component
-                        .start(&StartReason::Controller, Some(execution_controller), incoming)
+                        .start_exclusive(
+                            &StartReason::Controller,
+                            Some(execution_controller),
+                            incoming,
+                        )
                         .await
                     {
                         warn!(err:%; "failed to start component");
@@ -264,5 +273,104 @@ impl Drop for ExecutionControllerTask {
 impl ExecutionControllerTask {
     pub fn set_stop_payload(&mut self, info: StopInfo) {
         self.stop_payload = Some(info);
+    }
+}
+
+#[cfg(all(test, not(feature = "src_model_tests")))]
+mod tests {
+    use super::*;
+    use crate::model::actions::{ActionKey, StartAction};
+    use crate::model::testing::routing_test_helpers::RoutingTestBuilder;
+    use crate::model::testing::test_helpers::component_decl_with_test_runner;
+    use assert_matches::assert_matches;
+    use cm_rust_testing::ComponentDeclBuilder;
+    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
+    use fidl_fuchsia_process as fprocess;
+    use fuchsia_runtime::{HandleInfo, HandleType};
+    use futures::channel::oneshot;
+    use moniker::Moniker;
+
+    /// If something else (such as a capability being opened) starts a component while a
+    /// `Controller.Start` call for it is in progress, the call should fail like it would have if
+    /// the component was already started when the call was made, instead of succeeding without
+    /// giving the component the call's arguments.
+    #[fuchsia::test]
+    async fn start_when_started_concurrently() {
+        let components = vec![
+            ("root", ComponentDeclBuilder::new().child_default("child").build()),
+            ("child", component_decl_with_test_runner()),
+        ];
+        // Block resolving the child, so that the first start of the child stays in progress until
+        // it's unblocked.
+        let (resolving_tx, resolving_rx) = oneshot::channel();
+        let (continue_tx, continue_rx) = oneshot::channel();
+        let test = RoutingTestBuilder::new("root", components)
+            .add_blocker("child", resolving_tx, continue_rx)
+            .build()
+            .await;
+        let root = test.model.root().find_and_maybe_resolve(&Moniker::root()).await.unwrap();
+        let child = root.find(&"child".try_into().unwrap()).await.unwrap();
+
+        // Start the child like it's started when one of its capabilities is opened.
+        let other_start = child
+            .actions()
+            .register_no_wait(StartAction::new(
+                StartReason::AccessCapability {
+                    target: Moniker::root(),
+                    name: "fuchsia.examples.Echo".parse().unwrap(),
+                },
+                None,
+                IncomingCapabilities::default(),
+            ))
+            .await;
+        resolving_rx.await.unwrap();
+
+        // Call `Controller.Start` while the other start is in progress.
+        let (controller, controller_stream) =
+            create_proxy_and_stream::<fcomponent::ControllerMarker>();
+        let _controller_task =
+            fasync::Task::spawn(serve_controller(child.as_weak(), controller_stream));
+        let (execution_controller, execution_controller_server_end) =
+            create_proxy::<fcomponent::ExecutionControllerMarker>();
+        let (numbered_handle, numbered_handle_peer) = zx::EventPair::create();
+        let start_fut = controller.start(
+            fcomponent::StartChildArgs {
+                numbered_handles: Some(vec![fprocess::HandleInfo {
+                    handle: numbered_handle_peer.into(),
+                    id: HandleInfo::new(HandleType::User0, 0).as_raw(),
+                }]),
+                ..Default::default()
+            },
+            execution_controller_server_end,
+        );
+
+        // Wait for the `Controller.Start` call to wait on the other start, which happens once its
+        // start action is deduplicated with the other start action.
+        loop {
+            let notifier = child.actions().wait(ActionKey::Start).await.unwrap();
+            // expected reference count:
+            // - 1 for the ActionsManager that owns the notifier
+            // - 1 for `other_start`
+            // - 1 for `notifier`
+            // - 1 for the `Controller.Start` call
+            if notifier.get_reference_count().unwrap() == 4 {
+                break;
+            }
+            fasync::Timer::new(fasync::MonotonicInstant::after(
+                zx::MonotonicDuration::from_millis(100),
+            ))
+            .await;
+        }
+
+        // Let the other start finish.
+        continue_tx.send(()).unwrap();
+        other_start.await.unwrap();
+        assert!(child.is_started().await);
+
+        assert_eq!(start_fut.await.unwrap(), Err(fcomponent::Error::InstanceAlreadyStarted));
+        // The execution controller isn't attached to the child's execution, so it's closed without
+        // an `OnStop` event. The numbered handle wasn't given to the child, so it's closed too.
+        assert_matches!(execution_controller.take_event_stream().next().await, None);
+        fasync::OnSignals::new(&numbered_handle, zx::Signals::EVENTPAIR_PEER_CLOSED).await.unwrap();
     }
 }

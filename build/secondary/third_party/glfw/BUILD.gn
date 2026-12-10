@@ -1,0 +1,86 @@
+# Copyright 2017 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+config("glfw_config") {
+  include_dirs = [
+    "src/include",
+    "src/deps",
+  ]
+  cflags = [
+    "-Wall",
+    "-Wno-deprecated",
+  ]
+
+  # add flags to avoid compiler warnings
+  cflags += [
+    "-Wno-implicit-function-declaration",
+    "-Wno-int-conversion",
+    "-Wno-missing-field-initializers",
+    "-Wno-sign-compare",
+    "-Wno-write-strings",
+  ]
+}
+
+static_library("glfw") {
+  defines = [
+    "_GLFW_BUILD_DLL",
+    "__GLFW_USE_HYBRID_HPG",
+  ]
+  sources = [
+    "src/deps/getopt.c",
+    "src/deps/glad_vulkan.c",
+    "src/src/context.c",
+    "src/src/egl_context.c",
+    "src/src/init.c",
+    "src/src/input.c",
+    "src/src/monitor.c",
+    "src/src/osmesa_context.c",
+    "src/src/vulkan.c",
+    "src/src/window.c",
+  ]
+  if (is_mac) {
+    defines += [
+      "_GLFW_COCOA",
+      "_GLFW_USE_RETINA",
+    ]
+    frameworks = [
+      "Cocoa.framework",
+      "CoreFoundation.framework",
+      "CoreGraphics.framework",
+      "CoreVideo.framework",
+      "IOKit.framework",
+      "OpenGL.framework",
+    ]
+    sources += [
+      "src/src/cocoa_init.m",
+      "src/src/cocoa_joystick.m",
+      "src/src/cocoa_monitor.m",
+      "src/src/cocoa_time.c",
+      "src/src/cocoa_window.m",
+      "src/src/nsgl_context.m",
+      "src/src/posix_thread.c",
+    ]
+  } else if (is_linux) {
+    defines += [ "_GLFW_X11" ]
+    sources += [
+      "src/src/glx_context.c",
+      "src/src/linux_joystick.c",
+      "src/src/posix_thread.c",
+      "src/src/posix_time.c",
+      "src/src/x11_init.c",
+      "src/src/x11_monitor.c",
+      "src/src/x11_window.c",
+      "src/src/xkb_unicode.c",
+    ]
+    libs = [
+      "X11",
+      "Xinerama",
+      "Xcursor",
+      "Xrandr",
+    ]
+  }
+  public_configs = [ ":glfw_config" ]
+  configs += [ "//build/config:Wno-conversion" ]
+  configs += [ "//build/config:Wno-extra-semi" ]
+}

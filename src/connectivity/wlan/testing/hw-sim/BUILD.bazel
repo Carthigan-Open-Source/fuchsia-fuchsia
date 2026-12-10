@@ -74,5 +74,4 @@ rustc_test(
 fx_unittest_package(
     name = "wlan-hw-sim-lib-tests",
     unit_tests = [":wlan-hw-sim_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

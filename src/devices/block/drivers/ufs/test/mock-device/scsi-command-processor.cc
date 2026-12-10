@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <utility>
 
 #include "src/devices/block/lib/common/include/common.h"
 #include "ufs-mock-device.h"
@@ -460,7 +461,25 @@ zx::result<std::vector<uint8_t>> ScsiCommandProcessor::DefaultStartStopUnitHandl
     cpp20::span<PhysicalRegionDescriptionTableEntry> &prdt_upius) {
   std::vector<uint8_t> data_buffer;
 
-  // Nothing to do in mock device.
+  if (command_upiu.header.lun == std::to_underlying(WellKnownLuns::kUfsDevice)) {
+    auto *cdb = reinterpret_cast<scsi::StartStopUnitCDB *>(command_upiu.cdb);
+    switch (cdb->power_condition()) {
+      case scsi::PowerCondition::kActive:
+        mock_device.SetAttribute(Attributes::bCurrentPowerMode,
+                                 std::to_underlying(UfsPowerMode::kActive));
+        break;
+      case scsi::PowerCondition::kIdle:
+        mock_device.SetAttribute(Attributes::bCurrentPowerMode,
+                                 std::to_underlying(UfsPowerMode::kSleep));
+        break;
+      case scsi::PowerCondition::kStandby:
+        mock_device.SetAttribute(Attributes::bCurrentPowerMode,
+                                 std::to_underlying(UfsPowerMode::kPowerDown));
+        break;
+      default:
+        break;
+    }
+  }
 
   return zx::ok(std::move(data_buffer));
 }

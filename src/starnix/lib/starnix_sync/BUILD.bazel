@@ -37,8 +37,7 @@ rustc_library(
         "//third_party/rust_crates/vendor:async-trait",
     ],
     visibility = [
-        "//src/starnix/kernel/core:__pkg__",
-        "//src/starnix/kernel/runner:__pkg__",
+        "//src/starnix/kernel:__subpackages__",
         "//src/starnix/lib:__subpackages__",
         "//src/starnix/modules:__subpackages__",
         "//src/starnix/psi_provider:__pkg__",

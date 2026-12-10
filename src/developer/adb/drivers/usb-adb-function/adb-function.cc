@@ -483,27 +483,31 @@ void UsbAdbDevice::ReceiveQueued() {
       // This should always be true because when we registered VMOs, we only registered one per
       // request.
       ZX_ASSERT(req->data()->size() == 1);
-      auto addr = bulk_out_ep_.GetMappedAddr(req.request(), 0);
-      if (!addr.has_value()) {
+      std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(req.request(), 0);
+      if (!mapped.has_value()) {
         zxlogf(ERROR, "Failed to get mapped");
         rx_requests_.front().Reply(fit::error(ZX_ERR_INTERNAL));
-      } else {
-        auto flush_status = req.CacheFlushInvalidate(bulk_out_ep_.GetMapped());
-        if (flush_status != ZX_OK) {
-          zxlogf(ERROR, "Cache flush and invalidate failed %s", zx_status_get_string(flush_status));
-        }
-        size_t rx_bytes = completion.transfer_size().value_or(0);
-        if (rx_bytes > kVmoDataSize) {
-          zxlogf(ERROR, "USB completion transfer_size %zu exceeds VMO size %zu", rx_bytes,
-                 kVmoDataSize);
-        }
-        rx_bytes = std::min(rx_bytes, kVmoDataSize);
-        rx_remaining_payload_bytes_ = PayloadRemainingAfter(
-            rx_remaining_payload_bytes_, reinterpret_cast<const uint8_t*>(*addr), rx_bytes);
-        rx_requests_.front().Reply(fit::ok(std::vector<uint8_t>(
-            reinterpret_cast<uint8_t*>(*addr), reinterpret_cast<uint8_t*>(*addr) + rx_bytes)));
-        bulk_out_inspect_.AddRxBytes(rx_bytes);
+        rx_requests_.pop();
+        UpdateQueueStats();
+        // Return the request to the pool instead of re-queueing it with an unresolvable buffer.
+        bulk_out_ep_.PutRequest(std::move(req));
+        continue;
       }
+      auto flush_status = req.CacheFlushInvalidate(bulk_out_ep_.GetMapped());
+      if (flush_status != ZX_OK) {
+        zxlogf(ERROR, "Cache flush and invalidate failed %s", zx_status_get_string(flush_status));
+      }
+      size_t rx_bytes = completion.transfer_size().value_or(0);
+      if (rx_bytes > kVmoDataSize) {
+        zxlogf(ERROR, "USB completion transfer_size %zu exceeds VMO size %zu", rx_bytes,
+               kVmoDataSize);
+      }
+      rx_bytes = std::min(rx_bytes, kVmoDataSize);
+      const uint8_t* data = reinterpret_cast<const uint8_t*>(mapped->addr);
+      rx_remaining_payload_bytes_ =
+          PayloadRemainingAfter(rx_remaining_payload_bytes_, data, rx_bytes);
+      rx_requests_.front().Reply(fit::ok(std::vector<uint8_t>(data, data + rx_bytes)));
+      bulk_out_inspect_.AddRxBytes(rx_bytes);
     }
     rx_requests_.pop();
     UpdateQueueStats();
@@ -626,6 +630,7 @@ void UsbAdbDevice::Receive(ReceiveCompleter::Sync& completer) {
 }
 
 void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
+  std::vector<usb::FidlRequest> requeue_requests;
   for (auto& completion : completions) {
     // This should always be true because when we registered VMOs, we only registered one per
     // request.
@@ -639,7 +644,30 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
         bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
         CheckUsbStopComplete();
         break;
-      case State::kOnline:
+      case State::kOnline: {
+        const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+        if (status == ZX_ERR_IO_REFUSED) {
+          usb::FidlRequest req(std::move(completion.request().value()));
+          bulk_out_inspect_.AddFailedRxBytes(req.length());
+          req.reset_buffers(bulk_out_ep_.GetMapped());
+          requeue_requests.emplace_back(std::move(req));
+          UpdateQueueStats();
+          break;
+        }
+        if (IsTeardownStatus(status)) {
+          if (status == ZX_ERR_IO_NOT_PRESENT && !usb_disconnect_observed_) {
+            usb_disconnect_observed_ = true;
+            RecordEvent("usb_disconnect_observed: RxComplete");
+          }
+          zxlogf(INFO, "RxComplete called with teardown status: %s.", zx_status_get_string(status));
+          bulk_out_ep_.PutRequest(usb::FidlRequest(std::move(completion.request().value())));
+          if (!rx_requests_.empty()) {
+            rx_requests_.front().Reply(fit::error(ZX_ERR_CANCELED));
+            rx_requests_.pop();
+          }
+          UpdateQueueStats();
+          break;
+        }
         if ((host_session_started_ || rx_remaining_payload_bytes_ > 0) &&
             IsAdbConnect(completion)) {
           // The host started a new adb session without a USB disconnect, e.g. because its adb
@@ -692,20 +720,31 @@ void UsbAdbDevice::RxComplete(std::vector<fendpoint::Completion> completions) {
           }
         }
 
-        if (completion.status().value_or(ZX_ERR_INTERNAL) == ZX_OK) {
+        if (status == ZX_OK) {
           host_data_received_ = true;
-        }
-        if (completion.status().value_or(ZX_ERR_INTERNAL) == ZX_ERR_IO_NOT_PRESENT) {
-          if (!usb_disconnect_observed_) {
-            usb_disconnect_observed_ = true;
-            RecordEvent("usb_disconnect_observed: RxComplete");
-          }
         }
         pending_replies_.push(std::move(completion));
         UpdateQueueStats();
         ReceiveQueued();
         break;
+      }
     }
+  }
+
+  if (!requeue_requests.empty()) {
+    if (state_ == State::kOnline) {
+      fidl::OneWayStatus result = bulk_out_ep_.QueueRequests(std::move(requeue_requests));
+      if (!result.ok()) {
+        zxlogf(ERROR, "Failed to re-queue RX requests after IO_REFUSED: %s",
+               result.FormatDescription().c_str());
+      }
+    } else {
+      for (auto& req : requeue_requests) {
+        bulk_out_ep_.PutRequest(std::move(req));
+      }
+      CheckUsbStopComplete();
+    }
+    UpdateQueueStats();
   }
 }
 
@@ -726,12 +765,12 @@ bool UsbAdbDevice::IsAdbConnect(const fendpoint::Completion& completion) {
     return false;
   }
 
-  std::optional<zx_vaddr_t> addr = bulk_out_ep_.GetMappedAddr(*completion.request(), 0);
-  if (!addr.has_value()) {
+  std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(*completion.request(), 0);
+  if (!mapped.has_value()) {
     return false;
   }
 
-  auto header = AdbHeader::FromVaddr(*addr + transfer_size - kAdbHeaderSize);
+  auto header = AdbHeader::FromVaddr(mapped->addr + transfer_size - kAdbHeaderSize);
 
   return (header.command == kAdbCommandConnect &&
           header.magic == (kAdbCommandConnect ^ 0xffffffff) && header.data_length <= kVmoDataSize &&

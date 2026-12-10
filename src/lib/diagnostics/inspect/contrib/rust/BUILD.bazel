@@ -91,5 +91,4 @@ fx_unittest_package(
     name = "fuchsia-inspect-contrib-tests",
     max_log_severity = "ERROR",
     unit_tests = [":fuchsia-inspect-contrib_test"],
-    visibility = ["//src/lib/diagnostics:__pkg__"],
 )

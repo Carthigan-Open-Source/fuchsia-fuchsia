@@ -2,18 +2,28 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
+
+_FX_BUILTINS_SRCS = [
+    "fx_builtins/__init__.py",
+    "fx_builtins/common.py",
+    "fx_builtins/help.py",
+    "fx_builtins/host_tool.py",
+    "fx_builtins/metrics_cmd.py",
+    "fx_builtins/use.py",
+    "fx_builtins/vendor.py",
+    "fx_builtins/workspace.py",
+]
 
 filegroup(
     name = "runtime_files",
     srcs = [
         "__init__.py",
         "builder.py",
-        "fx_builtins.py",
+        "helpdoc.py",
         "locator.py",
         "main.py",
         "metadata.py",
@@ -24,7 +34,7 @@ filegroup(
         "//tools/devshell/lib:agents.txt",
         "//tools/devshell/lib:fx-optional-features.sh",
         "//tools/devshell/lib:platform.sh",
-    ],
+    ] + _FX_BUILTINS_SRCS,
     visibility = [
         "//scripts/shac:__pkg__",
         "//tools/devshell:__subpackages__",
@@ -47,9 +57,6 @@ host_py_test(
     ],
     data = [":registry"],
     imports = ["."],
-    main = "registry_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -61,9 +68,6 @@ host_py_test(
         "registry.py",
     ],
     imports = ["."],
-    main = "locator_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -72,13 +76,13 @@ host_py_test(
         "__init__.py",
         "builder.py",
         "builder_test.py",
+        "locator.py",
+        "metadata.py",
         "registry.py",
         "test_utils.py",
     ],
+    data = ["//tools/devshell/lib:platform.sh"],
     imports = ["."],
-    main = "builder_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
 
@@ -97,9 +101,6 @@ host_py_test(
         "//tools/devshell/lib:fx-optional-features.sh",
     ],
     imports = ["."],
-    main = "metrics_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
 )
 
 host_py_test(
@@ -107,12 +108,12 @@ host_py_test(
     srcs = [
         "__init__.py",
         "builder.py",
-        "fx_builtins.py",
         "fx_builtins_test.py",
         "locator.py",
         "metadata.py",
+        "metrics.py",
         "registry.py",
-    ],
+    ] + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -120,10 +121,23 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "fx_builtins_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
+)
+
+host_py_test(
+    name = "helpdoc_test",
+    srcs = [
+        "__init__.py",
+        "helpdoc.py",
+        "helpdoc_test.py",
+        "metadata.py",
+        "registry.py",
+    ],
+    data = [
+        "//tools/devshell:helpdoc",
+        "//tools/devshell/lib:fx-optional-features.sh",
+    ],
+    imports = ["."],
 )
 
 host_py_test(
@@ -131,13 +145,13 @@ host_py_test(
     srcs = [
         "__init__.py",
         "builder.py",
-        "fx_builtins.py",
         "locator.py",
         "metadata.py",
+        "metrics.py",
         "registry.py",
         "suggestions.py",
         "suggestions_test.py",
-    ],
+    ] + _FX_BUILTINS_SRCS,
     data = [
         "//tools/devshell/lib:agent_session_ids.txt",
         "//tools/devshell/lib:agents.txt",
@@ -145,8 +159,6 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "suggestions_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//build/scripts:lock_utils"],
 )
 
@@ -155,7 +167,6 @@ host_py_test(
     srcs = [
         "__init__.py",
         "builder.py",
-        "fx_builtins.py",
         "locator.py",
         "main.py",
         "main_test.py",
@@ -164,7 +175,7 @@ host_py_test(
         "registry.py",
         "suggestions.py",
         "test_utils.py",
-    ],
+    ] + _FX_BUILTINS_SRCS,
     data = [
         "//scripts:fx",
         "//tools/devshell/lib:agent_session_ids.txt",
@@ -173,8 +184,5 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "main_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )

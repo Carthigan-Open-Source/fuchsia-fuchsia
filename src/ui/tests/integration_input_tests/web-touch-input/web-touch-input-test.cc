@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -163,6 +162,10 @@ class WebEngineTest : public ui_testing::PortableUITest,
   // TODO: https://fxbug.dev/42082519 - Test for DPR=2.0, too.
   float device_pixel_ratio() override { return 1.f; }
 
+  // Web touch input tests exercise input routing and do not inspect rendered
+  // pixel output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   const std::vector<TouchEvent>& events_received() const { return events_received_; }
 
  private:
@@ -193,11 +196,11 @@ class WebEngineTest : public ui_testing::PortableUITest,
         realm_builder().root(), dispatcher(), &web_client_,
         fuchsia::web::ContextFeatureFlags::VULKAN | fuchsia::web::ContextFeatureFlags::NETWORK);
     realm_builder().AddRoute(
-        {.capabilities =
-             {Protocol{fidl::DiscoverableProtocolName<
-                  fuchsia_accessibility_semantics::SemanticsManager>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-              Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>}},
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
     realm_builder().AddRoute(

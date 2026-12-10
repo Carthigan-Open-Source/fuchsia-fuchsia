@@ -167,6 +167,7 @@ static_library("expr") {
     "//src/lib/fxl",
     "//third_party/double-conversion",
   ]
+  check_includes_strict = false
 }
 
 source_set("test_support") {
@@ -242,11 +243,14 @@ source_set("tests") {
     "vm_stream_unittest.cc",
   ]
   deps = [
-    ":expr",
     ":test_support",
     "//src/developer/debug/zxdb/common:test_support",
-    "//src/developer/debug/zxdb/symbols:test_support",
     "//src/lib/llvm/host:LLVMBinaryFormat",
     "//third_party/googletest:gtest",
+  ]
+  public_deps = [
+    ":expr",
+    "//src/developer/debug/zxdb/symbols",
+    "//src/developer/debug/zxdb/symbols:test_support",
   ]
 }

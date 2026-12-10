@@ -53,8 +53,4 @@ fuchsia_unittest_package("starnix_stack-unittests") {
   package_name = "starnix_stack-unittests-gn"
   component_name = "starnix_stack-unittests"
   deps = [ ":starnix_stack_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

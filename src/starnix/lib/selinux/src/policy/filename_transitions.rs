@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
-use rapidhash::RapidBuildHasher;
+use rapidhash::fast::GlobalState;
 use selinux_policy_derive::{Parse, Serialize, Validate};
 
 use super::bitmap::IdSet;
@@ -49,16 +49,12 @@ struct DeprecatedFilenameTransition {
 }
 
 fn hash_key(
-    hasher: &RapidBuildHasher,
+    hasher: &GlobalState,
     target_type: TypeId,
     target_class: ClassId,
     filename: &[u8],
 ) -> u64 {
-    let mut state = hasher.build_hasher();
-    target_type.hash(&mut state);
-    target_class.hash(&mut state);
-    filename.hash(&mut state);
-    state.finish()
+    hasher.hash_one((target_type, target_class, filename))
 }
 
 fn matches_key(
@@ -78,13 +74,13 @@ pub struct FilenameTransitions {
     transitions: Array<FilenameTransition>,
     index: HashTable<U24Index>,
     target_types: IdSet<TypeId>,
-    hasher: RapidBuildHasher,
+    hasher: GlobalState,
 }
 
 impl FilenameTransitions {
     /// Constructs a [`FilenameTransitions`] table and builds its lookup index and target type bitmap over `transitions`.
     fn new(transitions: Array<FilenameTransition>) -> Result<Self, ParseError> {
-        let hasher = RapidBuildHasher::default();
+        let hasher = GlobalState::default();
         let mut index = HashTable::with_capacity(transitions.len());
         let mut target_types = Vec::with_capacity(transitions.len());
 

@@ -8,6 +8,11 @@ load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["README.md"],
+    visibility = ["//tools/check-licenses:__pkg__"],
+)
+
 go_library(
     name = "main",
     srcs = [
@@ -63,5 +68,18 @@ host_go_test(
     ],
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools/check-licenses:__subpackages__"],
+)
+
+host_go_test(
+    name = "docs_contract_test",
+    size = "small",
+    srcs = ["docs_contract_test.go"],
+    embed = [":main"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    test_data = [
+        "//tools/check-licenses:docs_contract_test_data",
+    ],
+    deps = [
+        "//third_party/golibs:github.com/google/subcommands",
+    ],
 )

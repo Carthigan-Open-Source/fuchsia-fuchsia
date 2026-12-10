@@ -268,30 +268,34 @@ impl UsbConnection {
                 // we only use this for testing really so ignore the result.
                 synchronized.send(()).ok();
             }
-            let usb_socket_writer =
-                usb_socket_writer::<MTU>(&connection, &mut self.usb_socket_writer);
-            let usb_socket_reader = usb_socket_reader::<MTU>(
-                &mut found_magic,
-                &mut self.usb_socket_reader,
-                &connection,
-            );
-            let client_socket_copy = pin!(usb_socket_writer);
-            let usb_socket_copy = pin!(usb_socket_reader);
-            let res = select(client_socket_copy, usb_socket_copy).await;
-            match res {
-                Either::Left((Err(err), _)) => {
-                    warn!("Error on client to usb socket transfer: {err:?}");
-                }
-                Either::Left((Ok(_), _)) => {
-                    debug!("client to usb socket closed normally");
-                }
-                Either::Right((Err(err), _)) => {
-                    warn!("Error on usb to client socket transfer: {err:?}");
-                }
-                Either::Right((Ok(_), _)) => {
-                    info!("usb to client socket closed normally");
+            {
+                let usb_socket_writer =
+                    usb_socket_writer::<MTU>(&connection, &mut self.usb_socket_writer);
+                let usb_socket_reader = usb_socket_reader::<MTU>(
+                    &mut found_magic,
+                    &mut self.usb_socket_reader,
+                    &connection,
+                );
+                let client_socket_copy = pin!(usb_socket_writer);
+                let usb_socket_copy = pin!(usb_socket_reader);
+                match select(client_socket_copy, usb_socket_copy).await {
+                    Either::Left((Err(err), _)) => {
+                        warn!("Error on client to usb socket transfer: {err:?}");
+                    }
+                    Either::Left((Ok(_), _)) => {
+                        debug!("client to usb socket closed normally");
+                    }
+                    Either::Right((Err(err), _)) => {
+                        warn!("Error on usb to client socket transfer: {err:?}");
+                        self.send_initial_sync = true;
+                    }
+                    Either::Right((Ok(_), _)) => {
+                        info!("usb to client socket closed normally");
+                    }
                 }
             }
+            connection.shutdown();
+            self.vsock_service.clear_connection();
         }
     }
 }
@@ -344,10 +348,10 @@ async fn usb_socket_reader<const MTU: usize>(
                 }
                 Ok(packet) => connection.handle_vsock_packet(packet).await?,
                 Err(err) => {
-                    error!(
+                    warn!(
                         "Failed to parse vsock packet, going back to waiting for sync packet: {err:?}"
                     );
-                    break;
+                    return Err(err);
                 }
             }
         }
@@ -932,5 +936,194 @@ mod tests {
         drop(vsock_client2);
         drop(device_tx);
         serve_fut.await;
+    }
+
+    #[fuchsia::test(allow_stalls = false)]
+    async fn test_malformed_packet_triggers_reset_sync_and_recovers() {
+        let scope = Scope::new();
+        let (vsock_impl_client, vsock_impl_server) = create_endpoints::<vsock::DeviceMarker>();
+        let (usb_callback_client, usb_callback_server) =
+            create_endpoints::<vsockbridge::CallbackMarker>();
+        let (started_tx, started_rx) = oneshot::channel();
+        scope.spawn(run_connection(
+            usb_callback_server.into_stream(),
+            vsock_impl_server.into_stream(),
+            Some(started_tx),
+            false,
+        ));
+        let usb_callback_client = usb_callback_client.into_proxy();
+
+        let (vsock_api_service, vsock_api_future) =
+            vsock_service_lib::Vsock::new(Some(vsock_impl_client.into_proxy()), None)
+                .await
+                .unwrap();
+        scope.spawn_local(async move {
+            vsock_api_future.await.unwrap();
+        });
+
+        let (vsock_api_client, vsock_api_server) = create_endpoints::<vsock_api::ConnectorMarker>();
+        scope.spawn_local(vsock_api_service.run_client_connection(vsock_api_server.into_stream()));
+        let vsock_api_client = vsock_api_client.into_proxy();
+
+        let (usb_packet_socket, usb_packet_server) = zx::Socket::create_datagram();
+        let (mut usb_packet_reader, mut usb_packet_writer) =
+            Socket::from_socket(usb_packet_socket).split();
+        usb_callback_client.new_link(usb_packet_server).await.unwrap();
+
+        async fn send_sync(writer: &mut WriteHalf<Socket>, device_cid: u32, magic: &[u8]) {
+            let header = &mut Header::new(PacketType::Sync);
+            header.host_cid.set(CID_HOST);
+            header.device_cid.set(device_cid);
+            header.payload_len.set(magic.len() as u32);
+            let sync_packet = Packet { header, payload: magic };
+            let mut buf = [0u8; 1024];
+            sync_packet.write_to_unchecked(&mut buf);
+            assert_eq!(sync_packet.size(), writer.write(&buf[..sync_packet.size()]).await.unwrap());
+        }
+
+        async fn read_next_packet<'a>(
+            reader: &mut ReadHalf<Socket>,
+            buf: &'a mut [u8],
+        ) -> Packet<'a> {
+            read_packet_stream(reader, buf).await.unwrap().unwrap().next().unwrap().unwrap()
+        }
+
+        // 1. Establish initial V2 link with CID 300.
+        let magic1 = SyncMagic::v2(std::num::NonZeroU32::new(0x12345678).unwrap()).magic();
+        send_sync(&mut usb_packet_writer, CID_ANY, &magic1).await;
+
+        let mut buf = vec![0u8; 4096];
+        let packet = read_next_packet(&mut usb_packet_reader, &mut buf).await;
+        assert_eq!(packet.header.packet_type, PacketType::Sync);
+        assert_eq!(packet.payload, magic1);
+
+        send_sync(&mut usb_packet_writer, 300, &magic1).await;
+        started_rx.await.unwrap();
+
+        // 2. Open an active device-to-host vsock connection so we can verify it is torn down.
+        let (connected_tx, connected_rx) = oneshot::channel();
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let device_client = vsock_api_client.clone();
+        scope.spawn(async move {
+            let (socket, data) = zx::Socket::create_stream();
+            let mut socket = Socket::from_socket(socket);
+            let (_con, con) = create_endpoints();
+            device_client
+                .connect(CID_HOST, 200, vsock_api::ConnectionTransport { data, con })
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            let _ = connected_tx.send(());
+            let mut read_buf = [0u8; 16];
+            let n = socket.read(&mut read_buf).await.unwrap();
+            let _ = closed_tx.send(n);
+        });
+
+        let connect_pkt = read_next_packet(&mut usb_packet_reader, &mut buf).await;
+        assert_eq!(connect_pkt.header.packet_type, PacketType::Connect);
+        let mut accept_header = Header::new(PacketType::Accept);
+        accept_header.host_cid = connect_pkt.header.host_cid;
+        accept_header.host_port = connect_pkt.header.host_port;
+        accept_header.device_cid = connect_pkt.header.device_cid;
+        accept_header.device_port = connect_pkt.header.device_port;
+        let accept_pkt = Packet { header: &accept_header, payload: &[] };
+        let mut accept_buf = [0u8; 64];
+        accept_pkt.write_to_unchecked(&mut accept_buf);
+        assert_eq!(
+            accept_pkt.size(),
+            usb_packet_writer.write(&accept_buf[..accept_pkt.size()]).await.unwrap()
+        );
+        connected_rx.await.unwrap();
+
+        // 3. Inject a malformed (truncated) USB datagram whose header claims payload_len = 1000.
+        let mut bad_header = Header::new(PacketType::Data);
+        bad_header.host_cid = connect_pkt.header.host_cid;
+        bad_header.host_port = connect_pkt.header.host_port;
+        bad_header.device_cid = connect_pkt.header.device_cid;
+        bad_header.device_port = connect_pkt.header.device_port;
+        bad_header.payload_len.set(1000);
+        let bad_payload = vec![0xabu8; 1000];
+        let bad_pkt = Packet { header: &bad_header, payload: &bad_payload };
+        let mut bad_buf = vec![0u8; 2048];
+        bad_pkt.write_to_unchecked(&mut bad_buf);
+        assert_eq!(64, usb_packet_writer.write(&bad_buf[..64]).await.unwrap());
+
+        // 4. Device must abort the broken session, send a reset Sync, and reset active streams.
+        let reset_pkt = read_next_packet(&mut usb_packet_reader, &mut buf).await;
+        assert_eq!(reset_pkt.header.packet_type, PacketType::Sync);
+        assert_eq!(reset_pkt.payload, SyncMagic::latest_reset().magic());
+        assert_eq!(reset_pkt.header.device_cid.get(), 300);
+        assert_eq!(reset_pkt.header.host_cid.get(), CID_HOST);
+
+        assert_eq!(closed_rx.await.unwrap(), 0);
+
+        // 5. Re-sync with a new V2 nonce and verify a fresh vsock connection succeeds.
+        let magic2 = SyncMagic::v2(std::num::NonZeroU32::new(0x87654321).unwrap()).magic();
+        send_sync(&mut usb_packet_writer, CID_ANY, &magic2).await;
+
+        let reply_pkt = read_next_packet(&mut usb_packet_reader, &mut buf).await;
+        assert_eq!(reply_pkt.header.packet_type, PacketType::Sync);
+        assert_eq!(reply_pkt.payload, magic2);
+        assert_eq!(reply_pkt.header.device_cid.get(), 300);
+
+        let new_device_cid = 301;
+        send_sync(&mut usb_packet_writer, new_device_cid, &magic2).await;
+        let _ = fasync::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+
+        let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
+        let host_connection = Arc::new(Connection::new(ProtocolVersion::V2, None, incoming_tx));
+
+        let writer_connection = host_connection.clone();
+        scope.spawn(async move {
+            let mut pkt_buf = UsbPacketBuilder::new(vec![0; 4096]);
+            while let Ok(got) = writer_connection.fill_usb_packet(pkt_buf).await {
+                pkt_buf = got;
+                let pkt = pkt_buf.take_usb_packet().unwrap();
+                let _ = usb_packet_writer.write(pkt).await.unwrap();
+            }
+        });
+
+        let reader_connection = host_connection.clone();
+        scope.spawn(async move {
+            let mut pkt_buf = vec![0; 4096];
+            while let Ok(bytes) = usb_packet_reader.read(&mut pkt_buf).await {
+                if bytes == 0 {
+                    break;
+                }
+                for packet in VsockPacketIterator::new(&pkt_buf[..bytes]) {
+                    reader_connection.handle_vsock_packet(packet.unwrap()).await.unwrap();
+                }
+            }
+        });
+
+        let device = async move {
+            let (socket, data) = zx::Socket::create_stream();
+            let mut socket = Socket::from_socket(socket);
+            let (_con, con) = create_endpoints();
+            vsock_api_client
+                .connect(CID_HOST, 201, vsock_api::ConnectionTransport { data, con })
+                .await
+                .unwrap()
+                .map_err(Status::err_from_raw)
+                .unwrap();
+            let mut data_buf = [0; 4];
+            socket.read_exact(&mut data_buf).await.unwrap();
+            assert_eq!(&data_buf, b"boom");
+            socket.write_all(b"zoom").await.unwrap();
+            assert_eq!(0, socket.read(&mut data_buf).await.unwrap());
+        };
+        let host = async move {
+            let incoming = incoming_rx.next().await.unwrap();
+            let (socket, other_end) = zx::Socket::create_stream();
+            let mut socket = Socket::from_socket(socket);
+            let _state =
+                host_connection.accept(incoming, Socket::from_socket(other_end)).await.unwrap();
+            socket.write_all(b"boom").await.unwrap();
+            let mut data_buf = [0; 4];
+            socket.read_exact(&mut data_buf).await.unwrap();
+            assert_eq!(&data_buf, b"zoom");
+        };
+        join(device, host).await;
     }
 }

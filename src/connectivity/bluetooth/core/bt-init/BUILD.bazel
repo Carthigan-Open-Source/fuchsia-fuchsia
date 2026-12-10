@@ -136,8 +136,4 @@ fx_unittest_package(
     name = "tests",
     package_name = "bt-init-unittests",
     unit_tests = [":bin_test"],
-    visibility = [
-        "//:__pkg__",
-        "//src/connectivity/bluetooth:__subpackages__",
-    ],
 )

@@ -15,6 +15,16 @@
 
 namespace usb_peripheral {
 
+UsbDciInterfaceServer::UsbDciInterfaceServer(UsbPeripheral* drv) : drv_{drv} {}
+
+fidl::ClientEnd<fuchsia_hardware_usb_dci::UsbDciInterface> UsbDciInterfaceServer::AddBinding() {
+  TRACE_DURATION("usb-peripheral", __func__);
+  auto eps = fidl::Endpoints<fuchsia_hardware_usb_dci::UsbDciInterface>::Create();
+  bindings_.AddBinding(drv_->dispatcher(), std::move(eps.server), this,
+                       fidl::kIgnoreBindingClosure);
+  return std::move(eps.client);
+}
+
 // We have a constant in fuchsia.hardware.usb.dci to be able to check maximum
 // size of control payloads, leave a change detector here to ensure we have the
 // constant at the correct value (targeting the maximum FIDL message size).
@@ -76,24 +86,15 @@ void UsbDciInterfaceServer::SetSpeed(SetSpeedRequestView req, SetSpeedCompleter:
   TRACE_DURATION("usb-peripheral", __func__);
   auto new_speed = static_cast<usb_speed_t>(req->speed);
   const char* speed_str = usb_inspect::SpeedToString(new_speed);
-  {
-    fbl::AutoLock lock(&drv_->lock_);
-    drv_->speed_ = new_speed;
-    drv_->dci_inspect().UpdateSpeed(new_speed);
-  }
+  drv_->speed_ = new_speed;
+  drv_->dci_inspect().UpdateSpeed(new_speed);
   drv_->dci_inspect().RecordEvent(std::format("speed set to: {}", speed_str));
   completer.ReplySuccess();
 }
 
 void UsbDciInterfaceServer::Stop() {
   TRACE_DURATION("usb-peripheral", __func__);
-  if (stopped_.exchange(true)) {
-    return;
-  }
-  dispatcher_.ShutdownAsync();
-  // Ensure the dispatcher is completely shut down before proceeding,
-  // preventing any concurrent access to driver resources during teardown.
-  dispatcher_shutdown_.Wait();
+  bindings_.RemoveAll();
 }
 
 }  // namespace usb_peripheral

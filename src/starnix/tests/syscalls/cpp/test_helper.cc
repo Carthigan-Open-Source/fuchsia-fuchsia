@@ -29,11 +29,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -301,9 +304,7 @@ int CloneHelper::runInClonedChild(unsigned int cloneFlags, int (*childFunction)(
   int pid = clone(childFunction, this->_childStackBegin, cloneFlags, nullptr);
   int err = errno;
   EXPECT_THAT(pid, SyscallSucceeds());
-  if (pid < 0) {
-    errno = err;
-  }
+  errno = err;
   return pid;
 }
 
@@ -324,9 +325,7 @@ int CloneHelper::runInClonedChild(unsigned int cloneFlags, std::function<void()>
   int pid = clone(LambdaWrapper, this->_childStackBegin, cloneFlags, actions_.back().get());
   int err = errno;
   EXPECT_THAT(pid, SyscallSucceeds());
-  if (pid < 0) {
-    errno = err;
-  }
+  errno = err;
   return pid;
 }
 
@@ -348,8 +347,7 @@ void SignalMaskHelper::blockSignal(int signal) {
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, signal);
-  if (int res = sigprocmask(SIG_BLOCK, &set, sigmask_saved_ ? nullptr : &this->_sigmaskCopy);
-      res == 0) {
+  if (sigprocmask(SIG_BLOCK, &set, sigmask_saved_ ? nullptr : &this->_sigmaskCopy) == 0) {
     sigmask_saved_ = true;
   } else {
     int err = errno;
@@ -439,11 +437,8 @@ namespace {
 
 fit::result<int, std::string> ReadSysctl(const std::string &path) {
   fbl::unique_fd fd(HANDLE_EINTR(open(path.c_str(), O_RDONLY)));
-  if (!fd.is_valid()) {
-    return fit::error(errno);
-  }
   std::string content;
-  if (!files::ReadFileDescriptorToString(fd.get(), &content)) {
+  if (!fd.is_valid() || !files::ReadFileDescriptorToString(fd.get(), &content)) {
     return fit::error(errno);
   }
   return fit::ok(std::move(content));
@@ -451,7 +446,8 @@ fit::result<int, std::string> ReadSysctl(const std::string &path) {
 
 fit::result<int> WriteSysctl(const std::string &path, std::string_view value) {
   fbl::unique_fd fd(HANDLE_EINTR(open(path.c_str(), O_WRONLY | O_TRUNC)));
-  if (!fd.is_valid() || !fxl::WriteFileDescriptor(fd.get(), value.data(), value.size())) {
+  if (!fd.is_valid() ||
+      !fxl::WriteFileDescriptor(fd.get(), value.data(), static_cast<ssize_t>(value.size()))) {
     return fit::error(errno);
   }
   return fit::ok();
@@ -563,36 +559,6 @@ fit::result<int, ScopedSocketPair> ScopedSocketPair::Create(int domain, int type
     return fit::error(errno);
   }
   return fit::ok(ScopedSocketPair(fbl::unique_fd(raw_fds[0]), fbl::unique_fd(raw_fds[1])));
-}
-
-void waitForChildSucceeds(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                          int (*parentRunFunction)(void *)) {
-  CloneHelper cloneHelper;
-  int expectedWaitPid = cloneHelper.runInClonedChild(cloneFlags, childRunFunction);
-
-  parentRunFunction(nullptr);
-
-  int expectedWaitStatus = 0;
-  int expectedErrno = 0;
-  int actualWaitStatus;
-  int actualWaitPid = waitpid(expectedWaitPid, &actualWaitStatus, waitFlag);
-  EXPECT_EQ(actualWaitPid, expectedWaitPid);
-  EXPECT_EQ(actualWaitStatus, expectedWaitStatus);
-  EXPECT_EQ(errno, expectedErrno);
-}
-
-void waitForChildFails(unsigned int waitFlag, int cloneFlags, int (*childRunFunction)(void *),
-                       int (*parentRunFunction)(void *)) {
-  CloneHelper cloneHelper;
-  int pid = cloneHelper.runInClonedChild(cloneFlags, childRunFunction);
-
-  parentRunFunction(nullptr);
-
-  int expectedWaitPid = -1;
-  int actualWaitPid = waitpid(pid, nullptr, waitFlag);
-  EXPECT_EQ(actualWaitPid, expectedWaitPid);
-  EXPECT_EQ(errno, ECHILD);
-  errno = 0;
 }
 
 std::string get_tmp_path() {
@@ -1122,18 +1088,16 @@ fit::result<int> SetCasefold(const std::string &path, bool enable) {
   return fit::ok();
 }
 
-ScopedPipe::ScopedPipe() {
-  int pipe_fds[2];
-  SAFE_SYSCALL(pipe(pipe_fds));
-  read_side_ = fbl::unique_fd(pipe_fds[0]);
-  write_side_ = fbl::unique_fd(pipe_fds[1]);
-}
+ScopedPipe::ScopedPipe() : ScopedPipe(0) {}
 
 ScopedPipe::ScopedPipe(int flags) {
-  int pipe_fds[2];
-  SAFE_SYSCALL(pipe2(pipe_fds, flags));
-  read_side_ = fbl::unique_fd(pipe_fds[0]);
-  write_side_ = fbl::unique_fd(pipe_fds[1]);
+  int pipe_fds[2] = {-1, -1};
+  int res = pipe2(pipe_fds, flags);
+  EXPECT_THAT(res, SyscallSucceeds());
+  if (res == 0) {
+    read_side_ = fbl::unique_fd(pipe_fds[0]);
+    write_side_ = fbl::unique_fd(pipe_fds[1]);
+  }
 }
 
 ScopedPipe::ScopedPipe(ScopedPipe &&o)
@@ -1170,14 +1134,55 @@ Holder &Holder::operator=(Holder &&o) {
 }
 
 void Holder::hold() {
+  if (!pipe_read_side_.is_valid()) {
+    ADD_FAILURE() << "Holder pipe is invalid";
+    return;
+  }
   struct pollfd pfd = {
       .fd = pipe_read_side_.get(),
       .events = POLLIN | POLLHUP,
       .revents = 0,
   };
-  SAFE_SYSCALL(HANDLE_EINTR(poll(&pfd, 1, -1)));
+  if (HANDLE_EINTR(poll(&pfd, 1, -1)) < 0) {
+    const int err = errno;
+    ADD_FAILURE() << "poll() failed: " << strerror(err) << " (" << err << ")";
+    return;
+  }
   EXPECT_TRUE(pfd.revents & POLLIN)
       << "Peer closed pipe without poking (revents=" << pfd.revents << ")";
+}
+
+testing::AssertionResult Holder::hold(std::chrono::milliseconds timeout) {
+  if (!pipe_read_side_.is_valid()) {
+    return testing::AssertionFailure() << "Holder pipe is invalid";
+  }
+  struct pollfd pfd = {
+      .fd = pipe_read_side_.get(),
+      .events = POLLIN | POLLHUP,
+      .revents = 0,
+  };
+  const auto clamped_timeout = std::chrono::milliseconds(
+      std::clamp<int64_t>(timeout.count(), 0, std::numeric_limits<int>::max()));
+  const auto deadline = std::chrono::steady_clock::now() + clamped_timeout;
+  int res = 0;
+  do {
+    const auto remaining =
+        std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+    res = poll(&pfd, 1, static_cast<int>(std::max<int64_t>(remaining.count(), 0)));
+  } while (res < 0 && errno == EINTR);
+  if (res < 0) {
+    const int err = errno;
+    return testing::AssertionFailure() << "poll() failed: " << strerror(err) << " (" << err << ")";
+  }
+  if (res == 0) {
+    return testing::AssertionFailure()
+           << "Timed out after " << clamped_timeout.count() << "ms waiting for peer to poke";
+  }
+  if ((pfd.revents & POLLIN) == 0) {
+    return testing::AssertionFailure()
+           << "Peer closed pipe without poking (revents=" << pfd.revents << ")";
+  }
+  return testing::AssertionSuccess();
 }
 
 Rendezvous MakeRendezvous() { return MakeRendezvous(ScopedPipe()); }
@@ -1372,6 +1377,40 @@ std::optional<ScopedUinputDevice> ScopedUinputDevice::Create(const char *name, u
   }
 
   return device;
+}
+
+testing::AssertionResult WaitForCtimeTick(const struct timespec &prev,
+                                          std::chrono::milliseconds timeout) {
+  const auto clamped_timeout = std::chrono::milliseconds(
+      std::clamp<int64_t>(timeout.count(), 0, std::numeric_limits<int>::max()));
+  const auto deadline = std::chrono::steady_clock::now() + clamped_timeout;
+  struct timespec now = {};
+  while (true) {
+    if (clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0) {
+      const int err = errno;
+      return testing::AssertionFailure()
+             << "clock_gettime(CLOCK_REALTIME_COARSE) failed: " << strerror(err) << " (" << err
+             << ")";
+    }
+    if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
+      return testing::AssertionSuccess();
+    }
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+      return testing::AssertionFailure()
+             << "CLOCK_REALTIME_COARSE (" << now.tv_sec << "." << now.tv_nsec
+             << ") did not advance past " << prev.tv_sec << "." << prev.tv_nsec << " within "
+             << clamped_timeout.count() << "ms";
+    }
+    const auto sleep_ns = std::min<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count(), 1'000'000);
+    struct timespec req = {.tv_sec = 0, .tv_nsec = std::max<int64_t>(sleep_ns, 1)};
+    if (nanosleep(&req, nullptr) == -1 && errno != EINTR) {
+      const int err = errno;
+      return testing::AssertionFailure()
+             << "nanosleep() failed: " << strerror(err) << " (" << err << ")";
+    }
+  }
 }
 
 }  // namespace test_helper

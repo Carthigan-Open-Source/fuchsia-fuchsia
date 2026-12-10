@@ -3458,7 +3458,7 @@ mod tests {
     name: "d",
     use: [
         { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,d" } },
-        { name: "interrupt-controller-0", bind: { node_name: "interrupt-controller-0" } },
+        { name: "partition-0", bind: { node_name: "partition-0" } },
     ],
 }"#;
         assert!(lint_str("meta/d.dml", sole_parent).is_empty());
@@ -3494,7 +3494,7 @@ mod tests {
     name: "d",
     use: [
         { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
-        { name: "interrupt-controller-0", bind: { node_name: "other" } },
+        { name: "partition-0", bind: { node_name: "other" } },
     ],
 }"#;
         let findings = lint_str("meta/d.dml", mismatched);
@@ -3507,7 +3507,7 @@ mod tests {
     name: "d",
     use: [
         { name: "pdev", primary: true, bind: { compat: "vendor,d" } },
-        { name: "interrupt-controller-0", bind: { node_name: ["interrupt-controller-0", "other"] } },
+        { name: "partition-0", bind: { node_name: ["partition-0", "other"] } },
     ],
 }"#;
         let findings = lint_str("meta/d.dml", array_name);

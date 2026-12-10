@@ -8,12 +8,12 @@
 #include <fidl/fuchsia.hardware.ufs/cpp/natural_types.h>
 #include <fidl/fuchsia.hardware.ufs/cpp/wire_types.h>
 #include <fidl/fuchsia.mem/cpp/wire.h>
-#include <lib/fidl/cpp/wire/channel.h>
-#include <lib/fidl/cpp/wire/vector_view.h>
-#include <lib/fidl/cpp/wire/wire_types.h>
+#include <lib/fit/defer.h>
 #include <lib/fzl/owned-vmo-mapper.h>
 #include <zircon/errors.h>
+#include <zircon/rights.h>
 
+#include <atomic>
 #include <cstdint>
 
 #include <gtest/gtest.h>
@@ -160,13 +160,29 @@ TEST_F(ServerTest, SetFlag) {
   ASSERT_OK(result.status_value());
 }
 
-TEST_F(ServerTest, SetFlagRejectsWriteOnceFlags) {
+TEST_F(ServerTest, SetFlagRejectsClientWriteDeniedFlags) {
+  static_assert(IsClientWriteDenied(Flags::fReserved));
+  static_assert(IsClientWriteDenied(Flags::fPermanentWPEn));
+  static_assert(IsClientWriteDenied(Flags::fPowerOnWPEn));
+  static_assert(IsClientWriteDenied(Flags::fPermanentlyDisableFwUpdate));
+  static_assert(IsClientWriteDenied(Flags::fPhyResourceRemoval));
+  static_assert(IsClientWriteDenied(static_cast<Flags>(0x0a)));
+  static_assert(IsClientWriteDenied(static_cast<Flags>(0x0c)));
+  static_assert(IsClientWriteDenied(static_cast<Flags>(0x0d)));
+  static_assert(!IsClientWriteDenied(Flags::fRefreshEnable));
   zx::result result = driver_test().RunOnBackgroundDispatcherSync(
       [client_end = GetClient(), &mock_device = mock_device_]() {
         fidl::Arena arena;
-        for (auto flag_type : {fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
-                               fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
-                               fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval}) {
+        for (auto flag_type : {
+                 fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPowerOnWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
+                 fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval,
+                 fuchsia_hardware_ufs::FlagType(0x00),
+                 fuchsia_hardware_ufs::FlagType(0x0a),
+                 fuchsia_hardware_ufs::FlagType(0x0c),
+                 fuchsia_hardware_ufs::FlagType(0x0d),
+             }) {
           auto flag = fuchsia_hardware_ufs::wire::Flag::Builder(arena).type(flag_type).Build();
 
           const fidl::WireResult result = fidl::WireCall(client_end)->SetFlag(flag);
@@ -177,19 +193,23 @@ TEST_F(ServerTest, SetFlagRejectsWriteOnceFlags) {
                     fuchsia_hardware_ufs::QueryErrorCode::kParameterNotWriteable);
         }
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPermanentWPEn));
+        ASSERT_FALSE(mock_device.GetFlag(Flags::fPowerOnWPEn));
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPermanentlyDisableFwUpdate));
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPhyResourceRemoval));
       });
   ASSERT_OK(result.status_value());
 }
 
-TEST_F(ServerTest, ToggleFlagRejectsWriteOnceFlags) {
+TEST_F(ServerTest, ToggleFlagRejectsClientWriteDeniedFlags) {
   zx::result result = driver_test().RunOnBackgroundDispatcherSync(
       [client_end = GetClient(), &mock_device = mock_device_]() {
         fidl::Arena arena;
-        for (auto flag_type : {fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
-                               fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
-                               fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval}) {
+        for (auto flag_type : {
+                 fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPowerOnWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
+                 fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval,
+             }) {
           auto flag = fuchsia_hardware_ufs::wire::Flag::Builder(arena).type(flag_type).Build();
 
           const fidl::WireResult result = fidl::WireCall(client_end)->ToggleFlag(flag);
@@ -200,22 +220,27 @@ TEST_F(ServerTest, ToggleFlagRejectsWriteOnceFlags) {
                     fuchsia_hardware_ufs::QueryErrorCode::kParameterNotWriteable);
         }
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPermanentWPEn));
+        ASSERT_FALSE(mock_device.GetFlag(Flags::fPowerOnWPEn));
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPermanentlyDisableFwUpdate));
         ASSERT_FALSE(mock_device.GetFlag(Flags::fPhyResourceRemoval));
       });
   ASSERT_OK(result.status_value());
 }
 
-TEST_F(ServerTest, ClearFlagRejectsWriteOnceFlags) {
+TEST_F(ServerTest, ClearFlagRejectsClientWriteDeniedFlags) {
   mock_device_.SetFlag(Flags::fPermanentWPEn, true);
+  mock_device_.SetFlag(Flags::fPowerOnWPEn, true);
   mock_device_.SetFlag(Flags::fPermanentlyDisableFwUpdate, true);
   mock_device_.SetFlag(Flags::fPhyResourceRemoval, true);
   zx::result result = driver_test().RunOnBackgroundDispatcherSync(
       [client_end = GetClient(), &mock_device = mock_device_]() {
         fidl::Arena arena;
-        for (auto flag_type : {fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
-                               fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
-                               fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval}) {
+        for (auto flag_type : {
+                 fuchsia_hardware_ufs::FlagType::kPermanentWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPowerOnWpEn,
+                 fuchsia_hardware_ufs::FlagType::kPermanentlyDisableFwUpdate,
+                 fuchsia_hardware_ufs::FlagType::kPhyResourceRemoval,
+             }) {
           auto flag = fuchsia_hardware_ufs::wire::Flag::Builder(arena).type(flag_type).Build();
 
           const fidl::WireResult result = fidl::WireCall(client_end)->ClearFlag(flag);
@@ -226,9 +251,27 @@ TEST_F(ServerTest, ClearFlagRejectsWriteOnceFlags) {
                     fuchsia_hardware_ufs::QueryErrorCode::kParameterNotWriteable);
         }
         ASSERT_TRUE(mock_device.GetFlag(Flags::fPermanentWPEn));
+        ASSERT_TRUE(mock_device.GetFlag(Flags::fPowerOnWPEn));
         ASSERT_TRUE(mock_device.GetFlag(Flags::fPermanentlyDisableFwUpdate));
         ASSERT_TRUE(mock_device.GetFlag(Flags::fPhyResourceRemoval));
       });
+  ASSERT_OK(result.status_value());
+}
+
+TEST_F(ServerTest, ReadFlagAllowsPowerOnWpEn) {
+  mock_device_.SetFlag(Flags::fPowerOnWPEn, true);
+  zx::result result = driver_test().RunOnBackgroundDispatcherSync([client_end = GetClient()] {
+    fidl::Arena arena;
+    auto flag = fuchsia_hardware_ufs::wire::Flag::Builder(arena)
+                    .type(fuchsia_hardware_ufs::FlagType::kPowerOnWpEn)
+                    .Build();
+
+    const fidl::WireResult result = fidl::WireCall(client_end)->ReadFlag(flag);
+    ASSERT_TRUE(result.ok());
+    const fit::result response = result.value();
+    ASSERT_TRUE(response.is_ok());
+    EXPECT_TRUE(response->value);
+  });
   ASSERT_OK(result.status_value());
 }
 
@@ -310,12 +353,15 @@ TEST_F(ServerTest, WriteAttribute) {
   ASSERT_OK(result.status_value());
 }
 
-TEST_F(ServerTest, WriteAttributeRejectsWriteOnceAttributes) {
+TEST_F(ServerTest, WriteAttributeRejectsClientWriteDeniedAttributes) {
   zx::result result = driver_test().RunOnBackgroundDispatcherSync(
       [client_end = GetClient(), &mock_device = mock_device_]() {
         fidl::Arena arena;
-        for (auto attr_type : {fuchsia_hardware_ufs::AttributeType::kConfigDescrLock,
-                               fuchsia_hardware_ufs::AttributeType::kPsaState}) {
+        for (auto attr_type : {
+                 fuchsia_hardware_ufs::AttributeType::kOutOfOrderDataEn,
+                 fuchsia_hardware_ufs::AttributeType::kConfigDescrLock,
+                 fuchsia_hardware_ufs::AttributeType::kPsaState,
+             }) {
           auto attr = fuchsia_hardware_ufs::wire::Attribute::Builder(arena).type(attr_type).Build();
 
           const fidl::WireResult result = fidl::WireCall(client_end)->WriteAttribute(attr, 1u);
@@ -325,6 +371,7 @@ TEST_F(ServerTest, WriteAttributeRejectsWriteOnceAttributes) {
           ASSERT_EQ(response.error_value(),
                     fuchsia_hardware_ufs::QueryErrorCode::kParameterNotWriteable);
         }
+        ASSERT_EQ(0u, mock_device.GetAttribute(Attributes::bOutOfOrderDataEn));
         ASSERT_EQ(0u, mock_device.GetAttribute(Attributes::bConfigDescrLock));
         ASSERT_EQ(0u, mock_device.GetAttribute(Attributes::bPSAState));
       });
@@ -776,6 +823,261 @@ TEST_F(ServerTest, ReadWriteBufferWithInvalidLun) {
   ASSERT_OK(result.status_value());
 }
 
+TEST_F(ServerTest, QueryRequestsForwardIndexAndSelector) {
+  static constexpr uint8_t kTestIndex = 3;
+  static constexpr uint8_t kTestSelector = 5;
+  std::atomic<uint8_t> last_index{0};
+  std::atomic<uint8_t> last_selector{0};
+  auto record_hook = [&last_index, &last_selector](UfsMockDevice&, QueryRequestUpiuData& req_upiu,
+                                                   QueryResponseUpiuData&) -> zx_status_t {
+    last_index.store(req_upiu.index, std::memory_order_release);
+    last_selector.store(req_upiu.selector, std::memory_order_release);
+    return ZX_OK;
+  };
+
+  auto& qproc = mock_device_.GetQueryRequestProcessor();
+  auto reset_hooks = fit::defer([&qproc] { qproc.Reset(); });
+  for (QueryOpcode opcode : {
+           QueryOpcode::kReadDescriptor,
+           QueryOpcode::kWriteDescriptor,
+           QueryOpcode::kReadFlag,
+           QueryOpcode::kSetFlag,
+           QueryOpcode::kClearFlag,
+           QueryOpcode::kToggleFlag,
+           QueryOpcode::kReadAttribute,
+           QueryOpcode::kWriteAttribute,
+       }) {
+    qproc.SetHook(opcode, record_hook);
+  }
+
+  zx::result result = driver_test().RunOnBackgroundDispatcherSync([client_end = GetClient(),
+                                                                   &last_index, &last_selector] {
+    fidl::Arena arena;
+    auto make_id = [&](uint8_t idx, uint8_t sel) {
+      return fuchsia_hardware_ufs::wire::Identifier::Builder(arena)
+          .index(idx)
+          .selector(sel)
+          .Build();
+    };
+
+    auto check_query = [&](const char* name, auto invoke) {
+      SCOPED_TRACE(name);
+      last_index.store(0, std::memory_order_release);
+      last_selector.store(0, std::memory_order_release);
+      auto response = invoke();
+      ASSERT_TRUE(response.ok());
+      ASSERT_TRUE(response->is_ok());
+      EXPECT_EQ(last_index.load(std::memory_order_acquire), kTestIndex);
+      EXPECT_EQ(last_selector.load(std::memory_order_acquire), kTestSelector);
+    };
+
+    // ReadDescriptor and WriteDescriptor (non-Configuration so it is not denied before UPIU
+    // send)
+    auto desc = fuchsia_hardware_ufs::wire::Descriptor::Builder(arena)
+                    .type(fuchsia_hardware_ufs::DescriptorType::kDevice)
+                    .identifier(make_id(kTestIndex, kTestSelector))
+                    .Build();
+    check_query("ReadDescriptor", [&] { return fidl::WireCall(client_end)->ReadDescriptor(desc); });
+
+    std::vector<uint8_t> desc_bytes(sizeof(DeviceDescriptor), 0);
+    check_query("WriteDescriptor", [&] {
+      return fidl::WireCall(client_end)
+          ->WriteDescriptor(desc, fidl::VectorView<uint8_t>(arena, desc_bytes));
+    });
+
+    // ReadFlag, SetFlag, ClearFlag, ToggleFlag
+    auto flag = fuchsia_hardware_ufs::wire::Flag::Builder(arena)
+                    .type(fuchsia_hardware_ufs::FlagType::kRefreshEnable)
+                    .identifier(make_id(kTestIndex, kTestSelector))
+                    .Build();
+    check_query("ReadFlag", [&] { return fidl::WireCall(client_end)->ReadFlag(flag); });
+    check_query("SetFlag", [&] { return fidl::WireCall(client_end)->SetFlag(flag); });
+    check_query("ClearFlag", [&] { return fidl::WireCall(client_end)->ClearFlag(flag); });
+    check_query("ToggleFlag", [&] { return fidl::WireCall(client_end)->ToggleFlag(flag); });
+
+    // ReadAttribute and WriteAttribute
+    auto attr = fuchsia_hardware_ufs::wire::Attribute::Builder(arena)
+                    .type(fuchsia_hardware_ufs::AttributeType::kBootLunEn)
+                    .identifier(make_id(kTestIndex, kTestSelector))
+                    .Build();
+    check_query("ReadAttribute", [&] { return fidl::WireCall(client_end)->ReadAttribute(attr); });
+    check_query("WriteAttribute",
+                [&] { return fidl::WireCall(client_end)->WriteAttribute(attr, 0x01); });
+  });
+  ASSERT_OK(result.status_value());
+}
+
+TEST_F(ServerTest, ReadWriteBufferValidatesBoundsAndAlignment) {
+  std::atomic<uint32_t> scsi_calls{0};
+  auto& scsi_proc = mock_device_.GetScsiCommandProcessor();
+  auto reset_hooks = fit::defer([&scsi_proc] { scsi_proc.Reset(); });
+  scsi_proc.SetHook(
+      scsi::Opcode::READ_BUFFER,
+      [&scsi_calls](
+          UfsMockDevice&, CommandUpiuData&, ResponseUpiuData&,
+          cpp20::span<PhysicalRegionDescriptionTableEntry>&) -> zx::result<std::vector<uint8_t>> {
+        scsi_calls.fetch_add(1);
+        return zx::error(ZX_ERR_BAD_STATE);
+      });
+  scsi_proc.SetHook(
+      scsi::Opcode::WRITE_BUFFER,
+      [&scsi_calls](
+          UfsMockDevice&, CommandUpiuData&, ResponseUpiuData&,
+          cpp20::span<PhysicalRegionDescriptionTableEntry>&) -> zx::result<std::vector<uint8_t>> {
+        scsi_calls.fetch_add(1);
+        return zx::error(ZX_ERR_BAD_STATE);
+      });
+
+  zx::result result = driver_test().RunOnBackgroundDispatcherSync([client_end = GetClient()] {
+    auto make_vmo = [](size_t size) {
+      zx::vmo vmo;
+      EXPECT_OK(zx::vmo::create(size, 0, &vmo));
+      return vmo;
+    };
+
+    struct Case {
+      const char* name = "";
+      uint16_t lun = 0;
+      uint32_t offset = 0;
+      uint32_t length = 16;
+      size_t vmo_size = 0;
+      zx_status_t expected = ZX_OK;
+    };
+    const uint32_t page = zx_system_get_page_size();
+    const Case cases[] = {
+        // out-of-range regular LUN (> 31, including bit-7 aliased 0x0080) and malformed LUNs
+        {
+            .name = "regular_lun_32",
+            .lun = 32,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        {
+            .name = "regular_lun_bit7_alias",
+            .lun = 0x0080,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        {
+            .name = "malformed_lun_method",
+            .lun = 0x1000,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_INVALID_ARGS,
+        },
+        {
+            .name = "malformed_wlun_bit7_0xC180",
+            .lun = 0xc180,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_INVALID_ARGS,
+        },
+        {
+            .name = "malformed_wlun_bit7_0xC1B0",
+            .lun = 0xc1b0,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_INVALID_ARGS,
+        },
+        // buffer_offset > U24_MAX
+        {
+            .name = "offset_over_u24",
+            .offset = fuchsia_hardware_scsi::wire::kU24Max + 1,
+            .length = 16,
+            .vmo_size = page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        // length > max_transfer_bytes_ (1 MiB) and > U24_MAX (with sufficiently large demand-paged
+        // VMOs so the VMO size check does not shadow the transfer-limit checks)
+        {
+            .name = "length_over_max_transfer",
+            .length = kMaxTransferSize1MiB + 4,
+            .vmo_size = kMaxTransferSize1MiB + page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        {
+            .name = "length_over_u24",
+            .length = fuchsia_hardware_scsi::wire::kU24Max + 1,
+            .vmo_size = fuchsia_hardware_scsi::wire::kU24Max + 1,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        {
+            .name = "length_u32_max",
+            .length = UINT32_MAX,
+            .vmo_size = page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        // length > VMO size
+        {
+            .name = "length_over_vmo",
+            .length = page * 2,
+            .vmo_size = page,
+            .expected = ZX_ERR_OUT_OF_RANGE,
+        },
+        // zero or non-dword-aligned length
+        {
+            .name = "length_zero",
+            .length = 0,
+            .vmo_size = page,
+            .expected = ZX_ERR_INVALID_ARGS,
+        },
+        {
+            .name = "length_unaligned",
+            .length = 6,
+            .vmo_size = page,
+            .expected = ZX_ERR_INVALID_ARGS,
+        },
+    };
+
+    for (const Case& c : cases) {
+      SCOPED_TRACE(c.name);
+      const fidl::WireResult read_res =
+          fidl::WireCall(client_end)
+              ->ReadBuffer(c.lun, fuchsia_hardware_scsi::wire::ReadBufferMode::kData, 0, c.offset,
+                           c.length, make_vmo(c.vmo_size));
+      ASSERT_TRUE(read_res.ok());
+      ASSERT_TRUE(read_res->is_error());
+      EXPECT_EQ(read_res->error_value(), c.expected);
+
+      const fidl::WireResult write_res =
+          fidl::WireCall(client_end)
+              ->WriteBuffer(c.lun, fuchsia_hardware_scsi::wire::WriteBufferMode::kData, 0, c.offset,
+                            c.length, make_vmo(c.vmo_size));
+      ASSERT_TRUE(write_res.ok());
+      ASSERT_TRUE(write_res->is_error());
+      EXPECT_EQ(write_res->error_value(), c.expected);
+    }
+
+    // ReadBuffer requires ZX_RIGHT_WRITE; WriteBuffer requires ZX_RIGHT_READ.
+    {
+      zx::vmo ro_vmo;
+      ASSERT_OK(make_vmo(page).replace(ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_WRITE, &ro_vmo));
+      const fidl::WireResult read_res =
+          fidl::WireCall(client_end)
+              ->ReadBuffer(0, fuchsia_hardware_scsi::wire::ReadBufferMode::kData, 0, 0, 16,
+                           std::move(ro_vmo));
+      ASSERT_TRUE(read_res.ok());
+      ASSERT_TRUE(read_res->is_error());
+      EXPECT_EQ(read_res->error_value(), ZX_ERR_ACCESS_DENIED);
+    }
+    {
+      zx::vmo wo_vmo;
+      ASSERT_OK(make_vmo(page).replace(ZX_DEFAULT_VMO_RIGHTS & ~ZX_RIGHT_READ, &wo_vmo));
+      const fidl::WireResult write_res =
+          fidl::WireCall(client_end)
+              ->WriteBuffer(0, fuchsia_hardware_scsi::wire::WriteBufferMode::kData, 0, 0, 16,
+                            std::move(wo_vmo));
+      ASSERT_TRUE(write_res.ok());
+      ASSERT_TRUE(write_res->is_error());
+      EXPECT_EQ(write_res->error_value(), ZX_ERR_ACCESS_DENIED);
+    }
+  });
+  ASSERT_OK(result.status_value());
+  EXPECT_EQ(scsi_calls.load(), 0u);
+}
+
 class UfsRpmbTest : public UfsTest {
  public:
   fidl::ClientEnd<fuchsia_hardware_rpmb::Rpmb> GetRpmbClient() {
@@ -818,12 +1120,11 @@ TEST_F(UfsRpmbTest, RpmbRequest) {
         .size = 512,
     };
     fuchsia_hardware_rpmb::wire::Request req{
-        .tx_frames =
-            fuchsia_mem::wire::Range{
-                .vmo = std::move(tx_vmo),
-                .offset = 0,
-                .size = 512,
-            },
+        .tx_frames = fuchsia_mem::wire::Range{
+            .vmo = std::move(tx_vmo),
+            .offset = 0,
+            .size = 512,
+        },
         .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_range),
     };
 

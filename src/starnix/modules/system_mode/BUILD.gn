@@ -57,11 +57,11 @@ rustc_test("system_mode_test") {
            "//src/starnix/lib/starnix_uapi",
          ] + [ "//src/lib/fuchsia" ]
   output_name = "starnix_modules_system_mode_lib_test"
-  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   exclude_toolchain_tags = [
     "asan",
     "hwasan",
   ]
+  lint_config = "//src/starnix/config:starnix_clippy_lints_test"
 }
 
 fuchsia_component_manifest("starnix-system-mode-tests-manifest") {

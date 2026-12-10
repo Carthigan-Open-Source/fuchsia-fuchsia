@@ -23,6 +23,7 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -105,16 +106,44 @@ std::pair<zx::ticks, std::vector<uint64_t>> SampleThread(const zx::unowned_proce
 }  // namespace
 
 zx::result<> profiler::Sampler::AddTarget(JobTarget&& target) {
-  zx::result<> res = WatchTarget(target);
-  if (res.is_error()) {
+  TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
+  const zx_koid_t job_id = target.job_id;
+  if (zx::result<> res = targets_.AddJob(std::move(target)); res.is_error()) {
     return res;
   }
-
-  return targets_.AddJob(std::move(target));
+  if (!watching_) {
+    return zx::ok();
+  }
+  zx::result<const JobTarget*> added = targets_.GetJob(job_id);
+  if (added.is_error()) {
+    return added.take_error();
+  }
+  std::vector<std::pair<std::vector<zx_koid_t>, zx::unowned_job>> jobs;
+  std::unordered_set<zx_koid_t> known_jobs;
+  // WatchTarget logs per-job watch failures; keep going so siblings are still watched.
+  (void)(*added)->ForEachJob([this, &jobs, &known_jobs](const JobTarget& job) {
+    WatchTarget(job);
+    std::vector<zx_koid_t> job_path = job.ancestry;
+    job_path.push_back(job.job_id);
+    jobs.emplace_back(std::move(job_path), job.job.borrow());
+    known_jobs.insert(job.job_id);
+    return zx::ok();
+  });
+  // AddProcessesStartedInJobs only inserts into descendant maps of `*added`, never into the
+  // top-level job map, so `*added` remains valid.
+  AddProcessesStartedInJobs(std::move(jobs), std::move(known_jobs));
+  return (*added)->ForEachProcess(
+      [this](std::span<const zx_koid_t> job_path, const ProcessTarget& p) {
+        WatchProcess(job_path, p);
+        return zx::ok();
+      });
 }
 
-zx::result<> profiler::Sampler::WatchTarget(const JobTarget& target) {
+void profiler::Sampler::WatchTarget(const JobTarget& target) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
+  if (job_watchers_.contains(target.job_id)) {
+    return;
+  }
   std::vector<zx_koid_t> job_path = target.ancestry;
   job_path.push_back(target.job_id);
   auto job_watcher = std::make_unique<JobWatcher>(
@@ -141,8 +170,8 @@ zx::result<> profiler::Sampler::WatchTarget(const JobTarget& target) {
         auto [it, emplaced] = process_watchers_.emplace(pid, std::move(process_watcher));
         if (!emplaced) {
           // We're already tracking this process. This happens when several watched jobs are
-          // ancestors of the process (each of them is notified), or when the process was found by
-          // AddProcessesStartedSinceConfigure.
+          // ancestors of the process (each of them is notified), or when the process was already
+          // discovered by AddProcessesStartedInJobs.
           return;
         }
         if (zx::result watch_result = it->second->Watch(dispatcher_); watch_result.is_error()) {
@@ -150,10 +179,9 @@ zx::result<> profiler::Sampler::WatchTarget(const JobTarget& target) {
             FX_LOGS(DEBUG) << "Process terminated before being watched.";
           } else {
             FX_PLOGS(ERROR, watch_result.status_value()) << "Failed to watch process: " << pid;
-            job_watchers_.clear();
-            process_watchers_.clear();
-            return;
           }
+          process_watchers_.erase(it);
+          return;
         }
 
         if (zx::result res = targets_.AddProcess(job_path, std::move(process_target));
@@ -162,92 +190,95 @@ zx::result<> profiler::Sampler::WatchTarget(const JobTarget& target) {
         }
       });
 
-  auto [it, emplaced] = job_watchers_.emplace(target.job_id, std::move(job_watcher));
-  if (emplaced) {
-    if (zx::result res = it->second->Watch(dispatcher_); res.is_error()) {
-      if (res.error_value() == ZX_ERR_BAD_STATE) {
-        FX_LOGS(DEBUG) << "Job terminated before being watched.";
-      } else {
-        FX_PLOGS(ERROR, res.status_value()) << "Failed to watch job : " << target.job_id;
-        job_watchers_.clear();
-        return res;
-      }
+  auto [it, _] = job_watchers_.emplace(target.job_id, std::move(job_watcher));
+  if (zx::result res = it->second->Watch(dispatcher_); res.is_error()) {
+    job_watchers_.erase(it);
+    if (res.error_value() == ZX_ERR_BAD_STATE) {
+      FX_LOGS(DEBUG) << "Job terminated before being watched.";
+    } else {
+      FX_PLOGS(ERROR, res.status_value()) << "Failed to watch job : " << target.job_id;
     }
   }
-  return zx::ok();
 }
 
-zx::result<> profiler::Sampler::WatchTargets() {
+void profiler::Sampler::WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
+  std::vector<zx_koid_t> saved_path{job_path.begin(), job_path.end()};
+
+  if (!p.modules.empty()) {
+    contexts_.try_emplace(p.pid, p.modules);
+  } else {
+    ScheduleCacheModules(saved_path, p.pid);
+  }
+
+  if (!p.full_process || process_watchers_.contains(p.pid)) {
+    return;
+  }
+
+  auto process_watcher = std::make_unique<ProcessWatcher>(
+      p.handle.borrow(),
+      [saved_path, this](zx_koid_t pid, zx_koid_t tid, zx::thread t) {
+        AddThread(saved_path, pid, tid, std::move(t));
+      },
+      [saved_path, this](zx_koid_t pid, zx_koid_t tid) { RemoveThread(saved_path, pid, tid); });
+
+  auto [it, _] = process_watchers_.emplace(p.pid, std::move(process_watcher));
+  if (zx::result watch_result = it->second->Watch(dispatcher_); watch_result.is_error()) {
+    // A watch may fail for a number of reasons, possibly the process exited out from under us.
+    // Simply move on without it and attempt to watch the remaining processes.
+    FX_PLOGS(WARNING, watch_result.status_value()) << "Failed to watch process: " << p.pid;
+    process_watchers_.erase(it);
+  }
+  AddThreadsStartedSinceConfigure(job_path, p);
+}
+
+void profiler::Sampler::StopWatching() {
+  watching_ = false;
+  job_watchers_.clear();
+  process_watchers_.clear();
+}
+
+void profiler::Sampler::WatchTargets() {
+  TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
+  watching_ = true;
   // When we start, we want to recursively attach to each process and job we've found. In addition,
   // we want to set up a notification for new jobs and processes so that if any watched task creates
   // a sub task, we also attach to it and watch it.
   //
   // A job or process may have exited between us configuring our target tree and actually starting,
   // so if we find we're unable to attach to a task, we simply move on without it.
-  if (auto res = targets_.ForEachJob([this](const JobTarget& target) {
-        if (zx::result res = WatchTarget(target); res.is_error()) {
-          // If a job exited out from underneath us, simply move on without it.
-          FX_PLOGS(WARNING, res.status_value())
-              << "Failed to watch job [" << target.job_id << "] and its children";
-        }
-        return zx::ok();
-      });
-      res.is_error()) {
-    return res;
-  }
-  AddProcessesStartedSinceConfigure();
-
-  return targets_.ForEachProcess([this](std::span<const zx_koid_t> job_path,
-                                        const ProcessTarget& p) -> zx::result<> {
-    TRACE_DURATION("cpu_profiler", "Sampler::WatchTargets/ForEachProcess");
-    std::vector<zx_koid_t> saved_path{job_path.begin(), job_path.end()};
-
-    if (!p.modules.empty()) {
-      contexts_.try_emplace(p.pid, p.modules);
-    } else {
-      ScheduleCacheModules(saved_path, p.pid);
-    }
-
-    if (!p.full_process) {
-      return zx::ok();
-    }
-
-    auto process_watcher = std::make_unique<ProcessWatcher>(
-        p.handle.borrow(),
-        [saved_path, this](zx_koid_t pid, zx_koid_t tid, zx::thread t) {
-          AddThread(saved_path, pid, tid, std::move(t));
-        },
-        [saved_path, this](zx_koid_t pid, zx_koid_t tid) { RemoveThread(saved_path, pid, tid); });
-
-    auto [it, emplaced] = process_watchers_.emplace(p.pid, std::move(process_watcher));
-    if (emplaced) {
-      if (zx::result watch_result = it->second->Watch(dispatcher_); watch_result.is_error()) {
-        // A watch may fail for a number of reason, possibly the process exited out from under
-        // us. Simply move on without it and attempt to watch the remaining processes.
-        FX_PLOGS(WARNING, watch_result.status_value()) << "Failed to watch process: " << p.pid;
-      }
-    }
-    AddThreadsStartedSinceConfigure(job_path, p);
+  (void)targets_.ForEachJob([this](const JobTarget& target) {
+    WatchTarget(target);
     return zx::ok();
   });
+  AddProcessesStartedSinceConfigure();
+
+  (void)targets_.ForEachProcess(
+      [this](std::span<const zx_koid_t> job_path, const ProcessTarget& p) -> zx::result<> {
+        WatchProcess(job_path, p);
+        return zx::ok();
+      });
 }
 
 zx::result<> profiler::Sampler::Start(size_t buffer_size_mb /* unused, we buffer in memory */) {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (zx::result<> res = WatchTargets(); res.is_error()) {
-    return res;
-  }
+  WatchTargets();
 
   inspecting_durations_.reserve(1000);
-  sample_task_.Post(dispatcher_);
+  if (zx_status_t status = sample_task_.Post(dispatcher_); status != ZX_OK) {
+    StopWatching();
+    return zx::error(status);
+  }
   return zx::ok();
 }
 
 zx::result<> profiler::Sampler::Stop() {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
+  StopWatching();
   sample_task_.Cancel();
-  FX_LOGS(INFO) << "Stopped! Collected " << inspecting_durations_.size() << " samples";
+  if (!inspecting_durations_.empty()) {
+    FX_LOGS(INFO) << "Stopped! Collected " << inspecting_durations_.size() << " samples";
+  }
   return zx::ok();
 }
 
@@ -498,7 +529,12 @@ void profiler::Sampler::AddProcessesStartedSinceConfigure() {
     known_jobs.insert(job.job_id);
     return zx::ok();
   });
+  AddProcessesStartedInJobs(std::move(jobs), std::move(known_jobs));
+}
 
+void profiler::Sampler::AddProcessesStartedInJobs(
+    std::vector<std::pair<std::vector<zx_koid_t>, zx::unowned_job>> jobs,
+    std::unordered_set<zx_koid_t> known_jobs) {
   // `jobs` grows as new child jobs are discovered, visiting the whole subjob tree breadth-first.
   for (size_t i = 0; i < jobs.size(); ++i) {
     std::vector<zx_koid_t> job_path = jobs[i].first;
@@ -533,11 +569,8 @@ void profiler::Sampler::AddProcessesStartedSinceConfigure() {
       }
       zx::unowned_job unowned_child_job = child_job.borrow();
       JobTarget child_target{std::move(child_job), child_jid, job_path};
-      if (zx::result watch_res = WatchTarget(child_target); watch_res.is_error()) {
-        FX_PLOGS(WARNING, watch_res.status_value())
-            << "Failed to watch job [" << child_jid << "] and its children";
-      }
-      FX_LOGS(DEBUG) << "Adding job started during configuration: " << child_jid;
+      WatchTarget(child_target);
+      FX_LOGS(DEBUG) << "Adding job started before watching: " << child_jid;
       if (zx::result res = targets_.AddJob(job_path, std::move(child_target)); res.is_error()) {
         FX_PLOGS(WARNING, res.status_value()) << "Failed to add job to session: " << child_jid;
         continue;
@@ -566,7 +599,9 @@ void profiler::Sampler::AddProcessesStartedSinceConfigure() {
     pids.resize(actual);
 
     for (zx_koid_t pid : pids) {
-      if (targets_.GetProcess(job_path, pid).is_ok()) {
+      // Skip processes already watched (e.g. under another target path or already intercepted by
+      // JobWatcher) so we do not add duplicate ProcessTarget entries for the same pid.
+      if (process_watchers_.contains(pid) || targets_.GetProcess(job_path, pid).is_ok()) {
         continue;
       }
       zx::process process;
@@ -579,7 +614,7 @@ void profiler::Sampler::AddProcessesStartedSinceConfigure() {
       if (process_target.is_error()) {
         continue;
       }
-      FX_LOGS(DEBUG) << "Adding process started during configuration: " << pid;
+      FX_LOGS(DEBUG) << "Adding process started before watching: " << pid;
       if (zx::result res = targets_.AddProcess(job_path, std::move(*process_target));
           res.is_error()) {
         FX_PLOGS(WARNING, res.status_value()) << "Failed to add process to session: " << pid;

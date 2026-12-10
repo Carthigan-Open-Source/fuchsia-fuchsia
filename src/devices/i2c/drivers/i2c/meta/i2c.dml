@@ -35,6 +35,7 @@
             required: [ "channels" ],
         },
         { service: "fuchsia.hardware.power.PowerTokenService" },
+        { devfs_class: "i2c" },
     ],
     use: [
         {

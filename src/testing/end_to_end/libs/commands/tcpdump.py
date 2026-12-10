@@ -4,10 +4,11 @@
 
 import datetime
 import logging
+import shlex
+import subprocess
 import time
 from io import BufferedRandom
 from pathlib import Path
-from subprocess import Popen
 from types import TracebackType
 
 from libs.commands.command import LinuxCommand
@@ -59,7 +60,7 @@ class TcpdumpProcess:
         self._interface = interface
         self._pcap_path = pcap
         self._pcap_file: BufferedRandom | None = None
-        self._process: Popen[bytes] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> None:
         _LOGGER.info(
@@ -68,16 +69,21 @@ class TcpdumpProcess:
             self._pcap_path,
         )
         self._pcap_file = self._pcap_path.open("w+b")
-        self._process = self._tcpdump._start(
-            [
-                "-i",
-                self._interface,
-                # Stream pcap as bytes to stdout
-                "-w",
-                "-",
-            ],
-            sudo=True,
+        # Run tcpdump in the background and stop it with SIGTERM when stdin
+        # closes, so it flushes its capture buffer and exits cleanly even when
+        # no packets arrive on the interface.
+        script = (
+            f"{shlex.quote(self._tcpdump.binary())} -i "
+            f"{shlex.quote(self._interface)} -w - & "
+            "pid=$!; read _; kill -TERM $pid 2>/dev/null; wait $pid"
+        )
+        cmd = ["sh", "-c", shlex.quote(script)]
+        if self._tcpdump._can_sudo:
+            cmd = ["sudo"] + cmd
+        self._process = self._tcpdump._runner.start(
+            cmd,
             stdout=self._pcap_file,
+            stderr=subprocess.PIPE,
         )
 
     def __exit__(
@@ -90,29 +96,29 @@ class TcpdumpProcess:
             # tcpdump is not running.
             return
 
-        self._process.terminate()
-        timeout = time.time() + TERMINATE_TIMEOUT_SEC
-        while time.time() < timeout:
-            exit_code = self._process.poll()
-            if exit_code is not None:
-                self._pcap_file.close()
-                self._pcap_file = None
-                break
-        else:
-            self._process.kill()
+        process = self._process
+        try:
+            # Closing stdin via communicate() signals the remote shell wrapper
+            # to send SIGTERM to tcpdump and wait for it to flush and exit.
+            _, stderr = process.communicate(timeout=TERMINATE_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            if process.stderr is not None:
+                process.stderr.close()
+            process.wait()
+            raise TimeoutError(
+                "tcpdump did not terminate after closing stdin"
+            ) from None
+        finally:
             self._pcap_file.close()
             self._pcap_file = None
-            raise TimeoutError(
-                "tcpdump did not terminate after sending SIGTERM"
-            )
+            self._process = None
 
         _LOGGER.info(
             "%s packet capture wrote to %s", self._interface, self._pcap_path
         )
-
-        _, stderr = self._process.communicate()
         _LOGGER.debug(
             "tcpdump returned with status %i\nstderr: %s",
-            exit_code,
+            process.returncode,
             stderr.decode("utf-8", errors="replace"),
         )

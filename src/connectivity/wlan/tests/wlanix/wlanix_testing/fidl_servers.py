@@ -9,9 +9,15 @@ from dataclasses import dataclass
 from typing import Any
 
 import fidl_fuchsia_wlan_wlanix as fidl_wlanix
-from fuchsia_controller_py import Channel
+from fuchsia_controller_py import Channel, Handle
 
 logger = logging.getLogger(__name__)
+
+
+def _drop_request_wake_lease(request: Any) -> None:
+    if (wake_lease := getattr(request, "wake_lease", None)) is not None:
+        Handle(wake_lease).close()
+        request.wake_lease = None
 
 
 @dataclass
@@ -98,6 +104,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("State changed: %s", request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_disconnected(
@@ -106,6 +113,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("Disconnected: %s", request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_association_rejected(
@@ -114,6 +122,7 @@ class SupplicantStaIfaceCallbackServer(
     ) -> None:
         if self.verbose:
             logger.info("Association rejected: %s", request)
+        _drop_request_wake_lease(request)
         self.state_change_queue.put_nowait(request)
 
     def on_network_not_found(
@@ -164,6 +173,7 @@ class Nl80211MulticastServer(fidl_wlanix.Nl80211MulticastServer):
     async def message(
         self, request: fidl_wlanix.Nl80211MulticastMessageRequest
     ) -> None:
+        _drop_request_wake_lease(request)
         if request.message is not None:
             self.message_queue.put_nowait(request.message)
 

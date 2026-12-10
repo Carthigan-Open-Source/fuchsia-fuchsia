@@ -18,6 +18,7 @@ fx_cc_test_binary(
     deps = [
         "//src/devices/testing/fake-object",
         "//src/devices/testing/fake-resource",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
@@ -27,8 +28,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fake-resource-test",
     unit_tests = [":fake-resource-test-bin"],
-    visibility = [
-        "//src/devices:__pkg__",
-        "//src/devices/testing/fake-resource:__pkg__",
-    ],
 )

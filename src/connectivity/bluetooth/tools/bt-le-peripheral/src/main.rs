@@ -3,9 +3,9 @@
 // found in the LICENSE file.
 
 use anyhow::{Context as _, Error, format_err};
+use argh::FromArgs;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::{DecodePaddingMode, Engine as _};
-use clap::Parser;
 use fidl::client::QueryResponseFut;
 use fidl::endpoints::create_request_stream;
 use fidl_fuchsia_bluetooth::Appearance;
@@ -22,61 +22,47 @@ use fuchsia_component::client::connect_to_protocol;
 use futures::{StreamExt, select};
 
 // TODO(armansito): Add ability to construct a valid fuchsia.bluetooth.Appearance from a string.
-// Defines all the command line arguments accepted by the tool.
-#[derive(Parser, Debug)]
-#[command()]
+/// Advertise as a Bluetooth LE peripheral and accept incoming connections.
+#[derive(FromArgs, Debug, PartialEq)]
 struct Opt {
-    #[arg(short = 'n', long = "name", help = "Advertised Device Name")]
+    /// advertised device name
+    #[argh(option, short = 'n')]
     name: Option<String>,
-    #[arg(
-        short = 's',
-        long = "service",
-        help = "Advertised Service UUIDs. Multiple instances of the flag allowed."
-    )]
+
+    /// advertised service UUIDs
+    #[argh(option, short = 's', long = "service")]
     service_uuids: Vec<String>,
-    #[arg(short = 'c', long = "connectable", help = "Advertise as connectable")]
+
+    /// advertise as connectable
+    #[argh(switch, short = 'c')]
     connectable: bool,
-    #[arg(
-        short = 'm',
-        long = "mode-hint",
-        value_parser = parse_mode_hint,
-        help = "Advertising mode hint (\"fast\", \"slow\", \"very-fast\")"
-    )]
+
+    /// advertising mode hint ("fast", "slow", "very-fast")
+    #[argh(option, short = 'm', from_str_fn(parse_mode_hint))]
     mode_hint: Option<AdvertisingModeHint>,
-    #[arg(long = "appearance", help = "Advertised appearance as integer value")]
+
+    /// advertised appearance as integer value
+    #[argh(option)]
     appearance: Option<u16>,
-    #[arg(
-        short = 'u',
-        help = "URIs included in the advertising packet. Multiple instances of the flag allowed."
-    )]
+
+    /// URIs included in the advertising packet
+    #[argh(option, short = 'u', long = "uri")]
     uris: Vec<String>,
-    #[arg(
-        long = "service-data",
-        value_parser = parse_service_data,
-        help = "Service data in the format '<service_uuid>:<string_data>'. \
-                Multiple instances of the flag allowed."
-    )]
+
+    /// service data in '<service_uuid>:<string_data>' format
+    #[argh(option, from_str_fn(parse_service_data))]
     service_data: Vec<ServiceData>,
-    #[arg(
-        long = "binary-service-data",
-        value_parser = parse_binary_service_data,
-        help = "Service data in the format '<service_uuid>:<base64_data>'. \
-                Multiple instances of the flag allowed."
-    )]
+
+    /// service data in '<service_uuid>:<base64_data>' format
+    #[argh(option, from_str_fn(parse_binary_service_data))]
     binary_service_data: Vec<ServiceData>,
-    #[arg(
-        long = "manufacturer-data",
-        value_parser = parse_manufacturer_data,
-        help = "Manufacturer specific data in the format '<company_id>:<string_data>'. \
-                Multiple instances of the flag allowed."
-    )]
+
+    /// manufacturer specific data in '<company_id>:<string_data>' format
+    #[argh(option, from_str_fn(parse_manufacturer_data))]
     manufacturer_data: Vec<ManufacturerData>,
-    #[arg(
-        long = "binary-manufacturer-data",
-        value_parser = parse_binary_manufacturer_data,
-        help = "Manufacturer specific data in the format '<company_id>:<base64_data>'. \
-                Multiple instances of the flag allowed."
-    )]
+
+    /// manufacturer specific data in '<company_id>:<base64_data>' format
+    #[argh(option, from_str_fn(parse_binary_manufacturer_data))]
     binary_manufacturer_data: Vec<ManufacturerData>,
 }
 
@@ -92,12 +78,12 @@ fn parse_service_uuids(raw: Vec<String>) -> Result<Vec<Uuid>, Error> {
 }
 
 /// Parse a raw string as a millisecond interval checking that it lies within the allowed range.
-fn parse_mode_hint(raw: &str) -> Result<AdvertisingModeHint, Error> {
+fn parse_mode_hint(raw: &str) -> Result<AdvertisingModeHint, String> {
     match raw {
         "very-fast" => Ok(AdvertisingModeHint::VeryFast),
         "fast" => Ok(AdvertisingModeHint::Fast),
         "slow" => Ok(AdvertisingModeHint::Slow),
-        other => Err(format_err!("invalid advertising mode hint: {}", other)),
+        other => Err(format!("invalid advertising mode hint: {}", other)),
     }
 }
 
@@ -129,29 +115,29 @@ fn parse_binary_data(raw: &str) -> Result<(&str, Vec<u8>), Error> {
     Ok((id, payload))
 }
 
-fn parse_service_data(raw: &str) -> Result<ServiceData, Error> {
-    let (raw_id, data) = parse_data(raw)?;
-    let uuid = parse_service_uuid(raw_id)?.into();
+fn parse_service_data(raw: &str) -> Result<ServiceData, String> {
+    let (raw_id, data) = parse_data(raw).map_err(|e| e.to_string())?;
+    let uuid = parse_service_uuid(raw_id).map_err(|e| e.to_string())?.into();
     Ok(ServiceData { uuid, data })
 }
 
-fn parse_binary_service_data(raw: &str) -> Result<ServiceData, Error> {
-    let (raw_id, data) = parse_binary_data(raw)?;
-    let uuid = parse_service_uuid(raw_id)?.into();
+fn parse_binary_service_data(raw: &str) -> Result<ServiceData, String> {
+    let (raw_id, data) = parse_binary_data(raw).map_err(|e| e.to_string())?;
+    let uuid = parse_service_uuid(raw_id).map_err(|e| e.to_string())?.into();
     Ok(ServiceData { uuid, data })
 }
 
-fn parse_manufacturer_data(raw: &str) -> Result<ManufacturerData, Error> {
-    let (raw_id, data) = parse_data(raw)?;
+fn parse_manufacturer_data(raw: &str) -> Result<ManufacturerData, String> {
+    let (raw_id, data) = parse_data(raw).map_err(|e| e.to_string())?;
     let raw_id = if raw_id.starts_with("0x") { &raw_id[2..] } else { raw_id };
-    let company_id = u16::from_str_radix(raw_id, 16)?;
+    let company_id = u16::from_str_radix(raw_id, 16).map_err(|e| e.to_string())?;
     Ok(ManufacturerData { company_id, data })
 }
 
-fn parse_binary_manufacturer_data(raw: &str) -> Result<ManufacturerData, Error> {
-    let (raw_id, data) = parse_binary_data(raw)?;
+fn parse_binary_manufacturer_data(raw: &str) -> Result<ManufacturerData, String> {
+    let (raw_id, data) = parse_binary_data(raw).map_err(|e| e.to_string())?;
     let raw_id = if raw_id.starts_with("0x") { &raw_id[2..] } else { raw_id };
-    let company_id = u16::from_str_radix(raw_id, 16)?;
+    let company_id = u16::from_str_radix(raw_id, 16).map_err(|e| e.to_string())?;
     Ok(ManufacturerData { company_id, data })
 }
 
@@ -242,7 +228,7 @@ async fn main() -> Result<(), Error> {
         binary_service_data,
         mut manufacturer_data,
         binary_manufacturer_data,
-    } = Opt::parse();
+    } = argh::from_env();
 
     let appearance = match appearance {
         Some(a) => Appearance::from_primitive(a),
@@ -276,7 +262,6 @@ async fn main() -> Result<(), Error> {
         }),
         scan_response: None,
         mode_hint,
-        connectable: None,
         connection_options: conn_opts,
         ..Default::default()
     };
@@ -409,6 +394,148 @@ mod tests {
         assert!(data.is_err());
     }
 
+    #[fuchsia::test]
+    fn test_opt_defaults() {
+        let opt = Opt::from_args(&["bt-le-peripheral"], &[]).expect("empty args should parse");
+        assert_eq!(
+            opt,
+            Opt {
+                name: None,
+                service_uuids: vec![],
+                connectable: false,
+                mode_hint: None,
+                appearance: None,
+                uris: vec![],
+                service_data: vec![],
+                binary_service_data: vec![],
+                manufacturer_data: vec![],
+                binary_manufacturer_data: vec![],
+            }
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_opt_short_and_repeated_flags() {
+        let opt = Opt::from_args(
+            &["bt-le-peripheral"],
+            &[
+                "-n",
+                "test-device",
+                "-s",
+                "180d",
+                "-s",
+                "180f",
+                "-c",
+                "-m",
+                "very-fast",
+                "-u",
+                "https://fuchsia.dev",
+                "-u",
+                "https://example.com",
+            ],
+        )
+        .expect("short flags should parse");
+        assert_eq!(opt.name.as_deref(), Some("test-device"));
+        assert_eq!(opt.service_uuids, vec!["180d", "180f"]);
+        assert!(opt.connectable);
+        assert_eq!(opt.mode_hint, Some(AdvertisingModeHint::VeryFast));
+        assert_eq!(opt.uris, vec!["https://fuchsia.dev", "https://example.com"]);
+    }
+
+    #[fuchsia::test]
+    fn test_opt_long_flags_and_custom_parsers() {
+        let opt = Opt::from_args(
+            &["bt-le-peripheral"],
+            &[
+                "--name",
+                "peripheral",
+                "--service",
+                "180d",
+                "--connectable",
+                "--mode-hint",
+                "slow",
+                "--appearance",
+                "512",
+                "--uri",
+                "https://fuchsia.dev",
+                "--service-data",
+                "180d:hello",
+                "--service-data",
+                "180f:world",
+                "--binary-service-data",
+                "180d:cG9vcA",
+                "--manufacturer-data",
+                "0x00e0:abc",
+                "--binary-manufacturer-data",
+                "180d:cG9vcA",
+            ],
+        )
+        .expect("long flags should parse");
+        assert_eq!(opt.name.as_deref(), Some("peripheral"));
+        assert_eq!(opt.service_uuids, vec!["180d"]);
+        assert!(opt.connectable);
+        assert_eq!(opt.mode_hint, Some(AdvertisingModeHint::Slow));
+        assert_eq!(opt.appearance, Some(512));
+        assert_eq!(opt.uris, vec!["https://fuchsia.dev"]);
+        assert_eq!(
+            opt.service_data,
+            vec![
+                fidl_fuchsia_bluetooth_le::ServiceData {
+                    uuid: Uuid::new16(0x180d).into(),
+                    data: b"hello".to_vec(),
+                },
+                fidl_fuchsia_bluetooth_le::ServiceData {
+                    uuid: Uuid::new16(0x180f).into(),
+                    data: b"world".to_vec(),
+                },
+            ]
+        );
+        assert_eq!(
+            opt.binary_service_data,
+            vec![fidl_fuchsia_bluetooth_le::ServiceData {
+                uuid: Uuid::new16(0x180d).into(),
+                data: b"poop".to_vec(),
+            }]
+        );
+        assert_eq!(
+            opt.manufacturer_data,
+            vec![fidl_fuchsia_bluetooth_le::ManufacturerData {
+                company_id: 0x00e0,
+                data: b"abc".to_vec(),
+            }]
+        );
+        assert_eq!(
+            opt.binary_manufacturer_data,
+            vec![fidl_fuchsia_bluetooth_le::ManufacturerData {
+                company_id: 0x180d,
+                data: b"poop".to_vec(),
+            }]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_opt_help_and_invalid_inputs() {
+        let help = Opt::from_args(&["bt-le-peripheral"], &["--help"])
+            .expect_err("--help should return EarlyExit");
+        assert_eq!(help.status, Ok(()));
+        assert!(help.output.contains("--uri"), "help output missing --uri: {}", help.output);
+
+        for invalid in [
+            &["--unknown"][..],
+            &["--name=foo"],
+            &["--mode-hint", "invalid"],
+            &["--appearance", "not-a-number"],
+            &["--service-data", "missing-colon"],
+            &["--binary-service-data", "180d:!!!"],
+            &["--manufacturer-data", "zzzz:hello"],
+            &["--binary-manufacturer-data", "missing-colon"],
+        ] {
+            let err = Opt::from_args(&["bt-le-peripheral"], invalid)
+                .expect_err(&format!("expected parse failure for {invalid:?}"));
+            assert_eq!(err.status, Err(()), "expected error exit status for {invalid:?}");
+        }
+    }
+
     struct MockPeripheral {
         _stream: PeripheralRequestStream,
         _adv_peripheral: AdvertisedPeripheralProxy,
@@ -461,7 +588,6 @@ mod tests {
             data: None,
             scan_response: None,
             mode_hint: Some(AdvertisingModeHint::Slow),
-            connectable: None,
             connection_options: Some(ConnectionOptions {
                 bondable_mode: Some(true),
                 service_filter: None,
@@ -494,7 +620,6 @@ mod tests {
             data: None,
             scan_response: None,
             mode_hint: Some(AdvertisingModeHint::Slow),
-            connectable: None,
             connection_options: Some(ConnectionOptions {
                 bondable_mode: Some(true),
                 service_filter: None,

@@ -11,23 +11,19 @@ TEST_F(MultibindTest, MultibindSpec_CompositeMultibindDisabled) {
   AddAndOrphanNode("node-c", /* enable_multibind */ true);
   VerifyNoOngoingBind();
 
-  // Add composite-a. Since node-c can multibind to composites, there will
-  // be a request sent to the Driver Index to match it to a composite node spec.
+  // Add composite-a. Both nodes match locally without calling DriverIndex.
   AddCompositeNodeSpec("composite-a", {"node-a", "node-c"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-c", 1}});
-
-  AddCompositeNodeSpec_EXPECT_QUEUED("composite-b", {"node-a", "node-c"});
-
-  // Complete the ongoing bind. It should kickstart another bind process.
-  DriverIndexReplyWithComposite("node-c", {{"composite-a", 1}});
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyCompositeNodeExists(true, "composite-a");
   VerifyMultibindNodes({"node-c"});
+  VerifyOrphanedNodes({});
+  VerifyNoOngoingBind();
 
-  VerifyBindOngoingWithRequests({{"node-c", 1}});
-  DriverIndexReplyWithComposite("node-c", {{"composite-a", 0}, {"composite-b", 1}});
+  // Adding composite-b binds node-c (multibind enabled), but not node-a (multibind disabled).
+  AddCompositeNodeSpec("composite-b", {"node-a", "node-c"});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyCompositeNodeExists(false, "composite-b");
-
+  VerifyMultibindNodes({"node-c"});
   VerifyNoOngoingBind();
 }
 
@@ -38,30 +34,24 @@ TEST_F(MultibindTest, MultibindSpecs_NoOverlapBind) {
   AddAndOrphanNode("node-d", /* enable_multibind */ true);
   VerifyNoOngoingBind();
 
-  // Add composite-a. It should trigger bind all available.
+  // Add composite-a. Matching parents bind locally, while unmatched node-c queries DriverIndex.
   AddCompositeNodeSpec("composite-a", {"node-a", "node-b", "node-d"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}, {"node-c", 1}, {"node-d", 1}});
+  VerifyBindOngoingWithRequests({{"node-c", 1}});
+  VerifyCompositeNodeExists(true, "composite-a");
 
-  // Match associated nodes to composite-a.
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}});
   DriverIndexReplyWithNoMatch("node-c");
-  DriverIndexReplyWithComposite("node-d", {{"composite-a", 2}});
-
-  VerifyMultibindNodes({"node-a", "node-b", "node-d"});
-  VerifyCompositeNodeExists(true, "composite-a");
   VerifyNoOngoingBind();
+  VerifyMultibindNodes({"node-a", "node-b", "node-d"});
+  VerifyOrphanedNodes({"node-c"});
 
-  // Add a spec that shares a node with composite-a. It should trigger bind all available.
+  // Add a spec that shares a node with composite-a. node-b and node-c bind locally, and node-a
+  // and node-d already match composite-a so they do not query DriverIndex either.
   AddCompositeNodeSpec("composite-b", {"node-b", "node-c"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}, {"node-c", 1}, {"node-d", 1}});
-
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}, {"composite-b", 0}});
-  DriverIndexReplyWithComposite("node-c", {{"composite-b", 1}});
-  DriverIndexReplyWithComposite("node-d", {{"composite-a", 2}});
-
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyCompositeNodeExists(true, "composite-a");
+  VerifyCompositeNodeExists(true, "composite-b");
+  VerifyMultibindNodes({"node-a", "node-b", "node-c", "node-d"});
+  VerifyOrphanedNodes({});
   VerifyNoOngoingBind();
 }
 
@@ -72,30 +62,20 @@ TEST_F(MultibindTest, MultibindSpecs_OverlapBind) {
   AddAndOrphanNode("node-d", /* enable_multibind */ true);
   VerifyNoOngoingBind();
 
-  // Add composite-a. It should trigger bind all available.
+  // Add composite-a. Matching parents bind locally while unmatched node-c queries DriverIndex.
   AddCompositeNodeSpec("composite-a", {"node-a", "node-b", "node-d"});
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}, {"node-c", 1}, {"node-d", 1}});
-
-  // Add a new spec while the nodes are matched.
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}});
-  AddCompositeNodeSpec_EXPECT_QUEUED("composite-b", {"node-b", "node-c"});
-  DriverIndexReplyWithNoMatch("node-c");
-  DriverIndexReplyWithComposite("node-d", {{"composite-a", 2}});
-
-  // We should have a new bind ongoing process.
-  VerifyBindOngoingWithRequests({{"node-a", 1}, {"node-b", 1}, {"node-c", 1}, {"node-d", 1}});
-  VerifyMultibindNodes({"node-a", "node-b", "node-d"});
+  VerifyBindOngoingWithRequests({{"node-c", 1}});
   VerifyCompositeNodeExists(true, "composite-a");
 
-  // Match the nodes to the composites.
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}, {"composite-b", 0}});
+  // Queue composite-b while node-c's DriverIndex request is ongoing.
+  AddCompositeNodeSpec_EXPECT_QUEUED("composite-b", {"node-b", "node-c"});
   DriverIndexReplyWithNoMatch("node-c");
-  DriverIndexReplyWithComposite("node-d", {{"composite-a", 2}, {"composite-b", 1}});
 
-  VerifyMultibindNodes({"node-a", "node-b", "node-d"});
+  // Queued TryBindAllAvailable completes synchronously using local composite parent matching.
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
+  VerifyMultibindNodes({"node-a", "node-b", "node-c", "node-d"});
   VerifyCompositeNodeExists(true, "composite-b");
+  VerifyOrphanedNodes({});
   VerifyNoOngoingBind();
 }
 
@@ -106,27 +86,23 @@ TEST_F(MultibindTest, AddSpecsThenNodes) {
   VerifyNoOngoingBind();
 
   AddAndBindNode("node-a", /* enable_multibind */ true);
-  VerifyBindOngoingWithRequests({{"node-a", 1}});
-  DriverIndexReplyWithComposite("node-a", {{"composite-a", 0}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyMultibindNodes({"node-a"});
   VerifyNoOngoingBind();
 
   AddAndBindNode("node-b", /* enable_multibind */ true);
-  VerifyBindOngoingWithRequests({{"node-b", 1}});
-  DriverIndexReplyWithComposite("node-b", {{"composite-a", 1}, {"composite-b", 0}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyMultibindNodes({"node-a", "node-b"});
   VerifyNoOngoingBind();
 
   AddAndBindNode("node-c", /* enable_multibind */ false);
-  VerifyBindOngoingWithRequests({{"node-c", 1}});
-  DriverIndexReplyWithComposite("node-c", {{"composite-a", 2}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyMultibindNodes({"node-a", "node-b"});
   VerifyCompositeNodeExists(true, "composite-a");
   VerifyNoOngoingBind();
 
   AddAndBindNode("node-d", /* enable_multibind */ true);
-  VerifyBindOngoingWithRequests({{"node-d", 1}});
-  DriverIndexReplyWithComposite("node-d", {{"composite-b", 1}});
+  EXPECT_EQ(0u, CurrentBindManagerData().driver_index_request_count);
   VerifyMultibindNodes({"node-a", "node-b", "node-d"});
   VerifyCompositeNodeExists(true, "composite-b");
   VerifyNoOngoingBind();

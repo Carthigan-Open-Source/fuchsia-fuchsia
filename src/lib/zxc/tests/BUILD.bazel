@@ -37,12 +37,10 @@ fx_test(
     name = "zxc-tests",
     environments = ["//build/testing/environments:emu_env"],
     package = ":zxc-tests-package",
-    visibility = ["//src/lib:__pkg__"],
 )
 
 host_test(
     name = "zxc_host_unittests",
     binary = ":zxc_unittests",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib:__pkg__"],
 )

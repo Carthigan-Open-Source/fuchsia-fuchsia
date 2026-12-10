@@ -58,6 +58,7 @@ rustc_library("magma") {
     "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
     "//sdk/rust/zx",
     "//src/lib/fdio/rust:fdio",
+    "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/starnix/kernel/core",
@@ -98,6 +99,7 @@ if (is_fuchsia) {
              "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_rust",
              "//sdk/rust/zx",
              "//src/lib/fdio/rust:fdio",
+             "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia-async",
              "//src/lib/fuchsia-component",
              "//src/starnix/kernel/core",
@@ -116,16 +118,15 @@ if (is_fuchsia) {
              "//third_party/rust_crates:zerocopy",
            ] +
            [
-             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
-             "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia",
+             "//src/storage/lib/vfs/rust:vfs",
            ]
     output_name = "starnix_modules_magma_lib_test"
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
     exclude_toolchain_tags = [
       "asan",
       "hwasan",
     ]
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test"
   }
 }
 

@@ -49,10 +49,24 @@ zx_status_t UsbComposite::GetAdditionalDescriptorList(uint8_t last_interface_id,
 
 std::queue<uint8_t> expect_claim_interface_;
 void ExpectClaimInterface(uint8_t interface_id) { expect_claim_interface_.push(interface_id); }
-zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id) {
+zx_status_t UsbComposite::ClaimInterface(uint8_t interface_id, UsbInterface* claimant,
+                                         const usb_interface_descriptor_t* desc,
+                                         size_t copy_length) {
+  EXPECT_NOT_NULL(claimant);
+  EXPECT_NOT_NULL(desc);
+  // Forwarded descriptor slice must point inside the immutable configuration descriptor buffer.
+  const auto* desc_bytes = reinterpret_cast<const uint8_t*>(desc);
+  EXPECT_GE(desc_bytes, config_desc_.data());
+  EXPECT_LE(desc_bytes + copy_length, config_desc_.data() + config_desc_.size());
   EXPECT_GT(expect_claim_interface_.size(), 0);
   EXPECT_EQ(expect_claim_interface_.front(), interface_id);
   expect_claim_interface_.pop();
+  zx::result<fbl::Array<uint8_t>> allocated =
+      claimant->AllocateClaimedDescriptorsBuffer(copy_length);
+  if (allocated.is_error()) {
+    return allocated.error_value();
+  }
+  claimant->CommitClaimedDescriptors(std::move(*allocated), desc, copy_length, {});
   return ZX_OK;
 }
 
@@ -104,6 +118,15 @@ class UsbInterfaceTest : public zxtest::Test {
 
   void SetConfigDesc(uint8_t* config_desc, size_t config_length) {
     composite_->config_desc_.reset(config_desc, config_length);
+  }
+
+  template <typename T>
+  void SetConfigDesc(const T& config_desc) {
+    fbl::AllocChecker ac;
+    auto* raw_config = new (&ac) uint8_t[sizeof(T)];
+    ASSERT_TRUE(ac.check());
+    memcpy(raw_config, &config_desc, sizeof(T));
+    SetConfigDesc(raw_config, sizeof(T));
   }
 
   uint8_t last_interface_id() { return dut_->last_interface_id_.load(std::memory_order_acquire); }
@@ -189,57 +212,52 @@ constexpr struct intf_config {
   usb_interface_descriptor_t alt_interface1;
   usb_endpoint_descriptor_t ep1_alt1;
 } kTestInterface = {
-    .interface =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x81,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ep2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 2,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_alt1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x7,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
+    .interface = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x81,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ep2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 2,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_alt1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x7,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
 };
 
 // NoAssociationInterfaceTest tests an UsbInterface's ability to process interface descriptors
@@ -271,28 +289,28 @@ TEST_F(NoAssociationInterfaceTest, SetAltSettingTest) {
 }
 
 TEST_F(NoAssociationInterfaceTest, UsbProtocolTest) {
-  // This set tests some of the simple pass through functions
+  // This set tests pass-through functions for owned interfaces and endpoints.
   InitTest();
 
-  usb_.ExpectControlOut(ZX_OK, 1, 2, 3, 4, ZX_TIME_INFINITE, std::vector<uint8_t>{5, 6});
+  usb_.ExpectControlOut(ZX_OK, kClassInterfaceOut, 2, 3, 0, ZX_TIME_INFINITE,
+                        std::vector<uint8_t>{5, 6});
   uint8_t write_buffer[] = {5, 6};
-  EXPECT_OK(
-      usb_client_.ControlOut(1, 2, 3, 4, ZX_TIME_INFINITE, write_buffer, sizeof(write_buffer)));
+  EXPECT_OK(usb_client_.ControlOut(kClassInterfaceOut, 2, 3, 0, ZX_TIME_INFINITE, write_buffer,
+                                   sizeof(write_buffer)));
 
   std::vector<uint8_t> expected_read_buffer = {6, 5, 4};
-  usb_.ExpectControlIn(ZX_OK, 10, 9, 8, 7, ZX_TIME_INFINITE, expected_read_buffer);
+  usb_.ExpectControlIn(ZX_OK, kVendorDeviceIn, 9, 8, 7, ZX_TIME_INFINITE, expected_read_buffer);
   size_t actual;
   std::vector<uint8_t> read_buffer(expected_read_buffer.size());
-  EXPECT_OK(usb_client_.ControlIn(10, 9, 8, 7, ZX_TIME_INFINITE, read_buffer.data(),
+  EXPECT_OK(usb_client_.ControlIn(kVendorDeviceIn, 9, 8, 7, ZX_TIME_INFINITE, read_buffer.data(),
                                   read_buffer.size(), &actual));
   EXPECT_EQ(actual, read_buffer.size());
   EXPECT_BYTES_EQ(read_buffer.data(), expected_read_buffer.data(), actual);
 
   usb_request_t expected_req = {
-      .header =
-          {
-              .ep_address = kTestInterface.ep1.b_endpoint_address,
-          },
+      .header = {
+          .ep_address = kTestInterface.ep1.b_endpoint_address,
+      },
       .size = 1243,
       .offset = 235,
   };
@@ -401,12 +419,11 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
       zx_status_t expected_status;
     } ctx{.expected_status = expected_status};
     usb_request_complete_callback_t cb = {
-        .callback =
-            [](void* raw_ctx, usb_request_t* request) {
-              auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
-              EXPECT_EQ(request->response.status, cb_ctx->expected_status);
-              cb_ctx->completed = true;
-            },
+        .callback = [](void* raw_ctx, usb_request_t* request) {
+          auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
+          EXPECT_STATUS(request->response.status, cb_ctx->expected_status);
+          cb_ctx->completed = true;
+        },
         .ctx = &ctx,
     };
     usb_client_.RequestQueue(&req, &cb);
@@ -436,6 +453,222 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
     req.reset_address = 0;
     usb_.ExpectRequestQueue(req, cb);
     usb_client_.RequestQueue(&req, &cb);
+  }
+
+  // Banjo RequestQueue: EP0 raw control transfers enforce control recipient checks.
+  {
+    usb_request_t req = {
+        .header = {.ep_address = 0},
+        .setup = {
+            .bm_request_type = kStandardInterfaceOut,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+            .w_value = 0,
+            .w_index = 1,
+        },
+    };
+    expect_rejected(req);
+
+    // Raw standard SET_INTERFACE on an owned interface is rejected so callers use UsbSetInterface.
+    req.setup.w_index = 0;
+    expect_rejected(req, ZX_ERR_NOT_SUPPORTED);
+
+    // Direction bit D7 is ignored for zero-length control transfers; IN SET_INTERFACE is also
+    // rejected.
+    req.setup.bm_request_type = kStandardInterfaceIn;
+    expect_rejected(req, ZX_ERR_INVALID_ARGS);
+
+    // Foreign endpoint recipient via raw EP0 request is rejected.
+    req.setup = {
+        .bm_request_type = kStandardEndpointOut,
+        .b_request = 1,
+        .w_value = 0,
+        .w_index = kForeignEp,
+    };
+    expect_rejected(req);
+
+    // Standard SET_CONFIGURATION via raw EP0 request is blocked.
+    req.setup = {
+        .bm_request_type = kStandardDeviceOut,
+        .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+        .w_value = 1,
+        .w_index = 0,
+    };
+    expect_rejected(req, ZX_ERR_NOT_SUPPORTED);
+
+    // Mismatched header.length vs setup.w_length on EP0 is rejected.
+    req.setup = {
+        .bm_request_type = kClassInterfaceOut,
+        .b_request = 1,
+        .w_value = 0,
+        .w_index = 0,
+        .w_length = 4,
+    };
+    req.header.length = 0;
+    expect_rejected(req, ZX_ERR_INVALID_ARGS);
+
+    // Valid EP0 control request for owned interface is forwarded.
+    req.setup.w_length = 0;
+    usb_request_complete_callback_t cb = {};
+    usb_.ExpectRequestQueue(req, cb);
+    usb_client_.RequestQueue(&req, &cb);
+  }
+
+  // ControlOut / ControlIn: interface recipient checks low byte of wIndex (allowing entity ID in
+  // high byte for class requests such as USB Audio/Video).
+  {
+    constexpr uint16_t kOwnedAudioUnitIndex = static_cast<uint16_t>((0x05u << 8u) | 0u);
+    constexpr uint16_t kForeignAudioUnitIndex = static_cast<uint16_t>((0x05u << 8u) | 1u);
+    constexpr uint8_t kUsb3SetSel = 0x30;
+    constexpr uint8_t kUsb3SetIsochDelay = 0x31;
+    constexpr uint16_t kUsb3U1EnableFeature = 48;
+
+    auto expect_control_out = [&](uint8_t request_type, uint8_t request, uint16_t value,
+                                  uint16_t index, zx_status_t expected) {
+      if (expected == ZX_OK) {
+        usb_.ExpectControlOut(ZX_OK, request_type, request, value, index, ZX_TIME_INFINITE,
+                              std::vector<uint8_t>{});
+      }
+      EXPECT_STATUS(
+          usb_client_.ControlOut(request_type, request, value, index, ZX_TIME_INFINITE, nullptr, 0),
+          expected, "ControlOut(type=0x%02x, req=0x%02x, val=0x%04x, idx=0x%04x)", request_type,
+          request, value, index);
+    };
+    auto expect_control_in = [&](uint8_t request_type, uint8_t request, uint16_t value,
+                                 uint16_t index, zx_status_t expected) {
+      if (expected == ZX_OK) {
+        usb_.ExpectControlIn(ZX_OK, request_type, request, value, index, ZX_TIME_INFINITE,
+                             std::vector<uint8_t>{});
+      }
+      size_t actual = 0;
+      EXPECT_STATUS(usb_client_.ControlIn(request_type, request, value, index, ZX_TIME_INFINITE,
+                                          nullptr, 0, &actual),
+                    expected, "ControlIn(type=0x%02x, req=0x%02x, val=0x%04x, idx=0x%04x)",
+                    request_type, request, value, index);
+    };
+
+    // Reserved bmRequestType type (0x60), kOther recipient (0x03), and reserved recipients (> 0x03)
+    // are rejected.
+    expect_control_out(fdescriptor::kRequestTypeMask, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(0x03, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(0x23, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(0x04, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_in(static_cast<uint8_t>(0x80u | fdescriptor::kRequestTypeMask), 0, 0, 0,
+                      ZX_ERR_INVALID_ARGS);
+    expect_control_in(0x83, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_in(0xa3, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+    expect_control_in(0x84, 0, 0, 0, ZX_ERR_INVALID_ARGS);
+
+    // Direction mismatches between bmRequestType and ControlOut/ControlIn return
+    // ZX_ERR_INVALID_ARGS.
+    expect_control_out(kStandardDeviceIn,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, 0,
+                       ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardDeviceOut,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1, 0,
+                      ZX_ERR_INVALID_ARGS);
+
+    expect_control_out(kClassInterfaceOut, 1, 0, kOwnedAudioUnitIndex, ZX_OK);
+    expect_control_out(kClassInterfaceOut, 1, 0, kForeignAudioUnitIndex, ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardInterfaceIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0,
+                      kOwnedAudioUnitIndex, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardInterfaceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardInterfaceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 1,
+                       ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardInterfaceIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
+                      ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardInterfaceIn, 0, 0, 1, ZX_ERR_INVALID_ARGS);
+
+    // Endpoint recipient: standard requests allowlist GetStatus (EP0 or owned) and
+    // SynchFrame/ClearFeature/SetFeature ENDPOINT_HALT (owned non-zero only); non-standard
+    // requests allow non-zero high byte for owned endpoints but reject 0xXX00 EP0 aliasing.
+    expect_control_in(kStandardEndpointIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, 0, ZX_OK);
+    expect_control_in(kStandardEndpointIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, kOwnedEp0,
+                      ZX_OK);
+    expect_control_in(kStandardEndpointIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kSynchFrame), 0, kOwnedEp0,
+                      ZX_OK);
+    expect_control_in(kStandardEndpointIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kSynchFrame), 0, 0,
+                      ZX_ERR_INVALID_ARGS);
+    expect_control_out(
+        kStandardEndpointOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+        fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), kOwnedEp0, ZX_OK);
+    expect_control_out(
+        kStandardEndpointOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+        fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), kOwnedEp0, ZX_OK);
+    expect_control_out(
+        kStandardEndpointOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+        fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt), 0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardEndpointOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+                       fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceRemoteWakeup),
+                       kOwnedEp0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardEndpointOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor), 0,
+                       kOwnedEp0, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kClassEndpointOut, 1, 0, kOwnedEp0, ZX_OK);
+    expect_control_out(kClassEndpointOut, 1, 0, static_cast<uint16_t>(0x0100u | kOwnedEp0), ZX_OK);
+    expect_control_out(kClassEndpointOut, 1, 0, 0x0100, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardEndpointOut, 1, 0, kForeignEp, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardEndpointOut, 1, 0, 0x8200, ZX_ERR_INVALID_ARGS);
+    expect_control_out(kStandardEndpointOut, 1, 0, static_cast<uint16_t>(0x0100u | kOwnedEp0),
+                       ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardEndpointIn, 0, 0, 0x80, ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardEndpointIn, 0, 0, kReservedAliasEp, ZX_ERR_INVALID_ARGS);
+    expect_control_in(kStandardEndpointIn, 0, 0, 0x8200, ZX_ERR_INVALID_ARGS);
+
+    // All standard device OUT requests are rejected; read-only standard device IN requests and
+    // vendor device requests remain allowed.
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1, 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress), 2, 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor), 0, 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(
+        kStandardDeviceOut, fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+        fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceTestMode), 0, ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut, kUsb3SetSel, 0, 0, ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut, kUsb3SetIsochDelay, 0, 0, ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+                       kUsb3U1EnableFeature, 0, ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+                       fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceRemoteWakeup), 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kStandardDeviceOut,
+                       fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature),
+                       fidl::ToUnderlying(fdescriptor::FeatureSelector::kDeviceRemoteWakeup), 0,
+                       ZX_ERR_NOT_SUPPORTED);
+    expect_control_out(kVendorDeviceOut, 0x01, 0x02, 0x03, ZX_OK);
+
+    expect_control_in(kStandardDeviceIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, 0, ZX_OK);
+    expect_control_in(kStandardDeviceIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor), 0x0100, 0,
+                      ZX_OK);
+    expect_control_in(kStandardDeviceIn,
+                      fidl::ToUnderlying(fdescriptor::StandardRequest::kGetConfiguration), 0, 0,
+                      ZX_OK);
+    for (uint8_t bad_in_req :
+         {fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress),
+          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetDescriptor),
+          fidl::ToUnderlying(fdescriptor::StandardRequest::kSetFeature),
+          fidl::ToUnderlying(fdescriptor::StandardRequest::kClearFeature), kUsb3SetSel}) {
+      expect_control_in(kStandardDeviceIn, bad_in_req, 0, 0, ZX_ERR_INVALID_ARGS);
+    }
   }
 
   // Banjo SetInterface, ResetEndpoint, CancelAll, GetMaxTransferSize.
@@ -487,8 +720,7 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
     EXPECT_TRUE(parent_fidl_server_.TakeConnectedEndpoints().empty());
   }
 
-  // FIDL SetInterface, ControlTransfer SET_INTERFACE, ResetEndpoint, SetConfiguration, and
-  // EnableEndpoint.
+  // FIDL SetInterface, ResetEndpoint, SetConfiguration, EnableEndpoint, and ControlTransfer.
   {
     ExpectSetInterface(0, 1, dut_.get());
     EXPECT_TRUE(fidl_client_->SetInterface({0, 1}).is_ok());
@@ -530,6 +762,23 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
     expect_set_interface_transfer_error(/*w_index=*/0, /*w_value=*/0x0100, {}, ZX_ERR_INVALID_ARGS);
     expect_set_interface_transfer_error(/*w_index=*/0, /*w_value=*/1, {0x42}, ZX_ERR_INVALID_ARGS);
 
+    // ControlTransfer IN SET_INTERFACE on an owned interface is rejected (D7 is ignored for
+    // zero-length control transfers).
+    auto ctrl_set_intf_in_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardInterfaceIn,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+            .w_value = 1,
+            .w_index = 0,
+            .w_length = 0,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_set_intf_in_err.is_error());
+    ASSERT_TRUE(ctrl_set_intf_in_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_set_intf_in_err.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+
     usb_.ExpectResetEndpoint(ZX_OK, 0);
     EXPECT_TRUE(fidl_client_->ResetEndpoint({0}).is_ok());
     usb_.ExpectResetEndpoint(ZX_OK, kOwnedEp0);
@@ -550,6 +799,105 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
     ASSERT_TRUE(enable_ep_err.is_error());
     ASSERT_TRUE(enable_ep_err.error_value().is_domain_error());
     EXPECT_EQ(enable_ep_err.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+    // ControlTransfer SET_ADDRESS is rejected with ZX_ERR_NOT_SUPPORTED.
+    auto ctrl_set_addr_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardDeviceOut,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetAddress),
+            .w_value = 2,
+            .w_index = 0,
+            .w_length = 0,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_set_addr_err.is_error());
+    ASSERT_TRUE(ctrl_set_addr_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_set_addr_err.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+    // ControlTransfer IN for foreign endpoint is rejected.
+    auto ctrl_in_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardEndpointIn,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus),
+            .w_value = 0,
+            .w_index = kForeignEp,
+            .w_length = 2,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_in_err.is_error());
+    ASSERT_TRUE(ctrl_in_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_in_err.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+
+    // ControlTransfer non-SET_INTERFACE request for foreign interface reaches
+    // ValidateControlRequest.
+    auto ctrl_cls_intf_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kClassInterfaceOut,
+            .b_request = 1,
+            .w_value = 0,
+            .w_index = 1,
+            .w_length = 0,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_cls_intf_err.is_error());
+    ASSERT_TRUE(ctrl_cls_intf_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_cls_intf_err.error_value().domain_error(), ZX_ERR_INVALID_ARGS);
+
+    // ControlTransfer SET_CONFIGURATION delegates to ValidateControlRequest and returns
+    // ZX_ERR_NOT_SUPPORTED while active.
+    auto ctrl_set_cfg_err = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardDeviceOut,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+            .w_value = 1,
+            .w_index = 0,
+            .w_length = 0,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_set_cfg_err.is_error());
+    ASSERT_TRUE(ctrl_set_cfg_err.error_value().is_domain_error());
+    EXPECT_EQ(ctrl_set_cfg_err.error_value().domain_error(), ZX_ERR_NOT_SUPPORTED);
+
+    // Passing FIDL ControlTransfer IN and non-SetInterface OUT requests are forwarded.
+    usb_.ExpectControlIn(ZX_OK, kStandardEndpointIn,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, kOwnedEp0,
+                         ZX_TIME_INFINITE, std::vector<uint8_t>{0x01, 0x00});
+    auto ctrl_in_ok = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kStandardEndpointIn,
+            .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus),
+            .w_value = 0,
+            .w_index = kOwnedEp0,
+            .w_length = 2,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {},
+    }});
+    ASSERT_TRUE(ctrl_in_ok.is_ok());
+    EXPECT_EQ(ctrl_in_ok->read_data(), (std::vector<uint8_t>{0x01, 0x00}));
+
+    usb_.ExpectControlOut(ZX_OK, kClassInterfaceOut, 1, 0, 0, ZX_TIME_INFINITE,
+                          std::vector<uint8_t>{0xab});
+    auto ctrl_out_ok = fidl_client_->ControlTransfer({{
+        .setup = {{
+            .bm_request_type = kClassInterfaceOut,
+            .b_request = 1,
+            .w_value = 0,
+            .w_index = 0,
+            .w_length = 1,
+        }},
+        .timeout_ns = ZX_TIME_INFINITE,
+        .write_data = {0xab},
+    }});
+    ASSERT_TRUE(ctrl_out_ok.is_ok());
   }
 
   // Post-removal revocation: once AsyncRemove() is called, Banjo and FIDL operations on previously
@@ -563,6 +911,26 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
                   ZX_ERR_IO_NOT_PRESENT);
   expect_rejected({.header = {.ep_address = kOwnedEp0}, .reset = true, .reset_address = 0},
                   ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.ControlOut(kClassInterfaceOut, 1, 0, 0, ZX_TIME_INFINITE, nullptr, 0),
+            ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(usb_client_.ControlOut(kVendorDeviceOut, 1, 0, 0, ZX_TIME_INFINITE, nullptr, 0),
+            ZX_ERR_IO_NOT_PRESENT);
+  EXPECT_EQ(
+      usb_client_.ControlOut(kStandardDeviceOut,
+                             fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+                             0, ZX_TIME_INFINITE, nullptr, 0),
+      ZX_ERR_IO_NOT_PRESENT);
+  {
+    size_t actual = 0;
+    EXPECT_EQ(
+        usb_client_.ControlIn(kStandardInterfaceIn, 0, 0, 0, ZX_TIME_INFINITE, nullptr, 0, &actual),
+        ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(
+        usb_client_.ControlIn(kStandardDeviceIn,
+                              fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+                              0x0100, 0, ZX_TIME_INFINITE, nullptr, 0, &actual),
+        ZX_ERR_IO_NOT_PRESENT);
+  }
   EXPECT_EQ(usb_client_.SetInterface(0, 1), ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ResetEndpoint(0), ZX_ERR_IO_NOT_PRESENT);
   EXPECT_EQ(usb_client_.ResetEndpoint(kOwnedEp0), ZX_ERR_IO_NOT_PRESENT);
@@ -603,7 +971,179 @@ TEST_F(NoAssociationInterfaceTest, AccessControlTest) {
       ASSERT_TRUE(reset_err.error_value().is_domain_error());
       EXPECT_EQ(reset_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
     }
+
+    const fdescriptor::UsbSetup kPostRemovalSetups[] = {
+        {{.bm_request_type = kClassInterfaceOut,
+          .b_request = 1,
+          .w_value = 0,
+          .w_index = 0,
+          .w_length = 0}},
+        {{.bm_request_type = kStandardDeviceOut,
+          .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration),
+          .w_value = 1,
+          .w_index = 0,
+          .w_length = 0}},
+        {{.bm_request_type = kStandardDeviceIn,
+          .b_request = fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+          .w_value = 0x0100,
+          .w_index = 0,
+          .w_length = 8}},
+    };
+    for (const auto& setup : kPostRemovalSetups) {
+      auto ctrl_err = fidl_client_->ControlTransfer(
+          {{.setup = setup, .timeout_ns = ZX_TIME_INFINITE, .write_data = {}}});
+      ASSERT_TRUE(ctrl_err.is_error());
+      ASSERT_TRUE(ctrl_err.error_value().is_domain_error());
+      EXPECT_EQ(ctrl_err.error_value().domain_error(), ZX_ERR_IO_NOT_PRESENT);
+    }
   }
+}
+
+TEST_F(NoAssociationInterfaceTest, ClaimInterfaceTest) {
+  InitTest();
+
+  // Null or truncated descriptors are rejected.
+  EXPECT_EQ(composite_client_.ClaimInterface(nullptr, 0), ZX_ERR_INVALID_ARGS);
+  usb_interface_descriptor_t short_desc = {
+      .b_length = sizeof(usb_interface_descriptor_t),
+      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+      .b_interface_number = 1,
+      .b_alternate_setting = 0,
+  };
+  EXPECT_EQ(composite_client_.ClaimInterface(&short_desc, sizeof(short_desc) - 1),
+            ZX_ERR_INVALID_ARGS);
+  {
+    usb_interface_descriptor_t bad = short_desc;
+    bad.b_length = sizeof(usb_interface_descriptor_t) - 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_length = sizeof(usb_interface_descriptor_t) + 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint);
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+
+    bad = short_desc;
+    bad.b_alternate_setting = 1;
+    EXPECT_EQ(composite_client_.ClaimInterface(&bad, sizeof(bad)), ZX_ERR_INVALID_ARGS);
+  }
+
+  // Claiming fails closed if the composite has no configuration descriptor loaded.
+  EXPECT_EQ(composite_client_.ClaimInterface(&short_desc, sizeof(short_desc)), ZX_ERR_INTERNAL);
+
+  // Populate the composite's configuration descriptor with interface 0 (kTestInterface),
+  // interface 1 (with endpoint 0x84), and interface 2.
+  struct __PACKED claim_config_t {
+    usb_configuration_descriptor_t config;
+    decltype(kTestInterface) intf0;
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t intf1_ep;
+    usb_interface_descriptor_t intf2;
+  };
+  claim_config_t config_storage = {
+      .config = {
+          .b_length = sizeof(usb_configuration_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+          .w_total_length = sizeof(claim_config_t),
+          .b_num_interfaces = 3,
+          .b_configuration_value = 0,
+          .i_configuration = 0,
+          .bm_attributes = 2,
+          .b_max_power = 4,
+      },
+      .intf0 = kTestInterface,
+      .intf1 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 1,
+          .b_interface_class = 1,
+          .b_interface_sub_class = 2,
+          .b_interface_protocol = 3,
+          .i_interface = 4,
+      },
+      .intf1_ep = {
+          .b_length = sizeof(usb_endpoint_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+          .b_endpoint_address = 0x84,
+          .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+          .w_max_packet_size = 512,
+      },
+      .intf2 = {
+          .b_length = sizeof(usb_interface_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 2,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+      },
+  };
+  SetConfigDesc(config_storage);
+
+  // Claiming an interface already owned by this UsbInterface is rejected.
+  usb_interface_descriptor_t self_desc = kTestInterface.interface;
+  EXPECT_EQ(composite_client_.ClaimInterface(&self_desc, sizeof(self_desc)), ZX_ERR_ALREADY_BOUND);
+
+  // Claiming an interface number absent from config_desc_ is rejected.
+  usb_interface_descriptor_t absent_desc = config_storage.intf2;
+  absent_desc.b_interface_number = 9;
+  EXPECT_EQ(composite_client_.ClaimInterface(&absent_desc, sizeof(absent_desc)),
+            ZX_ERR_INVALID_ARGS);
+
+  // Truncating an interface slice before its endpoint descriptors is rejected.
+  EXPECT_EQ(
+      composite_client_.ClaimInterface(&config_storage.intf1, sizeof(usb_interface_descriptor_t)),
+      ZX_ERR_INVALID_ARGS);
+
+  // Smuggling a second interface number inside a claimed descriptor block is rejected.
+  constexpr uint32_t kIntf1AndIntf2Len =
+      static_cast<uint32_t>(sizeof(claim_config_t) - offsetof(claim_config_t, intf1));
+  EXPECT_EQ(composite_client_.ClaimInterface(&config_storage.intf1, kIntf1AndIntf2Len),
+            ZX_ERR_INVALID_ARGS);
+
+  // Forging a different endpoint address for interface 1 is rejected.
+  struct __PACKED {
+    usb_interface_descriptor_t intf1;
+    usb_endpoint_descriptor_t ep;
+  } forged = {
+      .intf1 = config_storage.intf1,
+      .ep = config_storage.intf1_ep,
+  };
+  forged.ep.b_endpoint_address = 0x85;
+  EXPECT_EQ(composite_client_.ClaimInterface(&forged.intf1, sizeof(forged)), ZX_ERR_INVALID_ARGS);
+
+  // Legitimate claim with endpoints appends descriptors, updates last_interface_id, grants access
+  // to those endpoints, and keeps existing active_endpoints_ valid across reallocation.
+  constexpr uint32_t kIntf1Len =
+      static_cast<uint32_t>(offsetof(claim_config_t, intf2) - offsetof(claim_config_t, intf1));
+  ExpectClaimInterface(1);
+  EXPECT_OK(composite_client_.ClaimInterface(&config_storage.intf1, kIntf1Len));
+  EXPECT_EQ(last_interface_id(), 1);
+  EXPECT_TRUE(dut_->ContainsInterface(1));
+  EXPECT_TRUE(dut_->ContainsEndpoint(0x84));
+  EXPECT_EQ(usb_client_.GetDescriptorsLength(), sizeof(kTestInterface) + kIntf1Len);
+  uint8_t desc[sizeof(kTestInterface) + kIntf1Len];
+  size_t actual;
+  usb_client_.GetDescriptors(desc, sizeof(desc), &actual);
+  EXPECT_EQ(actual, sizeof(desc));
+  EXPECT_BYTES_EQ(desc, &kTestInterface, sizeof(kTestInterface));
+  EXPECT_BYTES_EQ(desc + sizeof(kTestInterface), &config_storage.intf1, kIntf1Len);
+
+  // Switching alt setting on interface 0 still disables ep1/ep2 cleanly across reallocation.
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep2, {}, false);
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1_alt1, {}, true);
+  usb_.ExpectEnableEndpoint(ZX_OK, kTestInterface.ep1, {}, false);
+  usb_.ExpectControlOut(ZX_OK, kStandardInterfaceOut,
+                        fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), 1, 0,
+                        ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  EXPECT_OK(dut_->SetAltSetting(0, 1));
+
+  // Once marked for removal, ClaimInterface() fails immediately with ZX_ERR_IO_NOT_PRESENT.
+  dut_->AsyncRemove();
+  EXPECT_EQ(composite_client_.ClaimInterface(&config_storage.intf2, sizeof(config_storage.intf2)),
+            ZX_ERR_IO_NOT_PRESENT);
 }
 
 TEST_F(NoAssociationInterfaceTest, GetDescriptorsTest) {
@@ -643,64 +1183,38 @@ TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsTest) {
 TEST_F(NoAssociationInterfaceTest, GetAdditionalDescriptorsLengthTest) {
   InitTest();
 
-  fbl::AllocChecker ac;
-  uint16_t size = sizeof(usb_configuration_descriptor_t) + sizeof(kTestInterface) +
-                  sizeof(usb_interface_info_descriptor_t);
-  auto additional_intf_desc = new (&ac) uint8_t[size];
-  EXPECT_TRUE(ac.check());
-  auto* config = reinterpret_cast<usb_configuration_descriptor_t*>(additional_intf_desc);
-  config->b_length = sizeof(usb_configuration_descriptor_t);
-  config->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration);
-  config->w_total_length = size;
-  config->b_num_interfaces = 2;
-  config->b_configuration_value = 0;
-  config->i_configuration = 0;
-  config->bm_attributes = 2;
-  config->b_max_power = 4;
-  memcpy(additional_intf_desc + sizeof(usb_configuration_descriptor_t), &kTestInterface,
-         sizeof(kTestInterface));
-  auto* additional_intf = reinterpret_cast<usb_interface_info_descriptor_t*>(
-      additional_intf_desc + sizeof(usb_configuration_descriptor_t) + sizeof(kTestInterface));
-  additional_intf->b_length = sizeof(usb_interface_info_descriptor_t);
-  additional_intf->b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface);
-  additional_intf->b_interface_number = 1;
-  additional_intf->b_alternate_setting = 0;
-  additional_intf->b_num_endpoints = 0;
-  additional_intf->b_interface_class = 3;
-  additional_intf->b_interface_sub_class = 2;
-  additional_intf->b_interface_protocol = 1;
-  additional_intf->i_interface = 1;
-  SetConfigDesc(additional_intf_desc, size);
+  struct __PACKED {
+    usb_configuration_descriptor_t config;
+    decltype(kTestInterface) intf0;
+    usb_interface_info_descriptor_t additional_intf;
+  } config_storage = {
+      .config = {
+          .b_length = sizeof(usb_configuration_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+          .w_total_length = sizeof(config_storage),
+          .b_num_interfaces = 2,
+          .b_configuration_value = 0,
+          .i_configuration = 0,
+          .bm_attributes = 2,
+          .b_max_power = 4,
+      },
+      .intf0 = kTestInterface,
+      .additional_intf = {
+          .b_length = sizeof(usb_interface_info_descriptor_t),
+          .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+          .b_interface_number = 1,
+          .b_alternate_setting = 0,
+          .b_num_endpoints = 0,
+          .b_interface_class = 3,
+          .b_interface_sub_class = 2,
+          .b_interface_protocol = 1,
+          .i_interface = 1,
+      },
+  };
+  SetConfigDesc(config_storage);
 
   EXPECT_EQ(composite_client_.GetAdditionalDescriptorLength(),
             sizeof(usb_interface_info_descriptor_t));
-}
-
-TEST_F(NoAssociationInterfaceTest, ClaimInterfaceTest) {
-  InitTest();
-
-  ExpectClaimInterface(1);
-  usb_interface_descriptor_t interface_desc = {
-      .b_length = sizeof(usb_interface_descriptor_t),
-      .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-      .b_interface_number = 1,
-      .b_alternate_setting = 0,
-      .b_num_endpoints = 3,
-      .b_interface_class = 1,
-      .b_interface_sub_class = 2,
-      .b_interface_protocol = 3,
-      .i_interface = 4,
-  };
-  EXPECT_OK(composite_client_.ClaimInterface(&interface_desc, sizeof(interface_desc)));
-
-  EXPECT_EQ(last_interface_id(), 1);
-  EXPECT_EQ(usb_client_.GetDescriptorsLength(), sizeof(kTestInterface) + sizeof(interface_desc));
-  uint8_t desc[sizeof(kTestInterface) + sizeof(interface_desc)];
-  size_t actual;
-  usb_client_.GetDescriptors(desc, sizeof(desc), &actual);
-  EXPECT_EQ(actual, sizeof(desc));
-  EXPECT_BYTES_EQ(desc, &kTestInterface, sizeof(kTestInterface));
-  EXPECT_BYTES_EQ(desc + sizeof(kTestInterface), &interface_desc, sizeof(interface_desc));
 }
 
 TEST_F(NoAssociationInterfaceTest, ContainsInterfaceTest) {
@@ -761,111 +1275,100 @@ constexpr struct assoc_config {
   usb_interface_descriptor_t alt_interface2;
   usb_endpoint_descriptor_t ep2_alt_orphan;
 } kTestInterfaceAssociation = {
-    .association =
-        {
-            .b_length = sizeof(usb_interface_assoc_descriptor_t),
-            .b_descriptor_type =
-                fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-            .b_first_interface = 0,
-            .b_interface_count = 2,
-            .b_function_class = 1,
-            .b_function_sub_class = 1,
-            .b_function_protocol = 1,
-            .i_function = 1,
-        },
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x81,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ep1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 2,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_alt1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 7,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 1,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep2_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x89,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt_interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 2,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep2_alt_orphan =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x8a,
-            .bm_attributes = 2,
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
+    .association = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 0,
+        .b_interface_count = 2,
+        .b_function_class = 1,
+        .b_function_sub_class = 1,
+        .b_function_protocol = 1,
+        .i_function = 1,
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x81,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ep1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 2,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_alt1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 7,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep2_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x89,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt_interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 2,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep2_alt_orphan = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x8a,
+        .bm_attributes = 2,
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
 };
 
 // AssociationInterfaceTest tests an UsbInterface's ability to process interface descriptors
@@ -924,6 +1427,15 @@ TEST_F(AssociationInterfaceTest, AccessControlTest) {
   ExpectSetInterface(1, 0, dut_.get());
   EXPECT_OK(usb_client_.SetInterface(1, 0));
   EXPECT_EQ(usb_client_.SetInterface(2, 0), ZX_ERR_INVALID_ARGS);
+
+  for (uint16_t owned_intf : {uint16_t{0}, uint16_t{1}}) {
+    usb_.ExpectControlOut(ZX_OK, kClassInterfaceOut, 1, 0, owned_intf, ZX_TIME_INFINITE,
+                          std::vector<uint8_t>{});
+    EXPECT_OK(
+        usb_client_.ControlOut(kClassInterfaceOut, 1, 0, owned_intf, ZX_TIME_INFINITE, nullptr, 0));
+  }
+  EXPECT_EQ(usb_client_.ControlOut(kClassInterfaceOut, 1, 0, 2, ZX_TIME_INFINITE, nullptr, 0),
+            ZX_ERR_INVALID_ARGS);
 
   auto ep_ok = fidl::CreateEndpoints<fuchsia_hardware_usb_endpoint::Endpoint>();
   ASSERT_OK(ep_ok);

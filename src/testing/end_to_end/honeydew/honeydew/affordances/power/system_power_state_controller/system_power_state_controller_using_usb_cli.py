@@ -34,6 +34,12 @@ _USB_CLI_ERROR_WINDOW_SEC: float = 5.0
 # How long to wait for the output of a killed `usb-cli cable-breaker` session.
 _USB_CLI_OUTPUT_TIMEOUT_SEC: float = 10.0
 
+# How long to wait for the device to go offline after `usb-cli cable-breaker`,
+# matching _DEFAULT_USB_DISCONNECT_TIMEOUT_SECS in affordances/usb/usb.py.
+# Bounds offline waiting so a spurious early disconnect before CC1/CC2 opens
+# doesn't hang indefinitely.
+_USB_CLI_OFFLINE_TIMEOUT_SEC = 60.0
+
 
 class _FuchsiaCmds:
     """Class to hold Fuchsia commands."""
@@ -217,7 +223,8 @@ class SystemPowerStateControllerUsingUsbCli(
         try:
             try:
                 await asyncio.to_thread(
-                    self._reboot_affordance.wait_for_offline
+                    self._reboot_affordance.wait_for_offline,
+                    timeout=_USB_CLI_OFFLINE_TIMEOUT_SEC,
                 )
             finally:
                 self._cleanup_usb_cli_process(proc=proc)
@@ -282,10 +289,15 @@ class SystemPowerStateControllerUsingUsbCli(
             # running until wait_for_offline() confirms the device disconnected.
             return proc
 
+        # Over USB-backed ffx, opening CC1/CC2 can sever the transport before
+        # stdout flushes, so ffx may exit non-zero with the FDomain transport
+        # error "Connection to the device has been lost"
+        # (src/lib/fdomain/client/src/lib.rs) after cable-breaker already
+        # succeeded.
         if (
             proc.returncode not in (0, 255)
-            and "Scheduling persistent wake alarm" not in output
             and "Breaking Type-C cable connection" not in output
+            and "Connection to the device has been lost" not in output
         ):
             raise system_power_state_controller_interface.SystemPowerStateControllerError(
                 f"usb-cli cable-breaker failed on {self._device_name} with "

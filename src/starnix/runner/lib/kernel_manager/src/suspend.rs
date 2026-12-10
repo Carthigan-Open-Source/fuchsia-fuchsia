@@ -910,14 +910,14 @@ mod tests {
     /// left unhandled in its exception channel, so they never escape the job.
     struct TestJob {
         job: Arc<zx::Job>,
-        _exception_channel: zx::Channel,
+        exception_channel: zx::Channel,
     }
 
     impl TestJob {
         fn new() -> Self {
             let job = fuchsia_runtime::job_default().create_child_job().unwrap();
-            let _exception_channel = job.create_exception_channel().unwrap();
-            Self { job: Arc::new(job), _exception_channel }
+            let exception_channel = job.create_exception_channel().unwrap();
+            Self { job: Arc::new(job), exception_channel }
         }
     }
 
@@ -996,12 +996,13 @@ mod tests {
         faulting_process
             .start(&faulting_thread, addr, addr, zx::NullableHandle::invalid(), 0)
             .unwrap();
-        while !matches!(
-            faulting_thread.info().unwrap().state,
-            zx::ThreadState::Blocked(zx::ThreadBlockType::Exception(_))
-        ) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        // Wait for the page fault to arrive on this job's exception channel so the thread is
+        // blocked on the unhandled fault. Regular job exception channels do not receive
+        // process-starting exceptions, so this ignores any ancestor job debugger.
+        job.exception_channel
+            .wait_one(zx::Signals::CHANNEL_READABLE, zx::MonotonicInstant::INFINITE)
+            .to_result()
+            .unwrap();
 
         let (_process, threads, thread_suspend_handles) =
             create_process_with_suspended_threads(&job, 2);

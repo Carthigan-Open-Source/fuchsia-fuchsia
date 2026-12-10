@@ -29,5 +29,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_bluetooth_pandora_test",
     crate = ":ffx_bluetooth_pandora",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

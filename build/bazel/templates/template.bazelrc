@@ -91,33 +91,11 @@ build --output_groups=+clippy_checks
 # Fail on warnings to match the current implementation in the GN build.
 build --@rules_rust//rust/settings:clippy_flag=-Dwarnings
 
-# TODO(https://fxbug.dev/540978591): Switch to build_flags() when it's available.
-#
-# Host and Fuchsia target Rust coverage flags based on GN's //build/config/profile:coverage-rust
-# and //build/config:optimize_coverage.
-#
-# `//build/config:relative_paths` supplies `--remap-path-prefix==../..` with
-# namespace guards (`bazel-out/`, `external/`, `fuchsia_build_generated/`,
-# `.=.`), remapping checked-in Rust coverage paths to `../../<path>` without
-# rewriting DW_AT_comp_dir to `../..`.
-# LINT.IfChange(rust_coverage)
-build:host_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Cllvm-args=-runtime-counter-relocation
-build:fuchsia_rust_coverage --@rules_rust//rust/settings:extra_rustc_flags=-Cinstrument-coverage,-Cllvm-args=-profile-correlate=binary,-Copt-level=1,-Clink-arg=-lzircon,-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld
-# LINT.ThenChange(
-#   //build/config/BUILD.gn:optimize_coverage,
-#   //build/config/profile/BUILD.gn:rust_coverage,
-# )
-
-# LINT.IfChange(rust_profile)
-# Enable Rust PGO profile generation for Host targets
-build:host_rust_profile --@rules_rust//rust/settings:extra_rustc_flags=-Cprofile-generate,-Cllvm-args=-disable-vp,-Copt-level=1
-
-# Enable Rust PGO profile generation for Fuchsia targets
-build:fuchsia_rust_profile --@rules_rust//rust/settings:extra_rustc_flags=-Cprofile-generate,-Cllvm-args=-disable-vp,-Copt-level=1,-Clink-arg=-lzircon,-Clink-arg=build/config/profile/llvm_profile_counter_bias.ld
-# LINT.ThenChange(
-#   //build/config/BUILD.gn:optimize_profile,
-#   //build/config/profile/BUILD.gn:rust_profile,
-# )
+# Propagate hermetic profile and coverage input files to C++ toolchain actions
+common --@fuchsia_rules_common//build_flags:extra_clang_compiler_files=//build/config/profile:clang_profile_compiler_files
+common --@fuchsia_rules_common//build_flags:extra_clang_linker_files=//build/config/profile:clang_profile_linker_files
+common --experimental_propagate_custom_flag=@fuchsia_rules_common//build_flags:extra_clang_compiler_files
+common --experimental_propagate_custom_flag=@fuchsia_rules_common//build_flags:extra_clang_linker_files
 
 # Restore the repository rule behavior of adding an implicit watch() for
 # any Label value passed to repository_ctx.path(), as this is heavily used

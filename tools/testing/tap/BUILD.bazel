@@ -44,7 +44,6 @@ host_go_test(
     ],
     embed = [":tap"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:gopkg.in/yaml.v2",
     ],

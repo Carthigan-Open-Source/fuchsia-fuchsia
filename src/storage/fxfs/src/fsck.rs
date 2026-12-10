@@ -14,12 +14,14 @@ use crate::lsm_tree::types::{
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
 use crate::object_store::journal::super_block::SuperBlockInstance;
+use crate::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
 use crate::object_store::volume::root_volume;
 use crate::object_store::{
-    AttributeId, AttributeKey, Extent, ExtentValue, ObjectKey, ObjectKeyData, ObjectKind,
-    ObjectStore, ObjectValue, load_store_info,
+    AttributeId, AttributeKey, BytesAndNodes, Extent, ExtentValue, ObjectKey, ObjectKeyData,
+    ObjectKind, ObjectStore, ObjectValue, load_store_info,
 };
 use anyhow::{Context, Error, anyhow};
+use fuchsia_sync::Mutex;
 use futures::try_join;
 use fxfs_crypto::Crypt;
 use fxfs_trace::{TraceFutureExt, trace_future_args};
@@ -61,10 +63,12 @@ impl FragmentationStats {
     }
 }
 
-/// Filesystem statistics gathered on during an fsck run.
+/// Filesystem statistics and warnings gathered during an fsck run.
 #[derive(Default, Debug)]
 pub struct FsckResult {
     pub fragmentation: FragmentationStats,
+    /// Warnings detected during the fsck run.
+    pub warnings: Vec<FsckWarning>,
 }
 
 pub struct FsckOptions<'a> {
@@ -250,7 +254,8 @@ pub async fn fsck_with_options(
     }
 
     let errors = fsck.errors();
-    let warnings = fsck.warnings();
+    result.warnings = fsck.take_warnings();
+    let warnings = result.warnings.len();
     if errors > 0 || (fsck.options.fail_on_warning && warnings > 0) {
         Err(anyhow!("Fsck encountered {} errors, {} warnings", errors, warnings))
     } else {
@@ -311,7 +316,8 @@ pub async fn fsck_volume_with_options(
         .await?;
 
     let errors = fsck.errors();
-    let warnings = fsck.warnings();
+    result.warnings = fsck.take_warnings();
+    let warnings = result.warnings.len();
     if errors > 0 || (fsck.options.fail_on_warning && warnings > 0) {
         Err(anyhow!("Volume fsck encountered {} errors, {} warnings", errors, warnings))
     } else {
@@ -326,22 +332,167 @@ pub async fn fsck_volume_with_options(
     }
 }
 
+enum RepairOutcome {
+    Repaired,
+    PartiallyRepaired,
+    NoAction,
+}
+
+async fn repair_quota_usage(
+    store: &ObjectStore,
+    key_data: ObjectKeyData,
+    (stored_bytes, stored_nodes): (i64, i64),
+    (used_bytes, used_nodes): (i64, i64),
+) -> Result<RepairOutcome, Error> {
+    let store_id = store.store_object_id();
+    let clamp_delta = |used: i64, stored: i64| -> (i64, bool) {
+        (used.saturating_sub(stored), used.checked_sub(stored).is_none())
+    };
+    let (bytes, bytes_clamped) = clamp_delta(used_bytes, stored_bytes);
+    let (nodes, nodes_clamped) = clamp_delta(used_nodes, stored_nodes);
+    let partial = bytes_clamped || nodes_clamped;
+    if partial {
+        warn!(
+            store_id,
+            key_data:?,
+            stored_bytes,
+            stored_nodes,
+            used_bytes,
+            used_nodes;
+            "Quota repair delta exceeded i64; applying maximum adjustment"
+        );
+    }
+
+    let mut transaction = store.new_transaction(lock_keys![], Options::default()).await?;
+    transaction.merge_bytes_and_nodes(
+        store_id,
+        ObjectKey { object_id: store.root_directory_object_id(), data: key_data },
+        BytesAndNodes { bytes, nodes },
+    );
+    transaction.commit().await?;
+    Ok(if partial { RepairOutcome::PartiallyRepaired } else { RepairOutcome::Repaired })
+}
+
+async fn repair_orphaned_keys(store: &ObjectStore, object_id: u64) -> Result<RepairOutcome, Error> {
+    let store_id = store.store_object_id();
+    let mut transaction = store
+        .new_transaction(lock_keys![LockKey::object(store_id, object_id)], Options::default())
+        .await?;
+
+    // Re-verify under the object lock that no live Object record exists and that an orphaned Keys
+    // record is still present before tombstoning only the Keys key (which preserves object_count).
+    if store.tree().exists(&ObjectKey::object(object_id)).await?
+        || !store.tree().exists(&ObjectKey::keys(object_id)).await?
+    {
+        return Ok(RepairOutcome::NoAction);
+    }
+
+    transaction.add(
+        store_id,
+        Mutation::replace_or_insert_object(ObjectKey::keys(object_id), ObjectValue::None),
+    );
+    transaction.commit().await?;
+    Ok(RepairOutcome::Repaired)
+}
+
+async fn repair_warning(
+    store: &ObjectStore,
+    warning: &FsckWarning,
+) -> Result<RepairOutcome, Error> {
+    let store_id = store.store_object_id();
+    match warning {
+        FsckWarning::ProjectUsageInconsistent(warn_store_id, project_id, stored, used)
+            if *warn_store_id == store_id =>
+        {
+            repair_quota_usage(store, ObjectKeyData::project_usage(*project_id), *stored, *used)
+                .await
+        }
+        FsckWarning::OrphanedKeys(warn_store_id, object_id) if *warn_store_id == store_id => {
+            repair_orphaned_keys(store, *object_id).await
+        }
+        _ => Ok(RepairOutcome::NoAction),
+    }
+}
+
+/// Best-effort repair of repairable `FsckWarning`s on `store` (when mounted writable).
+/// Callers must ensure exclusive access (no concurrent writers) to `store` while repairing.
+/// Unrecognized warnings are ignored; individual repair failures (e.g. `NoSpace`) are logged and
+/// stop further repairs. Re-lock failures are also logged rather than failing the check.
+pub async fn repair_warnings(
+    store: &Arc<ObjectStore>,
+    crypt: Option<Arc<dyn Crypt>>,
+    warnings: &[FsckWarning],
+) {
+    if warnings.is_empty() || store.filesystem().options().read_only {
+        return;
+    }
+
+    let store_id = store.store_object_id();
+    // Unlocks even if no warnings are actionable; avoiding that isn't worth the extra complexity
+    // for an edge case.
+    let was_locked = store.is_locked();
+    if was_locked {
+        let Some(crypt) = crypt else {
+            warn!(store_id; "Cannot repair warnings on locked store without crypt");
+            return;
+        };
+        // If we're unlocking for repair, don't perform background processing of the graveyard,
+        // we're going to have exclusive access until we lock it again.
+        if let Err(error) = store.unlock_without_reap(crypt).await {
+            warn!(store_id, error:?; "Failed to unlock store for warning repair");
+            return;
+        }
+    } else if !store.can_flush_unlocked() {
+        warn!(store_id; "Cannot repair warnings on store that is not unlocked for writing");
+        return;
+    }
+
+    let mut repaired = 0usize;
+    let mut partially_repaired = 0usize;
+    for warning in warnings {
+        match repair_warning(store, warning).await {
+            Ok(RepairOutcome::Repaired) => repaired += 1,
+            Ok(RepairOutcome::PartiallyRepaired) => partially_repaired += 1,
+            Ok(RepairOutcome::NoAction) => {}
+            Err(error) => {
+                warn!(
+                    store_id,
+                    repaired,
+                    partially_repaired,
+                    error:?;
+                    "Failed to repair fsck warning"
+                );
+                break;
+            }
+        }
+    }
+
+    if repaired > 0 || partially_repaired > 0 {
+        info!(store_id, repaired, partially_repaired; "Repaired fsck warnings");
+    }
+
+    if was_locked {
+        if let Err(error) = store.lock().await {
+            warn!(store_id, error:?; "Failed to re-lock store after warning repair");
+        }
+    }
+}
+
 struct Fsck<'a> {
     options: &'a FsckOptions<'a>,
     // A list of allocations generated based on all extents found across all scanned object stores.
     allocations: Arc<SkipListLayer<AllocatorKey, AllocatorValue>>,
     errors: AtomicU64,
-    warnings: AtomicU64,
+    warnings: Mutex<Vec<FsckWarning>>,
 }
 
 impl<'a> Fsck<'a> {
     fn new(options: &'a FsckOptions<'a>) -> Self {
         Fsck {
             options,
-            // TODO(https://fxbug.dev/294067702): fix magic number
-            allocations: SkipListLayer::new(2048),
+            allocations: SkipListLayer::new(),
             errors: AtomicU64::new(0),
-            warnings: AtomicU64::new(0),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -356,8 +507,8 @@ impl<'a> Fsck<'a> {
         self.errors.load(Ordering::Relaxed)
     }
 
-    fn warnings(&self) -> u64 {
-        self.warnings.load(Ordering::Relaxed)
+    fn take_warnings(&self) -> Vec<FsckWarning> {
+        std::mem::take(&mut *self.warnings.lock())
     }
 
     fn assert<V>(&self, res: Result<V, Error>, error: FsckFatal) -> Result<V, Error> {
@@ -369,8 +520,8 @@ impl<'a> Fsck<'a> {
     }
 
     fn warning(&self, error: FsckWarning) -> Result<(), Error> {
-        (self.options.on_error)(&FsckIssue::Warning(error));
-        self.warnings.fetch_add(1, Ordering::Relaxed);
+        (self.options.on_error)(&FsckIssue::Warning(error.clone()));
+        self.warnings.lock().push(error);
         Ok(())
     }
 
@@ -563,12 +714,13 @@ impl<'a> Fsck<'a> {
         let mut observed_owner_allocated_bytes = BTreeMap::new();
         let mut extra_allocations: Vec<errors::Allocation> = vec![];
         let bs = filesystem.block_size();
+        let device_size = filesystem.device().size();
         let mut previous_allocation_end = 0;
         while let Some(allocation) = stored_allocations.get() {
             let r = &allocation.key.device_range;
             if !bs.is_aligned(r) {
                 self.error(FsckError::MisalignedAllocation(allocation.into()))?;
-            } else if r.start >= r.end {
+            } else if r.start >= r.end || r.end > device_size {
                 self.error(FsckError::MalformedAllocation(allocation.into()))?;
             }
             let owner_object_id = match allocation.value {
@@ -625,8 +777,6 @@ impl<'a> Fsck<'a> {
             }
             try_join!(stored_allocations.advance(), observed_allocations.advance())?;
         }
-        let device_size =
-            filesystem.device().block_count() * filesystem.device().block_size() as u64;
         if previous_allocation_end < device_size {
             let size = device_size - previous_allocation_end;
             result.fragmentation.free_space

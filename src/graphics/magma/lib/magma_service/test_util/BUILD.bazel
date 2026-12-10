@@ -49,3 +49,36 @@ fx_cc_library(
     deps = ["//src/graphics/magma:msd"],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "platform_device_helper",
+    hdrs = ["platform_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-arm-mali:__pkg__",
+        "//src/graphics/magma/lib/magma_service/sys_driver/tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "platform_pci_device_helper",
+    hdrs = ["platform_pci_device_helper.h"],
+    includes = ["../../.."],
+    public_configs = ["//src/graphics/magma:src_config"],
+    visibility = [
+        "//src/graphics/drivers/msd-intel-gen/tests/unit_tests:__pkg__",
+        "//src/graphics/magma/tests/unit_tests:__pkg__",
+    ],
+    deps = [
+        "//src/graphics/magma/lib/magma/platform:device_dfv2",
+        "//src/graphics/magma/lib/magma/util:macros",
+    ],
+    alwayslink = True,
+)

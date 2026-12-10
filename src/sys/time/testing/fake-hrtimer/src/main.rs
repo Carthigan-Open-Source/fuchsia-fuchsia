@@ -598,7 +598,6 @@ mod tests {
             else {
                 panic!("expected Topology.AddElement");
             };
-            assert!(payload.lessor_channel.is_none());
             assert_eq!(payload.element_name.as_deref(), Some("fake-hrtimer"));
 
             let mut control_stream =

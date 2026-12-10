@@ -28,12 +28,8 @@
 
 namespace aml_usb_phy {
 
-constexpr auto kRegisterBanks = 5;
+constexpr auto kRegisterBanks = 4;
 constexpr auto kRegisterCount = 2048;
-
-// Number of MMIO banks the test driver exposes. Boards without the sleep MMIO (Astro, Sherlock,
-// and VIM3) provide one fewer bank than Nelson.
-uint32_t g_mmio_bank_count = kRegisterBanks;
 
 class FakeMmio {
  public:
@@ -83,7 +79,7 @@ class TestAmlUsbPhyDevice : public AmlUsbPhyDevice {
 
  private:
   zx::result<fdf::MmioBuffer> MapMmio(fdf::PDev& pdev, uint32_t idx) override {
-    if (idx >= g_mmio_bank_count) {
+    if (idx >= kRegisterBanks) {
       return zx::error(ZX_ERR_OUT_OF_RANGE);
     }
     return zx::ok(mmio_[idx].mmio());
@@ -95,15 +91,21 @@ class TestAmlUsbPhyDevice : public AmlUsbPhyDevice {
 class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
  public:
   // If `dml_metadata` is true, provides the metadata that DML boards generate instead of the
-  // legacy FIDL table. If `has_sleep_mmio` is false, configures the environment like boards that
-  // provide neither the sleep MMIO nor the `register-power` parent.
-  void Init(const zx::interrupt& interrupt, bool dml_metadata = false, bool has_sleep_mmio = true) {
-    has_sleep_mmio_ = has_sleep_mmio;
+  // legacy FIDL table. Non-Nelson boards omit `register-power` and `register-ao-rti`.
+  void Init(const zx::interrupt& interrupt, bool dml_metadata = false,
+            std::optional<std::string_view> board_name = "nelson") {
+    is_nelson_ = board_name == "nelson";
     zx::interrupt duplicate;
     ASSERT_OK(interrupt.duplicate(ZX_RIGHT_SAME_RIGHTS, &duplicate));
     std::map<uint32_t, zx::interrupt> irqs;
     irqs[0] = std::move(duplicate);
-    pdev_.SetConfig({.irqs = std::move(irqs)});
+    fdf_fake::FakePDev::Config pdev_config{
+        .irqs = std::move(irqs),
+    };
+    if (board_name.has_value()) {
+      pdev_config.board_info = {{.board_name = std::string(*board_name)}};
+    }
+    pdev_.SetConfig(std::move(pdev_config));
 
     static constexpr fuchsia_hardware_usb_phy::AmlogicPhyType kPhyType =
         fuchsia_hardware_usb_phy::AmlogicPhyType::kG12A;
@@ -130,7 +132,7 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
           pdev_.AddFidlMetadata(fuchsia_hardware_usb_phy::Metadata::kSerializableName, kMetadata));
     }
 
-    if (has_sleep_mmio) {
+    if (is_nelson_) {
       // Reset writes issued by PowerOn().
       registers_.ExpectWrite<uint32_t>(RESET1_LEVEL_OFFSET,
                                        aml_registers::USB_RESET1_REGISTER_UNKNOWN_1_MASK, 0);
@@ -153,6 +155,14 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
     power_registers_.SetMask<uint32_t>(aml_registers::HHI_MEM_PD_REG0_OFFSET,
                                        aml_registers::USB_PHY_POWER_MEM_PD_MASK);
     power_registers_.SetRegister<uint32_t>(aml_registers::HHI_MEM_PD_REG0_OFFSET, 0xffff'ffff);
+
+    ao_rti_registers_.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                        aml_registers::USB_PHY_AO_RTI_POWER_MASK);
+    ao_rti_registers_.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                            0xffff'ffff);
+    ao_rti_registers_.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                        aml_registers::USB_PHY_AO_RTI_POWER_MASK);
+    ao_rti_registers_.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET, 0xffff'ffff);
   }
 
   zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
@@ -172,11 +182,20 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
       }
     }
 
-    if (has_sleep_mmio_) {
-      zx::result result = to_driver_vfs.AddService<fuchsia_hardware_registers::Service>(
-          power_registers_.GetInstanceHandler(), "register-power");
-      if (result.is_error()) {
-        return result.take_error();
+    if (is_nelson_) {
+      {
+        zx::result result = to_driver_vfs.AddService<fuchsia_hardware_registers::Service>(
+            power_registers_.GetInstanceHandler(), "register-power");
+        if (result.is_error()) {
+          return result.take_error();
+        }
+      }
+      {
+        zx::result result = to_driver_vfs.AddService<fuchsia_hardware_registers::Service>(
+            ao_rti_registers_.GetInstanceHandler(), "register-ao-rti");
+        if (result.is_error()) {
+          return result.take_error();
+        }
       }
     }
 
@@ -185,6 +204,7 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
 
   mock_registers::MockRegisters& registers() { return registers_; }
   fake_registers::FakeRegisters& power_registers() { return power_registers_; }
+  fake_registers::FakeRegisters& ao_rti_registers() { return ao_rti_registers_; }
 
   static constexpr uint32_t kXhciGlobalId = 0x12345678;
   static constexpr uint32_t kDwc2GlobalId = 0x9abcdef0;
@@ -220,9 +240,11 @@ class AmlUsbPhyTestEnvironment : public fdf_testing::Environment {
   }
 
   fdf_fake::FakePDev pdev_;
-  bool has_sleep_mmio_ = true;
+  bool is_nelson_ = true;
   mock_registers::MockRegisters registers_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
   fake_registers::FakeRegisters power_registers_{fdf::Dispatcher::GetCurrent()->async_dispatcher()};
+  fake_registers::FakeRegisters ao_rti_registers_{
+      fdf::Dispatcher::GetCurrent()->async_dispatcher()};
 };
 
 class AmlUsbPhyTestConfig {
@@ -445,53 +467,153 @@ TEST_F(AmlUsbPhyTest, PowerOnSequencesMemPd) {
   });
 }
 
-TEST(AmlUsbPhyPowerFailureTest, PowerRegistersGetMasksErrorFailsStart) {
-  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
-  zx::interrupt interrupt;
-  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
-  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
-    env.Init(interrupt);
-    env.power_registers().InjectGetMasksError(ZX_ERR_INTERNAL);
+TEST_F(AmlUsbPhyTest, PowerOnSequencesAoRti) {
+  driver_test().RunInEnvironmentTypeContext([](AmlUsbPhyTestEnvironment& env) {
+    const auto writes = env.ao_rti_registers().writes();
+    ASSERT_EQ(writes.size(), 8u);
+
+    auto expect_sleep_write = [](const auto& write, uint32_t usb, uint32_t pci, uint32_t ge2d) {
+      EXPECT_EQ(write.offset, aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+      EXPECT_EQ(write.mask, aml_registers::USB_PHY_AO_RTI_POWER_MASK);
+      EXPECT_EQ(write.value, AO_RTI_GEN_PWR_SLEEP0::Get()
+                                 .FromValue(0)
+                                 .set_usb_comb_power_off(usb)
+                                 .set_pci_comb_power_off(pci)
+                                 .set_ge2d_power_off(ge2d)
+                                 .reg_value());
+    };
+    auto expect_iso_write = [](const auto& write, uint32_t usb, uint32_t pci, uint32_t ge2d) {
+      EXPECT_EQ(write.offset, aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET);
+      EXPECT_EQ(write.mask, aml_registers::USB_PHY_AO_RTI_POWER_MASK);
+      EXPECT_EQ(write.value, AO_RTI_GEN_PWR_ISO0::Get()
+                                 .FromValue(0)
+                                 .set_usb_comb_isolation_enable(usb)
+                                 .set_pci_comb_isolation_enable(pci)
+                                 .set_ge2d_isolation_enable(ge2d)
+                                 .reg_value());
+    };
+
+    expect_sleep_write(writes[0], 0, 1, 1);
+    expect_iso_write(writes[1], 0, 1, 1);
+    expect_sleep_write(writes[2], 0, 0, 1);
+    expect_iso_write(writes[3], 0, 0, 1);
+    expect_sleep_write(writes[4], 0, 0, 0);
+    expect_iso_write(writes[5], 0, 0, 0);
+    expect_iso_write(writes[6], 0, 0, 1);
+    expect_sleep_write(writes[7], 0, 0, 1);
+
+    constexpr uint32_t kNonUsbBits = ~aml_registers::USB_PHY_AO_RTI_POWER_MASK;
+    const uint32_t final_sleep_val =
+        env.ao_rti_registers().GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+    EXPECT_EQ(
+        final_sleep_val,
+        kNonUsbBits | AO_RTI_GEN_PWR_SLEEP0::Get().FromValue(0).set_ge2d_power_off(1).reg_value());
+
+    const uint32_t final_iso_val =
+        env.ao_rti_registers().GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET);
+    EXPECT_EQ(final_iso_val,
+              kNonUsbBits |
+                  AO_RTI_GEN_PWR_ISO0::Get().FromValue(0).set_ge2d_isolation_enable(1).reg_value());
   });
-  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_INTERNAL);
 }
 
-class AmlUsbPhyNoSleepMmioTest : public testing::Test {
- public:
-  void SetUp() override { g_mmio_bank_count = kRegisterBanks - 1; }
-  void TearDown() override { g_mmio_bank_count = kRegisterBanks; }
-};
+TEST(AmlUsbPhyPowerFailureTest, RegisterErrorFailsStart) {
+  struct TestCase {
+    const char* name;
+    void (*inject)(AmlUsbPhyTestEnvironment&, zx_status_t);
+    zx_status_t status;
+    size_t expected_power_writes;
+    size_t expected_ao_rti_writes;
+  };
+  constexpr TestCase kCases[] = {
+      {
+          .name = "power_registers_get_masks",
+          .inject = [](AmlUsbPhyTestEnvironment& env, zx_status_t status) {
+            env.power_registers().InjectGetMasksError(status);
+          },
+          .status = ZX_ERR_INTERNAL,
+          .expected_power_writes = 0,
+          .expected_ao_rti_writes = 0,
+      },
+      {
+          .name = "ao_rti_registers_get_masks",
+          .inject = [](AmlUsbPhyTestEnvironment& env, zx_status_t status) {
+            env.ao_rti_registers().InjectGetMasksError(status);
+          },
+          .status = ZX_ERR_INTERNAL,
+          .expected_power_writes = 0,
+          .expected_ao_rti_writes = 0,
+      },
+      {
+          .name = "power_registers_write",
+          .inject = [](AmlUsbPhyTestEnvironment& env, zx_status_t status) {
+            env.power_registers().InjectNextWriteError(status);
+          },
+          .status = ZX_ERR_IO,
+          .expected_power_writes = 1,
+          .expected_ao_rti_writes = 1,
+      },
+      {
+          .name = "ao_rti_registers_write",
+          .inject = [](AmlUsbPhyTestEnvironment& env, zx_status_t status) {
+            env.ao_rti_registers().InjectNextWriteError(status);
+          },
+          .status = ZX_ERR_IO,
+          .expected_power_writes = 0,
+          .expected_ao_rti_writes = 1,
+      },
+  };
 
-TEST_F(AmlUsbPhyNoSleepMmioTest, StartsWithoutPowerRegister) {
-  fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
-  zx::interrupt interrupt;
-  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
-  driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
-    env.Init(interrupt, /*dml_metadata=*/false, /*has_sleep_mmio=*/false);
-  });
-  ASSERT_OK(driver_test.StartDriver());
-
-  driver_test.runtime().RunUntil([&]() {
-    return driver_test.RunInNodeContext<bool>(
-        [](auto& node) { return node.children().size() == 1; });
-  });
-
-  ASSERT_OK(driver_test.StopDriver());
-  driver_test.RunInEnvironmentTypeContext([](AmlUsbPhyTestEnvironment& env) {
-    EXPECT_OK(env.registers().VerifyAll());
-    EXPECT_TRUE(env.power_registers().writes().empty());
-  });
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+    zx::interrupt interrupt;
+    ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+    driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+      env.Init(interrupt);
+      tc.inject(env, tc.status);
+    });
+    EXPECT_STATUS(driver_test.StartDriver(), tc.status);
+    driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+      EXPECT_EQ(env.power_registers().writes().size(), tc.expected_power_writes);
+      EXPECT_EQ(env.ao_rti_registers().writes().size(), tc.expected_ao_rti_writes);
+    });
+  }
 }
 
-TEST(AmlUsbPhyPowerFailureTest, PowerRegistersWriteErrorFailsStart) {
+TEST(AmlUsbPhyPowerFailureTest, GetBoardInfoErrorFailsStart) {
   fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
   zx::interrupt interrupt;
   ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
   driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
-    env.Init(interrupt);
-    env.power_registers().InjectNextWriteError(ZX_ERR_IO);
+    env.Init(interrupt, /*dml_metadata=*/false, std::nullopt);
   });
-  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_IO);
+  EXPECT_STATUS(driver_test.StartDriver(), ZX_ERR_NOT_SUPPORTED);
+}
+
+TEST(AmlUsbPhyNonNelsonTest, StartsWithoutPowerOrAoRtiRegisters) {
+  for (std::string_view board_name : {"astro", "sherlock", "vim3"}) {
+    SCOPED_TRACE(board_name);
+    fdf_testing::BackgroundDriverTest<AmlUsbPhyTestConfig> driver_test;
+    zx::interrupt interrupt;
+    ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &interrupt));
+    driver_test.RunInEnvironmentTypeContext([&](AmlUsbPhyTestEnvironment& env) {
+      env.Init(interrupt, /*dml_metadata=*/false, board_name);
+    });
+    ASSERT_OK(driver_test.StartDriver());
+
+    driver_test.runtime().RunUntil([&]() {
+      return driver_test.RunInNodeContext<bool>(
+          [](auto& node) { return node.children().size() == 1; });
+    });
+
+    ASSERT_OK(driver_test.StopDriver());
+    driver_test.RunInEnvironmentTypeContext([](AmlUsbPhyTestEnvironment& env) {
+      EXPECT_OK(env.registers().VerifyAll());
+      EXPECT_TRUE(env.power_registers().writes().empty());
+      EXPECT_TRUE(env.ao_rti_registers().writes().empty());
+    });
+  }
 }
 
 }  // namespace aml_usb_phy

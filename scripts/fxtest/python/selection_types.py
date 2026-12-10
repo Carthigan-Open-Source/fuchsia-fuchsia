@@ -8,15 +8,15 @@ This functionality is refactored to a separate module to avoid
 circular dependencies between events and selection logic.
 """
 
+import dataclasses
+import itertools
 import random
-import typing
-from dataclasses import dataclass, field
 
 import args
 from test_list_file import Test
 
 
-@dataclass
+@dataclasses.dataclass
 class MatchGroup:
     """Description of one set of properties that must match a test for selection.
 
@@ -33,13 +33,13 @@ class MatchGroup:
     """
 
     # Set of names to match. "Name" matches are the most permissive.
-    names: typing.Set[str] = field(default_factory=set)
+    names: set[str] = dataclasses.field(default_factory=set)
 
     # Set of package names to match. The package field must be a match.
-    packages: typing.Set[str] = field(default_factory=set)
+    packages: set[str] = dataclasses.field(default_factory=set)
 
     # Set of component names to match. The component field must be a match.
-    components: typing.Set[str] = field(default_factory=set)
+    components: set[str] = dataclasses.field(default_factory=set)
 
     def __str__(self) -> str:
         """Create a human-readable representation of this match group.
@@ -51,15 +51,16 @@ class MatchGroup:
         Returns:
             str: The copy/pasteable command line representing this group.
         """
-        elements = (
-            list(self.names)
-            + [f"--package {p}" for p in self.packages]
-            + [f"--component {c}" for c in self.components]
+        return " --and ".join(
+            itertools.chain(
+                sorted(self.names),
+                (f"--package {p}" for p in sorted(self.packages)),
+                (f"--component {c}" for c in sorted(self.components)),
+            )
         )
-        return " --and ".join(elements)
 
 
-@dataclass
+@dataclasses.dataclass
 class TestSelections:
     """Return value for test selection.
 
@@ -70,8 +71,8 @@ class TestSelections:
     # The list of tests selected, ordered by presence in tests.json.
     selected: list[Test]
 
-    # Tests that were selected but will not be run due to flags.
-    # (e.g. --count)
+    # Tests that were selected but will not be run due to flags
+    # (e.g. --limit, --offset) or omitted fuzzy matches.
     selected_but_not_run: list[Test]
 
     # The best score calculated for each test in tests.json, including non-selected tests.
@@ -90,7 +91,7 @@ class TestSelections:
         Returns:
             bool: True if a test that requires a device is selected, False otherwise.
         """
-        return any([entry.needs_device() for entry in self.selected])
+        return any(entry.needs_device() for entry in self.selected)
 
     def needs_package_server(self) -> bool:
         """Determine if this set of test selections has any tests
@@ -99,7 +100,7 @@ class TestSelections:
         Returns:
             bool: True if a test that requires a package server is selected, False otherwise.
         """
-        return any([entry.needs_package_server() for entry in self.selected])
+        return any(entry.needs_package_server() for entry in self.selected)
 
     def has_e2e_test(self) -> bool:
         """Determine if this set of test selections has any host-driven device tests.
@@ -107,18 +108,20 @@ class TestSelections:
         Returns:
             bool: True if a host-driven device test is selected, False otherwise.
         """
-        return any([entry.is_e2e_test() for entry in self.selected])
+        return any(entry.is_e2e_test() for entry in self.selected)
 
     def apply_flags(self, flags: args.Flags) -> None:
         """Mutate the set of selected tests based on flags.
 
         Args:
-            flags (args.Flags): The flags to apply to these selections.
+            flags: The flags to apply to these selections.
         """
         if flags.random:
             random.shuffle(self.selected)
-        self.selected_but_not_run.extend(self.selected[: flags.offset])
-        self.selected = self.selected[flags.offset :]
+        offset = max(0, flags.offset)
+        self.selected_but_not_run.extend(self.selected[:offset])
+        self.selected = self.selected[offset:]
         if flags.limit is not None:
-            self.selected_but_not_run.extend(self.selected[flags.limit :])
-            self.selected = self.selected[: flags.limit]
+            limit = max(0, flags.limit)
+            self.selected_but_not_run.extend(self.selected[limit:])
+            self.selected = self.selected[:limit]

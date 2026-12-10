@@ -400,6 +400,7 @@ def unit_test_build_flags_test_suite(name):
 
     expected_ut_flags = [
         "//build/config/fuchsia:maybe_scudo_default_options",
+        "//build/config:default_variant_executable_deps",
         ":ut_bf_custom_flag",
     ]
     unexpected_ut_flags = [":ut_bf_disabled_flag"]

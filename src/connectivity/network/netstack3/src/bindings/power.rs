@@ -27,6 +27,7 @@ pub(crate) use element::InternalPowerElement;
 
 use crate::bindings::BindingsCtx;
 use crate::bindings::power::element::InternalLease;
+use crate::bindings::timers::WakeTimerSuspendHandle;
 use crate::bindings::util::ResultExt;
 use crate::bindings::waker::WakeGroups;
 
@@ -111,6 +112,7 @@ impl PowerWorker {
         self,
         suspend_blocker_stream: impl Stream<Item = fpower_system::SuspendBlockerRequestStream>,
         wake_groups: WakeGroups<BindingsCtx>,
+        wake_timers: WakeTimerSuspendHandle,
     ) {
         let Self { work_stream, suspension_control } = self;
 
@@ -151,6 +153,7 @@ impl PowerWorker {
         let mut worker_state = PowerWorkerInner {
             suspension_control,
             wake_groups,
+            wake_timers,
             state: SuspensionState::Active,
             lessors: Default::default(),
         };
@@ -249,6 +252,7 @@ async fn open_suspension_blocker()
 struct PowerWorkerInner {
     suspension_control: SuspensionBlockControl,
     wake_groups: WakeGroups<BindingsCtx>,
+    wake_timers: WakeTimerSuspendHandle,
     state: SuspensionState,
     lessors: HashMap<InternalLessor, Option<InternalLease>>,
 }
@@ -275,7 +279,7 @@ impl PowerWorkerInner {
         impl Future<Output = ()> + use<>,
         (BadSuspensionStateError, fpower_system::SuspendBlockerBeforeSuspendResponder),
     > {
-        let Self { suspension_control, wake_groups, state, lessors } = self;
+        let Self { suspension_control, wake_groups, wake_timers, state, lessors } = self;
         match state {
             s @ SuspensionState::Suspended | s @ SuspensionState::PendingSuspension(_) => {
                 return Err((s.to_err(), responder));
@@ -288,12 +292,17 @@ impl PowerWorkerInner {
         for lease in lessors.values_mut() {
             *lease = None;
         }
-        Ok(futures::future::join(suspension_control.suspend(), wake_groups.suspend())
-            .map(|((), ())| ()))
+        Ok(futures::future::join3(
+            suspension_control.suspend(),
+            wake_groups.suspend(),
+            wake_timers.suspend(),
+        )
+        .map(|((), (), ())| ()))
     }
 
     fn resume_requested(&mut self) -> Result<(), BadSuspensionStateError> {
-        let Self { suspension_control: _, wake_groups: _, state, lessors: _ } = self;
+        let Self { suspension_control: _, wake_groups: _, wake_timers: _, state, lessors: _ } =
+            self;
         match state {
             s @ SuspensionState::PendingSuspension(_) | s @ SuspensionState::Active => {
                 return Err(s.to_err());
@@ -305,7 +314,7 @@ impl PowerWorkerInner {
     }
 
     fn resume(&mut self) {
-        let Self { suspension_control, wake_groups, state, lessors } = self;
+        let Self { suspension_control, wake_groups, wake_timers: _, state, lessors } = self;
         *state = SuspensionState::Active;
         wake_groups.resume();
         // Allow suspension blocks to be acquired again.
@@ -317,7 +326,8 @@ impl PowerWorkerInner {
     }
 
     fn suspension_complete(&mut self) {
-        let Self { suspension_control: _, wake_groups: _, state, lessors: _ } = self;
+        let Self { suspension_control: _, wake_groups: _, wake_timers: _, state, lessors: _ } =
+            self;
         let prev = std::mem::replace(state, SuspensionState::Suspended);
         match prev {
             SuspensionState::PendingSuspension(responder) => {
@@ -438,11 +448,15 @@ mod tests {
     use std::task::Poll;
 
     use assert_matches::assert_matches;
+    use fidl_fuchsia_time_alarms as falarms;
     use fixture::fixture;
     use fuchsia_async as fasync;
+    use netstack3_core::WakeTimer;
 
     use crate::bindings::power::element::InternalPowerElement;
     use crate::bindings::power::suspension_block::SuspensionGuard;
+    use crate::bindings::time::BootStackTime;
+    use crate::bindings::timers::TimerDispatcher;
     use crate::bindings::waker::testutils::{
         TestWakeGroup, assert_wake_signal_clear, assert_wake_signal_set,
     };
@@ -454,6 +468,13 @@ mod tests {
 
     impl FakeDeps {
         fn new(wake_groups: WakeGroups<BindingsCtx>) -> (Self, PowerWorkerSink, fasync::Task<()>) {
+            Self::new_with_wake_timers(wake_groups, WakeTimerSuspendHandle::new_closed_for_test())
+        }
+
+        fn new_with_wake_timers(
+            wake_groups: WakeGroups<BindingsCtx>,
+            wake_timers: WakeTimerSuspendHandle,
+        ) -> (Self, PowerWorkerSink, fasync::Task<()>) {
             let (worker, sink) = PowerWorker::new(false);
             let (proxy, stream) =
                 fidl::endpoints::create_proxy_and_stream::<fpower_system::SuspendBlockerMarker>();
@@ -462,7 +483,7 @@ mod tests {
             let fake_deps = FakeDeps { suspend_blocker_sink, suspend_blocker: proxy };
             let task = fasync::Task::spawn(
                 worker
-                    .run(suspend_blocker_stream, wake_groups)
+                    .run(suspend_blocker_stream, wake_groups, wake_timers)
                     .map(|()| panic!("worker finished unexpectedly")),
             );
             (fake_deps, sink, task)
@@ -587,6 +608,49 @@ mod tests {
         exec.run_singlethreaded(deps.suspend_blocker.after_resume()).expect("after resume");
         group.run_until_stalled(&mut exec);
         assert_wake_signal_set(group.token());
+    }
+
+    #[test]
+    fn before_suspend_waits_for_wake_timer_setup() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (alarms_proxy, mut alarms_stream) =
+            fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+        let dispatcher = TimerDispatcher::<(), WakeTimer>::default();
+        let scope = fasync::Scope::new_with_name("power_wake_timer_test");
+        let (_handle, wake_timers) =
+            dispatcher.spawn_wake(scope.as_handle(), Some(alarms_proxy), |(), _| {});
+        let (deps, _sink, _task) =
+            FakeDeps::new_with_wake_timers(WakeGroups::default(), wake_timers);
+
+        let mut timer = dispatcher.new_timer(());
+        let deadline = BootStackTime::new(fasync::BootInstant::from_nanos(10));
+        assert_eq!(timer.schedule(deadline), None);
+
+        // BeforeSuspend must wait until the WakeAlarms server signals
+        // NotifySetupDone for the pending wake timer.
+        let mut before_suspend = pin!(deps.suspend_blocker.before_suspend());
+        assert_matches!(exec.run_until_stalled(&mut before_suspend), Poll::Pending);
+
+        let req = match exec.run_until_stalled(&mut alarms_stream.next()) {
+            Poll::Ready(Some(Ok(req))) => req,
+            other => panic!("expected SetAndWait request, got {other:?}"),
+        };
+        let (setup_event, _responder) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait {
+                mode: falarms::SetMode::NotifySetupDone(event),
+                responder,
+                ..
+            } => (event, responder)
+        );
+        assert_matches!(exec.run_until_stalled(&mut before_suspend), Poll::Pending);
+
+        setup_event.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
+        assert_matches!(exec.run_until_stalled(&mut before_suspend), Poll::Ready(Ok(())));
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        assert_matches!(exec.run_until_stalled(&mut pin!(scope)), Poll::Ready(()));
     }
 
     // Tests that receiving unexpected signals from PF still allows us to march

@@ -13,12 +13,14 @@
 #define TP_DWARF_REGNO 36 // TPIDR_EL0
 #define SCSP_DWARF_REGNO shadow_call_sp
 
-// Save the 3rd and 4th arguments in call-saved registers.
+// Save the 3rd, 4th, and 5th arguments in call-saved registers.
 .macro save_arguments
   mov x19, x2
   .cfi_undefined x19
   mov x20, x3
   .cfi_undefined x20
+  mov x21, x4
+  .cfi_undefined x21
 .endm
 
 .macro prepare_for_jump
@@ -45,9 +47,11 @@
   // Move saved arguments into place.
   mov x1, x19
   mov x2, x20
+  mov x3, x21
   // Clear those registers just to keep tidy outermost call-saved state.
   mov x19, xzr
   mov x20, xzr
+  mov x21, xzr
 .endm
 
 .macro tail target
@@ -59,12 +63,14 @@
 #define TP_DWARF_REGNO tp
 #define SCSP_DWARF_REGNO shadow_call_sp
 
-// Save the 3rd and 4th arguments in call-saved registers.
+// Save the 3rd, 4th, and 5th arguments in call-saved registers.
 .macro save_arguments
   mv s1, a2
   .cfi_undefined s1
   mv s2, a3
   .cfi_undefined s2
+  mv s3, a4
+  .cfi_undefined s3
 .endm
 
 .macro prepare_for_jump
@@ -92,45 +98,50 @@
   // Move saved arguments into place.
   mv a1, s1
   mv a2, s2
+  mv a3, s3
   // Clear those registers just to keep tidy outermost call-saved state.
   mv s1, zero
   mv s2, zero
+  mv s3, zero
 .endm
 
 #elif defined(__x86_64__)
 
 #define TP_DWARF_REGNO %fs.base
 
-// Save the 3rd and 4th arguments in call-saved registers.
+// Save the 3rd, 4th, and 5th arguments in call-saved registers.
 .macro save_arguments
   mov %rdx, %r12
   .cfi_undefined %r12
   mov %rcx, %r13
   .cfi_undefined %r13
+  mov %r8, %r14
+  .cfi_undefined %r14
 .endm
 
 .macro prepare_for_jump
   // Install the new stack pointer.  It's already aligned to 16 bytes.  Until
-  // the tail call the original CFA will be found in %rcx.  This frame's CFI
+  // the tail call the original CFA will be found in %r8.  This frame's CFI
   // will only ever be used when stepping through startup.  The tail call will
-  // clobber %rcx, but unwinding will never reach here to want its value.
-  mov %rsp, %rcx
+  // clobber %r8, but unwinding will never reach here to want its value.
+  mov %rsp, %r8
   mov %rdx, %rsp
-  .cfi_def_cfa_register %rcx
+  .cfi_def_cfa_register %r8
 
   // Move all the arguments into place.
   mov %rax, %rdi
   mov %r12, %rsi
   mov %r13, %rdx
+  mov %r14, %rcx
 
   // After .epilogue.fp (%rsp) points to the original return address,
-  // but that %rsp value is now in %rcx instead.
-  mov (%rcx), %rax
+  // but that %rsp value is now in %r8 instead.
+  mov (%r8), %rax
 
-  // Clear scratch registers just to keep tidy outermost call-saved state.
+  // Clear call-saved registers just to keep tidy outermost call-saved state.
   xor %r12, %r12
-  xor %r12, %r12
-  xor %rcx, %rcx
+  xor %r13, %r13
+  xor %r14, %r14
 
   // First pretend to push the zero return address that _start would have seen
   // on the original stack.  Then pretend to be the _start prologue and chain
@@ -139,8 +150,8 @@
   // is still unrelated to the current CFA.)  Finally, pretend to be _start's
   // call instruction.  This all simulates exactly what _start is presumed to
   // have done, but on the new stack.
-  mov %rcx, -2 * 8(%rsp)
-  mov %rcx, -1 * 8(%rsp)
+  mov %r12, -2 * 8(%rsp)
+  mov %r12, -1 * 8(%rsp)
   // At the end of these three instructions, it's as if _start had done these:
   sub $3 * 8, %rsp              // _start: push %rbp
   lea 8(%rsp), %rbp             //         mov %rsp, %rbp

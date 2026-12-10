@@ -8,12 +8,16 @@
 use crate::fuchsia::directory::FxDirectory;
 use crate::fuchsia::node::FxNode;
 use crate::fuchsia::volume::FxVolume;
-use anyhow::{Error, anyhow, ensure};
+use anyhow::{Error, anyhow, bail, ensure};
 use fuchsia_merkle::Hash;
-use futures::TryStreamExt;
 use fxfs::blob_metadata::{BlobMetadata, FxfsBlobMetadataExt};
 use fxfs::errors::FxfsError;
-use fxfs::object_store::{AttributeId, ExtentValue, ObjectDescriptor, StoreObjectHandle};
+use fxfs::lsm_tree::Query;
+use fxfs::lsm_tree::types::{ItemRef, LayerIterator};
+use fxfs::object_store::{
+    AttributeId, AttributeKey, ExtentValue, ObjectDescriptor, ObjectKey, ObjectKeyData,
+    ObjectValue, StoreObjectHandle,
+};
 use fxfs_macros::ToWeakNode;
 use mapping::Extent as MappingExtent;
 use std::sync::Arc;
@@ -55,73 +59,119 @@ impl FxBlob {
         Arc::new(Self { handle, open_count: AtomicUsize::new(0) })
     }
 
-    /// Validates the blob's metadata and returns its uncompressed size, stored size, and the
-    /// extents mapping logical offsets to device offsets for both data and merkle attributes.
+    /// Returns the blob's uncompressed size, stored size, and the extents mapping logical offsets
+    /// to device offsets for both data and merkle attributes.
     pub async fn get_mapping_info(&self, merkle_root: Hash) -> Result<BlobMappingInfo, Error> {
-        let stored_size = self
-            .handle
-            .store()
-            .get_attribute_size(self.handle.object_id(), AttributeId::DATA)
-            .await?;
-        let metadata = BlobMetadata::read_from(&self.handle).await?;
-        let uncompressed_size = metadata.format.uncompressed_size().unwrap_or(stored_size);
+        enum BlobMetadataAttr {
+            Absent,
+            Legacy,
+            Inline(u64),
+        }
 
-        // Check the uncompressed size of the blob against the number of merkle leaves. This only
-        // ensures that the uncompressed size lands within the same merkle block as the true
-        // uncompressed size. To fully validate the uncompressed size requires reading in the last
-        // merkle block and verifying it.
-        let expect_merkle_hashes = if uncompressed_size <= fuchsia_merkle::BLOCK_SIZE as u64 {
-            0
-        } else {
-            uncompressed_size.div_ceil(fuchsia_merkle::BLOCK_SIZE as u64)
+        let object_id = self.handle.object_id();
+        let mut stored_size = None;
+        let mut blob_metadata_attr = BlobMetadataAttr::Absent;
+        // TODO(https://fxbug.dev/535489428): Remove use of vec here.
+        let mut data = Vec::new();
+        let mut merkle = Vec::new();
+
+        {
+            let tree = self.handle.store().tree();
+            let layer_set = tree.layer_set();
+            let mut merger = layer_set.merger();
+            let mut iter = merger
+                .query(Query::FullRange(&ObjectKey::attribute(
+                    object_id,
+                    AttributeId::DATA,
+                    AttributeKey::Attribute,
+                )))
+                .await?;
+
+            while let Some(ItemRef {
+                key: ObjectKey { object_id: id, data: ObjectKeyData::Attribute(attr_id, attr_key) },
+                value,
+                ..
+            }) = iter.get()
+            {
+                if *id != object_id || *attr_id > AttributeId::BLOB_METADATA {
+                    break;
+                }
+                match (*attr_id, attr_key) {
+                    (AttributeId::DATA, AttributeKey::Attribute) => match value {
+                        ObjectValue::Attribute { size, .. } => stored_size = Some(*size),
+                        ObjectValue::None => {}
+                        _ => bail!(FxfsError::Inconsistent),
+                    },
+                    (AttributeId::BLOB_METADATA, AttributeKey::Attribute) => {
+                        blob_metadata_attr = match value {
+                            ObjectValue::BlobMetadataAttribute { uncompressed_size, .. } => {
+                                BlobMetadataAttr::Inline(*uncompressed_size)
+                            }
+                            ObjectValue::Attribute { .. } => BlobMetadataAttr::Legacy,
+                            ObjectValue::None => BlobMetadataAttr::Absent,
+                            _ => bail!(FxfsError::Inconsistent),
+                        };
+                    }
+                    (
+                        AttributeId::DATA | AttributeId::BLOB_METADATA,
+                        AttributeKey::Extent(extent),
+                    ) => match value {
+                        ObjectValue::Extent(ExtentValue::Some { device_offset, .. }) => {
+                            let dest =
+                                if *attr_id == AttributeId::DATA { &mut data } else { &mut merkle };
+                            dest.push(
+                                MappingExtent::try_new(extent.0.clone(), Some(*device_offset))
+                                    .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
+                            );
+                        }
+                        ObjectValue::Extent(ExtentValue::None) => {}
+                        _ => bail!(FxfsError::Inconsistent),
+                    },
+                    _ => {}
+                }
+                iter.advance().await?;
+            }
+        }
+
+        let stored_size = stored_size.ok_or(FxfsError::NotFound)?;
+        let uncompressed_size = match blob_metadata_attr {
+            BlobMetadataAttr::Inline(uncompressed_size) => {
+                ensure!(!merkle.is_empty(), FxfsError::IntegrityError);
+                uncompressed_size
+            }
+            BlobMetadataAttr::Absent => {
+                ensure!(merkle.is_empty(), FxfsError::Inconsistent);
+                ensure!(
+                    stored_size <= fuchsia_merkle::BLOCK_SIZE as u64,
+                    FxfsError::IntegrityError
+                );
+                stored_size
+            }
+            // Legacy blobs store plain `ObjectValue::Attribute` without an inline uncompressed
+            // size.
+            BlobMetadataAttr::Legacy => {
+                let (metadata, uncompressed_size) =
+                    BlobMetadata::read_with_uncompressed_size(&self.handle).await?;
+                let uncompressed_size = uncompressed_size.unwrap_or(stored_size);
+                let expect_merkle_hashes = if uncompressed_size <= fuchsia_merkle::BLOCK_SIZE as u64
+                {
+                    0
+                } else {
+                    uncompressed_size.div_ceil(fuchsia_merkle::BLOCK_SIZE as u64)
+                };
+                ensure!(
+                    metadata.merkle_leaves.len() as u64 == expect_merkle_hashes,
+                    FxfsError::IntegrityError
+                );
+                uncompressed_size
+            }
         };
-        ensure!(
-            metadata.merkle_leaves.len() as u64 == expect_merkle_hashes,
-            FxfsError::IntegrityError
-        );
 
         // Fully validate the empty blob and its size.
         ensure!(
             (uncompressed_size == 0) == (merkle_root == EMPTY_BLOB_HASH),
             FxfsError::IntegrityError
         );
-
-        let tree = &self.handle.store().tree();
-        let layer_set = tree.layer_set();
-
-        // Query data extents
-        let mut merger = layer_set.merger();
-        let stream = self.handle.extent_stream(&mut merger, AttributeId::DATA).await?;
-
-        // TODO(https://fxbug.dev/535489428): Remove use of vec here.
-        let data = stream
-            .try_filter_map(|(logical_range, extent_value)| async move {
-                match extent_value {
-                    ExtentValue::Some { device_offset, .. } => Ok(Some(
-                        MappingExtent::try_new(logical_range, Some(device_offset))
-                            .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
-                    )),
-                    ExtentValue::None => Ok(None),
-                }
-            })
-            .try_collect()
-            .await?;
-
-        // Query Merkle extents
-        let mut merger = layer_set.merger();
-        let stream = self.handle.extent_stream(&mut merger, AttributeId::BLOB_METADATA).await?;
-        let merkle = stream
-            .try_filter_map(|(logical_range, extent_value)| async move {
-                match extent_value {
-                    ExtentValue::Some { device_offset, .. } => Ok(Some(
-                        MappingExtent::try_new(logical_range, Some(device_offset))
-                            .map_err(|_| anyhow!(FxfsError::Inconsistent))?,
-                    )),
-                    ExtentValue::None => Ok(None),
-                }
-            })
-            .try_collect()
-            .await?;
 
         Ok(BlobMappingInfo { uncompressed_size, stored_size, data, merkle })
     }
@@ -194,9 +244,11 @@ mod tests {
     use blob_writer::BlobWriter;
     use delivery_blob::compression::CompressionAlgorithm;
     use delivery_blob::{CompressionMode, Type1Blob};
-    use fxfs::blob_metadata::BlobFormat;
+    use fxfs::blob_metadata::{BlobFormat, BlobFormatV64, BlobMetadataV64};
     use fxfs::object_handle::{ObjectHandle, WriteObjectHandle};
-    use fxfs::object_store::{HandleOptions, ObjectStore};
+    use fxfs::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
+    use fxfs::object_store::{DataObjectHandle, HandleOptions, ObjectStore};
+    use fxfs::serialized_types::{Version, Versioned as _};
     use fxfs_make_blob_image::FxBlobBuilder;
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
@@ -204,6 +256,47 @@ mod tests {
 
     const BLOCK_SIZE: u64 = fuchsia_merkle::BLOCK_SIZE as u64;
     const CHUNK_SIZE: usize = 32 * 1024;
+
+    // Writes a legacy pre-v66 `AttributeId::BLOB_METADATA` record (v64 payload stored under plain
+    // `ObjectValue::Attribute` rather than `ObjectValue::BlobMetadataAttribute`) so
+    // `get_mapping_info` takes its legacy `BlobMetadata::read_with_uncompressed_size` path.
+    async fn write_legacy_metadata(
+        handle: &DataObjectHandle<FxVolume>,
+        metadata: &BlobMetadata,
+        uncompressed_size: u64,
+    ) {
+        let legacy = BlobMetadataV64 {
+            merkle_leaves: metadata.merkle_leaves.clone(),
+            format: match &metadata.format {
+                BlobFormat::Uncompressed => BlobFormatV64::Uncompressed,
+                BlobFormat::ChunkedZstd { chunk_size, compressed_offsets } => {
+                    BlobFormatV64::ChunkedZstd {
+                        uncompressed_size,
+                        chunk_size: *chunk_size,
+                        compressed_offsets: compressed_offsets.clone(),
+                    }
+                }
+                BlobFormat::ChunkedLz4 { chunk_size, compressed_offsets } => {
+                    BlobFormatV64::ChunkedLz4 {
+                        uncompressed_size,
+                        chunk_size: *chunk_size,
+                        compressed_offsets: compressed_offsets.clone(),
+                    }
+                }
+                BlobFormat::ChunkedLz4WithRawChunks { chunk_size, compressed_offsets } => {
+                    BlobFormatV64::ChunkedLz4WithRawChunks {
+                        uncompressed_size,
+                        chunk_size: *chunk_size,
+                        compressed_offsets: compressed_offsets.clone(),
+                    }
+                }
+            },
+        };
+        let mut buf = Vec::new();
+        Version { major: 64, minor: 0 }.serialize_into(&mut buf).expect("serialize version failed");
+        legacy.serialize_into(&mut buf).expect("serialize v64 metadata failed");
+        handle.write_attr(AttributeId::BLOB_METADATA, &buf).await.expect("write_attr failed");
+    }
 
     #[fuchsia::test(threads = 10)]
     async fn test_empty_blob() {
@@ -354,44 +447,51 @@ mod tests {
     async fn test_blob_invalid_uncompressed_size() {
         let fixture = new_blob_fixture().await;
 
-        // 1. A single-block blob (uncompressed_size <= BLOCK_SIZE) should have 0 merkle leaves in
-        // metadata. If metadata contains 1 leaf (even if it equals the root hash), opening fails.
+        // 1. A legacy single-block blob (uncompressed_size <= BLOCK_SIZE) with 1 merkle leaf in
+        // metadata must fail to open with IntegrityError.
         {
             let data = vec![0xaa; BLOCK_SIZE as usize];
             let hash = fixture.write_blob(&data, CompressionMode::Never).await;
             let handle = fixture.get_blob_handle(&hash.to_string()).await;
-            BlobMetadata { merkle_leaves: vec![hash.into()], format: BlobFormat::Uncompressed }
-                .write_to(&handle)
-                .await
-                .expect("write_to failed");
+            write_legacy_metadata(
+                &handle,
+                &BlobMetadata {
+                    merkle_leaves: vec![hash.into()],
+                    format: BlobFormat::Uncompressed,
+                },
+                data.len() as u64,
+            )
+            .await;
             let blob = fixture.get_blob(hash).await.expect("get_blob failed");
             let err =
                 blob.get_mapping_info(hash).await.err().expect("get_mapping_info should fail");
             assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::IntegrityError));
         }
 
-        // 2. A multi-block compressed blob (uncompressed_size > BLOCK_SIZE) with 0 merkle leaves in
-        // metadata must fail to open with IntegrityError.
+        // 2. A legacy multi-block compressed blob (uncompressed_size > BLOCK_SIZE) with 0 merkle
+        // leaves in metadata must fail to open with IntegrityError.
         {
             let data = vec![0xbb; (BLOCK_SIZE * 2) as usize];
             let hash = fixture.write_blob(&data, CompressionMode::Always).await;
             let handle = fixture.get_blob_handle(&hash.to_string()).await;
             let mut metadata = BlobMetadata::read_from(&handle).await.expect("read_from failed");
             metadata.merkle_leaves.clear();
-            metadata.write_to(&handle).await.expect("write_to failed");
+            write_legacy_metadata(&handle, &metadata, data.len() as u64).await;
             let blob = fixture.get_blob(hash).await.expect("get_blob failed");
             let err =
                 blob.get_mapping_info(hash).await.err().expect("get_mapping_info should fail");
             assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::IntegrityError));
         }
 
-        // 3. A multi-block blob whose uncompressed size disagrees with the number of merkle leaves
-        // (even when merkle_leaves validly hashes to the merkle root) must fail with
+        // 3. A legacy multi-block blob whose uncompressed size disagrees with the number of merkle
+        // leaves (even when merkle_leaves validly hashes to the merkle root) must fail with
         // IntegrityError.
         {
             let data = vec![0xcc; (BLOCK_SIZE * 2) as usize];
             let hash = fixture.write_blob(&data, CompressionMode::Never).await;
             let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let metadata = BlobMetadata::read_from(&handle).await.expect("read_from failed");
+            write_legacy_metadata(&handle, &metadata, data.len() as u64).await;
             handle.truncate(BLOCK_SIZE * 3).await.expect("truncate failed");
             let blob = fixture.get_blob(hash).await.expect("get_blob failed");
             let err =
@@ -422,6 +522,258 @@ mod tests {
             let err =
                 blob.get_mapping_info(hash).await.err().expect("get_mapping_info should fail");
             assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::IntegrityError));
+        }
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_get_mapping_info_inline_and_legacy_blob_metadata() {
+        let fixture = new_blob_fixture().await;
+
+        // Compressed blob writes `ObjectValue::BlobMetadataAttribute` and `get_mapping_info`
+        // returns `uncompressed_size` purely from the LSM tree without deserialising disk bytes.
+        {
+            let data = vec![0x42u8; (BLOCK_SIZE * 4) as usize];
+            let hash = fixture.write_blob(&data, CompressionMode::Always).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+
+            let value = handle
+                .store()
+                .tree()
+                .find_value(&ObjectKey::attribute(
+                    handle.object_id(),
+                    AttributeId::BLOB_METADATA,
+                    AttributeKey::Attribute,
+                ))
+                .await
+                .expect("find_value failed")
+                .expect("BLOB_METADATA attribute should exist");
+            assert_matches!(
+                value,
+                ObjectValue::BlobMetadataAttribute { uncompressed_size, .. }
+                    if uncompressed_size == data.len() as u64
+            );
+
+            // Overwrite the attribute payload with unparsable bytes while preserving
+            // `BlobMetadataAttribute` so any unexpected `BlobMetadata::read_from` would fail.
+            handle
+                .write_blob_metadata_attr(b"not-valid-blob-metadata", data.len() as u64)
+                .await
+                .expect("write_blob_metadata_attr failed");
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
+            assert_eq!(info.uncompressed_size, data.len() as u64);
+            assert!(info.stored_size < data.len() as u64);
+            assert!(!info.data.is_empty());
+            assert!(!info.merkle.is_empty());
+        }
+
+        // Uncompressed blob > BLOCK_SIZE also writes `ObjectValue::BlobMetadataAttribute`.
+        {
+            let data = vec![0x77u8; (BLOCK_SIZE * 2) as usize];
+            let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            handle
+                .write_blob_metadata_attr(b"not-valid-blob-metadata", data.len() as u64)
+                .await
+                .expect("write_blob_metadata_attr failed");
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
+            assert_eq!(info.uncompressed_size, data.len() as u64);
+            assert_eq!(info.stored_size, data.len() as u64);
+        }
+
+        // Legacy compressed blob (plain `ObjectValue::Attribute`) falls back to reading
+        // `BlobMetadata` from disk and still returns the true `uncompressed_size`.
+        {
+            let data = vec![0x99u8; (BLOCK_SIZE * 4) as usize];
+            let hash = fixture.write_blob(&data, CompressionMode::Always).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let metadata = BlobMetadata::read_from(&handle).await.expect("read_from failed");
+            write_legacy_metadata(&handle, &metadata, data.len() as u64).await;
+
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let info = blob.get_mapping_info(hash).await.expect("get_mapping_info failed");
+            assert_eq!(info.uncompressed_size, data.len() as u64);
+            assert!(info.stored_size < data.len() as u64);
+        }
+
+        fixture.close().await;
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_get_mapping_info_rejects_inconsistent_blob_metadata_extents() {
+        let fixture = new_blob_fixture().await;
+
+        // `BlobMetadataAttribute` with empty `BLOB_METADATA` extents must fail with
+        // `IntegrityError` rather than emitting an inconsistent zero-metadata mapping.
+        {
+            let data = vec![0x11u8; 500];
+            let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let store = handle.store();
+            let attr_key = ObjectKey::attribute(
+                handle.object_id(),
+                AttributeId::BLOB_METADATA,
+                AttributeKey::Attribute,
+            );
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    attr_key.clone(),
+                    ObjectValue::BlobMetadataAttribute {
+                        size: 0,
+                        uncompressed_size: BLOCK_SIZE * 4,
+                    },
+                ),
+            );
+            txn.commit().await.expect("commit failed");
+
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let err = blob
+                .get_mapping_info(hash)
+                .await
+                .err()
+                .expect("get_mapping_info should fail with empty merkle extents");
+            assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::IntegrityError));
+
+            // Restore the attribute so teardown fsck stays clean.
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(attr_key, ObjectValue::None),
+            );
+            txn.commit().await.expect("commit failed");
+        }
+
+        // Absent `BLOB_METADATA` attribute with stray `BLOB_METADATA` extents must fail with
+        // `Inconsistent`.
+        {
+            let data = vec![0x22u8; (BLOCK_SIZE * 4) as usize];
+            let hash = fixture.write_blob(&data, CompressionMode::Always).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let store = handle.store();
+            let attr_key = ObjectKey::attribute(
+                handle.object_id(),
+                AttributeId::BLOB_METADATA,
+                AttributeKey::Attribute,
+            );
+            let orig_attr = store
+                .tree()
+                .find_value(&attr_key)
+                .await
+                .expect("find_value failed")
+                .expect("BLOB_METADATA attribute should exist");
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(attr_key.clone(), ObjectValue::None),
+            );
+            txn.commit().await.expect("commit failed");
+
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let err = blob
+                .get_mapping_info(hash)
+                .await
+                .err()
+                .expect("get_mapping_info should fail with stray merkle extents");
+            assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::Inconsistent));
+
+            // Restore the original attribute so teardown fsck stays clean.
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(attr_key, orig_attr),
+            );
+            txn.commit().await.expect("commit failed");
+        }
+
+        // Absent `BLOB_METADATA` attribute on a multi-block blob (`stored_size > BLOCK_SIZE`) must
+        // fail immediately with `IntegrityError`.
+        {
+            let data = vec![0x33u8; BLOCK_SIZE as usize];
+            let hash = fixture.write_blob(&data, CompressionMode::Never).await;
+            let handle = fixture.get_blob_handle(&hash.to_string()).await;
+            let store = handle.store();
+            let data_attr_key = ObjectKey::attribute(
+                handle.object_id(),
+                AttributeId::DATA,
+                AttributeKey::Attribute,
+            );
+            let orig_data_attr = store
+                .tree()
+                .find_value(&data_attr_key)
+                .await
+                .expect("find_value failed")
+                .expect("DATA attribute should exist");
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(
+                    data_attr_key.clone(),
+                    ObjectValue::attribute(BLOCK_SIZE + 1, false),
+                ),
+            );
+            txn.commit().await.expect("commit failed");
+
+            let blob = fixture.get_blob(hash).await.expect("get_blob failed");
+            let err =
+                blob.get_mapping_info(hash).await.err().expect(
+                    "get_mapping_info should fail for multi-block blob without BLOB_METADATA",
+                );
+            assert_matches!(err.downcast_ref::<FxfsError>(), Some(FxfsError::IntegrityError));
+
+            // Restore the original DATA attribute so teardown fsck stays clean.
+            let mut txn = store
+                .filesystem()
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            txn.add(
+                store.store_object_id(),
+                Mutation::replace_or_insert_object(data_attr_key, orig_data_attr),
+            );
+            txn.commit().await.expect("commit failed");
         }
 
         fixture.close().await;

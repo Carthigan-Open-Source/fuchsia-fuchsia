@@ -515,9 +515,7 @@ impl<'a> Node<'a> {
                 && !addr.is_unicast_link_local()
                 && !mesh_local_prefix.contains(&net_types::ip::Ipv6Addr::from(*addr))
         };
-        realm::wait_for_ipv6_address(&self.realm, LOWPAN_INTERFACE_NAME, is_omr)
-            .await
-            .unwrap_or_else(|e| panic!("waiting for {:?}'s OMR address: {e:?}", self.name))
+        realm::wait_for_ipv6_address(&self.realm, LOWPAN_INTERFACE_NAME, is_omr).await
     }
 
     /// Waits until the node has a network identity with a mesh-local prefix, e.g. once it has

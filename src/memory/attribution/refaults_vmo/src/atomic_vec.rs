@@ -26,6 +26,9 @@ pub trait Overflow: private::Sealed + Default {
     /// Returns the word at `index`, counted from the first word past the initial allocation,
     /// allocating it if needed, or `None` if the vector cannot grow.
     fn word(&self, index: u64) -> Option<&AtomicU64>;
+
+    /// Returns the word at `index` if already allocated, without growing the vector.
+    fn get_word(&self, index: u64) -> Option<&AtomicU64>;
 }
 
 /// Overflow for a bit vector that cannot grow. See [`Overflow`].
@@ -36,6 +39,10 @@ impl private::Sealed for NoOverflow {}
 
 impl Overflow for NoOverflow {
     fn word(&self, _index: u64) -> Option<&AtomicU64> {
+        None
+    }
+
+    fn get_word(&self, _index: u64) -> Option<&AtomicU64> {
         None
     }
 }
@@ -71,6 +78,18 @@ impl Overflow for Growable {
             }
             next = &segment.next;
         }
+    }
+
+    fn get_word(&self, mut index: u64) -> Option<&AtomicU64> {
+        let mut next = &self.head;
+        while let Some(segment) = next.get() {
+            match segment.words.get(index as usize) {
+                Some(word) => return Some(word),
+                None => index -= segment.words.len() as u64,
+            }
+            next = &segment.next;
+        }
+        None
     }
 }
 
@@ -128,6 +147,27 @@ impl<O: Overflow> AtomicBitVec<O> {
         counter.into()
     }
 
+    /// Clears the bits between `start_bit` (included) and `end_bit` (excluded) in any already
+    /// allocated words without growing the vector.
+    pub fn clear_range(&self, start_bit: u64, end_bit: u64) {
+        if start_bit >= end_bit {
+            return;
+        }
+
+        let mut current_bit = start_bit;
+        while current_bit < end_bit {
+            let current_word_index = current_bit / BITS;
+            let Some(word) = self.get_word(current_word_index) else {
+                break;
+            };
+            let current_word_start_bit = current_word_index * BITS;
+            let mask =
+                Self::get_mask(current_bit % BITS, min(end_bit - current_word_start_bit, BITS));
+            word.fetch_and(!mask, Ordering::Relaxed);
+            current_bit = current_word_start_bit + BITS;
+        }
+    }
+
     /// Copy the first `nbits` bits. Test only.
     pub fn to_vec(&self, nbits: u64) -> Vec<bool> {
         let fetch = |bit: u64| {
@@ -143,6 +183,14 @@ impl<O: Overflow> AtomicBitVec<O> {
         match self.storage.get(index as usize) {
             Some(word) => word,
             None => self.overflow_word(index - self.storage.len() as u64),
+        }
+    }
+
+    /// Returns the word at `index` if already allocated, without growing the vector.
+    fn get_word(&self, index: u64) -> Option<&AtomicU64> {
+        match self.storage.get(index as usize) {
+            Some(word) => Some(word),
+            None => self.overflow.get_word(index - self.storage.len() as u64),
         }
     }
 
@@ -271,6 +319,53 @@ mod tests {
 
         // Bits outside of the range were not touched.
         assert_eq!(vec.test_and_set_range(0, 60), 0);
+    }
+
+    #[test]
+    fn test_clear_range() {
+        let vec = AtomicBitVec::<NoOverflow>::new(200);
+        assert_eq!(vec.test_and_set_range(0, 150), 0);
+
+        // Empty range is a no-op.
+        vec.clear_range(50, 50);
+        vec.clear_range(60, 50);
+        assert_eq!(vec.test_and_set_range(0, 150), 150);
+
+        // Clear a sub-range within a single word, preserving bits before and after it.
+        vec.clear_range(10, 20);
+        assert_eq!(vec.test_and_set_range(0, 10), 10);
+        assert_eq!(vec.test_and_set_range(20, 64), 44);
+        assert_eq!(vec.test_and_set_range(10, 20), 0);
+
+        // Clear a range spanning multiple words and ending mid-word, preserving bits after end_bit.
+        vec.clear_range(60, 130);
+        assert_eq!(vec.test_and_set_range(0, 60), 60);
+        assert_eq!(vec.test_and_set_range(130, 150), 20);
+        assert_eq!(vec.test_and_set_range(60, 130), 0);
+
+        // Clear a range spanning multiple words and past the allocated storage without panicking.
+        vec.clear_range(60, 1000);
+        assert_eq!(vec.test_and_set_range(0, 60), 60);
+        assert_eq!(vec.test_and_set_range(60, 150), 0);
+    }
+
+    #[test]
+    fn test_clear_range_growable() {
+        let vec = AtomicBitVec::<Growable>::new(64);
+
+        // Clearing past the initial allocation does not allocate overflow segments.
+        vec.clear_range(0, 1000);
+        assert!(vec.overflow.head.get().is_none());
+
+        // Grow across segments, then clear a tail range.
+        assert_eq!(vec.test_and_set_range(0, 200), 0);
+        assert!(vec.overflow.head.get().is_some());
+        vec.clear_range(100, 1000);
+
+        // Bits 0..100 remain set; bits 100..200 were cleared and can be set fresh.
+        assert_eq!(vec.test_and_set_range(0, 100), 100);
+        assert_eq!(vec.test_and_set_range(100, 200), 0);
+        assert_eq!(vec.test_and_set_range(100, 200), 100);
     }
 
     #[test]

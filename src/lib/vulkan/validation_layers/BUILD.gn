@@ -10,6 +10,7 @@ import(
 # can simply depend on to get the Vulkan validation layers loadable modules
 # and JSON configuration files properly installed.
 
+# LINT.IfChange(validation_layers)
 # Create a resource() target for each JSON configuration file to install
 # under data/ in final packages.
 _all_resources = []
@@ -27,3 +28,4 @@ foreach(resource, vulkan_validation_layers.resources) {
 group("validation_layers") {
   deps = vulkan_validation_layers.public_deps + _all_resources
 }
+# LINT.ThenChange(//src/lib/vulkan/validation_layers/BUILD.bazel:validation_layers)

@@ -94,10 +94,6 @@ if (is_host) {
       "//src/developer/ffx/core:lib",
       "//third_party/rust_crates:argh",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }
 if (is_host) {
@@ -125,9 +121,5 @@ if (is_host) {
              "//third_party/rust_crates:pretty_assertions",
              "//third_party/rust_crates:serde_json",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

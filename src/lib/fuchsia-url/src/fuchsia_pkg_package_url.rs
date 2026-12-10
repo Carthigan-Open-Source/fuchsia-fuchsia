@@ -8,7 +8,7 @@ use crate::{FuchsiaPkgAbsolutePackageUrl, RelativePackageUrl, UrlParts};
 /// A URL locating a Fuchsia package. Can be either absolute or relative.
 /// See `FuchsiaPkgAbsolutePackageUrl` and `RelativePackageUrl` for more details.
 /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FuchsiaPkgPackageUrl {
     Absolute(FuchsiaPkgAbsolutePackageUrl),
     Relative(RelativePackageUrl),
@@ -23,6 +23,32 @@ impl FuchsiaPkgPackageUrl {
         } else {
             Self::Relative(RelativePackageUrl::from_parts(parts)?)
         })
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let (absolute, relative) = match self {
+            Self::Absolute(absolute) => (Some(absolute), None),
+            Self::Relative(relative) => (None, Some(relative)),
+        };
+        absolute
+            .into_iter()
+            .flat_map(FuchsiaPkgAbsolutePackageUrl::canonical_bytes)
+            .chain(relative.into_iter().flat_map(|relative| relative.as_ref().bytes()))
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form, so absolute and relative URLs are
+/// interleaved.
+impl Ord for FuchsiaPkgPackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgPackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

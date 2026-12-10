@@ -19,7 +19,8 @@
 namespace elfldltl {
 
 // elfldltl::LoadInfoMutableMemory is an adapter providing mutation methods of
-// the Memory API (see Store and StoreAdd <lib/elfldltl/memory.h>) representing
+// the Memory API (see StoreAddress, StoreAddAddress, StoreValue, and
+// StoreAddValue in <lib/elfldltl/memory.h>) representing
 // a module image described by elfldltl::LoadInfo (see <lib/elfldltl/load.h>).
 // This Memory API object can be used to apply relocations via the interfaces
 // in <lib/elfldltl/link.h>.
@@ -101,18 +102,34 @@ class LoadInfoMutableMemory {
   // These are the Memory API methods for mutable memory.
   // See <lib/elfldltl/memory.h> for the API specification.
 
-  template <typename T, typename U>
-  bool Store(size_type ptr, U value) {
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddress(size_type ptr, U value) {
     auto store = [ptr, value](auto& memory) -> bool {
-      return memory.template Store<T>(ptr, value);
+      return memory.template StoreAddress<T>(ptr, value);
     };
     return OnMemory<T>(ptr, store);
   }
 
-  template <typename T, typename U>
-  bool StoreAdd(size_type ptr, U value) {
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddAddress(size_type ptr, U value) {
     auto store = [ptr, value](auto& memory) -> bool {
-      return memory.template StoreAdd<T>(ptr, value);
+      return memory.template StoreAddAddress<T>(ptr, value);
+    };
+    return OnMemory<T>(ptr, store);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreValue(size_type ptr, U value) {
+    auto store = [ptr, value](auto& memory) -> bool {
+      return memory.template StoreValue<T>(ptr, value);
+    };
+    return OnMemory<T>(ptr, store);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddValue(size_type ptr, U value) {
+    auto store = [ptr, value](auto& memory) -> bool {
+      return memory.template StoreAddValue<T>(ptr, value);
     };
     return OnMemory<T>(ptr, store);
   }
@@ -120,10 +137,10 @@ class LoadInfoMutableMemory {
   // The ReadArray methods are provided here as well, and not only for Memory
   // API completeness.  The primary expected use of the adapter is for applying
   // relocations.  Some (DT_REL) relocation cases need to fetch the in-place
-  // addend and examine its value, rather than just using StoreAdd.  These
+  // addend and examine its value, rather than just using StoreAdd*.  These
   // "read-only" methods have the same copy-on-first-reference behavior as the
   // mutation methods, since in the expected use a ReadArray call will always
-  // be followed shortly by a Store call anyway.
+  // be followed shortly by a Store* call anyway.
 
   template <typename T>
   std::optional<std::span<const T>> ReadArray(size_type address, size_type count) {

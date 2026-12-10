@@ -83,10 +83,7 @@ rustc_binary(
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
     link_deps = _BIN_COMMON_LINK_DEPS + [
-        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
-        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
-        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
-        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+        "//src/devices/bin/driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = _BIN_COMMON_DEPS,
@@ -100,10 +97,7 @@ rustc_binary(
     edition = "2024",
     link_deps = _BIN_COMMON_LINK_DEPS + [
         "//src/memory/heapdump/instrumentation:autobind",
-        # In GN, //sdk/lib/driver/component/rust and runtime/rust/env transitively
-        # provide //src/devices/bin/driver_runtime; in Bazel they link the ABI stub
-        # //src/devices/lib/driver:driver_runtime, so package the real shared lib.
-        "//src/devices/bin/driver_runtime",  # @bazel2gn:skip
+        "//src/devices/bin/driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = _BIN_COMMON_DEPS,
@@ -139,10 +133,7 @@ fx_component_manifest(
 fx_component(
     name = "component",
     compiled_manifest = ":component_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm:__pkg__",
-        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [":bin_packaged"],
 )
 
@@ -156,11 +147,7 @@ fx_component_manifest(
 fx_component(
     name = "next_component",
     compiled_manifest = ":next_component_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm:__pkg__",
-        "//src/devices/block/drivers/usb-mass-storage:__pkg__",
-        "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [":bin_packaged"],
 )
 

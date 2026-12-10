@@ -4,7 +4,6 @@
 
 #include <assert.h>
 #include <lib/zx/channel.h>
-#include <lib/zx/event.h>
 #include <lib/zx/exception.h>
 #include <lib/zx/handle.h>
 #include <lib/zx/job.h>
@@ -18,10 +17,12 @@
 #include <zircon/process.h>
 #include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/exception.h>
+#include <zircon/syscalls/object.h>
 #include <zircon/syscalls/policy.h>
 #include <zircon/syscalls/port.h>
 
 #include <iterator>
+#include <optional>
 
 #include <fbl/algorithm.h>
 #include <mini-process/mini-process.h>
@@ -54,13 +55,13 @@ zx::process MakeTestProcess(const zx::job& job, zx::thread* out_thread, zx_handl
       return zx::process();
   }
 
-  zx::event event;
-  status = zx::event::create(0u, &event);
+  zx::vmar vmar_dup;
+  status = vmar.duplicate(ZX_RIGHT_SAME_RIGHTS, &vmar_dup);
   if (status != ZX_OK)
     return zx::process();
 
   auto thr = thread.release();
-  status = start_mini_process_etc(proc.get(), thr, vmar.get(), event.release(), true, ctrl);
+  status = start_mini_process_etc(proc.get(), thr, vmar.get(), vmar_dup.release(), true, ctrl);
   if (status != ZX_OK)
     return zx::process();
 
@@ -166,7 +167,7 @@ TEST(JobPolicyTest, InvalidCallsAbsV1) { InvalidCalls(ZX_JOB_POL_ABSOLUTE, ZX_PO
 TEST(JobPolicyTest, InvalidCallsRelV1) { InvalidCalls(ZX_JOB_POL_RELATIVE, ZX_POL_OVERRIDE_DENY); }
 
 void CheckInvokingPolicyHelper(zx_policy_basic_v2_t* pol, uint32_t pol_count, uint32_t minip_cmd,
-                               zx_status_t expect_cmd_status) {
+                               zx_status_t expect_cmd_status, uint64_t data = 0) {
   auto job = MakeJob();
   ASSERT_OK(job.set_policy(ZX_JOB_POL_ABSOLUTE, ZX_JOB_POL_BASIC_V2, pol, pol_count));
 
@@ -175,7 +176,10 @@ void CheckInvokingPolicyHelper(zx_policy_basic_v2_t* pol, uint32_t pol_count, ui
   ASSERT_TRUE(proc.is_valid());
   ASSERT_NE(ctrl, ZX_HANDLE_INVALID);
   zx_handle_t obj = ZX_HANDLE_INVALID;
-  EXPECT_EQ(mini_process_cmd(ctrl, minip_cmd, &obj), expect_cmd_status);
+  EXPECT_EQ(mini_process_cmd(ctrl, minip_cmd, &obj, data), expect_cmd_status);
+  if (obj != ZX_HANDLE_INVALID) {
+    EXPECT_OK(zx_handle_close(obj));
+  }
   if (expect_cmd_status == ZX_ERR_PEER_CLOSED) {
     // We expected the process to be terminated. Verify that it was due to policy.
     ASSERT_OK(proc.wait_one(ZX_TASK_TERMINATED, zx::time::infinite(), nullptr));
@@ -192,9 +196,9 @@ void CheckInvokingPolicyHelper(zx_policy_basic_v2_t* pol, uint32_t pol_count, ui
 }
 
 // Checks that executing the given mini-process.h command (|minip_cmd|) produces the given result
-// (|expect_cmd_status|) when the given policy is in force.
+// (|expect_cmd_status|) when the given policy is in force. |data| is passed to the command.
 void CheckInvokingPolicy(zx_policy_basic_v1_t* pol, uint32_t pol_count, uint32_t minip_cmd,
-                         zx_status_t expect_cmd_status) {
+                         zx_status_t expect_cmd_status, uint64_t data = 0) {
   ASSERT_LE(pol_count, 3u);
   zx_policy_basic_v2_t actual_pol[3] = {};
 
@@ -206,13 +210,13 @@ void CheckInvokingPolicy(zx_policy_basic_v1_t* pol, uint32_t pol_count, uint32_t
   // Launch check with ZX_POL_OVERRIDE_DENY and with ZX_POL_OVERRIDE_ALLOW. The outcome
   // should be the same.
 
-  CheckInvokingPolicyHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status);
+  CheckInvokingPolicyHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status, data);
 
   for (uint32_t ix = 0; ix != pol_count; ++ix) {
     actual_pol[ix].flags = ZX_POL_OVERRIDE_ALLOW;
   }
 
-  CheckInvokingPolicyHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status);
+  CheckInvokingPolicyHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status, data);
 }
 
 TEST(JobPolicyTest, EnforceDenyEvent) {
@@ -267,6 +271,141 @@ TEST(JobPolicyTest, TestAllowAmbientExecutable) {
   zx_policy_basic_v1_t policy[] = {{ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_ACTION_ALLOW}};
   CheckInvokingPolicy(policy, static_cast<uint32_t>(std::size(policy)),
                       MINIP_CMD_ATTEMPT_AMBIENT_EXECUTABLE, ZX_OK);
+}
+
+struct VmarWxCase {
+  const char* name;
+  uint32_t action;
+  uint32_t cmd;
+  zx_status_t expected_status;
+  // If not zero, the options the command uses and the rights it removes. See mini-process.h.
+  zx_vm_option_t options = 0;
+  zx_rights_t rights_removed = 0;
+};
+
+TEST(JobPolicyTest, EnforceVmarWxPolicy) {
+  constexpr VmarWxCase kCases[] = {
+      {
+          .name = "map_deny",
+          .action = ZX_POL_ACTION_DENY,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_ACCESS_DENIED,
+      },
+      {
+          .name = "map_allow",
+          .action = ZX_POL_ACTION_ALLOW,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_OK,
+      },
+      {
+          .name = "map_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+      },
+      {
+          .name = "protect_deny",
+          .action = ZX_POL_ACTION_DENY,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_ACCESS_DENIED,
+      },
+      {
+          .name = "protect_allow",
+          .action = ZX_POL_ACTION_ALLOW,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_OK,
+      },
+      {
+          .name = "protect_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+      },
+      {
+          .name = "map_iob_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_IOB_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+      },
+      {
+          .name = "map_rx_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_OK,
+          .options = ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE,
+      },
+      {
+          .name = "protect_rw_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_OK,
+          .options = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE,
+      },
+      {
+          .name = "protect_rx_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_OK,
+          .options = ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE,
+      },
+      {
+          .name = "map_fault_beyond_stream_size_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_INVALID_ARGS,
+          .options = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE |
+                     ZX_VM_FAULT_BEYOND_STREAM_SIZE,
+      },
+      {
+          .name = "map_bad_alignment_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_INVALID_ARGS,
+          .options =
+              ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE | (1u << ZX_VM_ALIGN_BASE),
+      },
+      {
+          .name = "protect_wx_without_read_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_INVALID_ARGS,
+          .options = ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE,
+      },
+      {
+          .name = "protect_specific_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_INVALID_ARGS,
+          .options = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_PERM_EXECUTE | ZX_VM_SPECIFIC,
+      },
+      {
+          .name = "map_vmo_no_map_right_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+          .rights_removed = ZX_RIGHT_MAP,
+      },
+      {
+          .name = "protect_vmar_no_write_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+          .rights_removed = ZX_RIGHT_WRITE,
+      },
+      {
+          .name = "protect_vmar_no_execute_kill",
+          .action = ZX_POL_ACTION_KILL,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_PEER_CLOSED,
+          .rights_removed = ZX_RIGHT_EXECUTE,
+      },
+  };
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    zx_policy_basic_v1_t policy[] = {{.condition = ZX_POL_VMAR_WX, .policy = tc.action}};
+    CheckInvokingPolicy(policy, static_cast<uint32_t>(std::size(policy)), tc.cmd,
+                        tc.expected_status, tc.options | uint64_t{tc.rights_removed} << 32u);
+  }
 }
 
 TEST(JobPolicyTest, EnforceDenyAny) {
@@ -326,10 +465,11 @@ uint64_t get_syscall_result(zx_thread_state_general_regs_t* regs) { return regs-
 // Like CheckInvokingPolicy(), this tests that executing the given
 // mini-process.h command produces the given result when the given policy
 // is in force.  In addition, it tests that a debug channel exception gets
-// generated.
-void CheckInvokingPolicyWithExceptionHelper(const zx_policy_basic_v2_t* policy,
-                                            uint32_t policy_count, uint32_t minip_cmd,
-                                            zx_status_t expect_cmd_status) {
+// generated and, if |expect_synth_code| is given, that the exception report
+// carries that synth code.
+void CheckInvokingPolicyWithExceptionHelper(
+    const zx_policy_basic_v2_t* policy, uint32_t policy_count, uint32_t minip_cmd,
+    zx_status_t expect_cmd_status, std::optional<uint32_t> expect_synth_code = std::nullopt) {
   auto job = MakeJob();
   ASSERT_OK(job.set_policy(ZX_JOB_POL_ABSOLUTE, ZX_JOB_POL_BASIC_V2, policy, policy_count));
 
@@ -365,6 +505,14 @@ void CheckInvokingPolicyWithExceptionHelper(const zx_policy_basic_v2_t* policy,
   ASSERT_EQ(info.tid, tid);
   ASSERT_EQ(info.pid, pid);
 
+  if (expect_synth_code.has_value()) {
+    zx_exception_report_t report = {};
+    ASSERT_OK(thread.get_info(ZX_INFO_THREAD_EXCEPTION_REPORT, &report, sizeof(report), nullptr,
+                              nullptr));
+    ASSERT_EQ(report.header.type, ZX_EXCP_POLICY_ERROR);
+    ASSERT_EQ(report.context.synth_code, *expect_synth_code);
+  }
+
   // Make sure the exception has the correct task handles.
   zx::thread exception_thread;
   zx::process exception_process;
@@ -398,9 +546,9 @@ void CheckInvokingPolicyWithExceptionHelper(const zx_policy_basic_v2_t* policy,
   EXPECT_OK(zx_object_wait_one(ctrl, ZX_CHANNEL_READABLE, ZX_TIME_INFINITE, nullptr));
 
   // Check that we receive a reply message from the resumed thread.
-  zx_handle_t obj;
+  zx_handle_t obj = ZX_HANDLE_INVALID;
   EXPECT_EQ(mini_process_cmd_read_reply(ctrl, &obj), expect_cmd_status);
-  if (expect_cmd_status == ZX_OK)
+  if (obj != ZX_HANDLE_INVALID)
     EXPECT_OK(zx_handle_close(obj));
 
   // Clean up: Tell the subprocess to exit.
@@ -412,7 +560,8 @@ void CheckInvokingPolicyWithExceptionHelper(const zx_policy_basic_v2_t* policy,
 // Checks that executing the given mini-process.h command (|minip_cmd|) produces the given result
 // (|expect_cmd_status|) when the given policy is in force.
 void CheckInvokingPolicyWithException(zx_policy_basic_v1_t* pol, uint32_t pol_count,
-                                      uint32_t minip_cmd, zx_status_t expect_cmd_status) {
+                                      uint32_t minip_cmd, zx_status_t expect_cmd_status,
+                                      std::optional<uint32_t> expect_synth_code = std::nullopt) {
   ASSERT_LE(pol_count, 3u);
   zx_policy_basic_v2_t actual_pol[3] = {};
 
@@ -424,13 +573,15 @@ void CheckInvokingPolicyWithException(zx_policy_basic_v1_t* pol, uint32_t pol_co
   // Launch check with ZX_POL_OVERRIDE_DENY and with ZX_POL_OVERRIDE_ALLOW. The outcome
   // should be the same.
 
-  CheckInvokingPolicyWithExceptionHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status);
+  CheckInvokingPolicyWithExceptionHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status,
+                                         expect_synth_code);
 
   for (uint32_t ix = 0; ix != pol_count; ++ix) {
     actual_pol[ix].flags = ZX_POL_OVERRIDE_ALLOW;
   }
 
-  CheckInvokingPolicyWithExceptionHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status);
+  CheckInvokingPolicyWithExceptionHelper(actual_pol, pol_count, minip_cmd, expect_cmd_status,
+                                         expect_synth_code);
 }
 
 TEST(JobPolicyTest, TestExceptionOnNewEventAndDeny) {
@@ -463,6 +614,44 @@ TEST(JobPolicyTest, TestExceptionOnNewPagerAndDeny) {
   };
   CheckInvokingPolicyWithException(policy, static_cast<uint32_t>(std::size(policy)),
                                    MINIP_CMD_CREATE_PAGER, ZX_ERR_ACCESS_DENIED);
+}
+
+TEST(JobPolicyTest, TestExceptionOnVmarWxPolicy) {
+  constexpr VmarWxCase kCases[] = {
+      {
+          .name = "map_deny",
+          .action = ZX_POL_ACTION_DENY_EXCEPTION,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_ERR_ACCESS_DENIED,
+      },
+      {
+          .name = "map_allow",
+          .action = ZX_POL_ACTION_ALLOW_EXCEPTION,
+          .cmd = MINIP_CMD_VMAR_MAP_WX,
+          .expected_status = ZX_OK,
+      },
+      {
+          .name = "protect_deny",
+          .action = ZX_POL_ACTION_DENY_EXCEPTION,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_ERR_ACCESS_DENIED,
+      },
+      {
+          .name = "protect_allow",
+          .action = ZX_POL_ACTION_ALLOW_EXCEPTION,
+          .cmd = MINIP_CMD_VMAR_PROTECT_WX,
+          .expected_status = ZX_OK,
+      },
+  };
+  for (const auto& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    // CheckInvokingPolicyWithException() cannot pass the options or rights to the command.
+    ASSERT_EQ(tc.options, 0u);
+    ASSERT_EQ(tc.rights_removed, 0u);
+    zx_policy_basic_v1_t policy[] = {{.condition = ZX_POL_VMAR_WX, .policy = tc.action}};
+    CheckInvokingPolicyWithException(policy, static_cast<uint32_t>(std::size(policy)), tc.cmd,
+                                     tc.expected_status, ZX_EXCP_POLICY_CODE_VMAR_WX);
+  }
 }
 
 // Test ZX_POL_BAD_HANDLE when syscalls are allowed to continue.

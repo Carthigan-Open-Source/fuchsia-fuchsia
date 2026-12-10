@@ -26,7 +26,8 @@ if (is_host) {
   }
 }
 
-# bootfs_test() cannot be expressed in Bazel yet.
+# Kept in GN for //src/bringup/tests:bootfs-tests (fx_bootfs_test is
+# noGNEquivalent in bazel2gn).
 bootfs_test("zircon-assert-bootfs-test") {
   name = "zircon-assert-unittests"
   deps = [ ":zircon-assert-unittests" ]

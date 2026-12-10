@@ -90,8 +90,4 @@ fuchsia_unittest_package("psi_provider-tests") {
   package_name = "psi_provider-tests-gn"
   component_name = "psi_provider-tests"
   deps = [ ":psi_provider-bin_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix:*",
-  ]
 }

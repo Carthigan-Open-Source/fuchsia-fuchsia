@@ -6,6 +6,7 @@ import("//build/bazel/config/logging.gni")
 import("//build/bazel/remote_services.gni")
 import("//build/config/clang/clang.gni")
 import("//build/config/compiler.gni")
+import("//build/config/profile/config.gni")
 
 # Compute the list of `bazel build` arguments corresponding to the current
 # GN build configuration.
@@ -163,15 +164,13 @@ if (_has_coverage_cts) {
   _enabled_features += [ "coverage-cts" ]
 } else if (_has_coverage_clang) {
   _enabled_features += [ "coverage" ]
+  if (!profile_has_c_files) {
+    _enabled_features += [ "no_coverage_clang" ]
+  }
 }
 if (_has_coverage_rust) {
   if (!_has_coverage_clang) {
     _enabled_features += [ "coverage-rust" ]
-  }
-  if (is_host) {
-    _common_args += [ "--config=host_rust_coverage" ]
-  } else {
-    _common_args += [ "--config=fuchsia_rust_coverage" ]
   }
 }
 if (_has_profile) {
@@ -180,11 +179,6 @@ if (_has_profile) {
 if (_has_profile_rust) {
   if (!_has_profile) {
     _enabled_features += [ "profile-rust" ]
-  }
-  if (is_host) {
-    _common_args += [ "--config=host_rust_profile" ]
-  } else {
-    _common_args += [ "--config=fuchsia_rust_profile" ]
   }
 }
 
@@ -199,6 +193,10 @@ _has_profile_use_rust =
     [ "//build/config/profile:profile-use-rust" ] != _configs
 if (_has_profile_use_rust) {
   _enabled_features += [ "profile-use-rust" ]
+}
+
+if (pgo_profile_path != "") {
+  _enabled_features += [ "has_pgo_profile_path" ]
 }
 
 _has_fuzzer = _tags + [ "fuzzer" ] - [ "fuzzer" ] != _tags

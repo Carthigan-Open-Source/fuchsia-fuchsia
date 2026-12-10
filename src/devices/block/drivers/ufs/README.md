@@ -60,7 +60,7 @@ fuchsia.hardware.  |   fuchsia.hardware. |     | fuchsia.hardware.
                    v                     v     v
       scsi-block-device-0-<lun>      ufs.rpmb  (FIDL clients)
                    |
-                   | devfs class "block" (fuchsia.storage.block/Block)
+                   | devfs topological node (fuchsia.storage.block/Block)
                    v
                  block
 ```
@@ -96,6 +96,7 @@ deadlock without extra dispatcher threads.
 | `src/descriptors.rs` | Zero-copy Device, Geometry, Unit, RPMB descriptors. |
 | `src/scsi.rs` | SCSI CDB builders and sense parsers (`READ`, `WRITE`, etc.). |
 | `src/block_device.rs` | `block_server` interface (`UfsBlockDevice`) per LUN. |
+| `src/bootslot.rs` | `fuchsia.hardware.bootslot/Device` server (`UfsBootSlotServer`). |
 | `src/rpmb.rs` | `fuchsia.hardware.rpmb/Rpmb` server (`UfsRpmbServer`). |
 | `src/server.rs` | `fuchsia.hardware.ufs/Ufs` query and SCSI buffer server. |
 | `src/testing.rs` | Unit test fixtures for MMIO, interrupts, and UTP/UIC. |
@@ -132,7 +133,8 @@ deadlock without extra dispatcher threads.
    auto-hibernate (`AHIT`).
 6. Send `TEST UNIT READY` on the admin slot to each enabled LUN and RPMB, add
    `scsi-block-device-0-<lun>`, `block`, and `ufs.rpmb` child nodes, and serve
-   `fuchsia.hardware.ufs.Service`.
+   `fuchsia.hardware.ufs.Service` (plus `fuchsia.hardware.bootslot.Service`
+   when `bBootEnable` is `0x01` or `0x02`).
 
 For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 
@@ -141,7 +143,7 @@ For the reverse teardown order, see `Driver::stop` in `src/lib.rs`.
 ```none
 +-----------------------------------------------------------------------------+
 | Control plane (fuchsia_async executor on UfsDriver::scope)                  |
-| - Bring-up, Ufshci callbacks, power transitions, Ufs, and RPMB              |
+| - Bring-up, Ufshci callbacks, power transitions, Ufs, BootSlot, and RPMB    |
 | - Async UPIUs (admin and SCSI) and timeout task (run_io_timeout_task)       |
 +-----------------------------------------------------------------------------+
 | Data plane (block worker threads + dedicated interrupt thread)              |
@@ -210,6 +212,19 @@ If a suspend step fails, the driver does not undo earlier steps. It keeps client
 IO parked and resets the hardware on the next demand wake. If that reset fails,
 the driver tries the full hardware reset again, up to three attempts in total,
 and then panics rather than hanging client IO.
+
+The driver does not reset the hardware while a logical unit may hold unflushed
+cached writes, because a reset can discard them. It panics instead so that the
+system reboots.
+
+Before `RuntimeSleep` and system suspend, the driver sends `SYNCHRONIZE CACHE`
+to each logical unit that may hold unflushed writes. On `RuntimeSleep`, a flush
+that ends in `CHECK CONDITION`, or in `BUSY` or `TASK SET FULL` after the
+retries, leaves the driver `Active` and reopens client IO; any other flush
+error, and any flush error during system suspend, takes the failure path and
+panics instead of resetting with a dirty cache. On `RuntimeSleep`, the driver
+also stops flushing before the next logical unit once client IO arrives, and
+stays `Active`.
 
 ## Configuration {:#configuration}
 

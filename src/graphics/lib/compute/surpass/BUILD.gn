@@ -150,9 +150,4 @@ fuchsia_unittest_package("surpass-tests") {
   package_name = "surpass-tests-gn"
   component_name = "surpass-tests"
   deps = [ ":surpass_test" ]
-  visibility = [
-    ":*",
-    "//src/graphics:*",
-    "//src/graphics/lib/compute:*",
-  ]
 }

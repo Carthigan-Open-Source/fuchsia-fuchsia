@@ -7,15 +7,17 @@
 //!
 //! Multi-byte parameter data fields are big-endian and use zerocopy `big_endian` types.
 //!
-//! Note: `INQUIRY` and `READ CAPACITY (10)/(16)` CDB builders and response parameter structs (plus
+//! Note: `INQUIRY` is issued during bring-up to filter out non-direct-access logical units.
+//! `READ CAPACITY (10)/(16)` CDB builders and response parameter structs (plus
 //! [`ScsiOpcode::ReportLuns`]) are provided for UFS SCSI command-set completeness and unit tests
 //! (`FakeUfs`); production LUN geometry discovery reads UFS Query Descriptors (`UnitDescriptor`,
 //! `DeviceDescriptor`, `GeometryDescriptor`).
 
 use crate::constants::{
-    CDB_FUA_BIT, MAX_LUN_INDEX, RPMB_SECURITY_PROTOCOL_SPECIFIC, SCSI_WELL_KNOWN_LUN_ID,
-    SCSI_WELL_KNOWN_LUN_MASK, SERVICE_ACTION_READ_CAPACITY_16, START_STOP_POWER_CONDITION_SHIFT,
-    UFS_SECURITY_PROTOCOL, UFS_WELL_KNOWN_LUN_ID,
+    CDB_FUA_BIT, CDB_SYNC_CACHE_IMMED_BIT, MAX_LUN_INDEX, MAX_REGULAR_LUNS,
+    RPMB_SECURITY_PROTOCOL_SPECIFIC, SCSI_WELL_KNOWN_LUN_ID, SCSI_WELL_KNOWN_LUN_MASK,
+    SERVICE_ACTION_READ_CAPACITY_16, START_STOP_POWER_CONDITION_SHIFT, UFS_SECURITY_PROTOCOL,
+    UFS_WELL_KNOWN_LUN_ID,
 };
 use crate::request_list::DataDirection;
 use static_assertions::const_assert_eq;
@@ -225,6 +227,11 @@ impl ScsiOpcode {
     }
 }
 
+/// SCSI Peripheral Device Type for a direct-access block device (SPC-4 Table 154).
+pub const PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS: u8 = 0x00;
+/// SCSI Peripheral Device Type for a host-managed zoned block device (ZBC / SPC-4 Table 154).
+pub const PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED: u8 = 0x14;
+
 /// Standard SCSI Inquiry Data response (36 bytes minimum).
 #[derive(
     Debug,
@@ -252,6 +259,14 @@ pub struct InquiryData {
     pub vendor_id: [u8; 8],
     pub product_id: [u8; 16],
     pub product_revision: [u8; 4],
+}
+
+impl InquiryData {
+    /// Returns true if byte 0 reports Peripheral Qualifier `000b` (connected) and Peripheral
+    /// Device Type `0x00` (direct-access block device) per UFS 4.0 section 11.3.2.4.
+    pub const fn is_direct_access(&self) -> bool {
+        self.peripheral_device_type == PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS
+    }
 }
 
 /// Standard SCSI Read Capacity 10 parameter data (8 bytes).
@@ -479,6 +494,34 @@ impl ScsiOpcode {
     }
 }
 
+/// Returns whether `lun` is a regular LU (`0..=31`), as opposed to a well-known LU
+/// (`0x80` bit set, such as Boot `0xB0`, RPMB `0xC4`, or UFS Device `0xD0`).
+///
+/// The device does not cache data written to the Boot and RPMB well-known LUs (UFS 4.0 section
+/// 13.5), so only regular LUs can hold unflushed writes.
+pub const fn is_regular_lun(lun: u8) -> bool {
+    (lun as usize) < MAX_REGULAR_LUNS
+}
+
+/// Returns whether `cdb` is a `WRITE (10)` or `WRITE (16)` without `FUA = 1`.
+pub const fn is_non_fua_write_cdb(cdb: &[u8; 16]) -> bool {
+    let is_write = cdb[0] == ScsiOpcode::Write10 as u8 || cdb[0] == ScsiOpcode::Write16 as u8;
+    is_write && (cdb[1] & CDB_FUA_BIT) == 0
+}
+
+/// Returns whether `cdb` is a blocking whole-LU `SYNCHRONIZE CACHE (10)` (`IMMED = 0`,
+/// `LBA = 0`, `NUMBER OF LOGICAL BLOCKS = 0`, UFS 4.0 section 11.3.24, Table 11.43).
+pub const fn is_full_lu_sync_cache_cdb(cdb: &[u8; 16]) -> bool {
+    cdb[0] == ScsiOpcode::SynchronizeCache10 as u8
+        && (cdb[1] & CDB_SYNC_CACHE_IMMED_BIT) == 0
+        && cdb[2] == 0
+        && cdb[3] == 0
+        && cdb[4] == 0
+        && cdb[5] == 0
+        && cdb[7] == 0
+        && cdb[8] == 0
+}
+
 /// SCSI UNMAP block descriptor (16 bytes).
 #[derive(
     Debug,
@@ -608,6 +651,20 @@ mod tests {
         let cdb = ScsiOpcode::build_inquiry_cdb(36);
         assert_eq!(cdb[0], ScsiOpcode::Inquiry as u8);
         assert_eq!(&cdb[3..5], &[0, 36]);
+
+        assert!(
+            InquiryData { peripheral_device_type: 0x00, ..Default::default() }.is_direct_access()
+        );
+        // Qualifier 001b (not connected, byte 0 = 0x20) must not be treated as a usable LU.
+        assert!(
+            !InquiryData { peripheral_device_type: 0x20, ..Default::default() }.is_direct_access()
+        );
+        assert!(
+            !InquiryData { peripheral_device_type: 0x14, ..Default::default() }.is_direct_access()
+        );
+        assert!(
+            !InquiryData { peripheral_device_type: 0x34, ..Default::default() }.is_direct_access()
+        );
     }
 
     #[fuchsia::test]

@@ -54,9 +54,5 @@ if (is_host) {
       "reader_test.go",
     ]
     embed = [ ":iomisc" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

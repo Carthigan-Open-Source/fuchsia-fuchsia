@@ -43,7 +43,6 @@ host_rustc_test(
     ],
     crate = ":create_bin",
     edition = "2024",
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//src/lib/fuchsia-sync",
         "//third_party/rust_crates/vendor:assert_matches",

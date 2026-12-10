@@ -34,8 +34,9 @@ const WRITE: usize = 5;
 const TRUNCATE: usize = 6;
 const NUM_OPS: usize = 7;
 
-/// Exceeds Fxfs `DIRENT_CACHE_LIMIT` (2,000) so directory and node caches are actively evicted.
+/// Exceeds Fxfs `DIRENT_CACHE_LIMIT` so directory and node caches are actively evicted.
 const DEFAULT_TARGET_FILES: usize = 3_000;
+const _: () = assert!(DEFAULT_TARGET_FILES > crate::DIRENT_CACHE_LIMIT);
 const MIN_TARGET_FILES: u64 = 16;
 const MIN_AVG_BYTES_PER_FILE: u64 = 64 * 1024;
 const MIN_MAX_FILE_BYTES: u64 = 100_000;
@@ -65,12 +66,12 @@ pub trait VolumeInfoProvider: Send + Sync {
     fn query_usage(&self) -> (u64, u64);
 }
 
-struct DirectoryVolumeInfo {
+pub(crate) struct DirectoryVolumeInfo {
     dir: fio::DirectorySynchronousProxy,
 }
 
 impl DirectoryVolumeInfo {
-    fn open(base_dir: &Path) -> Self {
+    pub(crate) fn open(base_dir: &Path) -> Self {
         let file = File::open(base_dir)
             .unwrap_or_else(|e| panic!("Failed to open stressor directory {base_dir:?}: {e:?}"));
         let channel = fdio::transfer_fd(file)

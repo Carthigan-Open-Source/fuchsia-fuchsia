@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.test.input/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
 #include <lib/sys/component/cpp/testing/realm_builder_types.h>
 #include <lib/syslog/cpp/macros.h>
@@ -96,6 +95,10 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
   // Use a DPR other than 1.0, so that logical and physical coordinate spaces
   // are different.
   float device_pixel_ratio() override { return 2.f; }
+
+  // Mouse input tests exercise input routing and do not inspect rendered pixel
+  // output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
 
   void SetUp() override {
     ui_testing::PortableUITest::SetUp();
@@ -253,13 +256,12 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
         realm_builder().root(), dispatcher(), &web_client_,
         fuchsia::web::ContextFeatureFlags::VULKAN | fuchsia::web::ContextFeatureFlags::NETWORK);
     realm_builder().AddRoute(
-        {.capabilities =
-             {
-                 Protocol{fidl::DiscoverableProtocolName<
-                     fuchsia_accessibility_semantics::SemanticsManager>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-             },
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+         },
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
   }

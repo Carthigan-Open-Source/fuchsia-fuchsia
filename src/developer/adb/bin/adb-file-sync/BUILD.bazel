@@ -40,6 +40,8 @@ fuchsia_structured_config_cpp_elf_lib(
     cm_label = ":manifest",
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "adb-file-sync",
     srcs = [

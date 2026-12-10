@@ -131,17 +131,12 @@ std::vector<T> GetProcessInfo(const zx::process& process, zx_object_info_topic_t
   return {};
 }
 
-// Targets that transitively add -I//zircon/system/public (via //src/lib/debug:backtrace-request)
-// shadow the sysroot headers as non-system includes, causing clang-tidy to flag the signed int
-// shift operands in __ZX_INFO_TOPIC.
 inline std::vector<zx_info_maps_t> GetProcessMaps(const zx::process& process) {
-  return GetProcessInfo<zx_info_maps_t>(process,
-                                        ZX_INFO_PROCESS_MAPS);  // NOLINT(bugprone-signed-bitwise)
+  return GetProcessInfo<zx_info_maps_t>(process, ZX_INFO_PROCESS_MAPS);
 }
 
 inline std::vector<zx_info_vmo_t> GetProcessVmos(const zx::process& process) {
-  return GetProcessInfo<zx_info_vmo_t>(process,
-                                       ZX_INFO_PROCESS_VMOS);  // NOLINT(bugprone-signed-bitwise)
+  return GetProcessInfo<zx_info_vmo_t>(process, ZX_INFO_PROCESS_VMOS);
 }
 
 // Returns the untagged faulting address for ZX_EXCP_FATAL_PAGE_FAULT, or 0 otherwise.

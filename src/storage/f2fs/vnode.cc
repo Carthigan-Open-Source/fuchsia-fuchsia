@@ -243,7 +243,7 @@ zx::result<size_t> VnodeF2fs::CreateAndPopulateVmo(zx::vmo& vmo, const size_t of
 
   if (num_read_blocks) {
     addrs->resize(num_read_blocks, kNullAddr);
-    if (auto status = fs()->MakeReadOperations(vmo, *addrs, PageType::kData); status.is_error()) {
+    if (auto status = fs()->MakeReadOperations(vmo, *addrs); status.is_error()) {
       return status.take_error();
     }
     // Load read pages on FileCache as hints of readahead. It's okay to fail because the failure
@@ -380,59 +380,6 @@ zx::result<> VnodeF2fs::UpdateAttributes(const fs::VnodeAttributesUpdate& attr) 
 
   return zx::ok();
 }
-
-struct f2fs_iget_args {
-  uint64_t ino;
-  int on_free;
-};
-
-#if 0  // porting needed
-// void VnodeF2fs::F2fsSetInodeFlags() {
-  // uint64_t &flags = fi.i_flags;
-
-  // inode_.i_flags &= ~(S_SYNC | S_APPEND | S_IMMUTABLE |
-  //     S_NOATIME | S_DIRSYNC);
-
-  // if (flags & FS_SYNC_FL)
-  //   inode_.i_flags |= S_SYNC;
-  // if (flags & FS_APPEND_FL)
-  //   inode_.i_flags |= S_APPEND;
-  // if (flags & FS_IMMUTABLE_FL)
-  //   inode_.i_flags |= S_IMMUTABLE;
-  // if (flags & FS_NOATIME_FL)
-  //   inode_.i_flags |= S_NOATIME;
-  // if (flags & FS_DIRSYNC_FL)
-  //   inode_.i_flags |= S_DIRSYNC;
-// }
-
-// int VnodeF2fs::F2fsIgetTest(void *data) {
-  // f2fs_iget_args *args = (f2fs_iget_args *)data;
-
-  // if (ino_ != args->ino)
-  //   return 0;
-  // if (i_state & (I_FREEING | I_WILL_FREE)) {
-  //   args->on_free = 1;
-  //   return 0;
-  // }
-  // return 1;
-// }
-
-// VnodeF2fs *VnodeF2fs::F2fsIgetNowait(uint64_t ino) {
-//   fbl::RefPtr<VnodeF2fs> vnode_refptr;
-//   VnodeF2fs *vnode = nullptr;
-//   f2fs_iget_args args = {.ino = ino, .on_free = 0};
-//   vnode = ilookup5(sb, ino, F2fsIgetTest, &args);
-
-//   if (vnode)
-//     return vnode;
-//   if (!args.on_free) {
-//     fs()->GetVnode(ino, &vnode_refptr);
-//     vnode = vnode_refptr.get();
-//     return vnode;
-//   }
-//   return static_cast<VnodeF2fs *>(ErrPtr(ZX_ERR_NOT_FOUND));
-// }
-#endif
 
 void VnodeF2fs::UpdateInodePage(LockedPage& inode_page, bool update_size) {
   fs::SharedLock lock(mutex_);
@@ -1225,13 +1172,6 @@ zx_status_t VnodeF2fs::InitInodeMetadataUnsafe() {
       return page.error_value();
     }
     ipage = *std::move(page);
-#if 0  // porting needed
-    // err = f2fs_init_acl(inode, dir);
-    // if (err) {
-    //   remove_inode_page(inode);
-    //   return err;
-    // }
-#endif
   } else {
     if (zx_status_t err = fs()->GetNodeManager().GetNodePage(Ino(), &ipage); err != ZX_OK) {
       return err;

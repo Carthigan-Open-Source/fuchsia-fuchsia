@@ -136,38 +136,15 @@ zx::result<> profiler::KernelSampler::Start(size_t buffer_size_mb) {
   sample_buffer_.resize((max_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
 
   FX_LOGS(DEBUG) << "Attaching to known tasks and watching for new ones.";
-  if (zx::result<> res = WatchTargets(); res.is_error()) {
-    FX_PLOGS(ERROR, res.error_value()) << "Failed to set up all known processes.";
-    return res;
-  }
+  WatchTargets();
 
   zx::result<> res = session_->Start();
   if (res.is_ok()) {
     ServiceBuffers();
+  } else {
+    StopWatching();
   }
   return res;
-}
-
-zx::result<> profiler::KernelSampler::AddTarget(JobTarget&& target) {
-  TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
-  if (session_) {
-    if (zx::result<> watch_res = WatchTarget(target); watch_res.is_error()) {
-      return watch_res;
-    }
-    zx::result<> res = target.ForEachProcess(
-        [this](std::span<const zx_koid_t> job_path, const ProcessTarget& p) -> zx::result<> {
-          TRACE_DURATION("cpu_profiler", "KernelSampler::AddTarget/ForEachProcess");
-
-          // Before we start sampling the thread, make sure we've recorded information about its
-          // process
-          CacheModules(p);
-          return zx::ok();
-        });
-    if (res.is_error()) {
-      return res;
-    }
-  }
-  return targets_.AddJob(std::move(target));
 }
 
 zx::result<> profiler::KernelSampler::ForwardBuffers() {
@@ -242,11 +219,10 @@ zx::result<> profiler::KernelSampler::Stop() {
   TRACE_DURATION("cpu_profiler", __PRETTY_FUNCTION__);
   FX_LOGS(DEBUG) << "Stopping kernel sampler.";
   service_buffers_task_.Cancel();
-  job_watchers_.clear();
-  process_watchers_.clear();
+  zx::result<> base_res = Sampler::Stop();
   if (!session_) {
     sample_cb_ = nullptr;
-    return zx::ok();
+    return base_res;
   }
   if (zx::result res = session_->Stop(); res.is_error()) {
     FX_PLOGS(WARNING, res.error_value()) << "Failed to stop";
@@ -261,7 +237,7 @@ zx::result<> profiler::KernelSampler::Stop() {
   sample_buffer_.clear();
   sample_buffer_.shrink_to_fit();
   sample_cb_ = nullptr;
-  return res;
+  return res.is_error() ? res : base_res;
 }
 
 void profiler::KernelSampler::AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid,

@@ -533,7 +533,11 @@ fn open_file_at(
     resolve_flags: ResolveFlags,
 ) -> Result<FileHandle, Errno> {
     let path = current_task.read_path(user_path)?;
-    let open_flags = OpenFlags::from_bits_truncate(flags);
+    let mut open_flags = OpenFlags::from_bits_truncate(flags);
+    // Match Linux open(2)/openat2(2) behavior: bare __O_SYNC implies O_DSYNC (i.e., full O_SYNC).
+    if flags & uapi::__O_SYNC != 0 {
+        open_flags |= OpenFlags::SYNC;
+    }
     log_trace!(dir_fd:%, path:%; "open_file_at");
     current_task.open_file_at(dir_fd, path.as_ref(), open_flags, mode, resolve_flags)
 }

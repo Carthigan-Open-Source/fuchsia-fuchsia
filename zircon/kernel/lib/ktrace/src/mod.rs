@@ -137,7 +137,7 @@ macro_rules! declare_categories {
     };
 }
 
-// Canonical definitions of all 14 `kernel:*` trace categories.
+// Canonical definitions of all 15 `kernel:*` trace categories.
 declare_categories!(
     (CAT_META, "kernel:meta", KTRACE_GRP_META),
     (CAT_MEMORY, "kernel:memory", KTRACE_GRP_MEMORY),
@@ -153,6 +153,11 @@ declare_categories!(
     (CAT_POWER, "kernel:power", KTRACE_GRP_POWER),
     (CAT_OOM, "kernel:oom", KTRACE_GRP_OOM),
     (CAT_SCHEDULER_DEMAND, "kernel:sched-demand", KTRACE_GRP_SCHEDULER_DEMAND),
+    (
+        CAT_SCHEDULER_DEMAND_DEADLINE,
+        "kernel:sched-demand-deadline",
+        KTRACE_GRP_SCHEDULER_DEMAND_DEADLINE
+    ),
 );
 
 // Interned argument names used by CPU kernel-object metadata records.
@@ -814,21 +819,30 @@ impl<'a> ActiveCpuBuffer<'a> {
 
     fn write_kernel_object(
         &mut self,
+        timestamp: InstantBootTicks,
         koid: u64,
         obj_type: u32,
         name: StringRef<'_>,
         args: &[Argument<'_>],
     ) {
         let (name_ref, name_bytes) = name.into_parts();
-        self.write_record(&[koid], name_bytes, args, &[], None, |total_words, arg_count| {
-            let mut header = KernelObjectRecordHeader::default();
-            header
-                .set_record_size(total_words)
-                .set_obj_type(obj_type as u8)
-                .set_name_ref(name_ref)
-                .set_arg_count(arg_count);
-            header.bits()
-        });
+        self.write_record(
+            &[koid],
+            name_bytes,
+            args,
+            &[],
+            Some(timestamp.0 as u64),
+            |total_words, arg_count| {
+                let mut header = KernelObjectRecordHeader::default();
+                header
+                    .set_record_size(total_words)
+                    .set_obj_type(obj_type as u8)
+                    .set_name_ref(name_ref)
+                    .set_arg_count(arg_count)
+                    .set_has_timestamp(true);
+                header.bits()
+            },
+        );
     }
 }
 
@@ -1182,13 +1196,17 @@ impl KTrace {
     ///
     /// The caller must ensure that:
     ///
-    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
-    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    /// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+    ///   (`!blocking_disallowed()`), and the calling CPU is executing in blockable kernel thread
+    ///   context with a valid, initialized `THREAD_RUNNING` current
     ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
     ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
     /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
     ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
     ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    /// - Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     pub unsafe fn read_user(ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
         // SAFETY: Discharged directly by the caller's `# Safety` preconditions.
         unsafe { GLOBAL_KTRACE.read_user_impl(ptr, len) }
@@ -1288,6 +1306,9 @@ impl KTrace {
         // category bitmask.
         if self.writes_enabled() {
             self.set_categories_bitmask(categories);
+            // Report the current values of counters that are only emitted on change, in case
+            // their categories were just enabled.
+            self.report_starting_cpu_counters();
             return Ok(());
         }
 
@@ -1299,6 +1320,12 @@ impl KTrace {
         self.report_metadata(cpu_koid_base);
 
         self.set_categories_bitmask(categories);
+
+        // Report the current values of counters that are only emitted on change, so that the
+        // trace has a value for each from its start. This must follow setting the categories
+        // bitmask, since the records are only written for enabled categories.
+        self.report_starting_cpu_counters();
+
         if !self.is_test() {
             Self::log_started_categories(categories);
         }
@@ -1314,6 +1341,13 @@ impl KTrace {
         for category in &CATEGORIES {
             let status = if (categories & category.mask) != 0 { "enabled" } else { "disabled" };
             dprintf!(INFO, "  {:<20} : 0x{:03x} : {}\n", category.name, category.mask, status);
+        }
+    }
+
+    fn report_starting_cpu_counters(&self) {
+        // Test instances don't write to the global trace buffers.
+        if !self.is_test() {
+            crate::kernel::scheduler::report_starting_cpu_counters();
         }
     }
 
@@ -1412,6 +1446,7 @@ impl KTrace {
         let name_bytes = kprint::kformat!(&mut name_buf, "cpu-{}", cpu);
 
         buf.write_kernel_object(
+            Self::timestamp(),
             cpu_koid_from_base(cpu_koid_base, cpu),
             ZX_OBJ_TYPE_THREAD,
             StringRef::from_bytes(name_bytes),
@@ -1472,13 +1507,17 @@ impl KTrace {
     ///
     /// The caller must ensure that:
     ///
-    /// - Interrupts are enabled and blocking is permitted (`!ints_disabled()`), and the calling
-    ///   CPU is executing in blockable kernel thread context with a valid, initialized current
+    /// - Interrupts are enabled (`!ints_disabled()`) and blocking is permitted
+    ///   (`!blocking_disallowed()`), and the calling CPU is executing in blockable kernel thread
+    ///   context with a valid, initialized `THREAD_RUNNING` current
     ///   [`Thread`](crate::kernel::thread::Thread) that is either a user thread or a kernel thread
     ///   with an attached initialized, non-unified `Type::User` `VmAspace`.
     /// - Zero locks of any kind are held by the caller on entry (including untracked spinlocks
     ///   (`arch_num_spinlocks_held() == 0`), untracked mutexes, and active `ChainLockTransaction`s,
     ///   not only lockdep-tracked locks checked by `lockdep::assert_no_locks_held()`).
+    /// - Any installed
+    ///   [`DeferredDeleteScope`](crate::kernel::deferred_deleter::DeferredDeleteScope) on the
+    ///   calling thread has no aliasing Rust references.
     unsafe fn read_user_impl(&self, ptr: UserOutPtr<u8>, len: usize) -> Result<usize, Status> {
         // User-copy fault resolution may block while holding `KTraceControl::lock` untracked
         // (an outermost control mutex never acquired on any page-fault path), so ensure the caller
@@ -1512,7 +1551,7 @@ impl KTrace {
         // Coalesce potential user page faults across all currently readable per-CPU data into a
         // single bulk soft-fault before copying out. Safe to perform user-copy fault resolution
         // while holding `KTraceControl::lock` because it is an outermost control mutex never
-        // acquired on any page-fault path.
+        // acquired on any page-fault or deferred-deletion destructor path.
         let initial_available =
             buffers.iter().map(|buf| buf.available_bytes() as usize).sum::<usize>().min(len);
         let (bytes_read, copy_err) = guard.as_mut().call_untracked(|_| {
@@ -1520,12 +1559,16 @@ impl KTrace {
             let prefault_to = |prefaulted_len: &mut usize, target_len: usize| {
                 let fault_len = target_len - *prefaulted_len;
                 let fault_va = untagged_user_vaddr(ptr.element_offset(*prefaulted_len));
-                // SAFETY: By `# Safety`, interrupts are enabled and blocking is permitted in
-                // thread context on either a user thread or a kernel thread with an attached
-                // initialized, non-unified `Type::User` `VmAspace`, holding zero caller locks of
-                // any kind, and `KTraceControl::lock` is an untracked outer mutex disjoint from VM
-                // fault and page-request locks. `fault_len > 0` because callers ensure
-                // `target_len > *prefaulted_len`.
+                // SAFETY: By `# Safety`, interrupts are enabled (`!ints_disabled()`) and blocking
+                // is permitted (`!blocking_disallowed()`) in `THREAD_RUNNING` thread context on
+                // either a user thread or a kernel thread with an attached initialized, non-unified
+                // `Type::User` `VmAspace`, zero caller locks of any kind (including spinlocks,
+                // lockdep-tracked locks, and `ChainLockTransaction`s) are held, and any installed
+                // `DeferredDeleteScope` on the calling thread has no aliasing Rust references.
+                // `KTraceControl::lock` is an untracked outermost control mutex acquired only by
+                // `KTrace` init/control/read operations and never by VM fault, page-request, or
+                // queued deferred-deletion object destructors. `fault_len > 0` because callers
+                // ensure `target_len > *prefaulted_len`.
                 let _ = unsafe {
                     crate::kernel::thread::soft_fault_in_range(
                         fault_va,
@@ -1611,7 +1654,7 @@ impl KTrace {
             // `ActiveCpuBuffer::write_record` commits every `Reservation` before returning, and no
             // NMI/exception handler invokes ktrace producers.
             if let Ok(mut buf) = unsafe { ktrace.active_cpu_buffer(&irqd) } {
-                buf.write_kernel_object(koid, obj_type, name, args);
+                buf.write_kernel_object(Self::timestamp(), koid, obj_type, name, args);
             }
         });
     }

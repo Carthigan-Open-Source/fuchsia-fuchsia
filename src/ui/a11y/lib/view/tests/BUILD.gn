@@ -25,6 +25,7 @@ cc_test_executable("view_tests") {
 
   sources = [
     "a11y_view_semantics_test.cc",
+    "flatland_connection_test.cc",
     "view_coordinate_converter_test.cc",
     "view_manager_test.cc",
   ]

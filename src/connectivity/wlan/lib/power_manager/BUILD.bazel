@@ -57,5 +57,4 @@ rustc_test(
 fx_unittest_package(
     name = "wlan-power-manager-tests",
     unit_tests = [":power_manager_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

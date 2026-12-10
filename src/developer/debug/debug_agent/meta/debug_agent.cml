@@ -54,6 +54,13 @@
             availability: "transitional",
             default: true,
         },
+        {
+            config: "fuchsia.debugger.CatchRootJobExceptions",
+            key: "catch_root_job_exceptions",
+            type: "bool",
+            availability: "transitional",
+            default: false,
+        },
     ],
     expose: [
         {

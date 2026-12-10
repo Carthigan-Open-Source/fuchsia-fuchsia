@@ -83,8 +83,4 @@ fuchsia_unittest_package("radarutil-test") {
   package_name = "radarutil-test-gn"
   component_name = "radarutil-test"
   deps = [ ":radarutil-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

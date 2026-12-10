@@ -44,6 +44,23 @@ bool_flag(
 )
 
 filegroup(
+    name = "empty_filegroup",
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "extra_clang_compiler_files",
+    build_setting_default = ":empty_filegroup",
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "extra_clang_linker_files",
+    build_setting_default = ":empty_filegroup",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
     name = "bzl_srcs",
     srcs = glob(["*.bzl"]),
     visibility = ["//:__subpackages__"],

@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 import("//build/info/info.gni")
+import("//build/licenses/license.gni")
 
 # Root generated directory in `default_toolchain` where `cipd_prebuilt()`
 # stages fetched `//prebuilt/...` paths (`${cipd_prebuilt_root}/prebuilt/...`).
@@ -124,5 +125,87 @@ template("cipd_prebuilt") {
                    "paths",
                  ])
     }
+  }
+}
+
+# Template for declaring a GN `license()` backed by on-demand CIPD prebuilt
+# license file(s) or nested `.spdx.json` document(s).
+#
+# Creates a private `cipd_prebuilt("${target_name}_text")` target (marked
+# `applicable_licenses = [ "//build/licenses:no_license" ]` to avoid recursive
+# license lookup or dependency cycles) and a `license(target_name)` target
+# pointing at the staged `${cipd_prebuilt_root}/prebuilt/...` file(s).
+#
+# Parameters
+#
+#   public_package_name (required; string)
+#     Publicly-facing name of the licensed package (forwarded to `license()`).
+#
+#   paths (required; list of strings)
+#     One or more license file or `.spdx.json` paths under `//prebuilt/`
+#     (e.g., `[ "//prebuilt/third_party/tzres/LICENSE" ]`).
+#
+#   extra_license_files (optional; list of strings)
+#     Additional checked-in license or notice file paths outside `//prebuilt/`
+#     (e.g., a checked-in `NOTICE.fuchsia` alongside in-archive `paths`).
+#
+#   testonly (optional)
+#   visibility (optional; defaults to `[ ":*" ]`)
+#     Standard GN meaning.
+#
+template("cipd_prebuilt_license") {
+  assert(defined(invoker.public_package_name),
+         "public_package_name must be specified for cipd_prebuilt_license()")
+  assert(defined(invoker.paths),
+         "paths must be specified for cipd_prebuilt_license()")
+  assert(invoker.paths != [],
+         "paths must not be empty for cipd_prebuilt_license()")
+
+  _staged_license_files = []
+  foreach(_path, invoker.paths) {
+    _rebased_path = rebase_path(_path, "//")
+    assert(
+        string_replace("##${_rebased_path}", "##prebuilt/", "") !=
+            "##${_rebased_path}",
+        "cipd_prebuilt_license path must be under //prebuilt/ (got ${_path})")
+    assert(
+        get_path_info(_path, "file") != "",
+        "cipd_prebuilt_license path must not end with a trailing slash (got ${_path})")
+    _staged_license_files += [ "${cipd_prebuilt_root}/${_rebased_path}" ]
+  }
+
+  _license_files = _staged_license_files
+  if (defined(invoker.extra_license_files)) {
+    foreach(_extra_file, invoker.extra_license_files) {
+      _rebased_extra = rebase_path(_extra_file, "//")
+      assert(
+          string_replace("##${_rebased_extra}/", "##prebuilt/", "") ==
+              "##${_rebased_extra}/",
+          "cipd_prebuilt_license extra_license_files must be outside //prebuilt/; use paths instead (got ${_extra_file})")
+    }
+    _license_files += invoker.extra_license_files
+  }
+
+  _text_target = "${target_name}_text"
+
+  cipd_prebuilt(_text_target) {
+    forward_variables_from(invoker, [ "testonly" ])
+    visibility = [ ":*" ]
+    applicable_licenses = [ "//build/licenses:no_license" ]
+    paths = invoker.paths
+  }
+
+  license(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "public_package_name",
+                             "testonly",
+                             "visibility",
+                           ])
+    if (!defined(visibility)) {
+      visibility = [ ":*" ]
+    }
+    license_files = _license_files
+    deps = [ ":${_text_target}" ]
   }
 }

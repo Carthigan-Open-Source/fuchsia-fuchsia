@@ -146,8 +146,13 @@ void NetworkPort::RemovePortLocked(fit::callback<void(zx_status_t)>&& on_complet
     if (on_complete) {
       if (on_removed_) {
         // This was a user request (as indicated by the presence of on_complete) and port removal is
-        // already in progress. Fail this request.
-        return [&] { post_task(dispatcher_, std::move(on_complete), ZX_ERR_ALREADY_EXISTS); };
+        // already in progress. Fail this request. Copy dispatcher_ and move on_complete into the
+        // lambda while the mutex is held, as the removal in progress may clear dispatcher_ and
+        // destroy this object (and the caller's callback) once the mutex is unlocked.
+        return
+            [dispatcher = dispatcher_, on_complete = std::move(on_complete), &post_task]() mutable {
+              post_task(dispatcher, std::move(on_complete), ZX_ERR_ALREADY_EXISTS);
+            };
       }
       on_removed_ = std::move(on_complete);
     }
@@ -249,13 +254,16 @@ void NetworkPort::GetInfo(fdf::Arena& arena, GetInfoCompleter::Sync& completer) 
   }};
 
   fuchsia_hardware_network::wire::PortClass port_class;
-  switch (role_) {
-    case Role::Client:
-      port_class = fuchsia_hardware_network::wire::PortClass::kWlanClient;
-      break;
-    case Role::Ap:
-      port_class = fuchsia_hardware_network::wire::PortClass::kWlanAp;
-      break;
+  {
+    std::lock_guard lock(mutex_);
+    switch (role_) {
+      case Role::Client:
+        port_class = fuchsia_hardware_network::wire::PortClass::kWlanClient;
+        break;
+      case Role::Ap:
+        port_class = fuchsia_hardware_network::wire::PortClass::kWlanAp;
+        break;
+    }
   }
 
   auto builder = fuchsia_hardware_network::wire::PortBaseInfo::Builder(arena);

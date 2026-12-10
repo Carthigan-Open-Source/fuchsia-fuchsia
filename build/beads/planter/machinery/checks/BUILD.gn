@@ -17,6 +17,7 @@ if (is_host) {
     sources = [
       "bazel_minimality_test.py",
       "build_verification_test.py",
+      "cc_header_deps_and_annotations_test.py",
       "commit_message_format_test.py",
       "empty_gn_targets_test.py",
       "macro_api_parity_test.py",

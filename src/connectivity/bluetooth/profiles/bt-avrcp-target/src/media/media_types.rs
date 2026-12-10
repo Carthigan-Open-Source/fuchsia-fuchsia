@@ -109,6 +109,11 @@ impl ValidPlayStatus {
         Self { song_length, song_position, playback_status }
     }
 
+    /// Returns the song length in milliseconds, if known.
+    pub fn song_length(&self) -> Option<u32> {
+        self.song_length
+    }
+
     /// Return the current playback status of currently playing media.
     /// If there is no currently playing media (i.e `playback_status` is None),
     /// return PlaybackStatus::Stopped, as this is mandatory.
@@ -147,6 +152,11 @@ pub type NotificationTimeout = zx::MonotonicDuration;
 pub struct PlaybackRate(TimelineFunction);
 
 impl PlaybackRate {
+    /// Returns the underlying `fuchsia.media.TimelineFunction`.
+    pub fn timeline_function(&self) -> TimelineFunction {
+        self.0
+    }
+
     /// Returns the playback rate.
     fn rate(&self) -> f64 {
         if self.0.reference_delta == 0 {
@@ -368,6 +378,31 @@ impl MediaInfo {
             total_number_of_tracks,
             playing_time,
         }
+    }
+
+    /// Returns whether a track title is populated.
+    pub fn has_title(&self) -> bool {
+        self.title.is_some()
+    }
+
+    /// Returns whether an artist name is populated.
+    pub fn has_artist_name(&self) -> bool {
+        self.artist_name.is_some()
+    }
+
+    /// Returns whether an album name is populated.
+    pub fn has_album_name(&self) -> bool {
+        self.album_name.is_some()
+    }
+
+    /// Returns whether a track number is populated.
+    pub fn has_track_number(&self) -> bool {
+        self.track_number.is_some()
+    }
+
+    /// Returns whether a genre is populated.
+    pub fn has_genre(&self) -> bool {
+        self.genre.is_some()
     }
 
     /// Returns true if any track-identifying metadata field is present.

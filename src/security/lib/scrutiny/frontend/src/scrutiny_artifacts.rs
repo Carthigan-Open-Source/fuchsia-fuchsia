@@ -50,12 +50,19 @@ impl ScrutinyArtifacts {
     }
 
     pub fn get_package_urls(&self) -> Result<Vec<AbsolutePackageUrl>> {
-        let mut packages = self.model.get::<Packages>().unwrap().entries.clone();
-        packages.sort();
-        Ok(packages
-            .into_iter()
-            .map(|package| from_pkg_url_parts(package.name, package.variant, Some(package.merkle)))
-            .collect::<Result<Vec<AbsolutePackageUrl>>>()?)
+        let packages = &self.model.get::<Packages>()?.entries;
+        let mut urls = packages
+            .iter()
+            .map(|package| {
+                from_pkg_url_parts(
+                    package.name.clone(),
+                    package.variant.clone(),
+                    Some(package.merkle),
+                )
+            })
+            .collect::<Result<Vec<AbsolutePackageUrl>>>()?;
+        urls.sort();
+        Ok(urls)
     }
 
     pub fn get_bootfs_files(&self) -> Result<Vec<String>> {
@@ -132,5 +139,50 @@ impl ScrutinyArtifacts {
         policy_path: impl AsRef<Path>,
     ) -> Result<VerifyStructuredConfigResponse> {
         VerifyStructuredConfigController::verify(self.model.clone(), policy_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scrutiny_testing::fake::fake_data_model;
+    use std::collections::HashMap;
+
+    #[fuchsia::test]
+    fn get_package_urls_sorts_by_url_order() {
+        let model = fake_data_model();
+        model
+            .set(Packages::new(vec![
+                Package {
+                    name: "foo".parse().unwrap(),
+                    variant: None,
+                    merkle: [0u8; 32].into(),
+                    contents: HashMap::new(),
+                    meta: HashMap::new(),
+                },
+                Package {
+                    name: "foo-bar".parse().unwrap(),
+                    variant: None,
+                    merkle: [0u8; 32].into(),
+                    contents: HashMap::new(),
+                    meta: HashMap::new(),
+                },
+            ]))
+            .unwrap();
+
+        let artifacts = ScrutinyArtifacts { model };
+        let urls = artifacts.get_package_urls().unwrap();
+        assert!(urls.is_sorted());
+        assert_eq!(
+            urls,
+            vec![
+                "fuchsia-pkg://fuchsia.com/foo-bar?hash=0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse()
+                    .unwrap(),
+                "fuchsia-pkg://fuchsia.com/foo?hash=0000000000000000000000000000000000000000000000000000000000000000"
+                    .parse()
+                    .unwrap(),
+            ]
+        );
     }
 }

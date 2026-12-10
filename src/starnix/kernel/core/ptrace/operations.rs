@@ -13,8 +13,8 @@ use crate::signals::{
     SignalDetail, SignalInfo, UncheckedSignalInfo, send_signal_first, send_standard_signal,
 };
 use crate::task::{
-    CurrentTask, Pid, PidTableGuard, Task, TaskMutableState, TaskWriteGuard, ThreadGroup,
-    ThreadState, WaitQueue,
+    CurrentTask, Pid, PidTableGuard, Task, TaskBuilder, TaskMutableState, TaskWriteGuard,
+    ThreadGroup, ThreadState,
 };
 use starnix_logging::track_stub;
 use starnix_registers::HeapRegs;
@@ -37,8 +37,8 @@ use starnix_uapi::{
 };
 use zerocopy::IntoBytes;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
 
 #[cfg(target_arch = "x86_64")]
 use starnix_uapi::{PTRACE_GETREGS, user};
@@ -639,15 +639,22 @@ pub fn ptrace_dispatch(
     }
 }
 
-/// Makes the given thread group trace the given task.
+/// Makes the given thread group trace the given task, optionally queuing an initial signal while
+/// holding the tracee's lock, and then notifies the tracer's lifecycle waiters.
+///
+/// `initial_signal` is enqueued without waking or interrupting `task`, so it is only valid for an
+/// unspawned task.
 fn do_attach(
     thread_group: &ThreadGroup,
-    tracer_task: Weak<Task>,
     task: &Arc<Task>,
-    attach_type: PtraceAttachType,
-    options: PtraceOptions,
-    tracer_waiters: Option<Arc<WaitQueue>>,
+    ptrace_state: Box<PtraceState>,
+    initial_signal: Option<SignalInfo>,
 ) -> Result<(), Errno> {
+    debug_assert!(std::sync::Weak::ptr_eq(
+        &ptrace_state.core_state.thread_group,
+        &thread_group.weak_self
+    ));
+    debug_assert!(initial_signal.is_none() || !task.is_spawned());
     {
         let mut ptracees = thread_group.ptracees.lock();
 
@@ -657,13 +664,16 @@ fn do_attach(
 
         let process_state = &mut task.thread_group().write();
         let mut state = task.write();
-        state.attach_ptrace(PtraceState::new(
-            tracer_task,
-            thread_group.weak_self.clone(),
-            attach_type,
-            options,
-            tracer_waiters,
-        ))?;
+        // Like Linux, fail to attach to a task that has exited. `set_exited()` also holds the
+        // tracee's lock, so a tracee that exits concurrently is either rejected here or still
+        // attached when it disconnects from its tracer.
+        if !task.is_running() {
+            return error!(EPERM);
+        }
+        state.attach_ptrace(ptrace_state)?;
+        if let Some(signal) = initial_signal {
+            state.enqueue_signal_front(signal);
+        }
 
         ptracees.insert(task.persistent_info.clone());
 
@@ -692,38 +702,30 @@ fn do_attach(
 }
 
 /// Uses the given core ptrace state (including tracer, attach type, etc) to
-/// attach to another task, given by `tracee_task`.  Also sends a signal to stop
-/// tracee_task.  Typical for when inheriting ptrace state from another task.
+/// attach to an unspawned task, given by `tracee_task`.  Also queues an initial
+/// signal to stop `tracee_task` when it starts.  Typical for when inheriting
+/// ptrace state from another task.
 pub(super) fn ptrace_attach_from_state(
-    tracee_task: &Arc<Task>,
+    tracee_task: &TaskBuilder,
     ptrace_state: PtraceCoreState,
 ) -> Result<(), Errno> {
-    {
-        let tracer_tg = ptrace_state.thread_group.upgrade().ok_or_else(|| errno!(ESRCH))?;
-        do_attach(
-            &tracer_tg,
-            ptrace_state.task.clone(),
-            tracee_task,
-            ptrace_state.attach_type,
-            ptrace_state.options,
-            Some(Arc::clone(&ptrace_state.tracer_waiters)),
-        )?;
-    }
-    let mut state = tracee_task.write();
-
+    let tracer_tg = ptrace_state.thread_group.upgrade().ok_or_else(|| errno!(ESRCH))?;
+    let mut ptrace = PtraceState::new(
+        ptrace_state.task,
+        ptrace_state.thread_group,
+        ptrace_state.attach_type,
+        ptrace_state.options,
+        Some(ptrace_state.tracer_waiters),
+    );
     // The newly started tracee starts with a signal that depends on the attach type.
     let signal = if ptrace_state.attach_type == PtraceAttachType::Seize {
-        if let Some(ptrace) = &mut state.ptrace {
-            ptrace.set_last_event(Some(PtraceEventData::new_from_event(PtraceEvent::Stop, 0)));
-        }
+        ptrace.set_last_event(Some(PtraceEventData::new_from_event(PtraceEvent::Stop, 0)));
         // Ptrace-emitted SIGTRAP signal cannot be blocked.
         SignalInfo::forced(SIGTRAP)
     } else {
         SignalInfo::kernel(SIGSTOP)
     };
-    send_signal_first(tracee_task, state, signal);
-
-    Ok(())
+    do_attach(&tracer_tg, &tracee_task.task, ptrace, Some(signal))
 }
 
 pub fn ptrace_traceme(current_task: &mut CurrentTask) -> Result<SyscallResult, Errno> {
@@ -731,14 +733,16 @@ pub fn ptrace_traceme(current_task: &mut CurrentTask) -> Result<SyscallResult, E
         // TODO: Move this check into `do_attach()` so that there is a single `ptrace_access_check(tracer, tracee)`?
         let parent_task = parent.leader.get_task().map_err(|_| errno!(EINVAL))?;
         security::ptrace_traceme(current_task, &parent_task)?;
-        let parent_task = Arc::downgrade(&parent_task);
-
         do_attach(
             &parent,
-            parent_task,
             &current_task.task,
-            PtraceAttachType::Attach,
-            PtraceOptions::empty(),
+            PtraceState::new(
+                Arc::downgrade(&parent_task),
+                parent.weak_self.clone(),
+                PtraceAttachType::Attach,
+                PtraceOptions::empty(),
+                None,
+            ),
             None,
         )?;
         Ok(starnix_syscalls::SUCCESS)
@@ -770,8 +774,18 @@ pub fn ptrace_attach(
         let _creds_guard = tracee.lock_creds(current_task).map_eintr(|| errno!(ERESTARTNOINTR))?;
         current_task.check_ptrace_access_mode(PTRACE_MODE_ATTACH_REALCREDS, &tracee)?;
     }
-    let tracer_task = Arc::downgrade(&current_task.task);
-    do_attach(current_task.thread_group(), tracer_task, &tracee, attach_type, options, None)?;
+    do_attach(
+        current_task.thread_group(),
+        &tracee,
+        PtraceState::new(
+            Arc::downgrade(&current_task.task),
+            current_task.thread_group().weak_self.clone(),
+            attach_type,
+            options,
+            None,
+        ),
+        None,
+    )?;
     if attach_type == PtraceAttachType::Attach {
         send_standard_signal(&tracee, SignalInfo::kernel(SIGSTOP));
     }
@@ -857,5 +871,121 @@ pub fn ptrace_setregset(
             Ok(())
         }
         _ => error!(EINVAL),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{AutoReleasableTask, create_task, spawn_kernel_and_run};
+    use starnix_uapi::signals::SIGCHLD;
+
+    /// Attaches `tracer` to `tracee` with PTRACE_SEIZE, and returns the core ptrace state that the
+    /// tasks that `tracee` clones inherit.
+    fn seize(tracer: &mut CurrentTask, tracee: &CurrentTask) -> PtraceCoreState {
+        assert_eq!(
+            ptrace_attach(tracer, &tracee.tid, PtraceAttachType::Seize, UserAddress::NULL),
+            Ok(starnix_syscalls::SUCCESS)
+        );
+        tracee.read().ptrace.as_ref().expect("tracee is attached").get_core_state()
+    }
+
+    #[::fuchsia::test]
+    async fn test_attach_from_state_shares_tracer_waiters() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel().clone();
+            let mut tracer = create_task(&kernel, "tracer");
+            let parent = create_task(&kernel, "parent");
+            let ptrace_state = seize(&mut tracer, &parent);
+            let child = parent
+                .clone_task(
+                    0,
+                    Some(SIGCHLD),
+                    UserRef::default(),
+                    UserRef::default(),
+                    UserRef::default(),
+                )
+                .expect("clone child");
+
+            let attach_result = ptrace_attach_from_state(&child, ptrace_state.clone());
+            let child = AutoReleasableTask::from(child);
+            assert_eq!(attach_result, Ok(()));
+
+            assert!(child.ptracer_task().is_some_and(|task| Arc::ptr_eq(&task, &tracer.task)));
+            let state = child.read();
+            let ptrace = state.ptrace.as_ref().expect("child is attached");
+            assert!(Arc::ptr_eq(ptrace.tracer_waiters(), &ptrace_state.tracer_waiters));
+            assert_eq!(ptrace.event_data.as_ref().map(|data| data.event), Some(PtraceEvent::Stop));
+            assert_eq!(state.queued_signal_count(SIGTRAP), 1);
+            assert!(child.should_check_for_pending_signals());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attach_from_state_attach_queues_sigstop() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel().clone();
+            let mut tracer = create_task(&kernel, "tracer");
+            let parent = create_task(&kernel, "parent");
+            assert_eq!(
+                ptrace_attach(
+                    &mut tracer,
+                    &parent.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(starnix_syscalls::SUCCESS)
+            );
+            let ptrace_state =
+                parent.read().ptrace.as_ref().expect("parent is attached").get_core_state();
+            let child = parent
+                .clone_task(
+                    0,
+                    Some(SIGCHLD),
+                    UserRef::default(),
+                    UserRef::default(),
+                    UserRef::default(),
+                )
+                .expect("clone child");
+
+            let attach_result = ptrace_attach_from_state(&child, ptrace_state.clone());
+            let child = AutoReleasableTask::from(child);
+            assert_eq!(attach_result, Ok(()));
+
+            assert!(child.ptracer_task().is_some_and(|task| Arc::ptr_eq(&task, &tracer.task)));
+            let state = child.read();
+            let ptrace = state.ptrace.as_ref().expect("child is attached");
+            assert!(Arc::ptr_eq(ptrace.tracer_waiters(), &ptrace_state.tracer_waiters));
+            assert!(ptrace.event_data.is_none());
+            assert_eq!(state.queued_signal_count(SIGSTOP), 1);
+            assert!(child.should_check_for_pending_signals());
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_attach_to_exited_task_fails() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel().clone();
+            let tracer = create_task(&kernel, "tracer");
+            let tracee = create_task(&kernel, "tracee");
+            let tracee_task = Arc::clone(&tracee.task);
+            std::mem::drop(tracee);
+            assert!(!tracee_task.is_running());
+
+            let ptrace = PtraceState::new(
+                Arc::downgrade(&tracer.task),
+                tracer.thread_group().weak_self.clone(),
+                PtraceAttachType::Seize,
+                PtraceOptions::empty(),
+                None,
+            );
+            let result = do_attach(tracer.thread_group(), &tracee_task, ptrace, None);
+            assert_eq!(result.err(), Some(errno!(EPERM)));
+            assert!(tracee_task.read().ptrace.is_none());
+            assert!(tracer.thread_group().ptracees.lock().is_empty());
+        })
+        .await;
     }
 }

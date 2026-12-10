@@ -1,4 +1,4 @@
-adc
+?adc
 archivist
 ?archivist-pipelines
 ?asix-88179
@@ -45,7 +45,6 @@ role_manager
 ?sdhci
 ?sdmmc
 shutdown-shim
-spi
 sysinfo
 sysmem
 ?sysmem-config

@@ -90,12 +90,20 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
     return targets_.GetThreadName(tid);
   }
   std::vector<zx::ticks> SamplingDurations() { return inspecting_durations_; }
-  virtual zx::result<> AddTarget(JobTarget&& target);
+
+  // Adds `target` to the target tree. Before Start() (or after Stop()), this only stores `target`
+  // in `targets_`. While watching targets (between Start() and Stop()), this also watches the
+  // added job subtree, discovers any subjobs and processes that started before watching began, and
+  // watches each process. Per-job watch failures are logged and skipped so a single unwatched
+  // subjob does not prevent watching its siblings.
+  zx::result<> AddTarget(JobTarget&& target);
   virtual ~Sampler();
 
  protected:
-  zx::result<> WatchTargets();
-  zx::result<> WatchTarget(const JobTarget& target);
+  void WatchTargets();
+  void WatchTarget(const JobTarget& target);
+  virtual void WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p);
+  void StopWatching();
   virtual void AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid,
                          zx::thread t);
   virtual void RemoveThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid);
@@ -134,6 +142,8 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
   std::vector<zx::ticks> inspecting_durations_;
   SampleCallback sample_cb_;
 
+  // Whether watchers are currently attached for an active profiling session.
+  bool watching_ = false;
   // Watchers cannot be moved, so we need to box them
   std::unordered_map<zx_koid_t, std::unique_ptr<ProcessWatcher>> process_watchers_;
   std::unordered_map<zx_koid_t, std::unique_ptr<JobWatcher>> job_watchers_;
@@ -144,6 +154,10 @@ class Sampler : public fxl::RefCountedThreadSafe<Sampler> {
  private:
   using ModuleMap = std::map<std::vector<std::byte>, profiler::Module>;
   using ModuleScanResults = std::vector<std::pair<zx_koid_t, zx::result<ModuleMap>>>;
+
+  void AddProcessesStartedInJobs(
+      std::vector<std::pair<std::vector<zx_koid_t>, zx::unowned_job>> jobs,
+      std::unordered_set<zx_koid_t> known_jobs);
 
   // Runs on `dispatcher_` once a ScheduleCacheModules scan of process `pid` completes.
   void OnModulesCached(zx_koid_t pid, zx::result<ModuleMap> modules);

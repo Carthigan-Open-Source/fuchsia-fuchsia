@@ -25,5 +25,4 @@ fx_unittest_package(
     name = "range-test-pkg",
     package_name = "range",
     unit_tests = [":range"],
-    visibility = ["//src/storage:__pkg__"],
 )

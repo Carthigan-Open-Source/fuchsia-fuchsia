@@ -43,7 +43,10 @@ impl Container for FxfsContainer {
 
     async fn maybe_check_blob_volume(&mut self) -> Result<(), Error> {
         self.fs
-            .check_volume(BLOB_VOLUME_LABEL, CheckOptions::default())
+            .check_volume(
+                BLOB_VOLUME_LABEL,
+                CheckOptions { repair_warnings: Some(true), ..Default::default() },
+            )
             .await
             .context(FxfsFsckError)
             .context("Failed to verify the blob volume")
@@ -113,5 +116,48 @@ impl Container for FxfsContainer {
 
     fn data_requires_zxcrypt(&self, _launcher: &FilesystemLauncher) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fidl_fuchsia_fs_startup::{VolumeRequest, VolumeRequestStream};
+    use fuchsia_sync::Mutex;
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+    use vfs::execution_scope::ExecutionScope;
+
+    #[fuchsia::test]
+    async fn maybe_check_blob_volume_sets_repair_warnings() {
+        let received_repair_warnings = Arc::new(Mutex::new(None));
+        let received_clone = received_repair_warnings.clone();
+        let exposed_dir = vfs::pseudo_directory! {
+            "volumes" => vfs::pseudo_directory! {
+                BLOB_VOLUME_LABEL => vfs::service::host(move |mut stream: VolumeRequestStream| {
+                    let received = received_clone.clone();
+                    async move {
+                        while let Ok(Some(request)) = stream.try_next().await {
+                            match request {
+                                VolumeRequest::Check { options, responder } => {
+                                    *received.lock() = Some(options.repair_warnings);
+                                    let _ = responder.send(Ok(()));
+                                }
+                                other => panic!("unexpected VolumeRequest: {other:?}"),
+                            }
+                        }
+                    }
+                }),
+            },
+        };
+        let scope = ExecutionScope::new();
+        let exposed_dir_proxy = vfs::directory::serve_read_only(exposed_dir, scope.clone());
+        let mut container = FxfsContainer::new(
+            ServingMultiVolumeFilesystem::from_exposed_dir(exposed_dir_proxy),
+            false,
+        );
+        container.maybe_check_blob_volume().await.expect("maybe_check_blob_volume failed");
+        assert_eq!(*received_repair_warnings.lock(), Some(Some(true)));
+        scope.shutdown();
     }
 }

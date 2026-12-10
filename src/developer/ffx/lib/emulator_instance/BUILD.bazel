@@ -3,7 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_library")
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -19,12 +20,8 @@ rustc_library(
     crate_name = "emulator_instance",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    test_deps = [
-        "//third_party/rust_crates/vendor:tempfile",
-    ],
     version = "0.1.0",
     visibility = ["//src/developer/ffx:__subpackages__"],
-    with_host_unit_tests = True,
     deps = [
         "//build/sdk/meta:rust",
         "//src/developer/ffx/lib/process:lib",
@@ -35,5 +32,15 @@ rustc_library(
         "//third_party/rust_crates/vendor:serde",
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+host_rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    # Preserve the GN output_name to avoid a generic lib_test binary collision.
+    crate_name = "emulator_instance_lib_test",
+    deps = [
+        "//third_party/rust_crates/vendor:tempfile",
     ],
 )

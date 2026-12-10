@@ -30,8 +30,8 @@ FakeCoordinatorHarness::FakeCoordinatorHarness(
 
   coordinator_controller_.SyncCall(
       [&](std::unique_ptr<display_coordinator::Controller>* controller) {
-        auto engine_driver_client =
-            std::make_unique<display_coordinator::EngineDriverClientFidl>(std::move(engine_client));
+        auto engine_driver_client = std::make_unique<display_coordinator::EngineDriverClientFidl>(
+            std::move(engine_client), coordinator_driver_dispatcher_->borrow());
         zx::result<std::unique_ptr<display_coordinator::Controller>> create_result =
             display_coordinator::Controller::Create(
                 std::move(engine_driver_client), coordinator_driver_dispatcher_->borrow(),

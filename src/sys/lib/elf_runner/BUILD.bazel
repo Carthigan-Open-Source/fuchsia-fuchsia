@@ -91,6 +91,7 @@ rustc_test(
     edition = "2024",
     tags = ["manual"],
     deps = [
+        "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_rust",
         "//src/lib/fidl/rust/fidl_test_util",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-fs",

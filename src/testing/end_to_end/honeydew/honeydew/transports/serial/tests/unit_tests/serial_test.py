@@ -5,11 +5,25 @@
 
 import socket
 import time
+import typing
 import unittest
+from collections.abc import Mapping, Sequence
+from typing import Any
 from unittest import mock
 
+from honeydew import errors as honeydew_errors
 from honeydew.transports.serial import errors as serial_errors
 from honeydew.transports.serial import serial
+from honeydew.utils import decorators
+from parameterized import parameterized
+
+
+def _configure_socket_mock(mock_socket: mock.Mock) -> mock.Mock:
+    mock_socket.timeout = socket.timeout
+    mock_socket.error = socket.error
+    socket_instance = typing.cast(mock.Mock, mock_socket.socket.return_value)
+    socket_instance.__enter__.return_value = socket_instance
+    return socket_instance
 
 
 class SerialTests(unittest.TestCase):
@@ -23,22 +37,122 @@ class SerialTests(unittest.TestCase):
             socket_path="socket_path",
         )
 
-    @mock.patch.object(
-        serial,
-        "socket",
-        autospec=True,
+    @parameterized.expand(
+        (
+            (
+                "default_timeout",
+                {},
+                (
+                    mock.call(serial._DEFAULT_READ_TIMEOUT_SECS),
+                    mock.call(serial._DEFAULT_READ_TIMEOUT_SECS - 0.25),
+                ),
+                2,
+            ),
+            (
+                "custom_timeout",
+                {"size": 128, "timeout": 5.5},
+                (mock.call(5.5), mock.call(5.25)),
+                2,
+            ),
+            ("unbounded_timeout", {"timeout": None}, (mock.call(None),), 0),
+        )
     )
-    def test_read(self, mock_socket: mock.Mock) -> None:
-        """Test case for serial.Serial.read()"""
-        # Configure the mock to return a real byte string from recv().
-        # The code under test will then call the real .decode() on this byte string.
-        mock_socket.socket.return_value.__enter__.return_value.recv.return_value = (
-            b"test_data"
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_read(
+        self,
+        _name: str,
+        kwargs: Mapping[str, Any],
+        expected_settimeout_calls: Sequence[Any],
+        expected_monotonic_calls: int,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for serial.Serial.read() across timeout modes."""
+        mock_time.monotonic.side_effect = (100.0, 100.25)
+        mock_ctx = _configure_socket_mock(mock_socket)
+        mock_ctx.recv.return_value = b"test_data"
+
+        read_data = self.serial_obj.read(**kwargs)
+
+        self.assertEqual(read_data, "test_data")
+        mock_socket.socket.assert_called_once()
+        self.assertSequenceEqual(
+            mock_ctx.settimeout.call_args_list, expected_settimeout_calls
+        )
+        mock_ctx.connect.assert_called_once_with("socket_path")
+        mock_ctx.recv.assert_called_once_with(kwargs.get("size", 512))
+        self.assertEqual(
+            mock_time.monotonic.call_count, expected_monotonic_calls
         )
 
-        # Assert that the final result of the read() method is the decoded string.
-        self.assertEqual(self.serial_obj.read(), "test_data")
-        mock_socket.socket.assert_called()
+    @mock.patch.object(decorators, "multiprocessing", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_read_non_positive_timeout_fails_fast(
+        self, mock_socket: mock.Mock, mock_multiprocessing: mock.Mock
+    ) -> None:
+        """Test case for serial.Serial.read() failing fast before liveness check."""
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError):
+            self.serial_obj.read(timeout=0)
+
+        mock_socket.socket.assert_not_called()
+        mock_multiprocessing.Process.assert_not_called()
+
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_read_deadline_expired_after_connect(
+        self, mock_socket: mock.Mock, mock_time: mock.Mock
+    ) -> None:
+        """Test case for serial.Serial.read() when connect exhausts timeout."""
+        mock_time.monotonic.side_effect = (10.0, 12.0)
+        mock_ctx = _configure_socket_mock(mock_socket)
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError):
+            self.serial_obj.read(timeout=2.0)
+
+        mock_ctx.connect.assert_called_once_with("socket_path")
+        mock_ctx.recv.assert_not_called()
+
+    @parameterized.expand(
+        (
+            (
+                "default_connect",
+                "connect",
+                {},
+                f"after {serial._DEFAULT_READ_TIMEOUT_SECS} seconds",
+            ),
+            ("custom_recv", "recv", {"timeout": 2.0}, "after 2.0 seconds"),
+            (
+                "unbounded_connect",
+                "connect",
+                {"timeout": None},
+                "Timed out while reading",
+            ),
+        )
+    )
+    @mock.patch.object(serial, "time", autospec=True)
+    @mock.patch.object(serial, "socket", autospec=True)
+    def test_read_timeout_error(
+        self,
+        _name: str,
+        failing_method: str,
+        kwargs: Mapping[str, Any],
+        expected_msg_fragment: str,
+        mock_socket: mock.Mock,
+        mock_time: mock.Mock,
+    ) -> None:
+        """Test case for serial.Serial.read() raising HoneydewTimeoutError."""
+        mock_time.monotonic.side_effect = (10.0, 10.5)
+        mock_ctx = _configure_socket_mock(mock_socket)
+        getattr(mock_ctx, failing_method).side_effect = socket.timeout(
+            "timed out"
+        )
+
+        with self.assertRaises(honeydew_errors.HoneydewTimeoutError) as ctx:
+            self.serial_obj.read(**kwargs)
+
+        self.assertIsInstance(ctx.exception.__cause__, socket.timeout)
+        self.assertIn(expected_msg_fragment, str(ctx.exception))
 
     @mock.patch.object(
         serial,

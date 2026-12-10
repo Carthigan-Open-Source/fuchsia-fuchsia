@@ -12,6 +12,11 @@ load(
     "with_fuchsia_rust_stdlib_link_deps",
     "with_fuchsia_rust_test_aspect_hints",
 )
+load(
+    "//build/bazel/rules/rust:transition.bzl",
+    "add_manual_tag",
+    "wrap_rust_target_with_transition",
+)
 
 #  ________  _________  ________  ________
 # |\   ____\|\___   ___\\   __  \|\   __  \
@@ -44,22 +49,17 @@ _ALLOWED_PACKAGES = {
     "src/developer/fastboot": True,
     "src/developer/ffx/command": True,
     "src/developer/ffx/command/error": True,
-    "src/developer/ffx/config": True,
-    "src/developer/ffx/config/domain": True,
     "src/developer/ffx/core/macro": True,
     "src/developer/ffx/lib/addr": True,
     "src/developer/ffx/lib/arg_parsing": True,
-    "src/developer/ffx/lib/buildid": True,
     "src/developer/ffx/lib/compat_info": True,
     "src/developer/ffx/lib/diagnostics": True,
     "src/developer/ffx/lib/doctor_utils": True,
-    "src/developer/ffx/lib/emulator_instance": True,
     "src/developer/ffx/lib/errors": True,
     "src/developer/ffx/lib/executor": True,
     "src/developer/ffx/lib/fastboot/interface": True,
     "src/developer/ffx/lib/fastboot/transport/interface": True,
     "src/developer/ffx/lib/fastboot_file_discovery": True,
-    "src/developer/ffx/lib/fho": True,
     "src/developer/ffx/lib/fho/macro": True,
     "src/developer/ffx/lib/fho/metadata": True,
     "src/developer/ffx/lib/isolate": True,
@@ -70,7 +70,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/lib/profiler": True,
     "src/developer/ffx/lib/rcs": True,
     "src/developer/ffx/lib/safe_string": True,
-    "src/developer/ffx/lib/sdk": True,
     "src/developer/ffx/lib/ssh": True,
     "src/developer/ffx/lib/symbolize": True,
     "src/developer/ffx/lib/target_errors": True,
@@ -236,6 +235,8 @@ def generate_unit_tests(
         test_deps,
         visibility,
         crate = None,
+        transitive_features = [],
+        exclude_toolchain_tags = [],
         **kwargs):
     """Generate test targets for rustc_xxx() macros.
 
@@ -256,6 +257,8 @@ def generate_unit_tests(
             Bazel will complain if the same label appears in both deps and test_deps.
         visibility: Visibility of the test target.
         crate: Optional label of the crate under test. Defaults to ":<name>".
+        transitive_features: Optional list of transitive features to apply to the test target.
+        exclude_toolchain_tags: Optional list of toolchain tags to exclude from the test target.
         **kwargs: Additional arguments to pass to the test target rule.
           This is expected to contain the Fuchsia-specific changes performed
           by the rustc_xxx() caller.
@@ -290,19 +293,71 @@ def generate_unit_tests(
         # performs Fuchsia-specific changes that have already been performed by
         # the caller. Instead, use define_and_wrap_host_rust_test() with
         # "rust_test_rule = rust_test"
-        define_and_wrap_host_rust_test(
-            name = "{}_test".format(name),
-            rust_test_rule = rust_test,
-            crate = crate or ":{}".format(name),
-            visibility = visibility,
-            **kwargs
-        )
+        if transitive_features or exclude_toolchain_tags:
+            def _transitioned_rust_test(name, tags = [], visibility = None, **inner_kwargs):
+                inner_name = name + ".actual"
+
+                rust_test(
+                    name = inner_name,
+                    tags = add_manual_tag(tags),
+                    visibility = ["//visibility:private"],
+                    **inner_kwargs
+                )
+
+                wrap_rust_target_with_transition(
+                    kind = "test",
+                    name = name,
+                    actual = ":" + inner_name,
+                    feature_names = transitive_features,
+                    exclude_toolchain_tags = exclude_toolchain_tags,
+                    kwargs = inner_kwargs,
+                    tags = tags,
+                    visibility = visibility,
+                )
+
+            define_and_wrap_host_rust_test(
+                name = "{}_test".format(name),
+                rust_test_rule = _transitioned_rust_test,
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )
+        else:
+            define_and_wrap_host_rust_test(
+                name = "{}_test".format(name),
+                rust_test_rule = rust_test,
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )
 
     if with_unit_tests:
         kwargs["aspect_hints"] = with_fuchsia_rust_test_aspect_hints(kwargs.get("aspect_hints"))
-        rust_test(
-            name = "{}_test".format(name),
-            crate = crate or ":{}".format(name),
-            visibility = visibility,
-            **kwargs
-        )
+        if transitive_features or exclude_toolchain_tags:
+            inner_name = "{}_test.actual".format(name)
+            outer_tags = kwargs.get("tags")
+
+            rust_test(
+                name = inner_name,
+                crate = crate or ":{}".format(name),
+                visibility = ["//visibility:private"],
+                **(kwargs | {"tags": add_manual_tag(outer_tags)})
+            )
+
+            wrap_rust_target_with_transition(
+                kind = "test",
+                name = "{}_test".format(name),
+                actual = ":" + inner_name,
+                feature_names = transitive_features,
+                exclude_toolchain_tags = exclude_toolchain_tags,
+                kwargs = kwargs,
+                tags = outer_tags,
+                visibility = visibility,
+            )
+        else:
+            rust_test(
+                name = "{}_test".format(name),
+                crate = crate or ":{}".format(name),
+                visibility = visibility,
+                **kwargs
+            )

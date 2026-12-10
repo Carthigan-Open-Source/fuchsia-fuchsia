@@ -20,6 +20,10 @@ load(
     "//build/bazel/rules/testing:fx_unittest_component.bzl",
     "fx_unittest_component",
 )
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -52,12 +56,29 @@ rustc_library(
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia-async",
         "//src/lib/fuchsia-sync",
+        "//src/memory/attribution/refaults_vmo",
         "//src/storage/erofs",
         "//src/storage/lib/trace",
         "//src/storage/lib/vfs/rust:vfs",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+rustc_test(
+    name = "lib_test",
+    crate = ":lib",
+    crate_name = "erofs_component_lib_test",
+    edition = "2024",
+    deps = [
+        "//src/lib/fuchsia",
+        "//src/storage/erofs/serializer",
+    ],
+)
+
+fx_unittest_package(
+    name = "erofs-component-tests",
+    unit_tests = [":lib_test"],
 )
 
 rustc_binary(
@@ -70,9 +91,11 @@ rustc_binary(
         ":lib",
         "//sdk/fidl/fuchsia.erofs:fuchsia.erofs_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
         "//sdk/rust/zx",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component/client",
         "//src/lib/fuchsia-runtime",
         "//src/lib/trace/rust:trace-provider",
         "//src/storage/erofs",
@@ -116,12 +139,15 @@ rustc_test(
     deps = [
         "//sdk/fidl/fuchsia.erofs:fuchsia.erofs_rust",
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_rust",
         "//sdk/rust/zx",
         "//src/lib/fdio/rust:fdio",
         "//src/lib/fidl/rust/fidl",
         "//src/lib/fuchsia",
+        "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-component-test",
         "//src/lib/fuchsia-fs",
+        "//src/memory/attribution/refaults_vmo",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:test-case",
     ],

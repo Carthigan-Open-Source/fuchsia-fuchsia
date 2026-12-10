@@ -15,10 +15,14 @@ fx_cc_static_library_zx(
     implementation_deps = [
         "//sdk/lib/fdio",
         "//src/devices/testing/fake-object",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
     ],
     includes = ["include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
+    deps = [
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
 )

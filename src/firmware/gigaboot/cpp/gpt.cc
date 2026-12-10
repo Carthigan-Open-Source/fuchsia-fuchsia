@@ -5,6 +5,7 @@
 #include "gpt.h"
 
 #include <lib/cksum.h>
+#include <lib/utf_conversion/utf_conversion.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
@@ -14,7 +15,6 @@
 #include "backends.h"
 #include "device_path.h"
 #include "partition.h"
-#include "src/lib/utf_conversion/utf_conversion.h"
 #include "utils.h"
 
 namespace gigaboot {

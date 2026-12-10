@@ -21,6 +21,7 @@ from .backend import USBTestBackend
 from .models import (
     ALL_TEST_CASES,
     EP0_GENERIC_TESTS,
+    LOOPBACK_TESTS,
     TestParams,
     TestResult,
     TestStatus,
@@ -115,7 +116,7 @@ class TestRunner:
                     lb_tests = [
                         tid
                         for tid in test_ids
-                        if tid >= 32 or tid in EP0_GENERIC_TESTS
+                        if tid in LOOPBACK_TESTS or tid in EP0_GENERIC_TESTS
                     ]
                     if lb_tests:
                         self.backend.set_configuration(2)

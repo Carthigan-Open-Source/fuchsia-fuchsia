@@ -3,12 +3,13 @@
 # found in the LICENSE file.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
 # Unit tests for this directory. These are intended to be referenced by unit
 # test targets for the consumers of this library.
-cc_library(
+fx_cc_library(
     name = "tests",
     testonly = True,
     srcs = [
@@ -22,6 +23,13 @@ cc_library(
         "//src/developer/debug/shared",
         "//src/developer/debug/shared:test_support",
         "@com_google_googletest//:gtest",
+    ] + select({
+        "@platforms//os:fuchsia": [],
+        "//conditions:default": ["//zircon/system/public"],
+    }),
+    visibility = [
+        "//src/developer/debug/debug_agent:__pkg__",
+        "//src/developer/debug/zxdb:__pkg__",
     ],
     deps = [":ipc"],
     alwayslink = True,
@@ -49,14 +57,13 @@ cc_library(
         "records.h",
         "unwinder_support.h",
     ],
-    implementation_deps = [
-        "//src/developer/debug/shared",
-    ] + select({
+    implementation_deps = select({
         "@platforms//os:fuchsia": [],
         "//conditions:default": ["//zircon/system/public"],
     }),
     visibility = ["//visibility:public"],
     deps = [
+        "//src/developer/debug/shared",
         "//src/lib/fxl",
         "//src/lib/unwinder",
     ],

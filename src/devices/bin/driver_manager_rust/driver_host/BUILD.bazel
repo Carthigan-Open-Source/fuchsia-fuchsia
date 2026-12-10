@@ -61,5 +61,4 @@ rustc_test(
 fx_unittest_package(
     name = "driver-manager-driver-host-unittests",
     unit_tests = [":driver_manager_driver_host_test"],
-    visibility = ["//src/devices/bin/driver_manager_rust:__pkg__"],
 )

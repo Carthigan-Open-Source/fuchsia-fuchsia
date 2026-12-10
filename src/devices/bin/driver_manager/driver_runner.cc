@@ -29,7 +29,6 @@
 #include <utility>
 
 #include "fidl/fuchsia.power.broker/cpp/natural_types.h"
-#include "src/devices/bin/driver_manager/async_sharder.h"
 #include "src/devices/bin/driver_manager/composite/composite_node_spec.h"
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/lib/log/log.h"
@@ -488,7 +487,7 @@ void DriverRunner::handle_unknown_method(
   fdf_log::warn("Unknown Debug request: {}", metadata.method_ordinal);
 }
 
-void DriverRunner::BindNodesForCompositeNodeSpec() { TryBindAllAvailable(); }
+void DriverRunner::BindNodesForCompositeNodeSpec() { bind_manager_.TryBindAllAvailable(); }
 
 void DriverRunner::BindNodesForCompositeNodeSpec(
     cpp20::span<const fuchsia_driver_framework::ParentSpec2> parent_specs) {
@@ -496,7 +495,7 @@ void DriverRunner::BindNodesForCompositeNodeSpec(
 }
 
 void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& completer) {
-  if (!request->has_name() || !request->has_parents2()) {
+  if (!request->has_name() || !request->has_parents2() || request->name().empty()) {
     completer.Reply(fit::error(fdf::CompositeNodeSpecError::kMissingArgs));
     return;
   }
@@ -508,14 +507,6 @@ void DriverRunner::AddSpec(AddSpecRequestView request, AddSpecCompleter::Sync& c
 
   std::string driver_host_name_for_colocation =
       request->has_driver_host() ? std::string(request->driver_host().get()) : std::string();
-  if (!driver_host_name_for_colocation.empty() && !dynamic_linker_args_.has_value() &&
-      GetDriverHost(driver_host_name_for_colocation) == nullptr) {
-    zx::result result = CreateDriverHost(/*use_next_vdso=*/true, driver_host_name_for_colocation);
-    if (result.is_error()) {
-      fdf_log::warn("Failed to pre-create driver host '{}': {}", driver_host_name_for_colocation,
-                    result.status_string());
-    }
-  }
 
   std::vector<fuchsia_driver_framework::ParentSpec2> parents =
       fidl::ToNatural(request->parents2()).value();
@@ -654,23 +645,72 @@ void DriverRunner::handle_unknown_method(
                 metadata.method_ordinal);
 }
 
-void DriverRunner::AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec group,
-                                        AddToIndexCallback callback) {
-  driver_index_->AddCompositeNodeSpec(group).Then(
-      [callback = std::move(callback)](
-          fidl::WireUnownedResult<fdi::DriverIndex::AddCompositeNodeSpec>& result) mutable {
+void DriverRunner::PreCreateColocatedDriverHost(std::string_view driver_host_name) {
+  if (!driver_host_name.empty() && !dynamic_linker_args_.has_value() &&
+      GetDriverHost(driver_host_name) == nullptr) {
+    zx::result result = CreateDriverHost(/*use_next_vdso=*/true, driver_host_name);
+    if (result.is_error()) {
+      fdf_log::warn("Failed to pre-create driver host '{}': {}", driver_host_name,
+                    result.status_string());
+    }
+  }
+}
+
+namespace {
+
+fidl::VectorView<fidl::VectorView<fdf::wire::NodeProperty2>> ToWireParentProperties(
+    fidl::AnyArena& arena, cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents) {
+  fidl::VectorView<fidl::VectorView<fdf::wire::NodeProperty2>> wire_parent_properties(
+      arena, parents.size());
+  for (size_t i = 0; i < parents.size(); ++i) {
+    const auto& props = parents[i].properties();
+    fidl::VectorView<fdf::wire::NodeProperty2> wire_props(arena, props.size());
+    for (size_t j = 0; j < props.size(); ++j) {
+      wire_props[j] = fidl::ToWire(arena, props[j]);
+    }
+    wire_parent_properties[i] = wire_props;
+  }
+  return wire_parent_properties;
+}
+
+}  // namespace
+
+void DriverRunner::MatchCompositeNodeSpec(
+    std::string name, cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents,
+    std::optional<std::string> driver_url_suffix, MatchCompositeSpecCallback callback) {
+  fidl::Arena arena;
+  auto wire_parent_properties = ToWireParentProperties(arena, parents);
+  auto builder = fdi::wire::MatchCompositeNodeSpecArgs::Builder(arena)
+                     .name(arena, name)
+                     .parent_properties(wire_parent_properties);
+  if (driver_url_suffix.has_value()) {
+    builder.driver_url_suffix(arena, *driver_url_suffix);
+  }
+  driver_index_->MatchCompositeNodeSpec(builder.Build())
+      .Then([callback = std::move(callback)](
+                fidl::WireUnownedResult<fdi::DriverIndex::MatchCompositeNodeSpec>& result) mutable {
         if (!result.ok()) {
-          fdf_log::error("DriverIndex::AddCompositeNodeSpec failed {}", result.status());
+          fdf_log::error("DriverIndex::MatchCompositeNodeSpec failed: {}", result.error());
           callback(zx::error(result.status()));
           return;
         }
 
         if (result->is_error()) {
+          if (result->error_value() == ZX_ERR_NOT_FOUND) {
+            callback(zx::ok(std::nullopt));
+            return;
+          }
           callback(result->take_error());
           return;
         }
 
-        callback(zx::ok());
+        auto response = result.value();
+        if (!response->has_driver()) {
+          callback(zx::ok(std::nullopt));
+          return;
+        }
+
+        callback(zx::ok(fidl::ToNatural(response->driver())));
       });
 }
 
@@ -700,6 +740,11 @@ std::vector<fdd::wire::CompositeNodeInfo> DriverRunner::GetCompositeListInfo(
   list.insert(list.end(), std::make_move_iterator(spec_composite_list.begin()),
               std::make_move_iterator(spec_composite_list.end()));
   return list;
+}
+
+std::vector<fdf::wire::CompositeInfo> DriverRunner::GetCompositeSpecsInfo(
+    fidl::AnyArena& arena, std::optional<std::string_view> name_filter) const {
+  return composite_node_spec_manager_.GetCompositeSpecsInfo(arena, name_filter);
 }
 
 void DriverRunner::WaitForBootup(fit::callback<void()> callback) {
@@ -761,7 +806,10 @@ void DriverRunner::NewDriverAvailable(NewDriverAvailableCompleter::Sync& complet
 }
 
 void DriverRunner::TryBindAllAvailable(NodeBindingInfoResultCallback result_callback) {
-  bind_manager_.TryBindAllAvailable(std::move(result_callback));
+  composite_node_spec_manager_.MatchUnmatchedSpecs(
+      [this, result_callback = std::move(result_callback)]() mutable {
+        bind_manager_.TryBindAllAvailable(std::move(result_callback));
+      });
 }
 
 zx::result<> DriverRunner::StartDriver(Node& node, std::string_view url,
@@ -830,33 +878,7 @@ ResourceId DriverRunner::GetNextResourceId() { return next_resource_id_++; }
 
 void DriverRunner::RebindCompositesWithDriver(const std::string& url,
                                               fit::callback<void(size_t)> complete_callback) {
-  std::unordered_set<std::string> names;
-  PerformBFS(root_node_, [&names, url](const std::shared_ptr<driver_manager::Node>& current) {
-    if (current->type() == driver_manager::NodeType::kComposite && current->driver_url() == url) {
-      fdf_log::debug("RebindCompositesWithDriver rebinding composite {}",
-                     current->MakeComponentMoniker());
-      names.insert(current->name());
-      return false;
-    }
-
-    return true;
-  });
-
-  if (names.empty()) {
-    complete_callback(0);
-    return;
-  }
-
-  auto complete_wrapper = [complete_callback = std::move(complete_callback), count = names.size()](
-                              zx::result<>) mutable { complete_callback(count); };
-
-  std::shared_ptr<AsyncSharder> sharder =
-      std::make_shared<AsyncSharder>(names.size(), std::move(complete_wrapper));
-
-  for (const auto& name : names) {
-    RebindComposite(name, std::nullopt,
-                    [sharder](zx::result<>) mutable { sharder->CompleteShard(); });
-  }
+  composite_node_spec_manager_.RebindCompositesWithDriver(url, std::move(complete_callback));
 }
 
 void DriverRunner::StartSuspendSession(const fuchsia_driver_development::NodeTarget& target,
@@ -1039,6 +1061,11 @@ std::optional<fuchsia_power_broker::DependencyToken> DriverRunner::StorageElemen
   return power_manager_->StorageElementToken();
 }
 
+CompositeParents DriverRunner::MatchParentSpecs(
+    fidl::AnyArena& arena, cpp20::span<const fuchsia_driver_framework::NodeProperty2> props) const {
+  return composite_node_spec_manager_.MatchParentSpecs(arena, props);
+}
+
 void DriverRunner::RequestMatchFromDriverIndex(
     fuchsia_driver_index::wire::MatchDriverArgs args,
     fit::callback<void(fidl::WireUnownedResult<fdi::DriverIndex::MatchDriver>&)> match_callback) {
@@ -1051,33 +1078,6 @@ void DriverRunner::RequestMatchPendingNode(
         void(fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchPendingNode>&)>
         match_callback) {
   driver_index()->MatchPendingNode(dependencies).Then(std::move(match_callback));
-}
-
-void DriverRunner::RequestRebindFromDriverIndex(std::string spec,
-                                                std::optional<std::string> driver_url_suffix,
-                                                fit::callback<void(zx::result<>)> callback) {
-  fidl::Arena allocator;
-  fidl::StringView fidl_driver_url = driver_url_suffix == std::nullopt
-                                         ? fidl::StringView()
-                                         : fidl::StringView(allocator, driver_url_suffix.value());
-  driver_index_->RebindCompositeNodeSpec(fidl::StringView(allocator, spec), fidl_driver_url)
-      .Then(
-          [callback = std::move(callback)](
-              fidl::WireUnownedResult<fdi::DriverIndex::RebindCompositeNodeSpec>& result) mutable {
-            if (!result.ok()) {
-              fdf_log::error(
-                  "Failed to send a composite rebind request to the Driver Index failed {}",
-                  result.error().FormatDescription());
-              callback(zx::error(result.status()));
-              return;
-            }
-
-            if (result->is_error()) {
-              callback(result->take_error());
-              return;
-            }
-            callback(zx::ok());
-          });
 }
 
 zx::result<> DriverRunner::CreateDriverHostComponent(

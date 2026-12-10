@@ -40,5 +40,4 @@ host_go_test(
     srcs = ["syslog_test.go"],
     embed = [":syslog"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

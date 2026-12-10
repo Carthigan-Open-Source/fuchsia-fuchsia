@@ -94,8 +94,9 @@ func (c *Classifier) Run(ctx context.Context, in <-chan pipeline.FilteredProject
 
 						metrics.TotalFilesProcessed.Inc()
 
+						ext := filepath.Ext(path)
 						if fileInfo.IsNonLicense {
-							metrics.FilesProcessed.Inc("skipped_non_license")
+							metrics.FilesProcessed.Inc(ext, "skipped_non_license")
 							// Emit an unclassified file
 							select {
 							case <-ctx.Done():
@@ -110,9 +111,8 @@ func (c *Classifier) Run(ctx context.Context, in <-chan pipeline.FilteredProject
 						// (e.g., LICENSE, NOTICE, COPYING) regardless of their extension.
 						isLicense := fileInfo.IsLicenseFile || IsLicenseFilename(path)
 						if len(c.TargetExtensions) > 0 && !isLicense {
-							ext := filepath.Ext(path)
 							if !c.TargetExtensions[ext] {
-								metrics.FilesProcessed.Inc("skipped_extension")
+								metrics.FilesProcessed.Inc(ext, "skipped_extension")
 								// Emit an unclassified file
 								select {
 								case <-ctx.Done():
@@ -131,7 +131,7 @@ func (c *Classifier) Run(ctx context.Context, in <-chan pipeline.FilteredProject
 						classified.ReadmePath = readmePath
 						classified.IsFirstParty = isFirstParty
 
-						metrics.FilesProcessed.Inc("classified")
+						metrics.FilesProcessed.Inc(ext, "classified")
 
 						if classified.IsLicenseFile {
 							metrics.LicenseFilesFound.Inc()

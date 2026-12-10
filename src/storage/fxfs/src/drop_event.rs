@@ -6,6 +6,7 @@ use event_listener::Event;
 use std::ops::Deref;
 
 /// Same as Event but notifies when dropped.
+#[derive(Debug)]
 pub struct DropEvent(Event);
 
 impl Drop for DropEvent {

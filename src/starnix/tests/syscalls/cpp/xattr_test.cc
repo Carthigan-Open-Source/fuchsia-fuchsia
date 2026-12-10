@@ -13,8 +13,10 @@
 
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -890,6 +892,139 @@ TEST_F(XattrTest, ReadOnlyBindMountRejectsMutationsWhileWritableMountSucceeds) {
   EXPECT_THAT(removexattr(path().c_str(), "user.rw"), SyscallSucceeds());
   EXPECT_THAT(removexattr(path().c_str(), "trusted.rw"), SyscallSucceeds());
   EXPECT_THAT(removexattr(path().c_str(), "security.custom"), SyscallSucceeds());
+}
+
+TEST_F(XattrTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
+  auto expect_ctime_update = [&](const std::string& label, bool expect_advance, auto&& op) {
+    SCOPED_TRACE(label);
+    struct stat before{};
+    ASSERT_THAT(stat(path().c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    op();
+    struct stat after{};
+    ASSERT_THAT(stat(path().c_str(), &after), SyscallSucceeds());
+    if (expect_advance) {
+      EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    } else {
+      EXPECT_EQ(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    }
+    EXPECT_EQ(std::tie(after.st_mtim.tv_sec, after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+  };
+
+  struct XattrSyscallVariant {
+    const char* name;
+    std::function<int(const char*, const void*, size_t, int)> set_fn;
+    std::function<int(const char*)> remove_fn;
+  };
+  const XattrSyscallVariant variants[] = {
+      {
+          .name = "setxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return setxattr(path().c_str(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) { return removexattr(path().c_str(), name); },
+      },
+      {
+          .name = "fsetxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return fsetxattr(fd(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) { return fremovexattr(fd(), name); },
+      },
+      {
+          .name = "lsetxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return lsetxattr(path().c_str(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) { return lremovexattr(path().c_str(), name); },
+      },
+  };
+
+  for (const auto& variant : variants) {
+    expect_ctime_update(std::string(variant.name) + " XATTR_REPLACE missing", false, [&] {
+      EXPECT_THAT(variant.set_fn(kAttrName, "v1", 2, XATTR_REPLACE),
+                  SyscallFailsWithErrno(ENODATA));
+    });
+    expect_ctime_update(std::string(variant.name) + " remove missing", false, [&] {
+      EXPECT_THAT(variant.remove_fn(kAttrName), SyscallFailsWithErrno(ENODATA));
+    });
+    expect_ctime_update(std::string(variant.name) + " create", true, [&] {
+      ASSERT_THAT(variant.set_fn(kAttrName, "v1", 2, XATTR_CREATE), SyscallSucceeds());
+    });
+    expect_ctime_update(std::string(variant.name) + " XATTR_CREATE existing", false, [&] {
+      EXPECT_THAT(variant.set_fn(kAttrName, "v2", 2, XATTR_CREATE), SyscallFailsWithErrno(EEXIST));
+    });
+    expect_ctime_update(std::string(variant.name) + " replace", true, [&] {
+      ASSERT_THAT(variant.set_fn(kAttrName, "v2", 2, XATTR_REPLACE), SyscallSucceeds());
+    });
+    expect_ctime_update(std::string(variant.name) + " remove", true,
+                        [&] { ASSERT_THAT(variant.remove_fn(kAttrName), SyscallSucceeds()); });
+  }
+
+  if (test_helper::IsStarnix() || test_helper::HasCapabilityEffective(CAP_SETFCAP)) {
+    expect_ctime_update("invalid security.capability", false, [&] {
+      EXPECT_THAT(setxattr(path().c_str(), "security.capability", "bad", 3, 0),
+                  SyscallFailsWithErrno(EINVAL));
+    });
+    expect_ctime_update("setxattr security.capability", true, [&] {
+      ASSERT_THAT(test_helper::SetFileCapabilitiesV2(path(), 1ULL << CAP_NET_RAW),
+                  SyscallSucceeds());
+    });
+    expect_ctime_update("removexattr security.capability", true, [&] {
+      ASSERT_THAT(removexattr(path().c_str(), "security.capability"), SyscallSucceeds());
+    });
+  }
+
+  // lsetxattr / lremovexattr on a real symlink update the symlink's own st_ctim (leaving its
+  // st_mtim and its target's st_ctim/st_mtim unchanged), and failing calls leave both unchanged.
+  std::string symlink_path = dir() + "/xattr_test_symlink";
+  ASSERT_THAT(symlink(path().c_str(), symlink_path.c_str()), SyscallSucceeds());
+  auto expect_symlink_ctime_update = [&](const char* label, bool expect_advance, auto&& op) {
+    SCOPED_TRACE(label);
+    struct stat link_before{};
+    struct stat target_before{};
+    ASSERT_THAT(lstat(symlink_path.c_str(), &link_before), SyscallSucceeds());
+    ASSERT_THAT(stat(path().c_str(), &target_before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(link_before.st_ctim));
+    op();
+    struct stat link_after{};
+    struct stat target_after{};
+    ASSERT_THAT(lstat(symlink_path.c_str(), &link_after), SyscallSucceeds());
+    ASSERT_THAT(stat(path().c_str(), &target_after), SyscallSucceeds());
+    if (expect_advance) {
+      EXPECT_GT(std::tie(link_after.st_ctim.tv_sec, link_after.st_ctim.tv_nsec),
+                std::tie(link_before.st_ctim.tv_sec, link_before.st_ctim.tv_nsec));
+    } else {
+      EXPECT_EQ(std::tie(link_after.st_ctim.tv_sec, link_after.st_ctim.tv_nsec),
+                std::tie(link_before.st_ctim.tv_sec, link_before.st_ctim.tv_nsec));
+    }
+    EXPECT_EQ(std::tie(link_after.st_mtim.tv_sec, link_after.st_mtim.tv_nsec),
+              std::tie(link_before.st_mtim.tv_sec, link_before.st_mtim.tv_nsec));
+    EXPECT_EQ(std::tie(target_after.st_ctim.tv_sec, target_after.st_ctim.tv_nsec),
+              std::tie(target_before.st_ctim.tv_sec, target_before.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(target_after.st_mtim.tv_sec, target_after.st_mtim.tv_nsec),
+              std::tie(target_before.st_mtim.tv_sec, target_before.st_mtim.tv_nsec));
+  };
+  for (const char* attr : {"trusted.symlink_ctime", "security.custom"}) {
+    expect_symlink_ctime_update(attr, true, [&] {
+      ASSERT_THAT(lsetxattr(symlink_path.c_str(), attr, "sv1", 3, XATTR_CREATE), SyscallSucceeds());
+    });
+    expect_symlink_ctime_update(attr, true, [&] {
+      ASSERT_THAT(lsetxattr(symlink_path.c_str(), attr, "sv2", 3, XATTR_REPLACE),
+                  SyscallSucceeds());
+    });
+    expect_symlink_ctime_update(attr, true, [&] {
+      ASSERT_THAT(lremovexattr(symlink_path.c_str(), attr), SyscallSucceeds());
+    });
+  }
+  expect_symlink_ctime_update("lremovexattr missing", false, [&] {
+    EXPECT_THAT(lremovexattr(symlink_path.c_str(), "trusted.symlink_ctime"),
+                SyscallFailsWithErrno(ENODATA));
+  });
+  ASSERT_THAT(unlink(symlink_path.c_str()), SyscallSucceeds());
 }
 
 }  // namespace

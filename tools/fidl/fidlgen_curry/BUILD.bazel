@@ -1,0 +1,34 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""STUB: Top-level `fidlgen_curry` CLI package (`role = "proof"`, untrusted)."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
+# `formal_verification` Jiri attribute. Replaced by a `lean_binary` target once
+# the operational code generator lands in a follow-up CL.
+lean_library(
+    name = "main",
+    src = "Main.lean",
+    role = "proof",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/fidl/fidlgen_curry:__subpackages__"],
+    deps = [
+        "//tools/fidl/fidlgen_curry/arch:target",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_lean_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:emit_rust_table",
+        "//tools/fidl/fidlgen_curry/codegen/coding_table:lower_to_table",
+        "//tools/fidl/fidlgen_curry/codegen/proofs",
+        "//tools/fidl/fidlgen_curry/codegen/rust:crate",
+        "//tools/fidl/fidlgen_curry/ir",
+        "//tools/fidl/fidlgen_curry/schema:emit_schema",
+        "//tools/fidl/fidlgen_curry/schema:ir_conformance",
+        "//tools/fidl/fidlgen_curry/schema:lower",
+    ],
+)

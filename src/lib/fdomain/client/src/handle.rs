@@ -320,11 +320,16 @@ impl Handle {
     pub fn close(self) -> impl Future<Output = Result<(), Error>> {
         let client = self.client();
         let handle = self.take_proto();
-        {
+        let wakers = {
             let mut client = client.0.lock();
             let _ = client.channel_read_states.remove(&handle);
             let _ = client.socket_read_states.remove(&handle);
+            let wakers = client.socket_write_states.remove(&handle).map(|state| state.wakers);
             client.handles.remove(&handle);
+            wakers
+        };
+        if let Some(wakers) = wakers {
+            wakers.into_iter().for_each(std::task::Waker::wake);
         }
         client.transaction(
             ordinals::CLOSE,
@@ -338,13 +343,17 @@ impl Handle {
     pub fn replace(self, rights: fidl::Rights) -> impl Future<Output = Result<Handle, Error>> {
         let client = self.client();
         let handle = self.take_proto();
-        let new_handle = {
+        let (new_handle, wakers) = {
             let mut client = client.0.lock();
             let _ = client.channel_read_states.remove(&handle);
             let _ = client.socket_read_states.remove(&handle);
+            let wakers = client.socket_write_states.remove(&handle).map(|state| state.wakers);
             client.handles.remove(&handle);
-            client.new_hid()
+            (client.new_hid(), wakers)
         };
+        if let Some(wakers) = wakers {
+            wakers.into_iter().for_each(std::task::Waker::wake);
+        }
 
         let id = new_handle.id;
         let ret = Handle { id, client: Arc::downgrade(&client) };

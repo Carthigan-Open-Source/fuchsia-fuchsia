@@ -4,8 +4,11 @@
 
 use anyhow::{Result, anyhow};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::gerrit::GerritUrl;
+use crate::git::is_valid_change_id;
 use crate::message::format_pure_revert_message;
 
 /// `(host prefix, Change-Id)` identity of a change as used in `Depends-on` footers (e.g.
@@ -102,22 +105,80 @@ pub fn depends_on_prefix_host(prefix: &str) -> Option<&'static str> {
     }
 }
 
-/// Parses a `Depends-on` footer value (`[<host-prefix>:]<Change-Id>`, with whitespace tolerated
-/// around both parts). Values without a prefix refer to a change on the host of the depending
-/// change (`default_host` / `default_project`). Returns `None` for an unknown host prefix.
-pub fn parse_depends_on_key(
-    dep: &str,
-    default_host: &str,
-    default_project: &str,
-) -> Option<DependsOnKey> {
-    match dep.split_once(':') {
-        Some((prefix, change_id)) => {
-            let prefix = prefix.trim();
-            depends_on_prefix_host(prefix)?;
-            Some((prefix.to_string(), change_id.trim().to_string()))
+/// Host specifier of a parsed `Depends-on` footer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DependsOnHost {
+    /// No explicit host prefix or URL; refers to the host of the depending change.
+    Same,
+    /// Explicit normalized Gerrit host (from a known prefix or trusted Gerrit URL).
+    Host(String),
+}
+
+/// Change identifier of a parsed `Depends-on` footer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DependsOnId {
+    ChangeId(String),
+    Number(u64),
+}
+
+impl fmt::Display for DependsOnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ChangeId(cid) => f.write_str(cid),
+            Self::Number(n) => write!(f, "{n}"),
         }
-        None => Some(depends_on_key(default_host, default_project, dep)),
     }
+}
+
+fn parse_depends_on_id(raw: &str) -> Option<DependsOnId> {
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        let n = raw.parse::<u64>().ok()?;
+        (n != 0).then_some(DependsOnId::Number(n))
+    } else if is_valid_change_id(raw) {
+        Some(DependsOnId::ChangeId(raw.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Returns true if `host` is one of the known Gerrit hosts accepted in `Depends-on` footers.
+fn is_known_depends_on_host(host: &str) -> bool {
+    matches!(
+        host,
+        "fuchsia-review.googlesource.com"
+            | "turquoise-internal-review.googlesource.com"
+            | "partner-fuchsia-review.googlesource.com"
+    )
+}
+
+/// Parses a `Depends-on` footer value in any supported form:
+/// - `[<host-prefix>:]<Change-Id>`
+/// - `[<host-prefix>:]<change-number>`
+/// - `https://<known-fuchsia-gerrit-host>/c/<project>/+/<change-number>[/<patchset>]`
+///
+/// Returns `None` for unknown hosts or prefixes, untrusted URLs, zero change numbers, or malformed
+/// IDs.
+pub fn parse_depends_on(value: &str) -> Option<(DependsOnHost, DependsOnId)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = GerritUrl::parse(trimmed).ok()?;
+        if !is_known_depends_on_host(&parsed.host) {
+            return None;
+        }
+        let id = parse_depends_on_id(&parsed.change_id_or_number)?;
+        return Some((DependsOnHost::Host(parsed.host), id));
+    }
+    let (host, raw_id) = match trimmed.split_once(':') {
+        Some((prefix, id)) => {
+            let h = depends_on_prefix_host(prefix.trim())?;
+            (DependsOnHost::Host(h.to_string()), id.trim())
+        }
+        None => (DependsOnHost::Same, trimmed),
+    };
+    Some((host, parse_depends_on_id(raw_id)?))
 }
 
 /// Minimal union-find over cluster indices.
@@ -157,6 +218,7 @@ struct EdgeItem<'a> {
     host: &'a str,
     project: &'a str,
     change_id: &'a str,
+    change_number: u64,
     commit_sha: &'a str,
     repo_path: &'a Path,
     branch: &'a str,
@@ -176,6 +238,7 @@ impl<'a> From<&'a DependencyNode> for EdgeItem<'a> {
             host: &n.host,
             project: &n.project,
             change_id: &n.change_id,
+            change_number: n.change_number,
             commit_sha: &n.commit_sha,
             repo_path: &n.repo_path,
             branch: &n.branch,
@@ -190,6 +253,7 @@ impl<'a> From<&'a PlannedRevert> for EdgeItem<'a> {
             host: &p.host,
             project: &p.project,
             change_id: &p.original_change_id,
+            change_number: p.original_change_number,
             commit_sha: &p.original_commit_sha,
             repo_path: &p.repo_path,
             branch: &p.branch,
@@ -222,10 +286,21 @@ struct Edges {
 impl Edges {
     fn compute(items: &[EdgeItem<'_>], commit_parents: &HashMap<String, Vec<String>>) -> Self {
         let mut sha_to_idx: HashMap<&str, Vec<usize>> = HashMap::new();
-        let mut key_to_idx: HashMap<DependsOnKey, Vec<usize>> = HashMap::new();
+        // Hosts are full normalized Gerrit hostnames and are compared exactly, like
+        // `DepTarget::names`.
+        let mut id_to_idx: HashMap<(&str, DependsOnId), Vec<usize>> = HashMap::new();
         for (i, item) in items.iter().enumerate() {
             sha_to_idx.entry(item.commit_sha).or_default().push(i);
-            key_to_idx.entry(item.key()).or_default().push(i);
+            id_to_idx
+                .entry((item.host, DependsOnId::ChangeId(item.change_id.trim().to_string())))
+                .or_default()
+                .push(i);
+            if item.change_number != 0 {
+                id_to_idx
+                    .entry((item.host, DependsOnId::Number(item.change_number)))
+                    .or_default()
+                    .push(i);
+            }
         }
 
         // Git ancestry only orders changes in the same repository and branch.
@@ -248,10 +323,15 @@ impl Edges {
         let mut dep = HashSet::new();
         for (u, item) in items.iter().enumerate() {
             for d in item.depends_on {
-                // Footers with an unknown host prefix name no change in the plan.
-                let Some(candidates) = parse_depends_on_key(d, item.host, item.project)
-                    .and_then(|key| key_to_idx.get(&key))
-                else {
+                // Footers with an unknown host prefix or malformed ID name no change in the plan.
+                let Some((dep_host, dep_id)) = parse_depends_on(d) else {
+                    continue;
+                };
+                let host = match &dep_host {
+                    DependsOnHost::Same => item.host,
+                    DependsOnHost::Host(h) => h.as_str(),
+                };
+                let Some(candidates) = id_to_idx.get(&(host, dep_id)) else {
                     continue;
                 };
                 let targets = select_same_branch_candidates(candidates, u, |c| {
@@ -922,30 +1002,58 @@ mod tests {
     #[fuchsia::test]
     fn test_depends_on_key_parsing() {
         assert_eq!(
-            parse_depends_on_key("turquoise-internal: I_b", FUCHSIA_HOST, "fuchsia"),
-            Some(key("turquoise-internal", "I_b"))
+            parse_depends_on("turquoise-internal: I_b"),
+            Some((DependsOnHost::Host(INTERNAL_HOST.into()), DependsOnId::ChangeId("I_b".into())))
         );
         assert_eq!(
-            parse_depends_on_key("I_b", INTERNAL_HOST, "vendor/google"),
-            Some(key("turquoise-internal", "I_b"))
+            parse_depends_on("I_b"),
+            Some((DependsOnHost::Same, DependsOnId::ChangeId("I_b".into())))
         );
         assert_eq!(
-            parse_depends_on_key(" I_b ", FUCHSIA_HOST, "fuchsia"),
-            Some(key("fuchsia", "I_b"))
+            parse_depends_on(" I_b "),
+            Some((DependsOnHost::Same, DependsOnId::ChangeId("I_b".into())))
         );
         assert_eq!(
-            parse_depends_on_key("fuchsia:I_b ", INTERNAL_HOST, "x"),
-            Some(key("fuchsia", "I_b"))
+            parse_depends_on("fuchsia:I_b "),
+            Some((DependsOnHost::Host(FUCHSIA_HOST.into()), DependsOnId::ChangeId("I_b".into())))
         );
         assert_eq!(
-            parse_depends_on_key("partner-fuchsia:I_c", FUCHSIA_HOST, "fuchsia"),
-            Some(key("partner-fuchsia", "I_c"))
+            parse_depends_on("partner-fuchsia:I_c"),
+            Some((
+                DependsOnHost::Host("partner-fuchsia-review.googlesource.com".into()),
+                DependsOnId::ChangeId("I_c".into())
+            ))
         );
-        // Unknown host prefixes, including ones that merely contain a known prefix, are
-        // rejected rather than mapped to `fuchsia`.
-        assert_eq!(parse_depends_on_key("internal:I_b", FUCHSIA_HOST, "fuchsia"), None);
-        assert_eq!(parse_depends_on_key("my-turquoise-internal:I_b", FUCHSIA_HOST, "x"), None);
-        assert_eq!(parse_depends_on_key(":I_b", FUCHSIA_HOST, "fuchsia"), None);
+        // Numbers, prefixed numbers, and Gerrit URLs (with or without patchset).
+        assert_eq!(
+            parse_depends_on("123456"),
+            Some((DependsOnHost::Same, DependsOnId::Number(123456)))
+        );
+        assert_eq!(
+            parse_depends_on("turquoise-internal:401"),
+            Some((DependsOnHost::Host(INTERNAL_HOST.into()), DependsOnId::Number(401)))
+        );
+        assert_eq!(
+            parse_depends_on("https://fuchsia-review.googlesource.com/c/fuchsia/+/123456"),
+            Some((DependsOnHost::Host(FUCHSIA_HOST.into()), DependsOnId::Number(123456)))
+        );
+        assert_eq!(
+            parse_depends_on(
+                "https://turquoise-internal-review.googlesource.com/c/vendor/google/+/401/3"
+            ),
+            Some((DependsOnHost::Host(INTERNAL_HOST.into()), DependsOnId::Number(401)))
+        );
+        // Untrusted URLs, unknown *.googlesource.com hosts, unknown prefixes, zero, and malformed
+        // IDs are rejected.
+        assert_eq!(parse_depends_on("https://evil.example.com/c/fuchsia/+/123456"), None);
+        assert_eq!(parse_depends_on("https://chromium-review.googlesource.com/c/x/+/1"), None);
+        assert_eq!(parse_depends_on("https://bogus-review.googlesource.com/c/x/+/1"), None);
+        assert_eq!(parse_depends_on("0"), None);
+        assert_eq!(parse_depends_on("turquoise-internal:0"), None);
+        assert_eq!(parse_depends_on("turquoise-internal:not/a/change-id"), None);
+        assert_eq!(parse_depends_on("internal:I_b"), None);
+        assert_eq!(parse_depends_on("my-turquoise-internal:I_b"), None);
+        assert_eq!(parse_depends_on(":I_b"), None);
         assert_eq!(depends_on_key(FUCHSIA_HOST, "fuchsia", " I_a "), key("fuchsia", "I_a"));
     }
 
@@ -1227,5 +1335,181 @@ mod tests {
         let waves = builder.compute_revert_waves(&plan).unwrap();
         assert_eq!(waves.len(), 1);
         assert_eq!(waves[0].clusters.len(), 2);
+    }
+
+    #[fuchsia::test]
+    fn test_depends_on_by_number_and_url_orders_waves() {
+        let a_sha = "1111111111111111111111111111111111111111";
+        let b_sha = "2222222222222222222222222222222222222222";
+        let c_sha = "3333333333333333333333333333333333333333";
+
+        // Cross-repo ordering by prefixed number and by full Gerrit URL, transitive 3 waves:
+        // C (fuchsia:300) -> A (vendor:200, URL) -> B (fuchsia:100, number).
+        let mut builder = RevertGraphBuilder::new();
+        let mut b = node("I_b", "sub_b", b_sha, FUCHSIA_HOST, "/f", &[], 100);
+        b.change_number = 100;
+        let mut a =
+            node("I_a", "sub_a", a_sha, INTERNAL_HOST, "/vendor/google", &["fuchsia:100"], 200);
+        a.change_number = 200;
+        let mut c = node(
+            "I_c",
+            "sub_c",
+            c_sha,
+            FUCHSIA_HOST,
+            "/f",
+            &["https://turquoise-internal-review.googlesource.com/c/vendor/google/+/200"],
+            300,
+        );
+        c.change_number = 300;
+        builder.add_node(b);
+        builder.add_node(a);
+        builder.add_node(c);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(
+            wave_change_ids(&waves),
+            vec![
+                vec![vec!["I_c".to_string()]],
+                vec![vec!["I_a".to_string()]],
+                vec![vec!["I_b".to_string()]],
+            ]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_same_repo_reverse_depends_on_without_git_ancestry_orders_separate_waves() {
+        let mut builder = RevertGraphBuilder::new();
+        let a_sha = "1111111111111111111111111111111111111111";
+        let b_sha = "2222222222222222222222222222222222222222";
+        // A depends on B in the same repo without git ancestry or conflict edges.
+        let mut b = node("I_b", "sub_b", b_sha, FUCHSIA_HOST, "/f", &[], 100);
+        b.change_number = 100;
+        let mut a = node("I_a", "sub_a", a_sha, FUCHSIA_HOST, "/f", &["I_b"], 200);
+        a.change_number = 101;
+        builder.add_node(b);
+        builder.add_node(a);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        assert_eq!(plan_order(&plan), vec!["I_a", "I_b"]);
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(
+            wave_change_ids(&waves),
+            vec![vec![vec!["I_a".to_string()]], vec![vec!["I_b".to_string()]]]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_mutual_depends_on_by_number_is_atomic_pair() {
+        let mut builder = RevertGraphBuilder::new();
+        let mut a = node(
+            "I_a",
+            "sub_a",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            FUCHSIA_HOST,
+            "/f",
+            &["turquoise-internal:300"],
+            100,
+        );
+        a.change_number = 200;
+        let mut b = node(
+            "I_b",
+            "sub_b",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            INTERNAL_HOST,
+            "/vendor/google",
+            &["fuchsia:200"],
+            100,
+        );
+        b.change_number = 300;
+        builder.add_node(a);
+        builder.add_node(b);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        let pa = plan.iter().find(|p| p.original_change_id == "I_a").unwrap();
+        let pb = plan.iter().find(|p| p.original_change_id == "I_b").unwrap();
+        assert_eq!(pa.atomic_partners, vec![key("turquoise-internal", "I_b")]);
+        assert_eq!(pb.atomic_partners, vec![key("fuchsia", "I_a")]);
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(waves.len(), 1);
+        assert_eq!(waves[0].clusters.len(), 2);
+    }
+
+    #[fuchsia::test]
+    fn test_number_depends_on_contradicting_git_ancestry_is_ignored() {
+        let mut builder = RevertGraphBuilder::new();
+        let base_sha = "1111111111111111111111111111111111111111";
+        let child_sha = "2222222222222222222222222222222222222222";
+        let mut base = node("I_base", "sub_1", base_sha, FUCHSIA_HOST, "/f", &["102"], 100);
+        base.change_number = 101;
+        let mut child = node("I_child", "sub_2", child_sha, FUCHSIA_HOST, "/f", &[], 200);
+        child.change_number = 102;
+        builder.add_node(base);
+        builder.add_node(child);
+        builder.add_parent_relation(child_sha, base_sha);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        assert_eq!(plan_order(&plan), vec!["I_child", "I_base"]);
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(
+            wave_change_ids(&waves),
+            vec![vec![vec!["I_child".to_string()]], vec![vec!["I_base".to_string()]]]
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_depends_on_edges_match_exact_host() {
+        let other_sha = "1111111111111111111111111111111111111111";
+        let a_sha = "2222222222222222222222222222222222222222";
+        for (other_repo, dep) in [
+            ("/third_party/x", "500"),
+            ("/third_party/x", "fuchsia:500"),
+            ("/third_party/x", "fuchsia:I_other"),
+            ("/third_party/vendor/google/x", "turquoise-internal:500"),
+        ] {
+            let mut builder = RevertGraphBuilder::new();
+            let mut other = node(
+                "I_other",
+                "sub_other",
+                other_sha,
+                "chromium-review.googlesource.com",
+                other_repo,
+                &[],
+                100,
+            );
+            other.change_number = 500;
+            let mut a = node("I_a", "sub_a", a_sha, FUCHSIA_HOST, "/f", &[dep], 200);
+            a.change_number = 600;
+            builder.add_node(other);
+            builder.add_node(a);
+
+            let plan = builder.compute_revert_plan().unwrap();
+            let waves = builder.compute_revert_waves(&plan).unwrap();
+            assert_eq!(waves.len(), 1, "repo={other_repo}, dep={dep}");
+        }
+
+        // Positive control: `.git.corp.google.com` URL in Depends-on normalizes to FUCHSIA_HOST.
+        let mut builder = RevertGraphBuilder::new();
+        let mut f = node("I_f", "sub_f", other_sha, FUCHSIA_HOST, "/f", &[], 100);
+        f.change_number = 100;
+        let mut v = node(
+            "I_v",
+            "sub_v",
+            a_sha,
+            INTERNAL_HOST,
+            "/vendor/google",
+            &["https://fuchsia-review.git.corp.google.com/c/fuchsia/+/100"],
+            200,
+        );
+        v.change_number = 200;
+        builder.add_node(f);
+        builder.add_node(v);
+
+        let plan = builder.compute_revert_plan().unwrap();
+        let waves = builder.compute_revert_waves(&plan).unwrap();
+        assert_eq!(
+            wave_change_ids(&waves),
+            vec![vec![vec!["I_v".to_string()]], vec![vec!["I_f".to_string()]]]
+        );
     }
 }

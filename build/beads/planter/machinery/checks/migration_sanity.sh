@@ -331,6 +331,7 @@ BAZEL_TEST_RULES = {
     "go_test",
     "host_go_test",
     "host_rustc_test",
+    "fx_bootfs_test",
     "fx_unittest_package",
     "cc_test",
     "host_cc_test",
@@ -1715,6 +1716,7 @@ def is_bazel_only_private_test_dep(
             continue
         is_gn_converted_consumer = (
             other["skip_line"] is None
+            and other["rule"] not in NO_GN_EQUIV_BAZEL_RULES
             and (other["rule"] in CONVERTIBLE_BAZEL_RULES or other["rule"] in BAZEL_TEST_RULES)
             and (other["name"] not in packaged_binaries or other["rule"] in BAZEL_TEST_RULES)
         )
@@ -3917,7 +3919,7 @@ for pkg_dir in sorted(candidate_dirs):
     packaged_binaries = {
         t["binary_ref"]
         for t in bazel_targets
-        if t["rule"] in ("fx_packaged_binary", "fx_unittest_component") and t.get("binary_ref")
+        if t["rule"] in ("fx_bootfs_test", "fx_packaged_binary", "fx_unittest_component") and t.get("binary_ref")
     }
     for t in bazel_targets:
         if t["rule"] == "fx_unittest_package":
@@ -8314,6 +8316,45 @@ for pkg_dir in sorted(candidate_dirs):
                         post_targets_have_gn_callers = True
                         break
 
+            # Detect whether a migrated GN package still has GN consumers either
+            # directly from outside the file or via same-file GN wrappers (such as
+            # a directory-default `group(...)`) that have external GN callers.
+            def _gn_pkg_needed_in_gn(pkg_d, target_n):
+                if _gn_pkg_has_external_gn_callers(pkg_d, target_n):
+                    return True
+                frontier = [target_n]
+                seen = {target_n}
+                while frontier:
+                    cur = frontier.pop()
+                    ref_pats = [
+                        re.compile(
+                            r'"(?::|//'
+                            + re.escape(pkg_d)
+                            + r":)"
+                            + re.escape(cur)
+                            + r'(?:"|\()'
+                        )
+                    ]
+                    if cur == os.path.basename(pkg_d):
+                        ref_pats.append(
+                            re.compile(r'"//' + re.escape(pkg_d) + r'(?:"|\()')
+                        )
+                    for other_n, (other_t, _, other_b) in gn_info[
+                        "pre_targets"
+                    ].items():
+                        if other_n in seen or other_n in dup_gn_pkg_names:
+                            continue
+                        clean_b = re.sub(r"#[^\n]*", "", other_b)
+                        if not any(p.search(clean_b) for p in ref_pats):
+                            continue
+                        if other_t != "group" or _gn_pkg_has_external_gn_callers(
+                            pkg_d, other_n
+                        ):
+                            return True
+                        seen.add(other_n)
+                        frontier.append(other_n)
+                return False
+
             for gname, (gtmpl, gline, gbody) in sorted(gn_info["pre_targets"].items()):
                 is_dup_pkg = gname in dup_gn_pkg_names
                 is_dup_bin = (
@@ -8337,7 +8378,7 @@ for pkg_dir in sorted(candidate_dirs):
                     )
                 )
                 if (is_dup_pkg or is_dup_bin) and not has_blocked_assembled_fx_pkg:
-                    if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_has_external_gn_callers(pkg_dir, gname):
+                    if gtmpl in ("fuchsia_package", "fuchsia_package_with_single_component") and _gn_pkg_needed_in_gn(pkg_dir, gname):
                         drop_sentinel_note = (
                             f", delete the `## BAZEL2GN SENTINEL` section and generated targets "
                             f"below it in '{gn_rel}' (nothing in GN uses them once "
@@ -8574,7 +8615,7 @@ for pkg_dir in sorted(candidate_dirs):
     def check_unsynced_bazel2gn_directory(p_dir, b_rel, g_rel, g_info, b_targets):
         syncable_rules = (
             CONVERTIBLE_BAZEL_RULES
-            | (BAZEL_TEST_RULES - UNSUPPORTED_TEST_BINARY_RULES)
+            | (BAZEL_TEST_RULES - UNSUPPORTED_TEST_BINARY_RULES - NO_GN_EQUIV_BAZEL_RULES)
             | {"fuchsia_fidl_library", "fidl_library", "bind_library"}
             | (KNOWN_BAZEL2GN_RULES - NO_GN_EQUIV_BAZEL_RULES)
         )
@@ -9250,6 +9291,7 @@ for pkg_dir in sorted(candidate_dirs):
         if os.path.basename(clean_dir) == bin_name:
             full_lbls.add(f"//{clean_dir}")
         consumer_rules = {
+            "fx_bootfs_test",
             "fx_unittest_package",
             "fx_packaged_binary",
             "fx_test_component",
@@ -9359,7 +9401,7 @@ for pkg_dir in sorted(candidate_dirs):
     # Check that non-host-only rustc_test targets are packaged for the device in BUILD.bazel
     # (fx_unittest_package / fx_test, a standalone helper fx_component, or another Bazel package).
     def check_rust_unit_test_layout(cur_pkg_dir, brel, r_tests, r_used):
-        if {"fx_test", "fx_unittest_package"} & r_used:
+        if {"fx_bootfs_test", "fx_test", "fx_unittest_package"} & r_used:
             return
         grel = os.path.join(cur_pkg_dir, "BUILD.gn")
         # With fx_test available, cq_reachability unpackaged_rust_device_test reports the
@@ -9596,7 +9638,7 @@ for pkg_dir in sorted(candidate_dirs):
                     loc = local_target_name(lbl)
                     if loc:
                         packaged.add(loc)
-            elif crule in ("fx_unittest_component", "fx_packaged_binary"):
+            elif crule in ("fx_bootfs_test", "fx_unittest_component", "fx_packaged_binary"):
                 loc = local_target_name(str_val(ckws.get("binary")))
                 if loc:
                     packaged.add(loc)
@@ -10446,6 +10488,7 @@ def bazel2gn_features():
         return _bazel2gn_features
     text = BAZEL2GN_GO_SOURCES
     _bazel2gn_features = {
+        "exclude_toolchain_tags_attr": "excludeToolchainTagsAttr" in text,
         "exclude_toolchain_tags_tag": "exclude_toolchain_tags=" in text,
         "qualified_assert_no_deps_tag": bool(re.search(r"assert_no_deps_[A-Za-z0-9_]*toolchain", text)),
         "large_worker": "concurrent_jobs" in text,
@@ -10523,6 +10566,12 @@ def bazel2gn_sources(bazel_text, pkg_dir):
             for sub in ast.walk(tags_node):
                 if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                     tags.append(sub.value)
+        excl_tags = []
+        excl_node = kws.get("exclude_toolchain_tags")
+        if excl_node is not None:
+            for sub in ast.walk(excl_node):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    excl_tags.append(sub.value)
         disable_instr = kws.get("disable_instrumentation")
         exec_props_seg = (
             ast.get_source_segment(bazel_text, kws["exec_properties"]) or ""
@@ -10543,6 +10592,7 @@ def bazel2gn_sources(bazel_text, pkg_dir):
         per_target[name_node.value] = {
             "ann": ann,
             "tags": tags,
+            "exclude_toolchain_tags": excl_tags,
             "disable_instrumentation": isinstance(disable_instr, ast.Constant)
             and disable_instr.value is True,
             "disable_build_flags": "disable_build_flags" in kws,
@@ -10560,6 +10610,8 @@ def gn_construct_sanctioned(key, src, ann, pkg_dir):
     if kind == "exclude_toolchain_tags":
         v = key[1]
         if any("exclude_toolchain_tags" in a and f'"{v}"' in a for a in ann):
+            return True
+        if feats["exclude_toolchain_tags_attr"] and bool(src) and v in src.get("exclude_toolchain_tags", []):
             return True
         if feats["exclude_toolchain_tags_tag"] and any(
             t.startswith("exclude_toolchain_tags=") and v in t.split("=", 1)[1].split(",")
@@ -10616,7 +10668,10 @@ def gn_unsupported_form_note(key, src):
     feats = bazel2gn_features()
     kind = key[0]
     form = ""
-    if kind == "exclude_toolchain_tags" and not feats["exclude_toolchain_tags_tag"]:
+    if kind == "exclude_toolchain_tags" and not feats["exclude_toolchain_tags_attr"]:
+        if src.get("exclude_toolchain_tags"):
+            form = "the `exclude_toolchain_tags = [...]` attribute"
+    if kind == "exclude_toolchain_tags" and not form and not feats["exclude_toolchain_tags_tag"]:
         if any(t.startswith("exclude_toolchain_tags=") for t in src["tags"]):
             form = "the `exclude_toolchain_tags=<tag>` tag"
     elif kind in ("concurrent_jobs", "forward_variables_from") and not feats["large_worker"]:
@@ -10642,8 +10697,9 @@ def gn_construct_recipe(key):
     kind = key[0]
     if kind == "exclude_toolchain_tags":
         return (
-            f'`tags = ["exclude_toolchain_tags={key[1]}"]` on supported Rust rules '
-            "(on `rustc_library` only when Starlark `with_unit_tests = True`)"
+            f'`exclude_toolchain_tags = [ "{key[1]}" ]` on supported targets (or '
+            f'`tags = ["exclude_toolchain_tags={key[1]}"]` on supported Rust rules; '
+            "on `rustc_library` only when Starlark `with_unit_tests = True`)"
             + (
                 " or `disable_instrumentation = True` on `fx_cc_binary`/"
                 "`fx_cc_shared_library`/`fuchsia_cc_dso`"
@@ -12790,6 +12846,7 @@ def _check_filegroup_test_grouping(bz_rel, pkg, tree):
         "host_py_test",
         "host_shac_test",
         "host_test",
+        "fx_bootfs_test",
         "fx_unittest_package",
         "fx_test",
         "driver_bind_bytecode_test",

@@ -102,6 +102,22 @@ constexpr zx_info_vmar_t VmarTopHalf(zx_info_vmar_t primary, size_t page_size) {
   return result;
 }
 
+// Canonically calculate the bounds for the bottom quarter of a given primary
+// VMAR.  The calculation rounds the quarter-size up to the nearest page
+// boundary.
+//
+// TODO(https://fxbug.dev/592339968): This is used as a temporary workaround by
+// the startup dynamic linker.  For normal processes, the system program loader
+// (//src/lib/process_builder) reserves [base, (base + len) / 2) rather than
+// [base, base + len / 2), which is slightly smaller than VmarBottomHalf when
+// base > 0 (e.g. Zircon's 2 MiB low-address-space gap).  Reserving the bottom
+// quarter of the VMAR always fits inside the program loader's lower-half
+// reservation for both normal and ZX_PROCESS_SHARED processes while still
+// covering low-address-space sanitizer shadow regions (e.g. 1/8 for ASan).
+constexpr zx_info_vmar_t VmarBottomQuarter(zx_info_vmar_t primary, size_t page_size) {
+  return VmarBottomHalf(VmarBottomHalf(primary, page_size), page_size);
+}
+
 }  // namespace ld
 
 #endif  // LIB_LD_VMAR_H_

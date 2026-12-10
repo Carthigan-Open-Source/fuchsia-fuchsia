@@ -78,8 +78,4 @@ fuchsia_unittest_package("inspect-bench-utils-unittests") {
   package_name = "inspect-bench-utils-unittests-gn"
   component_name = "inspect-bench-utils-unittests"
   deps = [ ":fuchsia_inspect_bench_utils_test" ]
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics:*",
-  ]
 }

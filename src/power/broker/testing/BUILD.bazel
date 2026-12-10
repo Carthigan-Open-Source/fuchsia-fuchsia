@@ -13,8 +13,6 @@ rustc_library(
     testonly = True,
     srcs = [
         "src/element_control.rs",
-        "src/element_info_provider.rs",
-        "src/lessor.rs",
         "src/lib.rs",
         "src/runner.rs",
         "src/status.rs",

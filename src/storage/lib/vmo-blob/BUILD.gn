@@ -74,5 +74,4 @@ fuchsia_unittest_package("vmo-blob-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [ "*" ]
 }

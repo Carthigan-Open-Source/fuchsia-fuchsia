@@ -42,9 +42,13 @@ exports_files(
         "meta/non_recovery_fshost.cml",
         "meta/core_fshost.cml",
         "meta/fxblob_fshost.cml",
+        "meta/fxblob_fshost_test.cml",
         "meta/provision_fxfs_fshost.shard.cml",
     ],
-    visibility = ["//bundles/assembly:__subpackages__"],
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/storage/fshost/testing:__pkg__",
+    ],
 )
 
 # This is only used for generating the structured configuration library, as the
@@ -119,12 +123,12 @@ rustc_binary(
     ],
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
     exec_properties = RBE_USE_LARGE_WORKER,
     link_deps = ["//third_party/zstd"],
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:async-trait",
     ],
-    tags = ["exclude_toolchain_tags=instrumented"],
     # In GN, fshost is not wrapped in if (is_fuchsia), as GN only instantiates
     # it from Fuchsia-only targets; Bazel builds //...:all on host.
     # @bazel2gn:skip
@@ -185,6 +189,7 @@ fx_packaged_binary(
     name = "fshost_packaged_bin",
     binary = ":fshost",
     binary_name = "fshost",
+    visibility = ["//src/storage/fshost/testing:__pkg__"],
 )
 
 fx_package(
@@ -198,11 +203,9 @@ rustc_test(
     name = "fshost_bin_test",
     build_flags = ["//build/config/rust:bootfs"],
     crate = ":fshost",
+    exclude_toolchain_tags = ["instrumented"],
     exec_properties = RBE_USE_LARGE_WORKER,
-    tags = [
-        "exclude_toolchain_tags=instrumented",
-        "manual",
-    ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = ["//src/lib/fuchsia-sync"],
 )

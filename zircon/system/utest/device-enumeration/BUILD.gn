@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//boards/vim3/args.gni")
 import("//build/components.gni")
 import("//build/test.gni")
 import("//build/testing/bootfs_test.gni")
@@ -32,18 +31,8 @@ source_set("common") {
   ]
 }
 
-# Selects the vim3 node list for the board driver in use (DML or devicetree).
-config("use_vim3_dml") {
-  if (use_vim3_dml) {
-    defines = [ "USE_VIM3_DML=1" ]
-  } else {
-    defines = [ "USE_VIM3_DML=0" ]
-  }
-}
-
 test("device-enumeration") {
   output_name = "device-enumeration-test"
-  configs += [ ":use_vim3_dml" ]
   sources = [
     "aemu.cc",
     "aemu.h",
@@ -77,12 +66,7 @@ bootfs_test("device-enumeration-bootfs-test") {
 _boards = [
   [
     "aemu_x64",
-    {
-      dimensions = {
-        device_type = device_types.aemu
-        cpu = "x64"
-      }
-    },
+    aemu_x64_env,
   ],
   [
     "astro",
@@ -90,12 +74,7 @@ _boards = [
   ],
   [
     "gce_arm64",
-    {
-      dimensions = {
-        device_type = device_types.gce
-        cpu = "arm64"
-      }
-    },
+    gce_arm64_env,
   ],
   [
     "nelson",
@@ -107,31 +86,15 @@ _boards = [
   ],
   [
     "qemu_arm64",
-    {
-      dimensions = {
-        device_type = device_types.qemu
-        cpu = "arm64"
-        host_device_type = host_device_types.gcp_c4a_highmem_96_bm
-      }
-    },
+    qemu_arm64_env,
   ],
   [
     "qemu_riscv64",
-    {
-      dimensions = {
-        device_type = device_types.qemu
-        cpu = "riscv64"
-      }
-    },
+    qemu_riscv64_env,
   ],
   [
     "qemu_x64",
-    {
-      dimensions = {
-        device_type = device_types.qemu
-        cpu = "x64"
-      }
-    },
+    qemu_x64_env,
   ],
   [
     "sherlock",
@@ -159,9 +122,6 @@ foreach(board_info, _boards) {
     sources = [ "boards/${board}.cc" ]
 
     deps = [ ":common" ]
-    if (board == "vim3") {
-      configs += [ ":use_vim3_dml" ]
-    }
   }
 
   fuchsia_unittest_package("device-enumeration-test-${board}") {
@@ -174,9 +134,17 @@ foreach(board_info, _boards) {
 }
 
 test("device-enumeration-lib-test-bin") {
-  sources = [ "common-test.cc" ]
+  sources = [
+    "aemu-test.cc",
+    "aemu.cc",
+    "aemu.h",
+    "common-test.cc",
+  ]
   deps = [
     ":common",
+    "//sdk/fidl/fuchsia.acpi.tables:fuchsia.acpi.tables_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//zircon/system/ulib/zxtest",
   ]
 }

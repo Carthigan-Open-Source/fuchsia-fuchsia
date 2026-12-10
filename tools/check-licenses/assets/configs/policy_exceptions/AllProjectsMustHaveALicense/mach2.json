@@ -1,0 +1,13 @@
+{
+    "policy_exceptions": {
+        "AllProjectsMustHaveALicense": [
+            {
+                "bug": "595071664",
+                "description": "Empty stub for an unused Apple-only dependency pulled into the graph by magma-gpu.",
+                "paths": [
+                    "third_party/rust_crates/empty/mach2"
+                ]
+            }
+        ]
+    }
+}

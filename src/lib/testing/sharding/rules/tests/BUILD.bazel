@@ -37,7 +37,6 @@ fx_sharded_test_package(
 fx_test(
     name = "sharding_example_package_test",
     package = ":sharding-example-package",
-    visibility = ["//src/lib/testing/sharding:__pkg__"],
 )
 
 sharded_fx_test_analysis_test(
@@ -68,7 +67,6 @@ fx_sharded_test_package(
 fx_test(
     name = "sharding_expectations_package_test",
     package = ":sharding-expectations-package",
-    visibility = ["//src/lib/testing/sharding:__pkg__"],
 )
 
 sharded_fx_test_analysis_test(

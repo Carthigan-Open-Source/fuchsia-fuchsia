@@ -12,10 +12,17 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
 #include <fbl/unique_fd.h>
 #include <zxtest/zxtest.h>
 
 #include "src/lib/fxl/strings/concatenate.h"
+#include "src/lib/fxl/strings/join_strings.h"
 #include "src/lib/fxl/strings/string_printf.h"
 
 namespace {
@@ -444,6 +451,69 @@ TEST(UnistdTest, DupAndRewinddir) {
     count_dirents(orig_fd.duplicate(), recount);
     EXPECT_EQ(recount, initial_count);
   }
+}
+
+// Duplicated remote directory descriptors share one iteration cursor on Fuchsia, matching Linux.
+// Rewinding through a duplicate must therefore restart the original stream once its buffer is
+// drained.
+TEST(UnistdTest, RewinddirOnDupRewindsOriginal) {
+  std::string temp_dir = TestTempDirPath() + "/fdio-dup-rewind.XXXXXX";
+  ASSERT_NE(mkdtemp(temp_dir.data()), nullptr, "%s", strerror(errno));
+  auto cleanup_temp =
+      fit::defer([&temp_dir] { EXPECT_EQ(0, rmdir(temp_dir.c_str()), "%s", strerror(errno)); });
+
+  std::vector<std::string> created_files;
+  auto cleanup_files = fit::defer([&created_files] {
+    for (const std::string& path : created_files) {
+      EXPECT_EQ(0, unlink(path.c_str()), "%s", strerror(errno));
+    }
+  });
+  for (const char* name : {"a", "b"}) {
+    std::string path = fxl::Concatenate({temp_dir, "/", name});
+    ASSERT_TRUE(fbl::unique_fd(open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666)).is_valid(),
+                "%s", strerror(errno));
+    created_files.push_back(std::move(path));
+  }
+
+  fbl::unique_fd orig_fd(open(temp_dir.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_TRUE(orig_fd.is_valid(), "%s", strerror(errno));
+  fbl::unique_fd dup_fd(dup(orig_fd.get()));
+  ASSERT_TRUE(dup_fd.is_valid(), "%s", strerror(errno));
+
+  auto close_dir = [](DIR* d) { EXPECT_EQ(0, closedir(d), "%s", strerror(errno)); };
+  auto open_dir = [&](fbl::unique_fd& fd) {
+    std::unique_ptr<DIR, decltype(close_dir)> dir(fdopendir(fd.get()), close_dir);
+    if (dir != nullptr) {
+      fd.release();
+    }
+    return dir;
+  };
+  auto orig_dir = open_dir(orig_fd);
+  ASSERT_NE(orig_dir.get(), nullptr, "%s", strerror(errno));
+  auto dup_dir = open_dir(dup_fd);
+  ASSERT_NE(dup_dir.get(), nullptr, "%s", strerror(errno));
+
+  auto read_entries = [](DIR* dir) {
+    std::vector<std::string> entries;
+    for (errno = 0; dirent* ent = readdir(dir); errno = 0) {
+      std::string_view name = ent->d_name;
+      if (name != "." && name != "..") {
+        entries.emplace_back(name);
+      }
+    }
+    EXPECT_EQ(0, errno, "%s", strerror(errno));
+    std::ranges::sort(entries);
+    return fxl::JoinStrings(entries, ",");
+  };
+
+  EXPECT_EQ(std::string("a,b"), read_entries(orig_dir.get()));
+  errno = 0;
+  EXPECT_EQ(nullptr, readdir(orig_dir.get()));
+  EXPECT_EQ(0, errno, "%s", strerror(errno));
+
+  rewinddir(dup_dir.get());
+
+  EXPECT_EQ(std::string("a,b"), read_entries(orig_dir.get()));
 }
 
 TEST(UnistdTest, ChdirDotDotUpdatesCwd) {

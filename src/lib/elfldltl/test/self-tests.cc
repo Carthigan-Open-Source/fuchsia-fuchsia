@@ -100,26 +100,32 @@ TEST(ElfldltlSelfTests, Memory) {
   const auto stack_addr = reinterpret_cast<uintptr_t>(&something_on_stack);
   EXPECT_FALSE(memory.ReadArray<int>(stack_addr - bias, 1));
   EXPECT_FALSE(memory.ReadArray<int>(stack_addr - bias));
-  EXPECT_FALSE(memory.Store<int>(stack_addr - bias, 2));
-  EXPECT_FALSE(memory.StoreAdd<int>(stack_addr - bias, 3));
+  EXPECT_FALSE(memory.StoreValue<int>(stack_addr - bias, 2));
+  EXPECT_FALSE(memory.StoreAddValue<int>(stack_addr - bias, 3));
+  EXPECT_FALSE(memory.StoreAddress<int>(stack_addr - bias, 2));
+  EXPECT_FALSE(memory.StoreAddAddress<int>(stack_addr - bias, 3));
   EXPECT_EQ(0xabcdef, something_on_stack);
 
-  // Set an initial value for a data word that will be overwritten by Store.
+  // Set an initial value for a data word that will be overwritten by Store*.
   [[gnu::no_sanitize("hwaddress")]] static int mutable_in_memory;
   mutable_in_memory = 0xbad;
 
   // This cast to integer for the Memory API makes the compiler lose track of
   // the pointer identity here so it doesn't see how it's aliasable by the
-  // Memory::Store code when that's fully inlined and so can move the store
+  // Memory::Store* code when that's fully inlined and so can move the store
   // later--such that EXPECT_EQ can fail and then print the matching value!
   // This barrier ensures the store is complete before the pointer is used.
   const auto mutable_addr = reinterpret_cast<uintptr_t>(&mutable_in_memory);
   std::atomic_signal_fence(std::memory_order_seq_cst);
 
-  EXPECT_TRUE(memory.Store<int>(mutable_addr - bias, 0x12340000));
+  EXPECT_TRUE(memory.StoreValue<int>(mutable_addr - bias, 0x12340000));
   EXPECT_EQ(0x12340000, mutable_in_memory);
-  EXPECT_TRUE(memory.StoreAdd<int>(mutable_addr - bias, 0x5678));
+  EXPECT_TRUE(memory.StoreAddValue<int>(mutable_addr - bias, 0x5678));
   EXPECT_EQ(0x12345678, mutable_in_memory);
+  EXPECT_TRUE(memory.StoreAddress<int>(mutable_addr - bias, 0x23450000));
+  EXPECT_EQ(0x23450000, mutable_in_memory);
+  EXPECT_TRUE(memory.StoreAddAddress<int>(mutable_addr - bias, 0x1111));
+  EXPECT_EQ(0x23451111, mutable_in_memory);
 }
 
 }  // namespace

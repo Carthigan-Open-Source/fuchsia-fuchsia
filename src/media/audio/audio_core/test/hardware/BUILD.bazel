@@ -73,15 +73,15 @@ fx_package(
 fx_test(
     name = "audio_core_hardware_tests",
     build_only = True if is_debug else select({
-        "//build/bazel/config/variant_features/asan:true": True,
-        "//build/bazel/config/variant_features/hwasan:true": True,
+        "//build/bazel/config/variant_features:asan_true": True,
+        "//build/bazel/config/variant_features:hwasan_true": True,
         "//conditions:default": False,
     }),
     # By definition this validates software that requires real audio input
     # hardware.
     environments = ["//build/bazel/rules/testing:default_environments"] if is_debug else select({
-        "//build/bazel/config/variant_features/asan:true": ["//build/bazel/rules/testing:default_environments"],
-        "//build/bazel/config/variant_features/hwasan:true": ["//build/bazel/rules/testing:default_environments"],
+        "//build/bazel/config/variant_features:asan_true": ["//build/bazel/rules/testing:default_environments"],
+        "//build/bazel/config/variant_features:hwasan_true": ["//build/bazel/rules/testing:default_environments"],
         "//conditions:default": [
             "//build/testing/environments:astro_env",
             "//build/testing/environments:nelson_env",

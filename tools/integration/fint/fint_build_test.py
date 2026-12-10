@@ -681,6 +681,14 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
                 path="",
                 name="recovery_simulator_boot_test",
             ),
+            fint_build.TestSpec(
+                label="@@//src/recovery/simulator:recovery_simulator_serial_test",
+                os="linux",
+                cpu="x64",
+                path="",
+                name="//src/recovery/simulator:recovery_simulator_serial_test",
+                source_label="//src/recovery/simulator:recovery_simulator_serial_test",
+            ),
         ]
         cases: list[tuple[str, list[str], list[str]]] = [
             (
@@ -706,6 +714,11 @@ class ResolveAffectedTestNamesTest(unittest.TestCase):
             (
                 "never affected",
                 ["//src/recovery/simulator:recovery_simulator_boot_test"],
+                [],
+            ),
+            (
+                "never affected bazel",
+                ["@@//src/recovery/simulator:recovery_simulator_serial_test"],
                 [],
             ),
             (

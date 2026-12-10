@@ -7,8 +7,8 @@
 //! The types of architecture-agnostic boot options, in alphabetical order,
 //! preceded by the `OptionType` trait that all option types implement.
 
-use core::fmt;
 use core::str::Utf8Error;
+use core::{fmt, ptr};
 
 use boot_options_macro::{check_cpp_layout, option_enum};
 
@@ -21,17 +21,13 @@ pub(crate) trait OptionType: Sized {
     /// Formats the syntax of the values of this type on the kernel command
     /// line: either a placeholder like `<u32>` or the alternatives, as in
     /// `[auto | <u32>]`.
-    //
-    // TODO(https://fxbug.dev/576429247): Outside of serialization, this is
-    // to be used in complaints about values that do not parse.
-    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
     fn syntax(f: &mut fmt::Formatter<'_>) -> fmt::Result;
 
     /// Formats the value as it would be spelled on the kernel command line.
-    //
-    // TODO(https://fxbug.dev/576429247): To be used in a follow-up change.
-    #[cfg_attr(not(any(test, feature = "serde")), expect(dead_code))]
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result;
+
+    /// a type whose values are secret may redact it once parsed.
+    fn parse(&mut self, value: &mut str) -> bool;
 }
 
 impl OptionType for bool {
@@ -44,11 +40,23 @@ impl OptionType for bool {
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if *self { "true" } else { "false" })
     }
+
+    /// Any value other than "false", "0", and "off" - even an empty one -
+    /// parses as true.
+    fn parse(&mut self, value: &mut str) -> bool {
+        *self = !matches!(&*value, "false" | "0" | "off");
+        true
+    }
 }
 
 /// Implements `OptionType` for the integer type `$ty`, which defaults to zero
 /// and is formatted in the manner of `%#x` in C: in hexadecimal, with a "0x"
 /// prefix unless the value is zero.
+///
+/// It is parsed as the standard library does: in decimal or, given a "0x",
+/// "0o", or "0b" prefix, in hexadecimal, octal, or binary. A leading "0" does
+/// not make for octal, and a value that is out of range - as any negative one
+/// is, the types being unsigned - does not parse.
 macro_rules! impl_integer_option_type {
     ($ty:ty) => {
         impl OptionType for $ty {
@@ -60,6 +68,24 @@ macro_rules! impl_integer_option_type {
 
             fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 if *self == 0 { f.write_str("0") } else { write!(f, "{self:#x}") }
+            }
+
+            fn parse(&mut self, value: &mut str) -> bool {
+                let (radix, digits) = match value.as_bytes() {
+                    [b'0', b'x', ..] => (16, &value[2..]),
+                    [b'0', b'o', ..] => (8, &value[2..]),
+                    [b'0', b'b', ..] => (2, &value[2..]),
+                    _ => (10, &*value),
+                };
+                // from_str_radix() would admit a sign after the prefix.
+                if radix != 10 && digits.starts_with('+') {
+                    return false;
+                }
+                let Ok(parsed) = <$ty>::from_str_radix(digits, radix) else {
+                    return false;
+                };
+                *self = parsed;
+                true
             }
         }
     };
@@ -92,6 +118,19 @@ impl<T: OptionType> OptionType for AutoOr<T> {
             Self::Some(value) => value.format(f),
             Self::None => f.write_str("auto"),
         }
+    }
+
+    fn parse(&mut self, value: &mut str) -> bool {
+        if &*value == "auto" {
+            *self = Self::None;
+            return true;
+        }
+        let mut parsed = T::DEFAULT;
+        if !parsed.parse(value) {
+            return false;
+        }
+        *self = Self::Some(parsed);
+        true
     }
 }
 
@@ -251,6 +290,35 @@ impl OptionType for stdbind::Optional<RamReservation> {
         }
         Ok(())
     }
+
+    /// Parses `SIZE` or `SIZE,ADDRESS`, with an empty value being no
+    /// reservation.
+    fn parse(&mut self, value: &mut str) -> bool {
+        if value.is_empty() {
+            *self = Self::None;
+            return true;
+        }
+        let (size, paddr) = match value.find(',') {
+            Some(comma) => {
+                let (size, rest) = value.split_at_mut(comma);
+                (size, Some(&mut rest[1..]))
+            }
+            None => (value, None),
+        };
+        let mut reservation = RamReservation { paddr: stdbind::Optional::None, size: 0 };
+        if !reservation.size.parse(size) {
+            return false;
+        }
+        if let Some(paddr) = paddr {
+            let mut address = 0u64;
+            if !address.parse(paddr) {
+                return false;
+            }
+            reservation.paddr = stdbind::Optional::Some(address);
+        }
+        *self = Self::Some(reservation);
+        true
+    }
 }
 
 /// Used for passing in secure random bits as ASCII hex digits. As a special
@@ -294,6 +362,34 @@ impl OptionType for RedactedHex {
             write!(f, "<redacted.{}.hex.chars>", self.len)?;
         }
         Ok(())
+    }
+
+    /// Parses hexadecimal digits, keeping only as many as fit, and then
+    /// redacts them all in the original command line text. The digits are
+    /// copied straight from that text so that they are held nowhere else.
+    fn parse(&mut self, value: &mut str) -> bool {
+        if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+        let len = value.len().min(self.hex.0.len());
+        let (digits, rest) = self.hex.0.split_at_mut(len);
+        digits.copy_from_slice(&value.as_bytes()[..len]);
+        rest.fill(0);
+        self.len = len;
+
+        // The digits are overwritten with volatile writes so that they
+        // cannot be elided as dead stores should the command line not be
+        // read again.
+        //
+        // SAFETY: The value was checked above to be ASCII and each byte is
+        // replaced by another ASCII one, so the string is valid UTF-8
+        // throughout and when the borrow of its bytes ends.
+        for byte in unsafe { value.as_bytes_mut() } {
+            // SAFETY: The pointer is that of an exclusive reference, and so
+            // is aligned and valid for writes.
+            unsafe { ptr::from_mut(byte).write_volatile(b'x') };
+        }
+        true
     }
 }
 
@@ -391,6 +487,17 @@ impl OptionType for SmallString {
         }
         Ok(())
     }
+
+    /// Any value parses, being truncated if need be to leave room for the
+    /// NUL terminator. It is truncated at a character boundary, so that what
+    /// is kept is still UTF-8.
+    fn parse(&mut self, value: &mut str) -> bool {
+        let len = value.floor_char_boundary(self.0.len() - 1);
+        let (contents, rest) = self.0.split_at_mut(len);
+        contents.copy_from_slice(&value.as_bytes()[..len]);
+        rest.fill(0);
+        true
+    }
 }
 
 impl SmallString {
@@ -435,6 +542,14 @@ impl OptionType for uart::all::Config {
     fn format(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
+
+    fn parse(&mut self, value: &mut str) -> bool {
+        let Ok(config) = value.parse() else {
+            return false;
+        };
+        *self = config;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -448,6 +563,12 @@ mod tests {
         let mut out = String::new();
         write!(&mut out, "{}", fmt::from_fn(|f| value.format(f))).unwrap();
         out
+    }
+
+    /// Returns the value that the given spelling parses as, if it does.
+    fn parse<T: OptionType>(value: &str) -> Option<T> {
+        let mut option = T::DEFAULT;
+        option.parse(&mut String::from(value)).then_some(option)
     }
 
     #[test]
@@ -555,6 +676,259 @@ mod tests {
         assert_eq!(syntax::<SmallString>(), "<string>");
         assert_eq!(syntax::<SerialDebugSyscalls>(), "[false | true | output-only]");
         assert_eq!(syntax::<uart::all::Config>(), "[none | legacy | qemu | <type>,<base>,<irq>]");
+    }
+
+    #[test]
+    fn bool_parsing() {
+        assert_eq!(parse::<bool>("false"), Some(false));
+        assert_eq!(parse::<bool>("0"), Some(false));
+        assert_eq!(parse::<bool>("off"), Some(false));
+        assert_eq!(parse::<bool>("true"), Some(true));
+        assert_eq!(parse::<bool>("1"), Some(true));
+        assert_eq!(parse::<bool>(""), Some(true));
+        assert_eq!(parse::<bool>("FALSE"), Some(true));
+    }
+
+    #[test]
+    fn integer_parsing() {
+        // Decimal, which a leading zero does not change.
+        assert_eq!(parse::<u64>("0"), Some(0));
+        assert_eq!(parse::<u64>("123"), Some(123));
+        assert_eq!(parse::<u64>("+123"), Some(123));
+        assert_eq!(parse::<u64>("010"), Some(10));
+        assert_eq!(parse::<u64>("18446744073709551615"), Some(u64::MAX));
+
+        // Hexadecimal.
+        assert_eq!(parse::<u64>("0x1c8"), Some(0x1c8));
+        assert_eq!(parse::<u64>("0xFF"), Some(0xff));
+        assert_eq!(parse::<u64>("0xffffffffffffffff"), Some(u64::MAX));
+        assert_eq!(parse::<u64>("0XFF"), None);
+        assert_eq!(parse::<u64>("0x"), None);
+        assert_eq!(parse::<u64>("0xg"), None);
+
+        // Octal.
+        assert_eq!(parse::<u64>("0o10"), Some(8));
+        assert_eq!(parse::<u64>("0o1777777777777777777777"), Some(u64::MAX));
+        assert_eq!(parse::<u64>("0o18"), None);
+        assert_eq!(parse::<u64>("0o"), None);
+
+        // Binary.
+        assert_eq!(parse::<u64>("0b101"), Some(5));
+        assert_eq!(parse::<u8>("0b11111111"), Some(u8::MAX));
+        assert_eq!(parse::<u64>("0b102"), None);
+        assert_eq!(parse::<u64>("0b"), None);
+
+        // A sign may only precede decimal digits.
+        assert_eq!(parse::<u64>("+0x10"), None);
+        assert_eq!(parse::<u64>("0x+10"), None);
+        assert_eq!(parse::<u64>("0x-10"), None);
+
+        // Values too large for the type are out of range, in any base.
+        assert_eq!(parse::<u64>("18446744073709551616"), None);
+        assert_eq!(parse::<u64>("0x10000000000000000"), None);
+        assert_eq!(parse::<u64>("0o2000000000000000000000"), None);
+        assert_eq!(parse::<u32>("0xffffffff"), Some(u32::MAX));
+        assert_eq!(parse::<u32>("0x100000000"), None);
+        assert_eq!(parse::<u8>("255"), Some(u8::MAX));
+        assert_eq!(parse::<u8>("256"), None);
+        assert_eq!(parse::<u8>("0b100000000"), None);
+
+        assert_eq!(parse::<u64>(""), None);
+        assert_eq!(parse::<u64>("-"), None);
+        assert_eq!(parse::<u64>("+"), None);
+        assert_eq!(parse::<u64>("+-1"), None);
+        assert_eq!(parse::<u64>("12a"), None);
+        assert_eq!(parse::<u64>("1 "), None);
+        assert_eq!(parse::<u64>("true"), None);
+        assert_eq!(parse::<u64>("-true"), None);
+
+        // Negative values do not parse, the types being unsigned.
+        assert_eq!(parse::<u64>("-1"), None);
+        assert_eq!(parse::<u8>("-256"), None);
+        assert_eq!(parse::<u32>("-0x10"), None);
+        assert_eq!(parse::<u64>("-0"), None);
+        assert_eq!(parse::<u64>("-0x0"), None);
+        assert_eq!(parse::<u64>("--1"), None);
+        assert_eq!(parse::<u64>("-+1"), None);
+        assert_eq!(parse::<u64>(&"-".repeat(1000)), None);
+    }
+
+    #[test]
+    fn unparsable_values_leave_options_untouched() {
+        fn assert_untouched<T: OptionType + Clone + PartialEq + fmt::Debug>(
+            option: T,
+            value: &str,
+        ) {
+            let mut parsed = option.clone();
+            let mut source = String::from(value);
+            assert!(!parsed.parse(&mut source));
+            assert_eq!(parsed, option);
+            assert_eq!(source, value);
+        }
+
+        assert_untouched(123u64, "abc");
+        assert_untouched(AutoOr::Some(123u32), "abc");
+        assert_untouched(
+            stdbind::Optional::Some(RamReservation {
+                paddr: stdbind::Optional::Some(0x20000),
+                size: 0x1000,
+            }),
+            "0x2000,address",
+        );
+        assert_untouched(SerialDebugSyscalls::OutputOnly, "output");
+    }
+
+    #[test]
+    fn auto_or_parsing() {
+        assert_eq!(parse::<AutoOr<u32>>("auto"), Some(AutoOr::None));
+        assert_eq!(parse::<AutoOr<u32>>("0"), Some(AutoOr::Some(0)));
+        assert_eq!(parse::<AutoOr<u32>>("0x7b"), Some(AutoOr::Some(123)));
+        assert_eq!(parse::<AutoOr<u64>>("456"), Some(AutoOr::Some(456)));
+        assert_eq!(parse::<AutoOr<u32>>("0x100000000"), None);
+        assert_eq!(parse::<AutoOr<u64>>(""), None);
+        assert_eq!(parse::<AutoOr<u64>>("Auto"), None);
+    }
+
+    #[test]
+    fn ram_reservation_parsing() {
+        type Reservation = stdbind::Optional<RamReservation>;
+
+        assert_eq!(parse::<Reservation>(""), Some(Reservation::None));
+        assert_eq!(
+            parse::<Reservation>("0x1000"),
+            Some(Reservation::Some(RamReservation {
+                paddr: stdbind::Optional::None,
+                size: 0x1000
+            }))
+        );
+        assert_eq!(
+            parse::<Reservation>("4096,0x20000"),
+            Some(Reservation::Some(RamReservation {
+                paddr: stdbind::Optional::Some(0x20000),
+                size: 0x1000
+            }))
+        );
+        assert_eq!(parse::<Reservation>("size"), None);
+        assert_eq!(parse::<Reservation>("0x1000,"), None);
+        assert_eq!(parse::<Reservation>(",0x20000"), None);
+        assert_eq!(parse::<Reservation>("0x1000,address"), None);
+        assert_eq!(parse::<Reservation>("0x1000,0x20000,0"), None);
+        assert_eq!(parse::<Reservation>("0x1000;0x20000"), None);
+    }
+
+    #[test]
+    fn small_string_parsing() {
+        assert_eq!(parse::<SmallString>(""), Some(SmallString::new("")));
+        assert_eq!(parse::<SmallString>("abc"), Some(SmallString::new("abc")));
+
+        // The longest value that fits leaves only the last byte for the NUL
+        // terminator, and anything longer is truncated to that.
+        let longest = "x".repeat(159);
+        assert_eq!(parse::<SmallString>(&longest), Some(SmallString::new(&longest)));
+        let string = parse::<SmallString>(&"x".repeat(200)).unwrap();
+        assert_eq!(string, SmallString::new(&longest));
+        assert_eq!(string.0[159], 0);
+
+        // Truncation does not split a character: the two-byte one that
+        // straddles the limit is dropped whole.
+        let straddling = format!("{}\u{e9}", "x".repeat(158));
+        assert_eq!(straddling.len(), 160);
+        let string = parse::<SmallString>(&straddling).unwrap();
+        assert_eq!(string.to_str(), Ok("x".repeat(158).as_str()));
+
+        // A shorter value leaves nothing of a longer one that it replaces.
+        let mut string = SmallString::new("abcdef");
+        assert!(string.parse(&mut String::from("xy")));
+        assert_eq!(string.0, SmallString::new("xy").0);
+    }
+
+    #[test]
+    fn redacted_hex_parsing() {
+        assert_eq!(parse::<RedactedHex>(""), Some(RedactedHex::DEFAULT));
+
+        // The digits are redacted from the source once parsed.
+        let mut source = String::from("abc123DEF");
+        let mut parsed = RedactedHex::DEFAULT;
+        assert!(parsed.parse(&mut source));
+        assert_eq!(source, "xxxxxxxxx");
+        assert_eq!(parsed.len, 9);
+        assert_eq!(&parsed.hex.0[..9], b"abc123DEF");
+        assert_eq!(parsed.hex.0[9..], [0; 151]);
+
+        // A shorter value leaves nothing of a longer one that it replaces.
+        let mut source = String::from("ab");
+        assert!(parsed.parse(&mut source));
+        assert_eq!(source, "xx");
+        assert_eq!(parsed.len, 2);
+        assert_eq!(&parsed.hex.0[..2], b"ab");
+        assert_eq!(parsed.hex.0[2..], [0; 158]);
+
+        // A value may fill the buffer, and anything longer is truncated to
+        // that - though redacted in its entirety.
+        let full = RedactedHex { hex: SmallString([b'a'; 160]), len: 160 };
+        assert_eq!(parse::<RedactedHex>(&"a".repeat(160)), Some(full.clone()));
+        let mut source = "a".repeat(200);
+        assert!(parsed.parse(&mut source));
+        assert_eq!(source, "x".repeat(200));
+        assert_eq!(parsed, full);
+        assert_eq!(parsed.len, 160);
+
+        // A value that is not hexadecimal is not redacted, and leaves the
+        // option as it was.
+        let mut source = String::from("abc123xyz");
+        assert!(!parsed.parse(&mut source));
+        assert_eq!(source, "abc123xyz");
+        assert_eq!(parsed, full);
+        assert_eq!(parse::<RedactedHex>("0x12"), None);
+    }
+
+    #[test]
+    fn enum_parsing() {
+        assert_eq!(parse::<SerialDebugSyscalls>("false"), Some(SerialDebugSyscalls::Disabled));
+        assert_eq!(parse::<SerialDebugSyscalls>("true"), Some(SerialDebugSyscalls::Enabled));
+        assert_eq!(
+            parse::<SerialDebugSyscalls>("output-only"),
+            Some(SerialDebugSyscalls::OutputOnly)
+        );
+        assert_eq!(parse::<SerialDebugSyscalls>(""), None);
+        assert_eq!(parse::<SerialDebugSyscalls>("True"), None);
+        assert_eq!(parse::<SerialDebugSyscalls>("output"), None);
+    }
+
+    #[test]
+    fn uart_config_parsing() {
+        assert_eq!(parse::<uart::all::Config>("none"), Some(uart::all::Config::NULL));
+        assert_eq!(parse::<uart::all::Config>("not-a-uart"), None);
+    }
+
+    #[test]
+    fn formatted_values_parse_back() {
+        fn assert_round_trip<T: OptionType + PartialEq + fmt::Debug>(value: T) {
+            assert_eq!(parse::<T>(&format_value(&value)), Some(value));
+        }
+
+        assert_round_trip(false);
+        assert_round_trip(true);
+        assert_round_trip(0u8);
+        assert_round_trip(u8::MAX);
+        assert_round_trip(0u32);
+        assert_round_trip(u32::MAX);
+        assert_round_trip(0u64);
+        assert_round_trip(u64::MAX);
+        assert_round_trip(AutoOr::<u32>::None);
+        assert_round_trip(AutoOr::Some(123u32));
+        assert_round_trip(stdbind::Optional::<RamReservation>::None);
+        assert_round_trip(stdbind::Optional::Some(RamReservation {
+            paddr: stdbind::Optional::None,
+            size: 0x1000,
+        }));
+        assert_round_trip(stdbind::Optional::Some(RamReservation {
+            paddr: stdbind::Optional::Some(0x20000),
+            size: 0x1000,
+        }));
+        assert_round_trip(SmallString::new("abc"));
+        assert_round_trip(SerialDebugSyscalls::OutputOnly);
+        assert_round_trip(uart::all::Config::NULL);
     }
 
     #[test]

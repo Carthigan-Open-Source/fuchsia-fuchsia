@@ -42,6 +42,12 @@ namespace paver {
 
 const std::set<std::string> kSupportedBoards{
     "iris",
+    // Palomino boards.
+    "alder",
+    "dogwood",
+    "hickory",
+    "spruce",
+    "wineberry",
 };
 
 namespace {

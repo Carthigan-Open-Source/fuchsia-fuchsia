@@ -221,7 +221,8 @@ pub struct Properties<I: FieldInterests> {
     Hash(bound = "")
 )]
 #[fidl_table_src(fnet_interfaces::Address)]
-#[fidl_table_strict]
+// TODO(https://fxbug.dev/592735546): Support boot-timeline lifetime fields.
+#[fidl_table_strict(valid_until_boot, preferred_lifetime_info_boot)]
 pub struct Address<I: FieldInterests> {
     /// The address and prefix length.
     pub addr: flex_fuchsia_net::Subnet,
@@ -1277,7 +1278,7 @@ mod tests {
             valid_until: Some(valid_until.try_into().unwrap()),
             assignment_state: Some(fnet_interfaces::AddressAssignmentState::Assigned),
             preferred_lifetime_info: Some(PreferredLifetimeInfo::preferred_forever().into()),
-            __source_breaking: Default::default(),
+            ..Default::default()
         }
     }
 

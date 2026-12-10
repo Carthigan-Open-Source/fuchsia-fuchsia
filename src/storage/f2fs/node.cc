@@ -116,9 +116,6 @@ zx::result<LockedPage> NodeManager::GetNextNatPage(nid_t nid) {
     return zx::error(ret);
   }
   // Dirty src_page means that it is already the new target NAT page
-#if 0  // porting needed
-  // if (PageDirty(src_page))
-#endif
   if (IsUpdatedNatPage(nid)) {
     return zx::ok(std::move(src_page));
   }
@@ -145,9 +142,6 @@ void NodeManager::RaNatPages(nid_t nid) {
     if (zx_status_t ret = fs_->GetMetaPage(index, &page); ret != ZX_OK) {
       continue;
     }
-#if 0  // porting needed
-    // page_cache_release(page);
-#endif
   }
 }
 
@@ -488,7 +482,7 @@ zx::result<std::vector<LockedPage>> NodeManager::GetNodePages(const std::vector<
   }
 
   if (need_io) {
-    auto status = fs_->MakeReadOperations(pages, addrs, PageType::kNode);
+    auto status = fs_->MakeReadOperations(pages, addrs);
     if (status.is_error()) {
       FX_LOGS(ERROR) << "failed to read node pages. " << status.status_string();
       return status.take_error();
@@ -521,7 +515,7 @@ zx_status_t NodeManager::GetNodePage(nid_t nid, LockedPage *out) {
   if (page->IsUptodate() || ni.blk_addr == kNewAddr) {
     page->SetUptodate();
   } else {
-    auto status = fs_->MakeReadOperation(page, ni.blk_addr, PageType::kNode);
+    auto status = fs_->MakeReadOperation(page, ni.blk_addr);
     if (status.is_error()) {
       return status.error_value();
     }
@@ -530,9 +524,6 @@ zx_status_t NodeManager::GetNodePage(nid_t nid, LockedPage *out) {
   if (auto ret = VerifyNodeFooter(ni, page.GetPage<NodePage>()); ret.is_error()) {
     return ret.error_value();
   }
-#if 0  // porting needed
-  // mark_page_accessed(page);
-#endif
   *out = std::move(page);
   return ZX_OK;
 }
@@ -591,33 +582,6 @@ pgoff_t NodeManager::FsyncNodePages(nid_t ino) {
   };
   return fs_->GetNodeVnode().Writeback(op);
 }
-
-#if 0  // porting needed
-int NodeManager::F2fsWriteNodePages(struct address_space *mapping, WritebackControl *wbc) {
-  // struct SuperblockInfo *superblock_info = F2FS_SB(mapping->host->i_sb);
-  // struct block_device *bdev = superblock_info->sb->s_bdev;
-  // long nr_to_write = wbc->nr_to_write;
-
-  // if (wbc->for_kupdate)
-  // 	return 0;
-
-  // if (superblock_info->GetPageCount(CountType::kDirtyNodes) == 0)
-  // 	return 0;
-
-  // if (try_to_free_nats(superblock_info, kNatEntryPerBlock)) {
-  // 	write_checkpoint(superblock_info, false, false);
-  // 	return 0;
-  // }
-
-  // /* if mounting is failed, skip writing node pages */
-  // wbc->nr_to_write = bio_get_nr_vecs(bdev);
-  // sync_node_pages(superblock_info, 0, wbc);
-  // wbc->nr_to_write = nr_to_write -
-  // 	(bio_get_nr_vecs(bdev) - wbc->nr_to_write);
-  // return 0;
-  return 0;
-}
-#endif
 
 zx::result<> NodeManager::LookupFreeNidList(nid_t n) {
   if (auto iter = free_nid_tree_.find(n); iter != free_nid_tree_.end()) {
@@ -837,10 +801,6 @@ zx_status_t NodeManager::FlushNatEntries() {
 
   flushed = FlushNatsInJournal();
 
-#if 0  // porting needed
-  //	if (!flushed)
-#endif
-
   // 1) flush dirty nat caches
   zx_status_t status =
       fs_->GetSegmentManager().SetSummaryBlock(CursegType::kCursegHotData, [&](SummaryBlock &sum) {
@@ -950,11 +910,8 @@ zx_status_t NodeManager::InitNodeManager() {
   nat_bitmap_.Reset(GetBitSize(nat_bitmap_size_));
   nat_prev_bitmap_.Reset(GetBitSize(nat_bitmap_size_));
 
-  uint8_t *version_bitmap = superblock_info_.GetNatBitmap();
-  if (!version_bitmap)
-    return ZX_ERR_INVALID_ARGS;
-
   // copy version bitmap
+  uint8_t *version_bitmap = superblock_info_.GetNatBitmap();
   CloneBits(nat_bitmap_, version_bitmap, 0, GetBitSize(nat_bitmap_size_));
   CloneBits(nat_prev_bitmap_, version_bitmap, 0, GetBitSize(nat_bitmap_size_));
   return ZX_OK;

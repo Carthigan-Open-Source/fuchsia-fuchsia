@@ -146,8 +146,4 @@ fuchsia_unittest_package("wlan-hw-sim-lib-tests") {
   package_name = "wlan-hw-sim-lib-tests-gn"
   component_name = "wlan-hw-sim-lib-tests"
   deps = [ ":wlan-hw-sim_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

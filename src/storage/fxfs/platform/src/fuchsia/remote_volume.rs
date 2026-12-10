@@ -16,7 +16,8 @@ use crate::fuchsia::pager::{
     create_child_vmo, default_page_in,
 };
 use crate::fuchsia::volume::{
-    MemoryPressureConfig, READ_AHEAD_SIZE, filesystem_info_for_store, get_store_volume_data,
+    DirtyCeiling, MemoryPressureConfig, READ_AHEAD_SIZE, filesystem_info_for_store,
+    get_store_volume_data,
 };
 use crate::fuchsia::volumes_directory::VolumesDirectory;
 use anyhow::{Error, anyhow};
@@ -248,6 +249,10 @@ impl PagerBacked for RemoteVmo {
     #[trace("len" => (range.end - range.start))]
     async fn aligned_read(&self, range: Range<u64>) -> Result<buffer::Buffer<'_>, Error> {
         self.handle.read_uncached(range).await
+    }
+
+    fn on_page_in(&self, read_range: Range<u64>, fault_range: Range<u64>) {
+        self.handle.record_page_fault_metric(&read_range, &fault_range);
     }
 }
 
@@ -536,6 +541,7 @@ pub struct FxRemoteVolume {
     background_task: Mutex<Option<(fasync::Task<()>, oneshot::Sender<()>)>>,
     page_fault_counter: Arc<PageFaultCounter>,
     pager_dirty_byte_count: AtomicU64,
+    dirty_ceiling: DirtyCeiling,
     terminate_storage_task: Mutex<Option<futures::future::Shared<fasync::Task<()>>>>,
     unmount_fn: Mutex<Option<UnmountFn>>,
     scope: fasync::Scope,
@@ -570,6 +576,7 @@ impl FxRemoteVolume {
         fs_id: u64,
         name: String,
         page_fault_counter: Arc<PageFaultCounter>,
+        memory_pressure_config: MemoryPressureConfig,
         unmount_fn: Option<UnmountFn>,
     ) -> Result<Arc<Self>, Error> {
         let pager_scope = ExecutionScope::new();
@@ -585,6 +592,7 @@ impl FxRemoteVolume {
             background_task: Mutex::new(None),
             page_fault_counter,
             pager_dirty_byte_count: AtomicU64::new(0),
+            dirty_ceiling: DirtyCeiling::new(memory_pressure_config.mem_normal.dirty_bytes_limit),
             terminate_storage_task: Mutex::new(None),
             unmount_fn: Mutex::new(unmount_fn),
             scope: fasync::Scope::new_with_name("fxfs-remote-vol"),
@@ -600,6 +608,7 @@ impl FxRemoteVolume {
             zx::Event::create().koid()?.raw_koid(),
             "remote".to_string(),
             Arc::new(PageFaultCounter::new()?),
+            MemoryPressureConfig::default(),
             unmount_fn,
         )
     }
@@ -653,6 +662,7 @@ impl FxRemoteVolume {
             let prev = this.pager_dirty_byte_count.fetch_add(byte_count, Ordering::Relaxed);
             mark_dirty();
             fxfs_trace::counter!("dirty-bytes", 0, this.name => prev.saturating_add(byte_count));
+            this.dirty_ceiling.maybe_request_flush(&this.parent);
         };
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_dirty(byte_count, &self.pager_scope, &self.executor, callback);
@@ -661,12 +671,30 @@ impl FxRemoteVolume {
         }
     }
 
+    /// Returns the number of dirty pager bytes currently tracked for this volume.
+    pub(crate) fn pager_dirty_bytes(&self) -> u64 {
+        self.pager_dirty_byte_count.load(Ordering::Relaxed)
+    }
+
+    /// Latches a background dirty-flush request on this volume. Called by `VolumesDirectory` when
+    /// global dirty bytes cross the soft ceiling.
+    pub(crate) fn request_dirty_flush(&self) {
+        self.dirty_ceiling.request_flush();
+    }
+
     /// Reports that `byte_count` bytes have been cleaned in a pager-backed VMO.
     pub fn report_pager_clean(&self, byte_count: u64) {
         if let Some(parent) = self.parent.upgrade() {
             parent.report_pager_clean(byte_count);
         }
-        let prev = self.pager_dirty_byte_count.fetch_sub(byte_count, Ordering::Relaxed);
+        let prev = self
+            .pager_dirty_byte_count
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(byte_count))
+            })
+            .unwrap_or_else(|prev| prev);
+        // TODO(https://fxbug.dev/452935329): Turn this into a real assert.
+        debug_assert!(prev >= byte_count, "Underflowed remote volume dirty bytes.");
         fxfs_trace::counter!("dirty-bytes", 0, self.name => prev.saturating_sub(byte_count));
     }
 
@@ -690,6 +718,42 @@ impl FxRemoteVolume {
     #[trace]
     pub async fn minimize_memory(&self) {
         self.node_cache.minimize_memory().await;
+    }
+
+    /// Flushes cached remote VMOs with the most dirty bytes first until global dirty bytes drop to
+    /// `drain_target` or no dirty VMOs remain on this volume.
+    #[trace]
+    async fn flush_top_dirty_files(&self, drain_target: u64) {
+        let Some(parent) = self.parent.upgrade() else {
+            return;
+        };
+        if parent.pager_dirty_bytes() <= drain_target {
+            return;
+        }
+        let mut nodes: Vec<_> = self
+            .node_cache
+            .open_cached_vmos()
+            .into_iter()
+            .filter_map(|node| {
+                let dirty = node.handle.dirty_bytes();
+                (dirty > 0).then_some((dirty, node))
+            })
+            .collect();
+        nodes.sort_unstable_by_key(|(dirty, _)| std::cmp::Reverse(*dirty));
+
+        for (_, node) in nodes {
+            if parent.pager_dirty_bytes() <= drain_target {
+                break;
+            }
+            if let Err(e) = node.handle.minimize_memory().await {
+                warn!(
+                    store_id = self.store.store_object_id(),
+                    oid = node.object_id(),
+                    error:? = e;
+                    "Failed to flush dirty remote VMO",
+                );
+            }
+        }
     }
 
     pub fn clear_caches(&self) {
@@ -1404,12 +1468,18 @@ impl HandleOwner for FxRemoteVolume {
 }
 
 impl PagerOwner for FxRemoteVolume {
+    const MANAGE_TIMESTAMPS: bool = false;
+
     fn pager(&self) -> &Pager {
         &self.pager
     }
 
     fn report_pager_clean(&self, byte_count: u64) {
         FxRemoteVolume::report_pager_clean(self, byte_count);
+    }
+
+    fn page_fault_counter(&self) -> &PageFaultCounter {
+        &self.page_fault_counter
     }
 }
 
@@ -1424,6 +1494,19 @@ impl BackgroundFlushTarget for FxRemoteVolume {
 
     async fn minimize_memory(&self) {
         self.minimize_memory().await;
+    }
+
+    fn set_dirty_bytes_limit(&self, limit: u64) {
+        self.dirty_ceiling.set_limit(limit);
+        self.dirty_ceiling.maybe_request_flush(&self.parent);
+    }
+
+    async fn wait_dirty_flush_request(&self) {
+        self.dirty_ceiling.wait_flush_request().await;
+    }
+
+    async fn flush_dirty_if_needed(&self) {
+        self.flush_top_dirty_files(self.dirty_ceiling.drain_target()).await;
     }
 }
 
@@ -3477,5 +3560,366 @@ mod tests {
         }
 
         env.close_and_fsck().await;
+    }
+
+    #[fuchsia::test(threads = 4)]
+    async fn test_remote_vmo_operations_preserve_timestamps() {
+        let crtime = Timestamp::from_nanos(1_000_000);
+        let mtime = Timestamp::from_nanos(2_000_000);
+        let ctime = Timestamp::from_nanos(3_000_000);
+
+        async fn create_file_with_timestamps(
+            store: &Arc<ObjectStore>,
+            root_dir: &Directory<ObjectStore>,
+            name: &str,
+            initial: &[u8],
+            crtime: Timestamp,
+            mtime: Timestamp,
+            ctime: Timestamp,
+        ) -> u64 {
+            let store_id = store.store_object_id();
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .unwrap();
+            let handle = root_dir.create_child_file(&mut txn, name).await.unwrap();
+            let oid = handle.object_id();
+            txn.commit().await.unwrap();
+
+            if !initial.is_empty() {
+                let mut buf = handle.allocate_buffer(initial.len()).await;
+                buf.as_mut_ptr_slice().copy_from_slice(initial);
+                handle.write_or_append(Some(0), buf.as_ref()).await.unwrap();
+            }
+            drop(handle);
+
+            let mut txn = store
+                .new_transaction(lock_keys![LockKey::object(store_id, oid)], Options::default())
+                .await
+                .unwrap();
+            let attrs = fio::MutableNodeAttributes {
+                creation_time: Some(crtime.as_nanos()),
+                modification_time: Some(mtime.as_nanos()),
+                ..Default::default()
+            };
+            store.update_attributes(&mut txn, oid, Some(&attrs), Some(ctime)).await.unwrap();
+            txn.commit().await.unwrap();
+            oid
+        }
+
+        async fn assert_timestamps(
+            store: &Arc<ObjectStore>,
+            oid: u64,
+            crtime: Timestamp,
+            mtime: Timestamp,
+            ctime: Timestamp,
+        ) {
+            let value = store.tree().find_value(&ObjectKey::object(oid)).await.unwrap().unwrap();
+            match value {
+                ObjectValue::Object { attributes, .. } => {
+                    assert_eq!(attributes.creation_time, crtime, "crtime changed for oid {oid}");
+                    assert_eq!(attributes.modification_time, mtime, "mtime changed for oid {oid}");
+                    assert_eq!(attributes.change_time, ctime, "ctime changed for oid {oid}");
+                }
+                other => panic!("unexpected object value for {oid}: {other:?}"),
+            }
+        }
+
+        let env = StatelessTestEnv::new().await;
+
+        let file_a = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_a",
+            &[0x11; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_dirty_unflushed = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_dirty_unflushed",
+            &[0x22; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_clean_grow = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_clean_grow",
+            &[0x33; 50],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+        let file_verity = create_file_with_timestamps(
+            &env.store,
+            &env.root_dir,
+            "ts_verity",
+            &[0x44; 4096],
+            crtime,
+            mtime,
+            ctime,
+        )
+        .await;
+
+        // 1. Stream write + Sync must flush data without updating timestamps.
+        env.write_file_bytes(file_a, &[0xaa; 50]).await;
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_a) }).await;
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 50);
+            assert_eq!(&*h.read_bytes(0..50).await.unwrap(), &[0xaa; 50][..]);
+        }
+
+        // 2. Growing Truncate within a clean page sets `dirty_size` and persists size on Sync
+        //    without touching timestamps.
+        env.proxy.truncate(file_a, 100).await.unwrap().unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_a) }).await;
+        env.sync(file_a).await.unwrap();
+        assert!(!env.remote_vol.node_cache.contains_key(file_a));
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 100);
+            let mut expected = vec![0xaa; 50];
+            expected.resize(100, 0);
+            assert_eq!(&*h.read_bytes(0..100).await.unwrap(), &expected[..]);
+        }
+
+        // 3. Shrinking Truncate + Sync preserves timestamps.
+        env.proxy.truncate(file_a, 40).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 40);
+            assert_eq!(&*h.read_bytes(0..40).await.unwrap(), &[0xaa; 40][..]);
+        }
+
+        // 4. Shrink-then-grow still below on-disk size (40 -> 10 -> 25) + Sync preserves size & ts.
+        env.proxy.truncate(file_a, 10).await.unwrap().unwrap();
+        env.proxy.truncate(file_a, 25).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 25);
+            let mut expected = vec![0xaa; 10];
+            expected.resize(25, 0);
+            assert_eq!(&*h.read_bytes(0..25).await.unwrap(), &expected[..]);
+        }
+
+        // 5. Shrink-then-grow above on-disk size (25 -> 10 -> 60) + Sync preserves size & ts.
+        env.proxy.truncate(file_a, 10).await.unwrap().unwrap();
+        env.proxy.truncate(file_a, 60).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 60);
+            let mut expected = vec![0xaa; 10];
+            expected.resize(60, 0);
+            assert_eq!(&*h.read_bytes(0..60).await.unwrap(), &expected[..]);
+        }
+
+        // 6. Dirty page 0 + clean growing Truncate past page boundary (5000) + Sync flushes both
+        //    data and trailing size without updating timestamps.
+        env.write_file_bytes(file_a, &[0xcc; 60]).await;
+        env.proxy.truncate(file_a, 5000).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert!(!env.remote_vol.node_cache.contains_key(file_a));
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 5000);
+            let mut expected = vec![0xcc; 60];
+            expected.resize(5000, 0);
+            assert_eq!(&*h.read_bytes(0..5000).await.unwrap(), &expected[..]);
+        }
+
+        // 7. Allocate + Sync preserves timestamps.
+        env.proxy.allocate(file_a, 0, 8192, fio::AllocateMode::empty()).await.unwrap().unwrap();
+        env.sync(file_a).await.unwrap();
+        assert_timestamps(&env.store, file_a, crtime, mtime, ctime).await;
+        {
+            let h = ObjectStore::open_object(&env.store, file_a, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 8192);
+        }
+
+        // 8. EnableVerity + Sync preserves timestamps.
+        let verity_opts = fio::VerificationOptions {
+            hash_algorithm: Some(fio::HashAlgorithm::Sha256),
+            salt: Some(vec![0x11; 8]),
+            ..Default::default()
+        };
+        env.proxy.enable_verity(file_verity, &verity_opts).await.unwrap().unwrap();
+        env.sync(file_verity).await.unwrap();
+        assert_timestamps(&env.store, file_verity, crtime, mtime, ctime).await;
+
+        // 9. Drop dirty VMO and clean growing Truncate without explicit Sync, then Close() ->
+        //    reopen and verify sizes, contents, timestamps, and fsck.
+        env.write_file_bytes(file_dirty_unflushed, &[0xdd; 60]).await;
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_dirty_unflushed) })
+            .await;
+        env.proxy.truncate(file_clean_grow, 120).await.unwrap().unwrap();
+        wait_until(|| async { env.remote_vol.node_cache.is_dirty_retained(file_clean_grow) }).await;
+
+        let (device, store_id, _) = env.close_and_take_device().await;
+        device.reopen(false);
+        let fs = new_test_fs_builder().open(device).await.expect("reopen failed");
+        let store = {
+            let root_vol = root_volume(fs.clone()).await.unwrap();
+            root_vol.volume("remote_test_vol", StoreOptions::default()).await.unwrap()
+        };
+        for oid in [file_a, file_dirty_unflushed, file_clean_grow, file_verity] {
+            assert_timestamps(&store, oid, crtime, mtime, ctime).await;
+        }
+        {
+            let h =
+                ObjectStore::open_object(&store, file_dirty_unflushed, HandleOptions::default())
+                    .await
+                    .unwrap();
+            assert_eq!(h.get_size(), 60);
+            assert_eq!(&*h.read_bytes(0..60).await.unwrap(), &[0xdd; 60][..]);
+        }
+        {
+            let h = ObjectStore::open_object(&store, file_clean_grow, HandleOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(h.get_size(), 120);
+            let mut expected = vec![0x33; 50];
+            expected.resize(120, 0);
+            assert_eq!(&*h.read_bytes(0..120).await.unwrap(), &expected[..]);
+        }
+        drop(store);
+        fsck::fsck(fs.clone()).await.expect("fsck failed");
+        fsck::fsck_volume(&fs, store_id, None).await.expect("fsck_volume failed");
+        fs.close().await.unwrap();
+    }
+
+    #[fuchsia::test(threads = 10)]
+    async fn test_remote_volume_page_fault_and_refault_metrics() {
+        let page_size_bytes = storage_units::page_size().get();
+        let pages_per_chunk = READ_AHEAD_SIZE / page_size_bytes;
+        let file_size = READ_AHEAD_SIZE * 2;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = new_test_fs_builder().format(device).await.unwrap();
+        let root_vol = root_volume(fs.clone()).await.unwrap();
+        let store =
+            root_vol.new_volume("test_remote_refaults_vol", Default::default()).await.unwrap();
+
+        let mut transaction =
+            store.new_transaction(LockKeys::default(), Options::default()).await.unwrap();
+        let handle =
+            ObjectStore::create_object(&store, &mut transaction, HandleOptions::default(), None)
+                .await
+                .unwrap();
+        let object_id = handle.object_id();
+        transaction.commit().await.unwrap();
+
+        {
+            let mut buffer = handle.allocate_buffer(file_size as usize).await;
+            buffer.as_mut_ptr_slice().fill(0x5au8);
+            handle.write_or_append(Some(0), buffer.as_ref()).await.unwrap();
+        }
+        drop(handle);
+
+        let remote_volume = FxRemoteVolume::new(store.clone(), None).unwrap();
+        let (proxy, server_end) = create_proxy::<ffxfs::RemoteVolumeMarker>();
+        remote_volume.serve(server_end.into_stream());
+
+        let page_fault_counter = remote_volume.page_fault_counter().clone();
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), 0);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
+
+        // Initial page fault on chunk 0 via real kernel VMO read counts faults but 0 refaults.
+        let backing_vmo = proxy
+            .get_backing_memory(object_id, fio::VmoFlags::READ)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("get_backing_memory failed");
+        let backing_vmo_clone = backing_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let first_page =
+            fasync::unblock(move || backing_vmo_clone.read_to_vec::<u8>(0, page_size_bytes))
+                .await
+                .expect("read failed");
+        assert_eq!(first_page, vec![0x5au8; page_size_bytes as usize]);
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), 0);
+
+        // Simulate kernel eviction and resupply of chunk 0 via `PagerBacked::page_in`.
+        let cached_remote_vmo =
+            remote_volume.node_cache.get_if_cached(object_id).expect("expected cached RemoteVmo");
+        cached_remote_vmo.0.clone().page_in(PageInRange::new(
+            0..page_size_bytes,
+            cached_remote_vmo.dup(),
+            Epoch::global().guard(),
+        ));
+        Epoch::global().barrier().await;
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk * 2);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), pages_per_chunk);
+
+        // Truncating to 0 clears supplied state; regrowing and syncing resets refault tracking
+        // for the regrown range.
+        proxy
+            .truncate(object_id, 0)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("truncate shrink failed");
+        proxy
+            .truncate(object_id, READ_AHEAD_SIZE)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("truncate grow failed");
+        proxy
+            .sync(object_id)
+            .await
+            .unwrap()
+            .map_err(zx::Status::err_from_raw)
+            .expect("sync failed");
+
+        cached_remote_vmo.0.clone().page_in(PageInRange::new(
+            0..page_size_bytes,
+            cached_remote_vmo.dup(),
+            Epoch::global().guard(),
+        ));
+        Epoch::global().barrier().await;
+        assert_eq!(page_fault_counter.read_faults(Ordering::SeqCst), pages_per_chunk * 3);
+        assert_eq!(page_fault_counter.read_refaults(Ordering::SeqCst), pages_per_chunk);
+
+        drop(cached_remote_vmo);
+        drop(backing_vmo);
+        proxy.close().await.unwrap().unwrap();
+        remote_volume.wait().await;
+        fs.close().await.expect("close failed");
     }
 }

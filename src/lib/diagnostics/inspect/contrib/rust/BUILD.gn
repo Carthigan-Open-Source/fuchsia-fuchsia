@@ -119,8 +119,4 @@ fuchsia_unittest_package("fuchsia-inspect-contrib-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics:*",
-  ]
 }

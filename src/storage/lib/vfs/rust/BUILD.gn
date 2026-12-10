@@ -91,7 +91,6 @@ _SRCS = [
 not_needed([ "_SRCS" ])
 
 _COMMON_DEPS = [
-  "//sdk/rust/zx",
   "//sdk/rust/zx-status",
   "//src/lib/fidl/rust/fidl",
   "//src/lib/fuchsia-async",
@@ -130,6 +129,7 @@ not_needed([ "_COMMON_TEST_DEPS" ])
 
 _FUCHSIA_DEPS = [
   "//sdk/fidl/fuchsia.io:fuchsia.io_rust_flex",
+  "//sdk/rust/zx",
   "//src/lib/fdomain/client:flex_fidl",
 ]
 

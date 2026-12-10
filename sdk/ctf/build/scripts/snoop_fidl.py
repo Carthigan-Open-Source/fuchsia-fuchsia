@@ -91,17 +91,12 @@ class FidlReaderTest(fuchsia_base_test.FuchsiaBaseTest):
             )
             progress.record_milestone("symbolized the trace")
 
-            json_trace_file: str = trace_importing.convert_trace_file_to_json(
+            model = trace_importing.create_model_from_trace_file_path(
                 trace_path
             )
-            progress.record_milestone("converted the trace")
+            progress.record_milestone("created the model")
         finally:
             os.remove(trace_path)
-
-        model: trace_model.Model = trace_importing.create_model_from_file_path(
-            json_trace_file
-        )
-        progress.record_milestone("created the model")
 
         scanned_model = EventScanner(model, device_test_url)
         progress.record_milestone("scanned the model")
@@ -247,47 +242,32 @@ class FidlMethod:
         return result
 
 
-# This class extracts and stores data on FIDL transactions from Duration events.
+# This class extracts and stores data on FIDL transactions from Flow events.
 class FidlTransactions:
     def __init__(self, pid_lookup: dict[int, FidlEnd]):
         # Translates from pid to FidlEnd.
         self.pid_lookup = pid_lookup
 
-        # Stores info about each call.
-        self.call_info: dict[str, FidlMethod] = {}
+        # Stores info about each call. Keys are method names (str) when
+        # symbolized, or raw FIDL ordinals (int) when unsymbolized.
+        self.call_info: dict[str | int, FidlMethod] = {}
 
-        # Every FIDL transaction creates two durations, one on the receiving end,
-        # one on the sending end. Both durations point to both flow events.
-        # For transactions between two test components, we'll
-        # see both of those, and we only want to record one. So, if we get a duration
-        # where we've seen the sender event, we should ignore it.
+        # Every FIDL transaction creates two linked flow events, one on the
+        # sending end and one on the receiving end. For transactions between
+        # two test components, we'll see both of those, and we only want to
+        # record one. So, if we get a flow where we've seen the sender event,
+        # we should ignore it.
         self.seen_sender_events: set[trace_model.FlowEvent] = set()
 
-        # Some durations have empty child flows. Summarize rather than spam the log.
-        self.empty_child_flows: int = 0
-
-    def log_anomalies(self) -> None:
-        _LOGGER.info(
-            f"Found {self.empty_child_flows} empty duration.child_flows"
-        )
-
-    def process_duration(self, duration: trace_model.DurationEvent) -> None:
-        if len(duration.child_flows) == 0:
-            self.empty_child_flows += 1
-            return
-        if len(duration.child_flows) != 1:
-            _LOGGER.warning(
-                f"Unexpected event, wrong child_flows: {duration.child_flows}"
-            )
-            return
-        flow = duration.child_flows[0]
-        if "ordinal" not in duration.args:
+    def process_flow(self, flow: trace_model.FlowEvent) -> None:
+        if "method" in flow.args:
+            method_name = flow.args["method"]
+        elif "ordinal" in flow.args:
+            # Perfetto stores u64 args as signed int64; restore unsigned 64-bit value.
+            method_name = flow.args["ordinal"] & 0xFFFF_FFFF_FFFF_FFFF
+        else:
             # We see a few of these in the trace. Ignore them.
             return
-        if "method" not in duration.args:
-            method_name = duration.args["ordinal"]
-        else:
-            method_name = duration.args["method"]
         (sender, receiver) = self.extract_flows(flow)
         if not sender or not receiver:
             return
@@ -315,15 +295,15 @@ class FidlTransactions:
             if flow.previous_flow.previous_flow:
                 return None, None
             return flow.previous_flow, flow
-        # We typically see a couple of durations without flows. Probably Archivist was
-        # in the middle of something when the tracing stopped, and the message
-        # didn't get fully recorded.
+        # We typically see a couple of flows without a peer. Probably Archivist
+        # was in the middle of something when the tracing stopped, and the
+        # message didn't get fully recorded.
         return None, None
 
     def fidl_calls(
         self, sender_is_test: bool, receiver_is_test: bool
-    ) -> dict[str, list[FidlChannel]]:
-        output: dict[str, list[FidlChannel]] = {}
+    ) -> dict[str | int, list[FidlChannel]]:
+        output: dict[str | int, list[FidlChannel]] = {}
         for method_name in self.call_info:
             channels = self.call_info[method_name].channels_for_scope(
                 sender_is_test, receiver_is_test
@@ -334,7 +314,7 @@ class FidlTransactions:
 
 
 # Scans a trace model and gathers info on FIDL calls. intra_calls(), incoming_calls(),
-# and outgoing_calls() will return dict[message_string, FidlChannel]
+# and outgoing_calls() will return dict[str | int, list[FidlChannel]].
 class EventScanner:
     def __init__(self, model: trace_model.Model, test_url: str):
         self.model = model
@@ -408,23 +388,22 @@ class EventScanner:
             if not self.pid_lookup[process.pid].is_test:
                 # For messages between inside and outside the test, is_test will be true for at least one side.
                 # We want to ignore messages where both sides are outside the test.
-                # If the other side is inside, we'll see its Duration events.
+                # If the other side is inside, we'll see its Flow events.
                 continue
             for thread in process.threads:
                 for event in thread.events:
                     if event.category == "kernel:ipc" and isinstance(
-                        event, trace_model.DurationEvent
+                        event, trace_model.FlowEvent
                     ):
-                        self.transactions.process_duration(event)
-        self.transactions.log_anomalies()
+                        self.transactions.process_flow(event)
 
-    def intra_calls(self) -> dict[str, list[FidlChannel]]:
+    def intra_calls(self) -> dict[str | int, list[FidlChannel]]:
         return self.transactions.fidl_calls(True, True)
 
-    def incoming_calls(self) -> dict[str, list[FidlChannel]]:
+    def incoming_calls(self) -> dict[str | int, list[FidlChannel]]:
         return self.transactions.fidl_calls(False, True)
 
-    def outgoing_calls(self) -> dict[str, list[FidlChannel]]:
+    def outgoing_calls(self) -> dict[str | int, list[FidlChannel]]:
         return self.transactions.fidl_calls(True, False)
 
 

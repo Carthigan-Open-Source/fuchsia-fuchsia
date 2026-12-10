@@ -41,7 +41,14 @@ class FakeFlatlandTest : public ::testing::Test {
     EXPECT_TRUE(!fake_flatland_.is_flatland_connected());
 
     auto flatland_handle = fake_flatland_.ConnectFlatland(flatland_subloop_->dispatcher());
-    return flatland_handle.Bind();
+    fuchsia::ui::composition::FlatlandPtr flatland = flatland_handle.Bind();
+    // Every HLCPP Flatland proxy in tree sets `handle_unknown_event`. Here it fires only if
+    // `FakeFlatland` and this proxy stop sharing generated bindings; the test then fails by name
+    // instead of aborting on the unknown flexible event.
+    flatland.events().handle_unknown_event = [](uint64_t ordinal) {
+      ADD_FAILURE() << "Unexpected unknown Flatland event with ordinal " << ordinal;
+    };
+    return flatland;
   }
 
  private:

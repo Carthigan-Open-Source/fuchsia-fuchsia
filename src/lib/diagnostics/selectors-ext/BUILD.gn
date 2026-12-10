@@ -72,8 +72,4 @@ fuchsia_unittest_package("selectors-ext-test") {
   package_name = "selectors-ext-test-gn"
   component_name = "selectors-ext-test"
   deps = [ ":selectors-ext_test" ]
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics:*",
-  ]
 }

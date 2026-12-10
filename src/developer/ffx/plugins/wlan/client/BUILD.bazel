@@ -35,5 +35,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_wlan_client_test",
     crate = ":ffx_wlan_client",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

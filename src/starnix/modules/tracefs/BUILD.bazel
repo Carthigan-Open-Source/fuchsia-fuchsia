@@ -34,6 +34,7 @@ rustc_library(
         "//sdk/rust/zx",
         "//src/lib/trace/rust:trace",
         "//src/starnix/kernel/core",
+        "//src/starnix/kernel/trace_events",
         "//src/starnix/lib/starnix_logging",
         "//src/starnix/lib/starnix_sync",
         "//src/starnix/lib/starnix_types",
@@ -45,12 +46,12 @@ rustc_library(
 rustc_test(
     name = "starnix_modules_tracefs_lib_test",
     crate = ":tracefs",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = ["//src/lib/fuchsia"],
 )
 

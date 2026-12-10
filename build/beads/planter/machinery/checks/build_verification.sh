@@ -670,6 +670,11 @@ BAZEL_HOST_TEST_RULES = (
           "host_cc_test", "host_shac_test", "golden_test", "python_mobly_test",
           "driver_bind_bytecode_test", "define_and_wrap_host_rust_test"}
 )
+BAZEL_DEVICE_TEST_RULES = (
+    _pcl.DEVICE_TEST_RULES
+    if _pcl
+    else frozenset({"fx_bootfs_test", "fx_test", "fx_unittest_package"})
+)
 test_bazel_dirs_set = {d for d in bazel_dirs if _has_substantive_bazel_target_change(d)}
 host_test_targets = []
 for d in bazel_dirs:
@@ -708,7 +713,7 @@ for d in bazel_dirs:
             ):
                 host_test_targets.append(lbl)
             _export_unless_left_out("host", lbl, fn, manual)
-        elif fn in ("fx_test", "fx_unittest_package"):
+        elif fn in BAZEL_DEVICE_TEST_RULES:
             _export_unless_left_out("device", f"//{d}:{tname}", fn, manual)
         elif fn in ("rustc_library", "rustc_binary", "rustc_proc_macro"):
             w_host = kws.get("with_host_unit_tests")

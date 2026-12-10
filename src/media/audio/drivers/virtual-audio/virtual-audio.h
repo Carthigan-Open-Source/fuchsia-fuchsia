@@ -18,7 +18,6 @@ class VirtualAudio : public fdf::DriverBase2,
  public:
   static constexpr std::string_view kDriverName = "virtual-audio";
   static constexpr std::string_view kChildNodeName = "virtual-audio";
-  static constexpr std::string_view kClassName = "virtual_audio";
 
   VirtualAudio() : DriverBase2(kDriverName) {}
 

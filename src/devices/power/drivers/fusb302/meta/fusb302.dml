@@ -8,6 +8,9 @@
         binary: "driver/fusb302.so",
         allowed_scheduler_roles: [ "fuchsia.devices.power.drivers.fusb302.interrupt" ],
     },
+    capabilities: [
+        { devfs_class: "power" },
+    ],
     use: [
         {
             name: "gpio-int",

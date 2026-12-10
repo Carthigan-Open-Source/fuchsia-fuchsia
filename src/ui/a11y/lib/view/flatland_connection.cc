@@ -17,6 +17,11 @@ FlatlandConnection::FlatlandConnection(fuchsia::ui::composition::FlatlandPtr fla
       fit::bind_member(this, &FlatlandConnection::OnFramePresented);
   flatland_.events().OnNextFrameBegin =
       fit::bind_member(this, &FlatlandConnection::OnNextFrameBegin);
+  // Must be set: an HLCPP proxy aborts on an unknown flexible event when
+  // `handle_unknown_event` is unset.
+  flatland_.events().handle_unknown_event = [](uint64_t ordinal) {
+    FX_LOGS(WARNING) << "Ignoring unknown Flatland event with ordinal " << ordinal;
+  };
   flatland_->SetDebugName(debug_name);
 }
 

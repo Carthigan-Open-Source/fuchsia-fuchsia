@@ -1,12 +1,9 @@
 # Driver utilities
 
-Caution: This page may contain information that is specific to the legacy
-version of the driver framework (DFv1).
-
-Driver utilities are Fuchsia applications that communicate with devices used for
-diagnostics and exported by drivers. For example Inter-Integrated Circuit (I2C)
-devices can be scanned and communicated through the [i2cutil](/src/devices/i2c/bin)
-command line utility. For example:
+Driver utilities are Fuchsia applications that communicate with devices for
+diagnostics using FIDL interfaces exported by drivers. For example,
+Inter-Integrated Circuit (I2C) devices can be scanned and accessed through the
+[i2cutil](/src/devices/i2c/bin) command-line utility:
 
 ```
 i2cutil ping
@@ -21,79 +18,88 @@ Error -1
 
 ## API
 
-The communication mechanism between between drivers and applications is
-[FIDL](/docs/development/languages/fidl/README.md), and hence the FIDL API
-exported by any given driver fully defines what diagnostics can be performed on
-it. For instance for I2C, from
-[i2c.fidl](/sdk/fidl/fuchsia.hardware.i2c/i2c.fidl), there is a
-`Transfer()` FIDL method that allows for writes and reads from I2C devices.
+The communication mechanism between drivers and applications is
+[FIDL](/docs/development/languages/fidl/README.md), so the FIDL API exported by
+a driver defines what diagnostics can be performed on it. For example, in
+[i2c.fidl](/sdk/fidl/fuchsia.hardware.i2c/i2c.fidl), the `Transfer()` FIDL
+method performs writes and reads on I2C devices.
 
-Note: Banjo should not be used for driver utilities application to driver
+Note: Banjo should not be used for application-to-driver diagnostic
 communication.
 
 TODO(https://fxbug.dev/42122211): Add inspect usage description.
 
 ## Discovery
 
-Drivers advertise services which can be routed to non-driver components. When
-a service capability is routed to a non-driver component, that component will
-see an aggregated list of all instances of that service. (see
-[Driver Communication][driver-communication].) As a  user, you can navigate the
-component framework to see what services are advertised and where they are
-routed using the `fx component` commands.
+Drivers advertise FIDL services that can be routed to non-driver components.
+When a service capability is routed to a non-driver component, that component
+sees an aggregated list of all instances of that service (see
+[Driver Communication][driver-communication]). You can inspect advertised
+services and where they are routed using `ffx component` commands.
 
 ## Creating new driver utilities
 
 ### Discovery
 
-You can discover existing drivers with `devfs`. New devices become discoverable
-when their driver performs a `DdkAdd()` (for C++ drivers) operation.
+Drivers make their diagnostic FIDL services discoverable by adding a service
+instance to their outgoing directory with `outgoing()->AddService<Service>()`
+and declaring and exposing the service capability in their component manifest
+(`.cml`) (see [Driver Communication][driver-communication]). Legacy utilities
+that still discover devices through `devfs` connect via a
+`driver_devfs::Connector` exposed when the driver adds a child node.
 
 ### API
 
-Existing utilities like `spiutil` make use of currently existing FIDL APIs. To
-extend the functionality exported by an existing driver, the FIDL API the
-existing driver exports can be extended/evolved by following
-[FIDL ABI and API compatibility guide][abi-api-compat].
-In cases when there is no existing FIDL API, you need to add new FIDL files to
-a folder within [/sdk/fidl](/sdk/fidl).
+Existing utilities like `spiutil` use existing FIDL APIs. To extend the
+functionality exported by a driver, evolve its FIDL API following the
+[FIDL ABI and API compatibility guide][abi-api-compat]. If no FIDL API exists
+yet, add new `.fidl` files in a subdirectory under [/sdk/fidl](/sdk/fidl).
 
-To enable FIDL communication in C++ drivers that do not already offer a FIDL
-API, complete the following steps:
+To expose a FIDL protocol from a C++ driver that does not already serve one:
 
-1. Make the device messagable by deriving from `ddk::Messageable`.
-2. Add methods for the FIDL protocol methods of the given FIDL API.
+1. Implement the generated FIDL server interface (such as
+   `fidl::WireServer<Protocol>` or `fidl::Server<Protocol>`).
+2. Add the protocol's FIDL service to the driver's outgoing directory by
+   passing a `Service::InstanceHandler` (for example, created via
+   `fidl::ServerBindingGroup`, or a helper such as
+   `dev->CreateInstanceHandler()` in the SPI example below) to
+   `outgoing()->AddService<Service>()`, and declare the service in the
+   `capabilities` stanza of the driver's `.cml` manifest before exposing it in
+   `expose`.
 
-For instance for [SPI](/src/devices/spi/drivers/spi/spi.h):
+For example, in the [SPI driver](/src/devices/spi/drivers/spi/spi-child.h):
 
+```cpp
+class SpiChild : public fidl::WireServer<fuchsia_hardware_spi::Device>,
+                 public fidl::WireServer<fuchsia_hardware_spi::Controller> {
+  ...
+  void Transmit(TransmitRequestView request, TransmitCompleter::Sync& completer) override;
+  ...
+};
 ```
-using SpiChildType =
-    ddk::Device<SpiChild, ddk::Messageable<fuchsia_hardware_spi::Device>::Mixin>;
-class SpiChild : public SpiChildType,
-                 public ddk::SpiProtocol<SpiChild, ddk::base_protocol> {
-...
-  // FIDL methods.
-  void Transmit(fidl::VectorView<uint8_t> data, TransmitCompleter::Sync completer) override;
-...
+
+And in [`spi.cc`](/src/devices/spi/drivers/spi/spi.cc), the driver registers
+the service in its outgoing directory:
+
+```cpp
+auto serve_result =
+    outgoing()->AddService<fuchsia_hardware_spi::Service>(dev->CreateInstanceHandler(), name);
 ```
 
 ### Utility
 
-To implement the Fuchsia application that would communicate with the device,
-call into the FIDL API. For this utilize the FIDL bindings for your language of
-choice, for C++:
+To implement the Fuchsia application that communicates with the device, call
+into the FIDL API using the FIDL bindings for your language (for C++, see
+[C++ bindings](/docs/reference/fidl/bindings/cpp-bindings.md)).
 
-* [New C++ bindings](/docs/reference/fidl/bindings/cpp-bindings.md)
+For example, in [i2cutil](/src/devices/i2c/bin/i2cutil.cc):
 
-For example for I2C in [i2cutil](/src/devices/i2c/bin) using the new C++ bindings
-we have:
-
-```
-fidl::WireSyncClient<fuchsia_hardware_i2c::Device2> client(zx::channel(channel));
-auto read = client.Transfer(...);
+```cpp
+fidl::WireSyncClient<fuchsia_hardware_i2c::Device> client(std::move(client_end.value()));
+auto read = client->Transfer(transactions);
 ```
 
-This calls the `Transfer()` method to write and read from an I2C device.
+This calls the `Transfer()` method to write to and read from an I2C device.
 
 <!-- xrefs -->
 [abi-api-compat]: /docs/development/languages/fidl/guides/compatibility/README.md

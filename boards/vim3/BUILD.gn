@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//boards/vim3/args.gni")
 import("//build/assembly/board_input_bundle.gni")
 import("//build/bazel/assembly/bazel_board_configuration.gni")
 import("//build/bazel/assembly/bazel_board_input_bundle.gni")
@@ -20,9 +19,6 @@ group("bazel_inputs") {
     ":main_bundle.bazel_inputs",
     ":vulkan_arm_mali.bazel_inputs",
   ]
-  if (!use_vim3_dml) {
-    deps += [ "//src/devices/board/drivers/vim3-devicetree:vim3-dtb" ]
-  }
 }
 
 board_input_bundle("main_bundle") {
@@ -152,6 +148,7 @@ board_input_bundle("main_bundle") {
   version = build_info_version
 }
 
+# TODO(https://fxbug.dev/532275818): Rename once downstream consumers are updated.
 board_input_bundle("devicetree_board_driver") {
   configuration = {
     power_manager = "//src/power/power-manager/node_config/vim3_devicetree_node_config.json5"
@@ -164,16 +161,13 @@ board_input_bundle("devicetree_board_driver") {
       "//src/sysmem/format_costs/video_decoder_nv12",
     ]
   }
-  drivers = []
-  if (use_vim3_dml) {
-    drivers += [
-      {
-        package_target = "//src/devices/board/drivers/vim3-dml:package"
-        package_set = "bootfs"
-        driver_components = [ "meta/vim3-dml.cm" ]
-      },
-    ]
-  }
+  drivers = [
+    {
+      package_target = "//src/devices/board/drivers/vim3-dml:package"
+      package_set = "bootfs"
+      driver_components = [ "meta/vim3-dml.cm" ]
+    },
+  ]
   version = build_info_version
 }
 
@@ -219,6 +213,7 @@ group("vim3-release") {
     "//src/connectivity/ethernet/drivers/realtek-8211f:package-archive",
     "//src/devices/adc/drivers/aml-saradc:package-archive",
     "//src/devices/block/drivers/aml-sdmmc:package-archive",
+    "//src/devices/board/drivers/vim3-dml:package-archive",
     "//src/devices/clock/drivers/vim3-clk:bazel_package-archive",
     "//src/devices/cpu/drivers/aml-cpu:package-archive",
     "//src/devices/gpio/drivers/aml-gpio:bazel_package-archive",
@@ -247,10 +242,4 @@ group("vim3-release") {
     "//src/ui/input/drivers/adc-buttons:bazel_package-archive",
     "//src/ui/input/drivers/focaltech:package-archive",
   ]
-  if (use_vim3_dml) {
-    deps += [ "//src/devices/board/drivers/vim3-dml:package-archive" ]
-  } else {
-    deps +=
-        [ "//src/devices/board/drivers/vim3-devicetree:bazel_package-archive" ]
-  }
 }

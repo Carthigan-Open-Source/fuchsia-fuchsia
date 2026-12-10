@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::polisher::ChargerFlapEvent;
 use fidl_fuchsia_power_battery::{self as fpower, ChargeStatus};
 use fuchsia_async as fasync;
 use fuchsia_inspect::{
@@ -14,9 +15,9 @@ use state_recorder::{
     EnumStateRecorder, NumericStateRecorder, PersistenceOptions, RecordableEnum,
     RecordableNumericType, RecorderOptions, Units, units,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use strum_macros::{Display, EnumIter, FromRepr};
+use strum_macros::{Display, EnumIter, FromRepr, IntoStaticStr};
 
 const MAX_BATTERY_LEVEL_MEASUREMENTS: usize = 200;
 const MAX_CHARGE_STATUS_MEASUREMENTS: usize = 20;
@@ -84,7 +85,7 @@ impl From<fidl_fuchsia_power_battery::HealthStatus> for BatteryHealth {
 
 /// Local representation of `fidl_fuchsia_power_battery::ChargeStatus` defined
 /// for compatibility with the `state_recorder` library.
-#[derive(Copy, Clone, Debug, Display, EnumIter, Eq, PartialEq, Hash, FromRepr)]
+#[derive(Copy, Clone, Debug, Display, EnumIter, Eq, PartialEq, Hash, FromRepr, IntoStaticStr)]
 #[repr(u8)]
 pub enum BatteryChargeStatus {
     Unknown = 0,
@@ -92,6 +93,16 @@ pub enum BatteryChargeStatus {
     Discharging = 2,
     NotCharging = 3,
     Full = 4,
+}
+
+const fn charge_source_str(source: fpower::ChargeSource) -> &'static str {
+    match source {
+        fpower::ChargeSource::Unknown => "Unknown",
+        fpower::ChargeSource::None => "None",
+        fpower::ChargeSource::AcAdapter => "AcAdapter",
+        fpower::ChargeSource::Usb => "Usb",
+        fpower::ChargeSource::Wireless => "Wireless",
+    }
 }
 
 impl From<BatteryChargeStatus> for u64 {
@@ -355,6 +366,8 @@ pub struct BatteryInfoRecorders {
     previous_health: RefCell<Option<BatteryHealth>>,
     charge_status: RefCell<EnumStateRecorder<BatteryChargeStatus>>,
     previous_charge_status: RefCell<Option<BatteryChargeStatus>>,
+    previous_charge_source: Cell<Option<fpower::ChargeSource>>,
+    previous_charge_source_connected: Cell<Option<bool>>,
     fault_detector: Rc<FaultDetector>,
 
     // Diagnostics Inspect node for transport/FIDL reliability counters, wake-lease state,
@@ -370,6 +383,10 @@ pub struct BatteryInfoRecorders {
     battery_disconnect_count: UintProperty,
     charger_disconnect_count: UintProperty,
     _state_node: Node,
+    latest_charge_source: StringProperty,
+    latest_charge_status: StringProperty,
+    charge_source_connected_count: UintProperty,
+    charge_source_disconnected_count: UintProperty,
     latest_temperature_mc: IntProperty,
     latest_full_capacity_uah: IntProperty,
     latest_design_capacity_uah: IntProperty,
@@ -382,6 +399,7 @@ pub struct BatteryInfoRecorders {
     premature_charge_done_count: UintProperty,
     thermal_health_degraded_count: UintProperty,
     overvoltage_count: UintProperty,
+    charger_flap_count: UintProperty,
     last_anomaly_timestamp_ns: IntProperty,
     last_anomaly_reason: StringProperty,
     update_processing_latency_us: UintExponentialHistogramProperty,
@@ -517,6 +535,14 @@ impl BatteryInfoRecorders {
         let charger_disconnect_count = disconnects_node.create_uint("charger_disconnect_count", 0);
 
         let state_node = diagnostics_root.create_child("state");
+        let latest_charge_source = state_node
+            .create_string("charge_source", charge_source_str(fpower::ChargeSource::Unknown));
+        let latest_charge_status = state_node
+            .create_string("charge_status", <&'static str>::from(BatteryChargeStatus::Unknown));
+        let charge_source_connected_count =
+            state_node.create_uint("charge_source_connected_count", 0);
+        let charge_source_disconnected_count =
+            state_node.create_uint("charge_source_disconnected_count", 0);
         let latest_temperature_mc = state_node.create_int("temperature_mc", 0);
         let latest_full_capacity_uah = state_node.create_int("full_capacity_uah", 0);
         let latest_design_capacity_uah = state_node.create_int("design_capacity_uah", 0);
@@ -535,6 +561,7 @@ impl BatteryInfoRecorders {
         let thermal_health_degraded_count =
             anomalies_node.create_uint("thermal_health_degraded_count", 0);
         let overvoltage_count = anomalies_node.create_uint("overvoltage_count", 0);
+        let charger_flap_count = anomalies_node.create_uint("charger_flap_count", 0);
         let last_anomaly_timestamp_ns = anomalies_node.create_int("last_anomaly_timestamp_ns", 0);
         let last_anomaly_reason = anomalies_node.create_string("last_anomaly_reason", "none");
 
@@ -568,6 +595,8 @@ impl BatteryInfoRecorders {
             previous_health: RefCell::new(None),
             charge_status: RefCell::new(charge_status_recorder),
             previous_charge_status: RefCell::new(None),
+            previous_charge_source: Cell::new(None),
+            previous_charge_source_connected: Cell::new(None),
             fault_detector,
             _diagnostics_root: diagnostics_root,
             _fidl_errors_node: fidl_errors_node,
@@ -580,6 +609,10 @@ impl BatteryInfoRecorders {
             battery_disconnect_count,
             charger_disconnect_count,
             _state_node: state_node,
+            latest_charge_source,
+            latest_charge_status,
+            charge_source_connected_count,
+            charge_source_disconnected_count,
             latest_temperature_mc,
             latest_full_capacity_uah,
             latest_design_capacity_uah,
@@ -592,6 +625,7 @@ impl BatteryInfoRecorders {
             premature_charge_done_count,
             thermal_health_degraded_count,
             overvoltage_count,
+            charger_flap_count,
             last_anomaly_timestamp_ns,
             last_anomaly_reason,
             update_processing_latency_us,
@@ -724,14 +758,55 @@ impl BatteryInfoRecorders {
             let mut previous_status = self.previous_charge_status.borrow_mut();
             if Some(battery_status) != *previous_status {
                 *previous_status = Some(battery_status);
+                self.latest_charge_status.set(battery_status.into());
                 self.charge_status.borrow_mut().record(battery_status);
             }
         }
     }
 
+    /// Records the latest `ChargeSource` and counts external power attach/detach transitions.
+    ///
+    /// `ChargeSource::Unknown` updates the reported `charge_source` string without changing the
+    /// last known connected state, so startup or transient driver errors do not emit synthetic
+    /// plug/unplug transitions while still counting real `connected -> None` and
+    /// `None -> connected` edges across an intermediate `Unknown`.
+    pub fn record_charge_source_on_change(&self, source: Option<fpower::ChargeSource>) {
+        let Some(source) = source else {
+            return;
+        };
+        if self.previous_charge_source.replace(Some(source)) != Some(source) {
+            self.latest_charge_source.set(charge_source_str(source));
+        }
+        let connected = match source {
+            fpower::ChargeSource::Unknown => return,
+            fpower::ChargeSource::None => false,
+            fpower::ChargeSource::AcAdapter
+            | fpower::ChargeSource::Usb
+            | fpower::ChargeSource::Wireless => true,
+        };
+        match (self.previous_charge_source_connected.replace(Some(connected)), connected) {
+            (Some(false), true) => {
+                self.charge_source_connected_count.add(1);
+            }
+            (Some(true), false) => {
+                self.charge_source_disconnected_count.add(1);
+            }
+            _ => {}
+        }
+    }
+
     /// Publishes polished battery telemetry to both the `state_recorder` time-series histories
     /// and the `diagnostics` Inspect node.
-    pub fn record_battery_update(&self, info: &fpower::BatteryInfo, premature_charge_done: bool) {
+    ///
+    /// `charge_source` is passed separately from `info.charge_source` so callers can pass
+    /// `ChargeSource::Unknown` when charger telemetry is absent, avoiding synthetic transitions
+    /// from current-direction fallbacks.
+    pub fn record_battery_update(
+        &self,
+        info: &fpower::BatteryInfo,
+        premature_charge_done: bool,
+        charge_source: Option<fpower::ChargeSource>,
+    ) {
         self.record_level_on_change(info);
         self.record_present_current(info.present_charging_current_ua);
         self.record_average_current(info.average_charging_current_ua);
@@ -739,6 +814,7 @@ impl BatteryInfoRecorders {
         self.record_capacity_and_soh_on_change(info);
         self.record_health_on_change(info.health);
         self.record_charge_status_on_change(info.charge_status);
+        self.record_charge_source_on_change(charge_source);
 
         let timestamp_ns = info.timestamp.unwrap_or(0);
         self.last_update_timestamp_ns.set(timestamp_ns);
@@ -801,6 +877,25 @@ impl BatteryInfoRecorders {
 
     pub fn record_charger_disconnect(&self) {
         self.charger_disconnect_count.add(1);
+    }
+
+    /// Records what the charger flap detector saw on the update taken at `timestamp_ns`.
+    ///
+    /// A flap, a connect that came shortly after a disconnect, is counted but is not an anomaly by
+    /// itself: a quick replug of the cable causes one. The flap that starts flapping is recorded
+    /// as the last anomaly.
+    ///
+    /// Call this after `record_battery_update` for the same update. That records the update's own
+    /// anomalies, such as the non-positive current that usually follows a reconnect, and would
+    /// otherwise replace this one.
+    pub fn record_charger_flap_event(&self, event: ChargerFlapEvent, timestamp_ns: i64) {
+        if event.flapped {
+            self.charger_flap_count.add(1);
+        }
+        if event.started_flapping {
+            self.last_anomaly_timestamp_ns.set(timestamp_ns);
+            self.last_anomaly_reason.set("charger_flapping");
+        }
     }
 
     pub fn record_wake_lease_state(&self, active: bool, newly_acquired: bool) {
@@ -878,8 +973,24 @@ impl BatteryInfoRecorders {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diagnostics_assertions::{AnyProperty, assert_data_tree};
     use std::fs;
     use tempfile::{TempDir, tempdir};
+
+    fn create_recorders() -> (TempDir, BatteryInfoRecorders) {
+        let dir = tempdir().unwrap();
+        let storage_path = dir.path().join("storage");
+        let volatile_path = dir.path().join("volatile");
+        fs::create_dir(&storage_path).unwrap();
+        fs::create_dir(&volatile_path).unwrap();
+        let config = RecorderConfig {
+            persistence_dirs: Some(PersistenceDirs {
+                storage_dir: storage_path.to_str().unwrap().to_string(),
+                volatile_dir: volatile_path.to_str().unwrap().to_string(),
+            }),
+        };
+        (dir, BatteryInfoRecorders::new(config))
+    }
 
     // Helper to check if the detector is currently in a fault state
     fn get_fault_state(detector: &FaultDetector) -> FaultState {
@@ -1205,22 +1316,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_recorders_diagnostics_and_state_recorder_histories() {
-        use diagnostics_assertions::{AnyProperty, assert_data_tree};
-
-        let dir = tempdir().unwrap();
-        let storage_path = dir.path().join("storage");
-        let volatile_path = dir.path().join("volatile");
-        fs::create_dir(&storage_path).unwrap();
-        fs::create_dir(&volatile_path).unwrap();
-
-        let config = RecorderConfig {
-            persistence_dirs: Some(PersistenceDirs {
-                storage_dir: storage_path.to_str().unwrap().to_string(),
-                volatile_dir: volatile_path.to_str().unwrap().to_string(),
-            }),
-        };
-
-        let recorders = BatteryInfoRecorders::new(config);
+        let (_dir, recorders) = create_recorders();
 
         recorders.record_battery_watch_error();
         recorders.record_battery_watch_error();
@@ -1231,10 +1327,16 @@ mod tests {
         recorders.record_disconnected();
         recorders.record_charger_disconnect();
         recorders.record_wake_lease_state(true, true);
+        // Two flaps that do not start flapping, and an update that is not a flap.
+        let flap = ChargerFlapEvent { flapped: true, started_flapping: false };
+        recorders.record_charger_flap_event(flap, 100_000_000);
+        recorders.record_charger_flap_event(flap, 110_000_000);
+        recorders.record_charger_flap_event(ChargerFlapEvent::default(), 120_000_000);
 
         let info = fpower::BatteryInfo {
             status: Some(fpower::BatteryStatus::Ok),
             charge_status: Some(fpower::ChargeStatus::Charging),
+            charge_source: Some(fpower::ChargeSource::Usb),
             level_percent: Some(80.0),
             present_voltage_mv: Some(4650),
             present_charging_current_ua: Some(-50_000),
@@ -1249,7 +1351,7 @@ mod tests {
             ..Default::default()
         };
 
-        recorders.record_battery_update(&info, true);
+        recorders.record_battery_update(&info, true, info.charge_source);
         recorders.record_update_latency_us(45);
 
         let global_inspector = inspect::component::inspector();
@@ -1267,6 +1369,10 @@ mod tests {
                     charger_disconnect_count: 1u64,
                 },
                 state: {
+                    charge_source: "Usb",
+                    charge_status: "Charging",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
                     temperature_mc: 48_000i64,
                     full_capacity_uah: 4_500_000i64,
                     design_capacity_uah: 5_000_000i64,
@@ -1280,6 +1386,7 @@ mod tests {
                     premature_charge_done_count: 1u64,
                     thermal_health_degraded_count: 1u64,
                     overvoltage_count: 0u64,
+                    charger_flap_count: 2u64,
                     last_anomaly_timestamp_ns: 123_456_789i64,
                     last_anomaly_reason: "thermal_health_degraded",
                 },
@@ -1314,6 +1421,189 @@ mod tests {
                     }
                 },
             }
+        });
+
+        // Flaps were counted above without becoming the last anomaly. The flap that starts
+        // flapping does.
+        recorders.record_charger_flap_event(
+            ChargerFlapEvent { flapped: true, started_flapping: true },
+            200_000_000,
+        );
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                anomalies: contains {
+                    charger_flap_count: 3u64,
+                    last_anomaly_timestamp_ns: 200_000_000i64,
+                    last_anomaly_reason: "charger_flapping",
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_recorders_charge_source_transitions() {
+        let (_dir, recorders) = create_recorders();
+        let global_inspector = inspect::component::inspector();
+
+        // Initial defaults before any driver update.
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Unknown",
+                    charge_status: "Unknown",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // First known source sets the baseline without counting a synthetic plug event.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Unknown));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        recorders.record_charge_status_on_change(Some(fpower::ChargeStatus::Charging));
+        // Source-type refinement while remaining connected must not count as a disconnect/connect.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::AcAdapter));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Wireless));
+        recorders.record_charge_source_on_change(None);
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Wireless",
+                    charge_status: "Charging",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Physical unplug -> duplicate None -> replug increments each counter once.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        recorders.record_charge_status_on_change(Some(fpower::ChargeStatus::Discharging));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "None",
+                    charge_status: "Discharging",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        recorders.record_charge_status_on_change(Some(fpower::ChargeStatus::Full));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_status: "Full",
+                    charge_source_connected_count: 1u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+
+        // Double-bounce on reconnect increments connected/disconnected on every edge.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 3u64,
+                    charge_source_disconnected_count: 3u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_recorders_charge_source_transitions_across_unknown() {
+        let (_dir, recorders) = create_recorders();
+        let global_inspector = inspect::component::inspector();
+
+        // Transient Unknown between connected samples produces no synthetic edge.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Unknown));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Unknown",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Real disconnect across Unknown is counted once; Unknown -> None stays idempotent.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Unknown));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Unknown));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "None",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+
+        // Real connect across Unknown is counted once.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Unknown));
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 1u64,
+                    charge_source_disconnected_count: 1u64,
+                },
+            },
+        });
+    }
+
+    #[fuchsia::test]
+    async fn test_recorders_charge_source_initial_none_baseline() {
+        let (_dir, recorders) = create_recorders();
+        let global_inspector = inspect::component::inspector();
+
+        // Booting unplugged sets the disconnected baseline without counting a disconnect.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::None));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "None",
+                    charge_source_connected_count: 0u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
+        });
+
+        // Plugging in from the unplugged baseline increments connected_count once.
+        recorders.record_charge_source_on_change(Some(fpower::ChargeSource::Usb));
+        assert_data_tree!(global_inspector, root: contains {
+            diagnostics: contains {
+                state: contains {
+                    charge_source: "Usb",
+                    charge_source_connected_count: 1u64,
+                    charge_source_disconnected_count: 0u64,
+                },
+            },
         });
     }
 }

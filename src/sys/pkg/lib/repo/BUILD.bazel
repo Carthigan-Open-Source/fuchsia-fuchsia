@@ -13,6 +13,7 @@ go_library(
     srcs = [
         "add.go",
         "config.go",
+        "tuf.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/src/sys/pkg/lib/repo",
     target_compatible_with = HOST_OS_CONSTRAINTS,
@@ -23,8 +24,6 @@ go_library(
     ],
     deps = [
         "//third_party/golibs:github.com/pkg/sftp",
-        "//third_party/golibs:github.com/theupdateframework/go-tuf",
-        "//third_party/golibs:github.com/theupdateframework/go-tuf/data",
         "//third_party/golibs:golang.org/x/crypto/ssh",
         "//tools/lib/logger",
         "//tools/lib/retry",
@@ -40,9 +39,4 @@ host_go_test(
     ],
     embed = [":repo"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//src/sys/pkg/lib:__pkg__",
-        "//src/testing/host-target-testing/packages:__pkg__",
-        "//tools/botanist:__pkg__",
-    ],
 )

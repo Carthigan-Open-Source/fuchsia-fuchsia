@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 #include <safemath/checked_math.h>
 
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -22,8 +23,9 @@ static void WriteSuperblock(const Superblock &sb, BcacheMapper &bc) {
 }
 
 TEST(SuperblockTest, ValidateRawSuper) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
+  // The test leaves an invalid superblock on the device, so fsck does not run.
+  F2fsTestEnv env({.mount = false, .fsck_on_exit = false});
+  BcacheMapper *bc = &env.device();
   auto superblock = LoadSuperblock(*bc);
   ASSERT_TRUE(superblock.is_ok());
 
@@ -226,16 +228,13 @@ TEST(SuperblockTest, ValidateRawSuper) {
 }
 
 TEST(SuperblockTest, GetValidCheckpoint) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  F2fsTestEnv env({.mount = false});
 
   // Create a vfs object for unit tests.
-  auto vfs_or = Runner::CreateRunner(loop.dispatcher());
+  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
   ZX_ASSERT(vfs_or.is_ok());
-  std::unique_ptr<F2fs> fs =
-      std::make_unique<F2fs>(loop.dispatcher(), std::move(bc), MountOptions{}, (*vfs_or).get());
+  std::unique_ptr<F2fs> fs = std::make_unique<F2fs>(env.loop().dispatcher(), env.TakeDevice(),
+                                                    MountOptions{}, (*vfs_or).get());
 
   auto superblock = LoadSuperblock(fs->GetBc());
   ASSERT_TRUE(superblock.is_ok());
@@ -248,16 +247,13 @@ TEST(SuperblockTest, GetValidCheckpoint) {
 }
 
 TEST(SuperblockTest, ValidateCkpt) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  F2fsTestEnv env({.mount = false});
 
   // Create a vfs object for unit tests.
-  auto vfs_or = Runner::CreateRunner(loop.dispatcher());
+  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
   ZX_ASSERT(vfs_or.is_ok());
-  std::unique_ptr<F2fs> fs =
-      std::make_unique<F2fs>(loop.dispatcher(), std::move(bc), MountOptions{}, (*vfs_or).get());
+  std::unique_ptr<F2fs> fs = std::make_unique<F2fs>(env.loop().dispatcher(), env.TakeDevice(),
+                                                    MountOptions{}, (*vfs_or).get());
 
   // Check ValidateCkpt exception case
   auto superblock = LoadSuperblock(fs->GetBc());
@@ -275,16 +271,13 @@ TEST(SuperblockTest, ValidateCkpt) {
 }
 
 TEST(SuperblockTest, Reset) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
+  F2fsTestEnv env({.mount = false});
 
   // Create a vfs object for unit tests.
-  auto vfs_or = Runner::CreateRunner(loop.dispatcher());
+  auto vfs_or = Runner::CreateRunner(env.loop().dispatcher());
   ZX_ASSERT(vfs_or.is_ok());
-  std::unique_ptr<F2fs> fs =
-      std::make_unique<F2fs>(loop.dispatcher(), std::move(bc), MountOptions{}, (*vfs_or).get());
+  std::unique_ptr<F2fs> fs = std::make_unique<F2fs>(env.loop().dispatcher(), env.TakeDevice(),
+                                                    MountOptions{}, (*vfs_or).get());
 
   auto superblock = LoadSuperblock(fs->GetBc());
   ASSERT_TRUE(superblock.is_ok());
@@ -353,12 +346,8 @@ TEST(F2fsTest, BlockBuffer) {
 }
 
 TEST(F2fsTest, GetFilesystemInfo) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDevWithOptions(&bc, MkfsOptions{});
-
-  std::unique_ptr<F2fs> fs;
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), MountOptions{}, &bc, &fs);
+  F2fsTestEnv env;
+  F2fs *fs = &env.fs();
 
   auto &sb_info = fs->GetSuperblockInfo();
   auto info_or = fs->GetFilesystemInfo();
@@ -376,7 +365,7 @@ TEST(F2fsTest, GetFilesystemInfo) {
 
   // Check type conversion
   block_t tmp_user_block_count = sb_info.GetTotalBlockCount();
-  block_t tmp_valid_block_count = sb_info.GetTotalBlockCount();
+  block_t tmp_valid_block_count = sb_info.GetValidBlockCount();
 
   constexpr uint64_t LARGE_BLOCK_COUNT = 26214400;  // 100GB
 
@@ -392,10 +381,10 @@ TEST(F2fsTest, GetFilesystemInfo) {
 
   sb_info.SetTotalBlockCount(tmp_user_block_count);
   sb_info.SetValidBlockCount(tmp_valid_block_count);
-  FileTester::Unmount(std::move(fs), &bc);
+  // The block counts are back to the original ones, so fsck passes when |env| goes out of scope.
 }
 
-using StorageTest = SingleFileTest;
+using StorageTest = F2fsTest;
 
 TEST_F(StorageTest, LargeIOs) {
   // Create a fake block for test
@@ -416,7 +405,7 @@ TEST_F(StorageTest, LargeIOs) {
       std::make_unique<Writer>(std::make_unique<StorageBufferPool>(&**block_or));
 
   // Use meta vnode for test as we need Pages using discardable vmo
-  VnodeF2fs &vnode = fs_->GetMetaVnode();
+  VnodeF2fs &vnode = fs().GetMetaVnode();
   std::vector<block_t> addrs;
   PageList pages;
 

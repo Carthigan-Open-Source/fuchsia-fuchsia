@@ -30,7 +30,7 @@ aes = "0.9.4"
 aes-gcm = "0.11.1"
 aes-gcm-siv = "0.12.1"
 ansi_term = "0.12.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 arbitrary = { version = "1.5.0", features = ["derive"] }
 arc-swap = { version = "1.9.5", features = ["weak"] }
 argh = "0.1.19"
@@ -86,7 +86,7 @@ chrono = { version = "0.4.45", default-features = false }
 chrono-english = "0.2.1"
 ciborium = { version = "0.2.2", features = ["std"] }
 cipher = "0.5.2"
-clap = { version = "4.6.9", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
+clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"] }
 cmac = "0.8"
 cpio = "0.4.2"
 crc = "3.4.0"
@@ -142,7 +142,7 @@ humansize = "2.1.3"
 # TODO(https://fxbug.dev/100964): We intentionally did not enable http2, since we're
 # currently not using it on Fuchsia. Please see this ticket if you want to
 # enable it.
-hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client", "http1", "service", "server"] }
 indexmap = { version = "2.14.2", features = ["serde"] }
 iota = "0.2.3"
@@ -155,7 +155,7 @@ linked-hash-map = "0.5.6"
 litemap = "0.8.3"
 lock_api = { version = "0.4.14", features = ["serde"] }
 log = { version = "0.4.35", features = ["kv", "std"] }
-lru = "0.19.1"
+lru = "0.19.2"
 macro_rules_attribute = "0.2.3"
 maplit = "1.0"
 maybe-owned = "0.3.4"
@@ -181,8 +181,8 @@ paste = "1.0.15"
 pathdiff = { version = "0.2.3", features = ["camino"] }
 pem = "4.0.0"
 percent-encoding = "2.3.2"
-pest = "2.9.6"
-pest_derive = "2.9.6"
+pest = "2.9.7"
+pest_derive = "2.9.7"
 phf = { version = "0.14.0", default-features = false, features = ["macros"] }
 pin-init = { version = "0.3.0", default-features = false }
 pin-project = "1.2.0"
@@ -201,8 +201,8 @@ rand_core = "0.10.1"
 rand_xorshift = "0.5.0"
 range-alloc = "0.1.5"
 # NOTE: Use caution when updating to a new major version of `rapidhash` as this may cause hash
-# values to change. We rely on this crate for stable hashes.
-rapidhash = { version = "1.4.0", features = ["unsafe"] }
+# values to change. We rely on this crate's `v3` module for stable hashes in Fxfs.
+rapidhash = "4.5.1"
 rayon = "1.12.0"
 ref-cast = "1.0.27"
 regex = "1.13.2"
@@ -215,7 +215,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-pemfile = "2"
 rustls-webpki = { version = "0.103.17", features = ["ring", "std"] }
 rustversion = "1.0.23"
-rutabaga_gfx = { version = "0.1.85", features = ["gfxstream"] }
+rutabaga_gfx = { version = "0.1.90", features = ["gfxstream"] }
 sapphire-async = { version = "0.1.0", features = ["std", "testing"] }
 sapphire-buffer = { version = "0.1.0", features = ["std"] }
 sapphire-collections = { version = "0.1.0", features = ["std"] }
@@ -259,8 +259,8 @@ test-case = "3.4.1"
 textwrap = { version = "0.16.4", default-features = false }
 thiserror = "2.0.21"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
-toml = "1.2.1"
-toml_edit = "0.25.19"
+toml = "1.2.2"
+toml_edit = "0.25.20"
 tower-service = "0.3"
 tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes", "log"] }
 tracing-mutex = { version = "0.3.3", features = ["experimental", "lockapi", "parkinglot"] }
@@ -280,7 +280,7 @@ uuid = { version = "1.29.3", features = ["serde", "v4"] }
 valico = "4.0.0"
 vt100 = "0.18.1"
 vte = "0.15"
-walkdir = "2.5.0"
+walkdir = "2.5.1"
 which = "8.0.6"
 winnow = "1.0.5"
 xml = "1.4.0"
@@ -390,7 +390,7 @@ term_grid = "0.2.0"
 tokio = { version = "=1.54.1", default-features = false }
 tokio-stream = "0.1.19"
 xattr = "1.7.0"
-zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2"] }
 # keep-sorted end
 
 # For crates we don't want to vendor, follow instructions at
@@ -445,6 +445,7 @@ iana-time-zone-haiku = { path = "empty/iana-time-zone-haiku" }
 jni = { path = "empty/jni" }
 js-sys-102 = { package = "js-sys", path = "empty/js-sys-102" }
 kqueue = { path = "empty/kqueue" }
+mach2 = { path = "empty/mach2" }
 pkg-config = { path = "empty/pkg-config" }
 portable-atomic = { path = "empty/portable-atomic" }
 portable-atomic-util = { path = "empty/portable-atomic-util" }
@@ -489,8 +490,6 @@ petgraph = { path = "forks/petgraph-0.8.3" }
 pin-init = { path = "forks/pin-init" }
 prettytable-rs = { path = "forks/prettytable-rs" }
 #pulldown-cmark = { path = "forks/pulldown-cmark" }
-# Fork of `rapidhash` has quality benchmarks removed; see forks/rapidhash-1.4.0/README.fuchsia.
-rapidhash = { path = "forks/rapidhash-1.4.0" }
 semver = { path = "forks/semver-1.0.28" }
 tracing-core = { path = "forks/tracing-core" }
 tracing-mutex = { path = "forks/tracing-mutex-0.3.3" }
@@ -573,13 +572,13 @@ license_files = ["LICENSE-APACHE"]
 [gn.package.aes."0.9.4"]
 license_files = ["LICENSE-APACHE"]
 
-[gn.package.ahash."0.8.12".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64gc\", target_arch = \"s390x\"))"]
+[gn.package.ahash."0.8.13".platform."cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\", target_arch = \"mips64\", target_arch = \"powerpc64\", target_arch = \"riscv64gc\", target_arch = \"s390x\"))"]
 rustflags = [ "--cfg=feature=\\\"folded_multiply\\\"" ]
 
 [gn.package.alloca."0.4.0"]
 deps = [ "//third_party/rust_crates/compat/alloca-0.4.0:alloca-c" ]
 
-[gn.package.anyhow."1.0.104"]
+[gn.package.anyhow."1.0.105"]
 rustflags = [
   "--cfg=std_backtrace",
   # TODO(https://github.com/rust-lang/rust/pull/99301): uncomment when generic member access is stable
@@ -1170,7 +1169,7 @@ rustflags = []
 # Update _vendor_dir in compat/rustversion/BUILD.gn when bumping version.
 existing_gn_target = "//third_party/rust_crates/compat/rustversion"
 
-[gn.package.rutabaga_gfx."0.1.85"]
+[gn.package.rutabaga_gfx."0.1.90"]
 # Has build script but no config needed.
 
 
@@ -1442,8 +1441,8 @@ rustflags = [ "--cfg=zerocopy_derive_union_into_bytes" ]
 [gn.package.zeroize."1.9.1"]
 group_visibility = { import = "//third_party/rust_crates/visibility.gni", variable = "zeroize_visibility" }
 
-[gn.package.zip."9.8.1"]
-env_vars = [ "CARGO_PKG_VERSION=9.8.1" ]
+[gn.package.zip."9.8.2"]
+env_vars = [ "CARGO_PKG_VERSION=9.8.2" ]
 
 [gn.package.zmij."1.0.23"]
 rustflags = ["--cfg=opt_level=\\\"s\\\""]

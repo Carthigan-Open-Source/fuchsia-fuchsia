@@ -33,5 +33,4 @@ rustc_library(
 host_rustc_test(
     name = "zbi_test",
     crate = ":zbi",
-    visibility = ["//src/lib/assembly:__pkg__"],
 )

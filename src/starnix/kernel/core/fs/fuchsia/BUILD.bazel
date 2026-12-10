@@ -40,9 +40,9 @@ rustc_test(
     crate_root = "remote_unified_aspace_tests.rs",
     edition = "2024",
     # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",

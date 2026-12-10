@@ -53,8 +53,4 @@ fuchsia_unittest_package("ieee80211-testutils-tests") {
   package_name = "ieee80211-testutils-tests-gn"
   component_name = "ieee80211-testutils-tests"
   deps = [ ":ieee80211-testutils_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

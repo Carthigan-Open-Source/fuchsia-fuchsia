@@ -88,9 +88,5 @@ if (is_host) {
              "//src/lib/fuchsia",
            ]
     output_name = "ffx_fastboot_connection_factory_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx/*",
-    ]
   }
 }

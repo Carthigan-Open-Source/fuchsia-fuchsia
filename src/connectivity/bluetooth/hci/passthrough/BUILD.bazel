@@ -1,0 +1,87 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "passthrough-dml",
+    dml = "meta/passthrough.dml",
+    driver_name = "passthrough",
+)
+
+driver_bind_bytecode(
+    name = "bt_hci_passthrough_bind",
+    bind_output = "passthrough.bindbc",
+    dml = ":passthrough-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+fx_cc_library(
+    name = "passthrough_sources",
+    srcs = ["passthrough.cc"],
+    hdrs = ["passthrough.h"],
+    build_flags = ["//build/config/fuchsia:enable_zircon_asserts"],
+    implementation_deps = [
+        "//sdk/lib/driver/logging/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/ulib/zx",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
+        "//sdk/lib/driver/component/cpp",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "fuchsia_driver",
+    output_name = "bt-hci-passthrough",
+    deps = [":passthrough_sources"],
+)
+
+driver_component(
+    name = "driver",
+    dml = ":passthrough-dml",
+    visibility = ["//src/connectivity/bluetooth:__pkg__"],
+    deps = [
+        ":bt_hci_passthrough_bind",
+        ":fuchsia_driver",
+    ],
+)
+
+fx_package(
+    name = "passthrough",
+    components = [":driver"],
+)
+
+fx_cc_test_binary(
+    name = "tests_executable",
+    srcs = ["passthrough_test.cc"],
+    gn_output_name = "bt-hci-passthrough-tests",
+    deps = [
+        ":passthrough_sources",
+        "//sdk/fidl/fuchsia.hardware.bluetooth:fuchsia.hardware.bluetooth_cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_package(
+    name = "bt-hci-passthrough-tests",
+    max_log_severity = "ERROR",
+    unit_tests = [":tests_executable"],
+)

@@ -56,8 +56,4 @@ fuchsia_unittest_package("range-test-pkg") {
   package_name = "range-gn"
   component_name = "range"
   deps = [ ":range" ]
-  visibility = [
-    ":*",
-    "//src/storage:*",
-  ]
 }

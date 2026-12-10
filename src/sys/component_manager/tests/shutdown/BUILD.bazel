@@ -128,5 +128,4 @@ fx_package(
 fx_test(
     name = "shutdown_integration_test",
     package = ":shutdown_integration_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

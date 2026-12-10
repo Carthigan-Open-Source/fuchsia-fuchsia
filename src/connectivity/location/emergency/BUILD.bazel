@@ -114,7 +114,6 @@ fx_unittest_package(
         ":emergency-test",
         ":emergency-lib-test",
     ],
-    visibility = ["//src/connectivity/location:__pkg__"],
 )
 
 fx_packaged_binary(

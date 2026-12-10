@@ -88,7 +88,6 @@ rustc_test(
 fx_unittest_package(
     name = "speedtest-target-tests",
     unit_tests = [":speedtest_test"],
-    visibility = ["//src/developer/ffx:__pkg__"],
 )
 
 host_rustc_test(
@@ -97,7 +96,6 @@ host_rustc_test(
     crate = ":speedtest_fdomain",
     crate_features = ["fdomain"],
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

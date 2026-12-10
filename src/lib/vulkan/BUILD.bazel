@@ -17,12 +17,14 @@ cml_shard(
 
 # LINT.IfChange(vulkan_targets)
 # Provides only the Vulkan headers without the loader.
+# @bazel2gn:skip
 fx_cc_library(
     name = "headers",
     visibility = ["//:__subpackages__"],
     deps = ["//third_party/Vulkan-Headers:vulkan_headers"],
 )
 
+# @bazel2gn:skip
 fx_cc_library(
     name = "vulkan_headers_and_loader",
     visibility = ["//:__subpackages__"],
@@ -35,11 +37,12 @@ fx_cc_library(
 
 # LINT.IfChange(vulkan_hpp)
 # Provides the Vulkan headers and entry points via the Vulkan loader.
+# @bazel2gn:skip
 fx_cc_library(
     name = "vulkan",
     defines = [
         "VULKAN_HPP_NO_EXCEPTIONS",
-        "VULKAN_HPP_ASSERT(expr)=do {} while(0)" if is_release else "VULKAN_HPP_ASSERT(expr)=((void)(expr))",
+        "VULKAN_HPP_ASSERT(expr)=((void)0)" if is_release else "VULKAN_HPP_ASSERT(expr)=((void)(expr))",
     ],
     visibility = ["//:__subpackages__"],
     deps = [
@@ -47,4 +50,12 @@ fx_cc_library(
         "//third_party/Vulkan-Loader:libvulkan",
     ],
 )
-# LINT.ThenChange(//src/lib/vulkan/BUILD.gn:vulkan_targets, //src/lib/vulkan/BUILD.gn:vulkan_hpp)
+# LINT.ThenChange(//src/lib/vulkan/BUILD.gn:vulkan_targets | //src/lib/vulkan/BUILD.gn:vulkan_hpp)
+
+# Provides the Vulkan validation layer module and its JSON manifest.
+alias(
+    name = "vulkan_validation_layers",
+    actual = "//src/lib/vulkan/validation_layers",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//:__subpackages__"],
+)

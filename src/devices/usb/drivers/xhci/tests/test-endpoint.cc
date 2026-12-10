@@ -23,10 +23,10 @@ zx_status_t Endpoint::Init(EventRing* event_ring, fdf::MmioBuffer* mmio) {
 
 Endpoint::~Endpoint() = default;
 
-void Endpoint::Connect(async_dispatcher_t* dispatcher,
-                       fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-                       fbl::RefPtr<DeviceState> state) {
-  usb::EndpointServer::Connect(dispatcher, std::move(server_end));
+zx_status_t Endpoint::Connect(async_dispatcher_t* dispatcher,
+                              fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
+                              fbl::RefPtr<DeviceState> state) {
+  return usb::EndpointServer::TryConnect(dispatcher, std::move(server_end));
 }
 
 void Endpoint::QueueRequests(QueueRequestsRequest& request,

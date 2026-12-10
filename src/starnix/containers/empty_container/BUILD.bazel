@@ -14,6 +14,13 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
+# The Starnix kernel compiles this manifest to generate the structured
+# configuration library of containers.
+exports_files(
+    ["meta/empty_container.cml"],
+    visibility = ["//src/starnix/kernel:__pkg__"],
+)
+
 # LINT.IfChange
 fx_package(
     name = "empty_container",

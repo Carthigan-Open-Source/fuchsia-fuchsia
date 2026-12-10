@@ -145,8 +145,10 @@ def _zx_curry_types_library_impl(name, visibility, zx_ir, crate_name, tags):
         srcs = [":" + src_name],
         crate_name = crate_name,
         disable_clippy = True,
+        proc_macro_deps = ["//sdk/vx/curry"],
         tags = tags,
         visibility = visibility,
+        deps = ["//sdk/vx/curry:curry_abi"],
     )
 
 zx_curry_types_library = macro(

@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -22,5 +23,23 @@ fx_component(
     visibility = [
         "//examples/diagnostics/inspect/cpp:__pkg__",
         "//examples/diagnostics/inspect/rust:__pkg__",
+    ],
+)
+
+fx_package(
+    name = "components-routing-example-rust",
+    components = [
+        ":echo_realm",
+        "//examples/components/routing/rust/echo_client:echo_client_cmp",
+        "//examples/components/routing/rust/echo_server:echo_server_cmp",
+    ],
+)
+
+fx_package(
+    name = "components-routing-example-cpp",
+    components = [
+        ":echo_realm",
+        "//examples/components/routing/cpp/echo_client:echo_client_cmp",
+        "//examples/components/routing/cpp/echo_server:echo_server_cmp",
     ],
 )

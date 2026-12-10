@@ -51,6 +51,6 @@ if (is_fuchsia) {
     public_configs = [ ":include" ]
     visibility = [ "*" ]
     public_deps = [ "//sdk/lib/async" ]
-    bazel_target = ":svc_gn_outputs"
+    bazel_target = ":svc.gn_outputs"
   }
 }

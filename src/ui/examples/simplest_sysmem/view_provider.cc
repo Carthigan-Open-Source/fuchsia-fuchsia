@@ -4,16 +4,18 @@
 
 #include "src/ui/examples/simplest_sysmem/view_provider.h"
 
-#include <fuchsia/sysmem2/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <lib/sys/cpp/component_context.h>
+#include <fidl/fuchsia.math/cpp/fidl.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/syslog/cpp/macros.h>
 #include <lib/ui/scenic/cpp/view_creation_tokens.h>
 #include <lib/ui/scenic/cpp/view_identity.h>
 #include <zircon/rights.h>
-#include <zircon/status.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include <fbl/algorithm.h>
 
@@ -22,117 +24,166 @@
 
 namespace sysmem_example {
 
-ViewProviderImpl::ViewProviderImpl(sys::ComponentContext* component_context, RenderType type)
-    : context_(component_context), render_type_(type) {
-  context_->outgoing()->AddPublicService<fuchsia::ui::app::ViewProvider>(
-      bindings_.GetHandler(this));
+namespace {
+
+void WarnOnFlatlandError(fit::result<fidl::OneWayError> result, const char* op_name) {
+  if (result.is_error()) {
+    FX_LOGS(WARNING) << "Flatland::" << op_name << " failed: " << result.error_value();
+  }
+}
+
+}  // namespace
+
+ViewProviderImpl::ViewProviderImpl(component::OutgoingDirectory& outgoing,
+                                   fidl::ClientEnd<fuchsia_io::Directory> svc,
+                                   async_dispatcher_t* dispatcher, RenderType type)
+    : outgoing_(outgoing), svc_(std::move(svc)), dispatcher_(dispatcher), render_type_(type) {
+  FX_CHECK(dispatcher_ != nullptr);
+  FX_CHECK(svc_.is_valid());
+  zx::result result = outgoing_.AddUnmanagedProtocol<fuchsia_ui_app::ViewProvider>(
+      bindings_.CreateHandler(this, dispatcher_, fidl::kIgnoreBindingClosure));
+  FX_CHECK(result.is_ok()) << "Failed to add ViewProvider protocol: " << result.status_string();
 }
 
 ViewProviderImpl::~ViewProviderImpl() {
-  context_->outgoing()->RemovePublicService<fuchsia::ui::app::ViewProvider>();
+  (void)outgoing_.RemoveProtocol<fuchsia_ui_app::ViewProvider>();
 }
 
-void ViewProviderImpl::CreateView2(fuchsia::ui::app::CreateView2Args args) {
-  flatland_ = context_->svc()->Connect<fuchsia::ui::composition::Flatland>();
-  flatland_.set_error_handler([](zx_status_t status) {
-    FX_LOGS(ERROR) << "Lost connection to Scenic: " << zx_status_get_string(status);
-  });
-  parent_watcher_.set_error_handler([](zx_status_t status) {
-    FX_LOGS(ERROR) << "Error from fuchsia::ui::composition::ParentViewportWatcher: "
-                   << zx_status_get_string(status);
-  });
+void ViewProviderImpl::CreateView2(CreateView2Request& request,
+                                   CreateView2Completer::Sync& completer) {
+  if (!request.args().view_creation_token().has_value()) {
+    FX_LOGS(ERROR) << "CreateView2 called without view_creation_token";
+    completer.Close(ZX_ERR_INVALID_ARGS);
+    return;
+  }
 
-  auto view_identity = scenic::NewViewIdentityOnCreation();
+  auto flatland_connect = component::ConnectAt<fuchsia_ui_composition::Flatland>(svc_);
+  FX_CHECK(flatland_connect.is_ok())
+      << "Failed to connect to Flatland: " << flatland_connect.status_string();
+  flatland_ =
+      fidl::Client(std::move(flatland_connect.value()), dispatcher_, &flatland_event_handler_);
 
-  flatland_->CreateView2(std::move(*args.mutable_view_creation_token()), std::move(view_identity),
-                         /* protocols = */ {}, parent_watcher_.NewRequest());
+  auto [parent_watcher_client, parent_watcher_server] =
+      fidl::Endpoints<fuchsia_ui_composition::ParentViewportWatcher>::Create();
+  parent_watcher_ =
+      fidl::Client(std::move(parent_watcher_client), dispatcher_, &parent_watcher_event_handler_);
 
-  flatland_->CreateTransform(fuchsia::ui::composition::TransformId({.value = kRootTransformId}));
-  flatland_->SetRootTransform(fuchsia::ui::composition::TransformId({.value = kRootTransformId}));
+  auto view_identity = scenic::cpp::NewViewIdentityOnCreation();
 
-  // NOTE: These examples only respond to the first GetLayout() calls. Any future
-  // size change is ignored.
+  fuchsia_ui_composition::FlatlandCreateView2Request create_view_req;
+  create_view_req.token(std::move(request.args().view_creation_token().value()));
+  create_view_req.view_identity(std::move(view_identity));
+  create_view_req.protocols({});
+  create_view_req.parent_viewport_watcher(std::move(parent_watcher_server));
+  WarnOnFlatlandError(flatland_->CreateView2(std::move(create_view_req)), "CreateView2");
+
+  WarnOnFlatlandError(
+      flatland_->CreateTransform({fuchsia_ui_composition::TransformId(kRootTransformId)}),
+      "CreateTransform");
+  WarnOnFlatlandError(
+      flatland_->SetRootTransform({fuchsia_ui_composition::TransformId(kRootTransformId)}),
+      "SetRootTransform");
+
   if (render_type_ == sysmem_example::RenderType::RECTANGLE) {
-    const fuchsia::ui::composition::ContentId kFilledRectId = {1};
+    const fuchsia_ui_composition::ContentId kFilledRectId(1);
 
-    flatland_->CreateFilledRect(kFilledRectId);
-    flatland_->SetSolidFill(kFilledRectId, {1, 0, 1, 1} /* The color fuchsia*/,
-                            {200, 100} /* size */);
+    WarnOnFlatlandError(flatland_->CreateFilledRect({kFilledRectId}), "CreateFilledRect");
+    WarnOnFlatlandError(flatland_->SetSolidFill({kFilledRectId,
+                                                 fuchsia_ui_composition::ColorRgba(1, 0, 1, 1)
+                                                 /* The color fuchsia*/,
+                                                 fuchsia_math::SizeU(200, 100) /* size */}),
+                        "SetSolidFill");
     // Here we attach view content directly to `kRootTransformId`.
     // See |WriteToSysmem| for a simple example of creating a child transform and attaching it to
     // the root.
-    flatland_->SetTranslation(fuchsia::ui::composition::TransformId({.value = kRootTransformId}),
-                              {0, 0});
-    flatland_->SetContent(fuchsia::ui::composition::TransformId({.value = kRootTransformId}),
-                          kFilledRectId);
+    WarnOnFlatlandError(
+        flatland_->SetTranslation({fuchsia_ui_composition::TransformId(kRootTransformId), {0, 0}}),
+        "SetTranslation");
+    WarnOnFlatlandError(flatland_->SetContent(
+                            {fuchsia_ui_composition::TransformId(kRootTransformId), kFilledRectId}),
+                        "SetContent");
   }
 
   if (render_type_ == sysmem_example::RenderType::COLOR_BLOCK) {
     uint32_t image_width = 256;
     uint32_t image_height = 256;
     uint32_t total_bytes = image_width * image_height * 4;
-    uint8_t* image_bytes = new uint8_t[total_bytes];
+    std::vector<uint8_t> image_bytes(total_bytes);
 
-    GenerateColorBlockImage(image_width, image_height, image_bytes);
-    WriteToSysmem(image_bytes, image_width, image_height, fuchsia::images2::PixelFormat::B8G8R8A8);
+    GenerateColorBlockImage(image_width, image_height, image_bytes.data());
+    WriteToSysmem(image_bytes.data(), image_width, image_height,
+                  fuchsia_images2::PixelFormat::kB8G8R8A8);
   }
 
   if (render_type_ == sysmem_example::RenderType::PNG) {
-    std::vector<uint8_t> write_values;
     png_helper::PNGImageSize image_size = {};
 
     uint8_t* image_bytes;
     png_helper::LoadPngFromFile(&image_size, &image_bytes);
     WriteToSysmem(image_bytes, image_size.width, image_size.height,
-                  fuchsia::images2::PixelFormat::R8G8B8A8);
+                  fuchsia_images2::PixelFormat::kR8G8B8A8);
+    delete[] image_bytes;
   }
 
-  flatland_->Present(fuchsia::ui::composition::PresentArgs{});
+  WarnOnFlatlandError(flatland_->Present({fuchsia_ui_composition::PresentArgs{}}), "Present");
 }
 
 void ViewProviderImpl::WriteToSysmem(uint8_t* write_values, uint32_t image_width,
                                      uint32_t image_height,
-                                     fuchsia::images2::PixelFormat pixel_format) {
-  context_->svc()->Connect(sysmem_allocator_.NewRequest());
-  context_->svc()->Connect(flatland_allocator_.NewRequest());
+                                     fuchsia_images2::PixelFormat pixel_format) {
+  auto sysmem_allocator_connect = component::ConnectAt<fuchsia_sysmem2::Allocator>(svc_);
+  FX_CHECK(sysmem_allocator_connect.is_ok())
+      << "Failed to connect to sysmem2::Allocator: " << sysmem_allocator_connect.status_string();
+  sysmem_allocator_ = fidl::SyncClient(std::move(sysmem_allocator_connect.value()));
+
+  auto flatland_allocator_connect = component::ConnectAt<fuchsia_ui_composition::Allocator>(svc_);
+  FX_CHECK(flatland_allocator_connect.is_ok()) << "Failed to connect to composition::Allocator: "
+                                               << flatland_allocator_connect.status_string();
+  flatland_allocator_ = fidl::SyncClient(std::move(flatland_allocator_connect.value()));
+
   sysmem_helper::BufferCollectionImportExportTokens ref_pair =
       sysmem_helper::BufferCollectionImportExportTokens::New();
 
-  fuchsia::sysmem2::BufferCollectionTokenSyncPtr local_token;
-  fuchsia::sysmem2::BufferCollectionTokenSyncPtr dup_token;
-  fuchsia::sysmem2::AllocatorAllocateSharedCollectionRequest allocate_request;
-  allocate_request.set_token_request(local_token.NewRequest());
-  zx_status_t status = sysmem_allocator_->AllocateSharedCollection(std::move(allocate_request));
-  FX_CHECK(status == ZX_OK) << "Cannot allocate shared collection: "
-                            << zx_status_get_string(status);
+  auto [local_token_client, local_token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
+  fidl::SyncClient local_token(std::move(local_token_client));
 
-  fuchsia::sysmem2::BufferCollectionTokenDuplicateRequest dup_request;
-  dup_request.set_rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS);
-  dup_request.set_token_request(dup_token.NewRequest());
-  status = local_token->Duplicate(std::move(dup_request));
-  FX_CHECK(status == ZX_OK) << "Cannot duplicate token: " << zx_status_get_string(status);
-  fuchsia::sysmem2::Node_Sync_Result sync_result;
-  status = local_token->Sync(&sync_result);
-  FX_CHECK(sync_result.is_response());
+  auto [dup_token_client, dup_token_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollectionToken>::Create();
 
-  fuchsia::ui::composition::RegisterBufferCollectionArgs args = {};
-  args.set_export_token(std::move(ref_pair.export_token));
+  fuchsia_sysmem2::AllocatorAllocateSharedCollectionRequest allocate_request;
+  allocate_request.token_request(std::move(local_token_server));
+  auto allocate_res = sysmem_allocator_->AllocateSharedCollection(std::move(allocate_request));
+  FX_CHECK(allocate_res.is_ok()) << "Cannot allocate shared collection: "
+                                 << allocate_res.error_value();
 
-  // BufferCollectionToken zircon handles are interchangeable between fuchsia::sysmem2
-  // and fuchsia::sysmem(1).
-  args.set_buffer_collection_token2(std::move(dup_token).Unbind());
-  args.set_usages(fuchsia::ui::composition::RegisterBufferCollectionUsages::DEFAULT);
+  fuchsia_sysmem2::BufferCollectionTokenDuplicateRequest dup_request;
+  dup_request.rights_attenuation_mask(ZX_RIGHT_SAME_RIGHTS);
+  dup_request.token_request(std::move(dup_token_server));
+  auto dup_res = local_token->Duplicate(std::move(dup_request));
+  FX_CHECK(dup_res.is_ok()) << "Cannot duplicate token: " << dup_res.error_value();
 
-  fuchsia::sysmem2::BufferCollectionSyncPtr buffer_collection;
-  fuchsia::sysmem2::AllocatorBindSharedCollectionRequest bind_request;
-  bind_request.set_token(std::move(local_token));
-  bind_request.set_buffer_collection_request(buffer_collection.NewRequest());
-  status = sysmem_allocator_->BindSharedCollection(std::move(bind_request));
-  FX_CHECK(status == ZX_OK) << "Cannot bind shared collection: " << zx_status_get_string(status);
+  auto sync_result = local_token->Sync();
+  FX_CHECK(sync_result.is_ok()) << "Cannot sync token: " << sync_result.error_value();
+
+  fuchsia_ui_composition::RegisterBufferCollectionArgs args;
+  args.export_token(std::move(ref_pair.export_token));
+  args.buffer_collection_token2(std::move(dup_token_client));
+  args.usages(fuchsia_ui_composition::RegisterBufferCollectionUsages::kDefault);
+
+  auto [collection_client, collection_server] =
+      fidl::Endpoints<fuchsia_sysmem2::BufferCollection>::Create();
+  fidl::SyncClient buffer_collection(std::move(collection_client));
+
+  fuchsia_sysmem2::AllocatorBindSharedCollectionRequest bind_request;
+  bind_request.token(local_token.TakeClientEnd());
+  bind_request.buffer_collection_request(std::move(collection_server));
+  auto bind_res = sysmem_allocator_->BindSharedCollection(std::move(bind_request));
+  FX_CHECK(bind_res.is_ok()) << "Cannot bind shared collection: " << bind_res.error_value();
 
   const uint8_t kBytesPerPixel = 4;
-  fuchsia::sysmem2::BufferCollectionSetConstraintsRequest constraints_request;
-  constraints_request.set_constraints(
+  fuchsia_sysmem2::BufferCollectionSetConstraintsRequest constraints_request;
+  constraints_request.constraints(
       sysmem_helper::CreateDefaultConstraints(sysmem_helper::BufferConstraint{
           .buffer_count = 1,
           .image_width = image_width,
@@ -140,26 +191,33 @@ void ViewProviderImpl::WriteToSysmem(uint8_t* write_values, uint32_t image_width
           .bytes_per_pixel = kBytesPerPixel,
           .pixel_format_type = pixel_format,
       }));
-  buffer_collection->SetConstraints(std::move(constraints_request));
+  auto set_constraints_res = buffer_collection->SetConstraints(std::move(constraints_request));
+  FX_CHECK(set_constraints_res.is_ok())
+      << "Cannot set constraints: " << set_constraints_res.error_value();
 
-  fuchsia::ui::composition::Allocator_RegisterBufferCollection_Result result;
-  flatland_allocator_->RegisterBufferCollection(std::move(args), &result);
-  FX_CHECK(!result.is_err()) << "register buffer collection errored.";
+  fuchsia_ui_composition::AllocatorRegisterBufferCollectionRequest reg_req;
+  reg_req.args(std::move(args));
+  auto result = flatland_allocator_->RegisterBufferCollection(std::move(reg_req));
+  FX_CHECK(result.is_ok()) << "register buffer collection errored: " << result.error_value();
 
-  fuchsia::sysmem2::BufferCollection_WaitForAllBuffersAllocated_Result wait_result;
-  status = buffer_collection->WaitForAllBuffersAllocated(&wait_result);
-  FX_CHECK(wait_result.is_response());
-  FX_CHECK(status == ZX_OK) << "WaitForBuffersAllocated failed with status: "
-                            << zx_status_get_string(status);
-  status = buffer_collection->Release();
-  FX_CHECK(status == ZX_OK);
+  auto wait_result = buffer_collection->WaitForAllBuffersAllocated();
+  FX_CHECK(wait_result.is_ok()) << "WaitForAllBuffersAllocated failed: "
+                                << wait_result.error_value();
+  auto release_res = buffer_collection->Release();
+  FX_CHECK(release_res.is_ok()) << "Release failed: " << release_res.error_value();
 
   uint32_t buffer_collection_idx = 0;
-  const auto& buffer_collection_info = wait_result.response().buffer_collection_info();
+  FX_CHECK(wait_result->buffer_collection_info().has_value());
+  const auto& buffer_collection_info = wait_result->buffer_collection_info().value();
+  FX_CHECK(buffer_collection_info.settings().has_value());
+  const auto& settings = buffer_collection_info.settings().value();
+  FX_CHECK(settings.image_format_constraints().has_value());
+  const auto& img_constraints = settings.image_format_constraints().value();
+  FX_CHECK(img_constraints.min_bytes_per_row().has_value());
+  FX_CHECK(img_constraints.bytes_per_row_divisor().has_value());
   uint32_t bytes_per_row = fbl::round_up(
-      std::max(image_width * kBytesPerPixel,
-               buffer_collection_info.settings().image_format_constraints().min_bytes_per_row()),
-      buffer_collection_info.settings().image_format_constraints().bytes_per_row_divisor());
+      std::max(image_width * kBytesPerPixel, img_constraints.min_bytes_per_row().value()),
+      img_constraints.bytes_per_row_divisor().value());
 
   sysmem_helper::MapHostPointer(buffer_collection_info, buffer_collection_idx,
                                 [write_values, bytes_per_row, image_width, image_height](
@@ -187,28 +245,40 @@ void ViewProviderImpl::WriteToSysmem(uint8_t* write_values, uint32_t image_width
                                     }
                                   }
                                 });
-  if (buffer_collection_info.settings().buffer_settings().coherency_domain() ==
-      fuchsia::sysmem2::CoherencyDomain::RAM) {
+  FX_CHECK(settings.buffer_settings().has_value());
+  const auto& buffer_settings = settings.buffer_settings().value();
+  if (buffer_settings.coherency_domain() == fuchsia_sysmem2::CoherencyDomain::kRam) {
+    FX_CHECK(buffer_collection_info.buffers().has_value());
+    FX_CHECK(buffer_collection_info.buffers()->at(buffer_collection_idx).vmo().has_value());
+    FX_CHECK(buffer_settings.size_bytes().has_value());
     buffer_collection_info.buffers()
-        .at(buffer_collection_idx)
+        ->at(buffer_collection_idx)
         .vmo()
-        .op_range(ZX_VMO_OP_CACHE_CLEAN, 0,
-                  buffer_collection_info.settings().buffer_settings().size_bytes(), nullptr, 0);
+        ->op_range(ZX_VMO_OP_CACHE_CLEAN, 0, buffer_settings.size_bytes().value(), nullptr, 0);
   }
 
   // Call flatland to show image
-  const fuchsia::ui::composition::ContentId kChildContentId = {1};
-  const fuchsia::ui::composition::TransformId kChildTransformId = {2};
+  const fuchsia_ui_composition::ContentId kChildContentId(1);
+  const fuchsia_ui_composition::TransformId kChildTransformId(2);
 
-  fuchsia::ui::composition::ImageProperties image_properties = {};
-  image_properties.set_size({image_width, image_height});
-  flatland_->CreateImage(kChildContentId, std::move(ref_pair.import_token), buffer_collection_idx,
-                         std::move(image_properties));
-  flatland_->CreateTransform(kChildTransformId);
-  flatland_->SetContent(kChildTransformId, kChildContentId);
-  flatland_->SetImageDestinationSize(kChildContentId, {image_width, image_height});
-  flatland_->SetTranslation(kChildTransformId, {0, 0} /*translation*/);
-  flatland_->AddChild(fuchsia::ui::composition::TransformId{kRootTransformId}, kChildTransformId);
+  fuchsia_ui_composition::ImageProperties image_properties;
+  image_properties.size(fuchsia_math::SizeU(image_width, image_height));
+  fuchsia_ui_composition::FlatlandCreateImageRequest create_image_req;
+  create_image_req.image_id(kChildContentId);
+  create_image_req.import_token(std::move(ref_pair.import_token));
+  create_image_req.vmo_index(buffer_collection_idx);
+  create_image_req.properties(std::move(image_properties));
+  WarnOnFlatlandError(flatland_->CreateImage(std::move(create_image_req)), "CreateImage");
+  WarnOnFlatlandError(flatland_->CreateTransform({kChildTransformId}), "CreateTransform");
+  WarnOnFlatlandError(flatland_->SetContent({kChildTransformId, kChildContentId}), "SetContent");
+  WarnOnFlatlandError(flatland_->SetImageDestinationSize(
+                          {kChildContentId, fuchsia_math::SizeU(image_width, image_height)}),
+                      "SetImageDestinationSize");
+  WarnOnFlatlandError(flatland_->SetTranslation({kChildTransformId, {0, 0} /*translation*/}),
+                      "SetTranslation");
+  WarnOnFlatlandError(flatland_->AddChild({fuchsia_ui_composition::TransformId(kRootTransformId),
+                                           kChildTransformId}),
+                      "AddChild");
 }
 
 void ViewProviderImpl::GenerateColorBlockImage(uint32_t image_width, uint32_t image_height,

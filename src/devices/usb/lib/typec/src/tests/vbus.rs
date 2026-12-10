@@ -497,6 +497,9 @@ async fn test_committed_callback_serialization() {
     drop(attach_hold);
     disable_fut.await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::Disabled);
+    // Disabling also cut the VBUS that the Source attach enabled.
+    assert!(!tcpc.is_vbus_source_enabled());
+    assert_eq!(tcpc.source_writes.lock().last(), Some(&false));
     let events = tcpc.events.lock().clone();
     let attached = events.iter().position(|e| e == "attached:Source:lease=false").unwrap();
     let detached = events.iter().position(|e| e == "detached:lease=false").unwrap();

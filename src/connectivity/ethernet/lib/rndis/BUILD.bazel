@@ -11,7 +11,6 @@ fx_cc_library(
     hdrs = ["rndis.h"],
     visibility = [
         "//src/connectivity/ethernet/drivers/rndis-function:__pkg__",
-        "//src/connectivity/ethernet/drivers/rndis-host:__pkg__",
     ],
     alwayslink = True,
 )

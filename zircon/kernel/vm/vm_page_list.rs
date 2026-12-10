@@ -1453,28 +1453,10 @@ impl<'a> VmPageListCursor<'a> {
 /// Helper object for performing repeated `lookup_or_allocate` operations that are likely to be
 /// close to each other. While using this object other (modifying) methods on this `VmPageList` must
 /// not be performed, if they are the `reset` method needs to be used before continuing.
-///
-/// This is `#[repr(C)]` with the same two members, in the same order, as the C++
-/// `VmPageList::BatchInserter`, so that the C++ `this` pointer can be reinterpreted as a
-/// `BatchInserter` by `rust_vm_page_list_batch_inserter_lookup_or_allocate`. The layout is asserted
-/// on both sides. The C++ member is a `VmPageListBtree&`, i.e. the address of `VmPageList::list_`;
-/// it reads as a valid `&mut VmPageList` here because `list` is the sole, first member of the
-/// `#[repr(C)]` `VmPageList`.
-#[repr(C)]
 pub struct BatchInserter<'a> {
     list: &'a mut VmPageList,
     node: Opaque<bindings::VmPageListBtreeCursor>,
 }
-
-zr::static_assert!(core::mem::offset_of!(VmPageList, list) == 0);
-zr::static_assert!(
-    core::mem::size_of::<BatchInserter<'_>>()
-        == core::mem::size_of::<*mut VmPageList>()
-            + core::mem::size_of::<bindings::VmPageListBtreeCursor>()
-);
-zr::static_assert!(
-    core::mem::align_of::<BatchInserter<'_>>() == core::mem::align_of::<*mut VmPageList>()
-);
 
 impl<'a> BatchInserter<'a> {
     /// Construct a `BatchInserter` for the specified `VmPageList`. The list must be kept alive for
@@ -5016,26 +4998,13 @@ impl core::fmt::Debug for VmPageList {
 
 /// States used to represent the life cycle of the `VmPageSpliceList`, as per the comment at the
 /// declaration.
-///
-/// The discriminants match the C++ `VmPageSpliceList::State` enum (asserted below), since both
-/// languages operate on the same object. C++ only ever stores these four values, so reading `state`
-/// from an instance that C++ has mutated is sound.
-#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
-    Constructed = 0,
-    Initialized = 1,
-    Finalized = 2,
-    Processed = 3,
+    Constructed,
+    Initialized,
+    Finalized,
+    Processed,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<State>() == core::mem::size_of::<bindings::VmPageSpliceList_State>()
-);
-zr::static_assert!(State::Constructed as u8 == bindings::VmPageSpliceList_State_Constructed);
-zr::static_assert!(State::Initialized as u8 == bindings::VmPageSpliceList_State_Initialized);
-zr::static_assert!(State::Finalized as u8 == bindings::VmPageSpliceList_State_Finalized);
-zr::static_assert!(State::Processed as u8 == bindings::VmPageSpliceList_State_Processed);
 
 /// Item yielded by [`VmPageSpliceList::remove_pages_and_iterate_gaps`].
 #[derive(Debug)]
@@ -5056,12 +5025,7 @@ pub enum SplicePageOrGap {
 /// 5. Pages are then removed from the list (`pop`, or `remove_pages_and_iterate_gaps`). Once all
 ///    the pages are removed, the list is considered "processed".
 /// 6. The list is then considered `Processed` and can be destroyed.
-///
-/// The field layout must match the C++ `VmPageSpliceList` exactly: the C++ destructor forwards to
-/// this implementation, and C++ operates on instances created here through the pointer handed out
-/// by `as_raw`.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct VmPageSpliceList {
     length: u64,
     pos: u64,
@@ -5070,14 +5034,6 @@ pub struct VmPageSpliceList {
     #[pin]
     _pinned: core::marker::PhantomPinned,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<VmPageSpliceList>() == core::mem::size_of::<bindings::VmPageSpliceList>()
-);
-zr::static_assert!(
-    core::mem::align_of::<VmPageSpliceList>()
-        == core::mem::align_of::<bindings::VmPageSpliceList>()
-);
 
 impl VmPageSpliceList {
     /// Returns an in-place initializer for stack-pinning a `VmPageSpliceList`.
@@ -5104,8 +5060,12 @@ impl VmPageSpliceList {
 
     /// Initialize the list with the given range. Can only be done once, and must be done before
     /// providing pages.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the list was already initialized or is not empty.
     pub fn initialize(self: Pin<&mut Self>, length: u64) {
-        debug_assert!(self.is_empty() && self.state == State::Constructed);
+        assert!(self.is_empty() && self.state == State::Constructed);
         let this = self.project();
         *this.length = length;
         *this.state = State::Initialized;
@@ -5326,6 +5286,11 @@ impl VmPageSpliceList {
         self.pos
     }
 
+    /// Returns the length of the list.
+    pub fn length(&self) -> u64 {
+        self.length
+    }
+
     /// For use by PhysicalPageProvider. The user-pager path doesn't use this. This returns a
     /// finalized list.
     pub fn create_from_page_list(
@@ -5366,60 +5331,28 @@ impl VmPageSpliceList {
     }
 
     /// Frees every page and reference still owned by the splice list.
+    #[cold]
+    #[inline(never)]
     fn free_all_pages(self: Pin<&mut Self>) {
         let this = self.project();
         // Free any pages owned by the splice list.
         this.page_list.remove_all_content(|mut content| Self::free_content(&mut content));
         *this.state = State::Processed;
     }
-
-    /// Returns a raw pointer to the underlying `VmPageSpliceList`.
-    ///
-    /// Callers must not use the returned raw pointer to move the object in memory.
-    pub fn as_raw(self: Pin<&mut Self>) -> *mut bindings::VmPageSpliceList {
-        // SAFETY: Obtaining a raw pointer does not move the pinned object. The layout of this type
-        // matches the C++ `VmPageSpliceList`, as asserted above.
-        unsafe { core::ptr::from_mut(self.get_unchecked_mut()).cast() }
-    }
-
-    /// Frees any pages still owned by the list, as appropriate for its current state.
-    ///
-    /// This is the body of the destructor, shared between the Rust `PinnedDrop` and the C++
-    /// `~VmPageSpliceList()`. It deliberately does not drop `page_list`: for a Rust-owned list the
-    /// field drop glue runs after `PinnedDrop`, and for a C++-owned list the C++ member destructor
-    /// runs after the trampoline returns.
-    fn destroy(mut self: Pin<&mut Self>) {
-        match self.state {
-            State::Constructed => {}
-            State::Initialized => {
-                // Finalize the list so any remaining pages can be freed, then fall through to
-                // freeing them.
-                *self.as_mut().project().state = State::Finalized;
-                self.free_all_pages();
-            }
-            State::Finalized => self.free_all_pages(),
-            State::Processed => {}
-        }
-    }
 }
 
 #[pin_init::pinned_drop]
 impl PinnedDrop for VmPageSpliceList {
+    /// Frees any pages still owned by the list, as appropriate for its current state.
+    ///
+    /// This does not drop `page_list`, as the field drop glue runs after `PinnedDrop`.
     fn drop(self: Pin<&mut Self>) {
-        self.destroy();
+        match self.state {
+            State::Constructed | State::Processed => {}
+            // An initialized list frees its remaining pages as a finalized one does.
+            State::Initialized | State::Finalized => self.free_all_pages(),
+        }
     }
-}
-
-// FFI trampoline for C++ calling into the Rust `VmPageSpliceList`.
-//
-// The C++ `VmPageSpliceList` has the same layout as this one, so C++ passes its `this` pointer
-// straight through. C++ owns the object and does not move it for the duration of the call, so it is
-// pinned here.
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_splice_list_destroy(list: &mut VmPageSpliceList) {
-    // SAFETY: C++ owns `list` and does not move it.
-    unsafe { Pin::new_unchecked(list) }.destroy();
 }
 
 // FFI trampolines for C++ calling into the Rust `VmPageList`.
@@ -5439,21 +5372,6 @@ extern "C" fn rust_vm_page_list_has_no_page_or_ref(list: &VmPageList) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn rust_vm_page_list_has_no_page_ref_or_marker(list: &VmPageList) -> bool {
     list.has_no_page_ref_or_marker()
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_is_offset_in_interval(list: &VmPageList, offset: u64) -> bool {
-    list.is_offset_in_interval(offset)
-}
-
-/// The C++ `VmPageList::BatchInserter` has the same layout as the Rust `BatchInserter`, so, as for
-/// `VmPageList` above, C++ passes its `this` pointer straight through.
-#[unsafe(no_mangle)]
-extern "C" fn rust_vm_page_list_batch_inserter_lookup_or_allocate(
-    inserter: &mut BatchInserter<'_>,
-    offset: u64,
-) -> *mut VmPageOrMarker {
-    inserter.lookup_or_allocate(offset).map_or(core::ptr::null_mut(), core::ptr::from_mut)
 }
 
 /// Allocates uninitialized storage for a [`VmPageListNode`] from the global page list node slab,

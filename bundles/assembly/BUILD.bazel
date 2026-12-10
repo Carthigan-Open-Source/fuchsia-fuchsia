@@ -244,11 +244,6 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//src/devices/adc/drivers/adc:package",
-            "driver_components": ["meta/adc.cm"],
-        },
-        {
-            "set": "bootfs",
             "package_target": "//src/devices/clock/drivers/clock:package",
             "driver_components": ["meta/clock.cm"],
         },
@@ -263,7 +258,7 @@ assembly_input_bundle(
             "driver_components": ["meta/i2c.cm"],
         },
         {
-            "set": "bootfs",
+            "set": "bootfs_or_base",
             "package_target": "//src/devices/spi/drivers/spi:package",
             "driver_components": ["meta/spi.cm"],
         },
@@ -303,6 +298,18 @@ assembly_input_bundle(
             "set": "base",
             "package_target": "//bundles/assembly/bazel_inputs/src/graphics/display/drivers/coordinator:package",
             "driver_components": ["meta/display-coordinator.cm"],
+        },
+    ],
+)
+
+# buildifier: leave-alone
+assembly_input_bundle(
+    name = "adc_driver",
+    drivers = [
+        {
+            "set": "bootfs",
+            "package_target": "//src/devices/adc/drivers/adc:package",
+            "driver_components": ["meta/adc.cm"],
         },
     ],
 )
@@ -353,7 +360,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package",
+            "package_target": "//src/connectivity/ethernet/drivers/usb-cdc-function:package",
             "driver_components": ["meta/usb-cdc-function.cm"],
         },
     ],
@@ -365,7 +372,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package",
+            "package_target": "//src/connectivity/ethernet/drivers/usb-cdc-function:package",
             "driver_components": ["meta/usb-cdc-function.cm"],
         },
     ],
@@ -431,7 +438,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package",
+            "package_target": "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package",
             "driver_components": ["meta/netdevice-migration.cm"],
         },
         {
@@ -448,7 +455,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package",
+            "package_target": "//src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package",
             "driver_components": ["meta/netdevice-migration.cm"],
         },
         {
@@ -494,12 +501,12 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs_or_base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid:package",
+            "package_target": "//src/ui/input/drivers/hid:package",
             "driver_components": ["meta/hid.cm"],
         },
         {
             "set": "bootfs_or_base",
-            "package_target": "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid-input-report:package",
+            "package_target": "//src/ui/input/drivers/hid-input-report:package",
             "driver_components": ["meta/hid-input-report.cm"],
         },
     ],
@@ -573,7 +580,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/rndis-function:package",
+            "package_target": "//src/connectivity/ethernet/drivers/rndis-function:package",
             "driver_components": ["meta/rndis-function.cm"],
         },
     ],
@@ -783,7 +790,7 @@ assembly_input_bundle(
     drivers = [
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/xhci:package",
+            "package_target": "//src/devices/usb/drivers/xhci:package",
             "driver_components": [
                 "meta/xhci.cm",
                 "meta/xhci-pci.cm",
@@ -1643,7 +1650,7 @@ assembly_input_bundle(
         "//src/connectivity/network/dhcpv4/client/bindings:package",
         "//src/connectivity/network/dhcpv4/server:package",
         "//src/connectivity/network/dhcpv6/client:package",
-        "//bundles/assembly/bazel_inputs/src/connectivity/network/dns:package",
+        "//src/connectivity/network/dns:package",
         "//src/connectivity/policy/http-client:package",
         "//src/connectivity/policy/http-client:google_package",
         "//src/connectivity/policy/netcfg:package",
@@ -3982,7 +3989,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/connectivity/wlan/tools/wlantool:wlan-dev",
+        "//src/connectivity/wlan/tools/wlantool:wlan-dev",
     ],
     shell_commands = [
         {
@@ -4086,7 +4093,7 @@ assembly_input_bundle(
         },
         {
             "set": "bootfs",
-            "package_target": "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/realtek:package",
+            "package_target": "//src/media/audio/drivers/intel-hda/codecs/realtek:package",
             "driver_components": ["meta/realtek-audio-codec.cm"],
         },
         {
@@ -4937,7 +4944,7 @@ icu_assembly_input_bundle(
 assembly_input_bundle(
     name = "fonts",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/fonts:pkg",
+        "//src/fonts:pkg",
     ],
 )
 
@@ -5024,7 +5031,7 @@ assembly_resources_directory(
         "//build/prebuilt/third_party/tzres:meta_zones",
         "//build/prebuilt/third_party/tzres:timezone_types",
         "//build/prebuilt/third_party/tzres:zoneinfo64",
-        "@gn_targets//src/lib/icu/tzdata:revision",
+        "//src/lib/icu/tzdata:revision",
 
         # Diagnostics sampler resources.
         "@gn_targets//src/diagnostics/config/sampler:default-config",

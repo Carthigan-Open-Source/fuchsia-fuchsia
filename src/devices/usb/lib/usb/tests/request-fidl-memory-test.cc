@@ -8,13 +8,17 @@
 // FidlRequestPool are located in request-fidl-test.cc.
 
 #include <lib/zx/result.h>
+#include <lib/zx/vmar.h>
+#include <lib/zx/vmo.h>
 #include <zircon/assert.h>
+#include <zircon/syscalls/object.h>
 
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <vector>
@@ -87,6 +91,88 @@ TEST_F(FidlRequestMemoryTest, StandardTransfer) {
   ASSERT_EQ(read.size(), 1u);
   ASSERT_EQ(read[0], 16u);
   EXPECT_EQ(src, dst);
+}
+
+// Verifies that every FidlRequest copy and cache helper holds the MappedVmo::owner returned by
+// get_mapped for as long as it accesses the mapping, and releases it before returning. Each lookup
+// maps a real VMO afresh and its owner unmaps it again, so an access after the owner is released
+// faults, and an owner retained past the call leaves the VMO mapped. EndpointClient relies on this
+// to keep VMOs mapped while copies are in flight.
+TEST_F(FidlRequestMemoryTest, MappedVmoOwnerHeldAcrossAccess) {
+  constexpr fuchsia_hardware_usb_request::VmoId kVmoId = 1;
+  constexpr size_t kSize = 16;
+  zx::vmo vmo;
+  ASSERT_EQ(zx::vmo::create(kSize, 0, &vmo), ZX_OK);
+  usb::FidlRequest req;
+  req.add_vmo_id(kVmoId, kSize);
+
+  size_t lookups = 0;
+  auto get_mapped =
+      [&](fuchsia_hardware_usb_request::VmoId vmo_id) -> zx::result<usb::internal::MappedVmo> {
+    if (vmo_id != kVmoId) {
+      return zx::error(ZX_ERR_NOT_FOUND);
+    }
+    zx_vaddr_t addr;
+    if (zx_status_t status =
+            zx::vmar::root_self()->map(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, 0, vmo, 0, kSize, &addr);
+        status != ZX_OK) {
+      return zx::error(status);
+    }
+    ++lookups;
+    return zx::ok(usb::internal::MappedVmo{
+        .addr = addr,
+        .size = kSize,
+        .owner = std::shared_ptr<int>(new int(0),
+                                      [addr](int* owner) {
+                                        delete owner;
+                                        EXPECT_EQ(zx::vmar::root_self()->unmap(addr, kSize), ZX_OK);
+                                      }),
+    });
+  };
+  // Expects that the helper call since |lookups_before| looked the mapping up once and released
+  // every owner it obtained.
+  auto expect_looked_up_and_released = [&](size_t lookups_before) {
+    EXPECT_EQ(lookups, lookups_before + 1u);
+    zx_info_vmo_t info = {};
+    ASSERT_EQ(vmo.get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr), ZX_OK);
+    EXPECT_EQ(info.num_mappings, 0u);
+  };
+
+  std::vector<uint8_t> src(kSize);
+  std::iota(src.begin(), src.end(), 1);
+  size_t lookups_before = lookups;
+  std::vector<size_t> copied = req.CopyTo(0, src.data(), src.size(), get_mapped);
+  ASSERT_EQ(copied.size(), 1u);
+  EXPECT_EQ(copied[0], kSize);
+  expect_looked_up_and_released(lookups_before);
+
+  std::vector<uint8_t> dst(kSize, 0);
+  lookups_before = lookups;
+  std::vector<size_t> read = req.CopyFrom(0, dst.data(), dst.size(), get_mapped);
+  ASSERT_EQ(read.size(), 1u);
+  EXPECT_EQ(dst, src);
+  expect_looked_up_and_released(lookups_before);
+
+  lookups_before = lookups;
+  EXPECT_EQ(req.CacheFlush(get_mapped), ZX_OK);
+  expect_looked_up_and_released(lookups_before);
+
+  lookups_before = lookups;
+  EXPECT_EQ(req.CacheFlushInvalidate(get_mapped), ZX_OK);
+  expect_looked_up_and_released(lookups_before);
+
+  // The cached variants must keep the mapping alive across both the cache maintenance pass and the
+  // copy, even though they look it up only once.
+  const std::vector<uint8_t> src2(kSize, 0xa5);
+  lookups_before = lookups;
+  ASSERT_TRUE(req.CachedCopyTo(0, src2.data(), src2.size(), get_mapped).is_ok());
+  expect_looked_up_and_released(lookups_before);
+
+  std::vector<uint8_t> dst2(kSize, 0);
+  lookups_before = lookups;
+  ASSERT_TRUE(req.CachedCopyFrom(0, dst2.data(), dst2.size(), get_mapped).is_ok());
+  EXPECT_EQ(dst2, src2);
+  expect_looked_up_and_released(lookups_before);
 }
 
 // Verifies offset slicing and byte boundary constraints on fixed-size VMO allocations.

@@ -152,6 +152,19 @@ class USB(affordance.Affordance):
             )
         return remaining
 
+    def _require_power_hub(
+        self, action: str
+    ) -> usb_power_hub_interface.UsbPowerHub:
+        """Returns the configured USB power hub or raises NotSupportedError."""
+        if self._power_hub is None:
+            raise errors.NotSupportedError(
+                f"Cannot {action} '{self._device_name}': "
+                "USB power hub is not configured. Either call "
+                "`usb.set_power_hub()` or ensure USB power hub details are "
+                "provided in the testbed config."
+            )
+        return self._power_hub
+
     def disconnect(
         self,
         timeout: float | None = _DEFAULT_USB_DISCONNECT_TIMEOUT_SECS,
@@ -170,19 +183,13 @@ class USB(affordance.Affordance):
             errors.NotSupportedError: If USB power hub is not configured.
             usb_errors.UsbError: If disconnecting USB fails or times out.
         """
-        if self._power_hub is None:
-            raise errors.NotSupportedError(
-                f"Cannot disconnect USB for '{self._device_name}': "
-                "USB power hub is not configured. Either call "
-                "`usb.set_power_hub()` or ensure USB power hub details are "
-                "provided in the testbed config."
-            )
+        power_hub = self._require_power_hub("disconnect USB for")
 
         _LOGGER.info("Disconnecting USB from %s...", self._device_name)
         start_time: float = time.monotonic()
         self.before_disconnect()
         try:
-            self._power_hub.power_off()
+            power_hub.power_off()
             remaining_timeout: float | None = self._get_remaining_timeout(
                 start_time=start_time, timeout=timeout, operation="disconnect"
             )
@@ -214,18 +221,12 @@ class USB(affordance.Affordance):
             errors.NotSupportedError: If USB power hub is not configured.
             usb_errors.UsbError: If connecting USB fails or times out.
         """
-        if self._power_hub is None:
-            raise errors.NotSupportedError(
-                f"Cannot connect USB to '{self._device_name}': "
-                "USB power hub is not configured. Either call "
-                "`usb.set_power_hub()` or ensure USB power hub details are "
-                "provided in the testbed config."
-            )
+        power_hub = self._require_power_hub("connect USB to")
 
         _LOGGER.info("Connecting USB to %s...", self._device_name)
         start_time: float = time.monotonic()
         try:
-            self._power_hub.power_on()
+            power_hub.power_on()
             remaining_timeout: float | None = self._get_remaining_timeout(
                 start_time=start_time, timeout=timeout, operation="connect"
             )
@@ -238,6 +239,42 @@ class USB(affordance.Affordance):
         ) as err:
             raise usb_errors.UsbError(
                 f"Failed to connect USB to '{self._device_name}'"
+            ) from err
+
+    def set_role(
+        self,
+        role: usb_power_hub_interface.UsbRole,
+    ) -> None:
+        """Sets the USB port role via the configured power hub.
+
+        Callers orchestrating transitions that drop the host USB link are
+        responsible for invoking `before_disconnect()` before leaving an active
+        debug/peripheral role and `after_connect()` after restoring
+        connectivity.
+
+        Args:
+            role: Target USB port role.
+
+        Raises:
+            errors.NotSupportedError: If USB power hub is not configured or
+                does not support USB role switching or the requested role.
+            usb_errors.UsbError: If setting the USB role fails.
+        """
+        power_hub = self._require_power_hub("set USB role for")
+
+        _LOGGER.info(
+            "Setting USB role to %s for %s...", role, self._device_name
+        )
+        try:
+            power_hub.set_usb_role(role)
+        except errors.NotSupportedError:
+            raise
+        except (
+            usb_power_hub_interface.UsbPowerHubError,
+            errors.HoneydewError,
+        ) as err:
+            raise usb_errors.UsbError(
+                f"Failed to set USB role to '{role}' for '{self._device_name}'"
             ) from err
 
     def before_disconnect(self) -> None:

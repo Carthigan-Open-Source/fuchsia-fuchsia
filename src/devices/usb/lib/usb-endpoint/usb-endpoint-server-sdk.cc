@@ -32,23 +32,16 @@ static const size_t kPageSize = zx_system_get_page_size();
 
 class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoint> {
  public:
-  explicit BindingProxy(EndpointServer* server) : server_(server) {}
+  BindingProxy(EndpointServer* server, uint64_t generation)
+      : server_(server), generation_(generation) {}
 
   // Permanently disables both FIDL request forwarding and OnUnbound() callback invocation.
   void Invalidate(zx_status_t close_epitaph) {
-    RejectRequests(close_epitaph);
-    active_->store(false, std::memory_order_release);
-  }
-
-  // Stops forwarding FIDL requests to |server_| while keeping active_ true so OnUnbound() still
-  // runs when a displaced legacy Connect() binding closes.
-  void RejectRequests(zx_status_t close_epitaph) {
     close_epitaph_.store(close_epitaph, std::memory_order_relaxed);
-    requests_allowed_.store(false, std::memory_order_release);
+    active_.store(false, std::memory_order_release);
   }
 
-  bool IsActive() const { return active_->load(std::memory_order_acquire); }
-  const std::shared_ptr<std::atomic<bool>>& active_token() const { return active_; }
+  bool IsActive() const { return active_.load(std::memory_order_acquire); }
 
   void GetInfo(GetInfoCompleter::Sync& completer) override {
     if (RejectIfInactive(completer)) {
@@ -84,7 +77,7 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
     if (RejectIfInactive(completer)) {
       return;
     }
-    usb::internal::ScopedOrigin origin_scope(active_);
+    usb::internal::ScopedOrigin origin_scope(generation_);
     server_->QueueRequests(request, completer);
   }
 
@@ -98,7 +91,7 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
  private:
   template <typename Completer>
   bool RejectIfInactive(Completer& completer) {
-    if (!requests_allowed_.load(std::memory_order_acquire)) {
+    if (!active_.load(std::memory_order_acquire)) {
       completer.Close(close_epitaph_.load(std::memory_order_relaxed));
       return true;
     }
@@ -106,18 +99,17 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
   }
 
   EndpointServer* const server_;
-  std::shared_ptr<std::atomic<bool>> active_ = std::make_shared<std::atomic<bool>>(true);
-  std::atomic<bool> requests_allowed_{true};
+  const uint64_t generation_;
+  std::atomic<bool> active_{true};
   std::atomic<zx_status_t> close_epitaph_{ZX_ERR_CANCELED};
 };
 
 // Tracks whether the current thread is inside a BindServer-dispatched virtual OnUnbound() call so
-// EndpointServer::OnUnbound() avoids wiping a replacement binding installed during unbind, or
-// letting a displaced legacy binding drain a newer binding's state.
+// EndpointServer::OnUnbound() avoids wiping a replacement binding installed during unbind.
 class EndpointServer::ScopedUnbinding {
  public:
-  ScopedUnbinding(const EndpointServer* server, bool is_legacy)
-      : entry_{.server = server, .is_legacy = is_legacy, .prev = current_} {
+  explicit ScopedUnbinding(const EndpointServer* server)
+      : entry_{.server = server, .prev = current_} {
     current_ = &entry_;
   }
   ~ScopedUnbinding() { current_ = entry_.prev; }
@@ -125,28 +117,20 @@ class EndpointServer::ScopedUnbinding {
   ScopedUnbinding(const ScopedUnbinding&) = delete;
   ScopedUnbinding& operator=(const ScopedUnbinding&) = delete;
 
-  static bool IsActiveFor(const EndpointServer* server) { return FindEntry(server) != nullptr; }
-
-  static bool IsLegacyFor(const EndpointServer* server) {
-    const Entry* entry = FindEntry(server);
-    return entry != nullptr && entry->is_legacy;
+  static bool IsActiveFor(const EndpointServer* server) {
+    for (const Entry* cur = current_; cur != nullptr; cur = cur->prev) {
+      if (cur->server == server) {
+        return true;
+      }
+    }
+    return false;
   }
 
  private:
   struct Entry {
     const EndpointServer* server;
-    bool is_legacy;
     Entry* prev;
   };
-
-  static const Entry* FindEntry(const EndpointServer* server) {
-    for (const Entry* cur = current_; cur != nullptr; cur = cur->prev) {
-      if (cur->server == server) {
-        return cur;
-      }
-    }
-    return nullptr;
-  }
 
   Entry entry_;
   static inline thread_local Entry* current_ = nullptr;
@@ -157,10 +141,12 @@ zx::result<std::vector<dma_buffer::PhysIter>> EndpointServer::get_iter(RequestVa
   std::vector<dma_buffer::PhysIter> iters;
   auto& fidl_request = std::get<usb::FidlRequest>(req);
   std::scoped_lock lock(lock_);
-  if (!IsOriginActiveLocked(fidl_request.origin_active())) {
+  if (!IsOriginActiveLocked(fidl_request.origin_generation())) {
     return zx::error(ZX_ERR_CANCELED);
   }
-  TagRequestLocked(fidl_request);
+  if (fidl_request.origin_generation() == 0) {
+    fidl_request.set_origin_generation(binding_generation_);
+  }
   if (!fidl_request->data().has_value()) {
     return zx::ok(std::move(iters));
   }
@@ -239,21 +225,7 @@ void EndpointServer::PruneExpiredInFlightVmosLocked() const {
                 [](const auto& entry) { return entry.second.expired(); });
 }
 
-std::map<frequest::VmoId, std::shared_ptr<EndpointServer::RegisteredVmo>>
-EndpointServer::TakeRegisteredVmosLocked() {
-  PruneExpiredInFlightVmosLocked();
-  for (const auto& [id, vmo] : registered_vmos_) {
-    ZX_DEBUG_ASSERT(total_pinned_bytes_ >= vmo->pinned_size);
-    total_pinned_bytes_ -= vmo->pinned_size;
-    if (vmo.use_count() > 1) {
-      unregistered_in_flight_vmos_.emplace_back(id, vmo);
-    }
-  }
-  return std::exchange(registered_vmos_, {});
-}
-
 void EndpointServer::RetireActiveBindingLocked() {
-  binding_replaced_ = true;
   binding_ref_.reset();
   if (active_proxy_) {
     active_proxy_->Invalidate(ZX_ERR_PEER_CLOSED);
@@ -261,33 +233,28 @@ void EndpointServer::RetireActiveBindingLocked() {
   active_proxy_.reset();
 }
 
-std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> EndpointServer::TakeAllBindingsLocked(
+std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> EndpointServer::TakeActiveBindingLocked(
     zx_status_t close_epitaph) {
-  if (binding_ref_.has_value() || !legacy_bindings_.empty()) {
-    binding_replaced_ = true;
-  }
-  std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> bindings;
+  std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> binding;
   if (binding_ref_.has_value()) {
-    bindings.push_back(std::move(*binding_ref_));
+    binding.emplace(std::move(*binding_ref_));
     binding_ref_.reset();
   }
   if (active_proxy_) {
     active_proxy_->Invalidate(close_epitaph);
     active_proxy_.reset();
   }
-  auto legacy_bindings = std::exchange(legacy_bindings_, {});
-  for (auto& legacy : legacy_bindings) {
-    if (legacy.proxy) {
-      legacy.proxy->Invalidate(close_epitaph);
-    }
-    bindings.push_back(std::move(legacy.binding_ref));
-  }
-  return bindings;
+  return binding;
 }
 
 void EndpointServer::BindServerLocked(async_dispatcher_t* dispatcher,
                                       fidl::ServerEnd<fendpoint::Endpoint> server_end) {
-  auto proxy = std::make_shared<BindingProxy>(this);
+  static std::atomic<uint64_t> next_generation{1};
+  binding_generation_ = next_generation.fetch_add(1, std::memory_order_relaxed);
+  if (initial_generation_ == 0) {
+    initial_generation_ = binding_generation_;
+  }
+  auto proxy = std::make_shared<BindingProxy>(this, binding_generation_);
   active_proxy_ = proxy;
   binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server_end), std::move(proxy),
                                         [this](BindingProxy* binding_proxy, fidl::UnbindInfo info,
@@ -298,30 +265,15 @@ void EndpointServer::BindServerLocked(async_dispatcher_t* dispatcher,
                                           if (!binding_proxy->IsActive()) {
                                             return;
                                           }
-                                          std::optional<LegacyBinding> retired_legacy;
-                                          bool is_legacy = false;
                                           {
                                             std::scoped_lock lock(lock_);
                                             if (!binding_proxy->IsActive()) {
                                               return;
                                             }
-                                            if (active_proxy_.get() == binding_proxy) {
-                                              RetireActiveBindingLocked();
-                                            } else {
-                                              is_legacy = true;
-                                              binding_proxy->Invalidate(ZX_ERR_PEER_CLOSED);
-                                              for (auto it = legacy_bindings_.begin();
-                                                   it != legacy_bindings_.end(); ++it) {
-                                                if (it->proxy.get() == binding_proxy) {
-                                                  retired_legacy.emplace(std::move(*it));
-                                                  legacy_bindings_.erase(it);
-                                                  break;
-                                                }
-                                              }
-                                            }
+                                            ZX_DEBUG_ASSERT(active_proxy_.get() == binding_proxy);
+                                            RetireActiveBindingLocked();
                                           }
-                                          retired_legacy.reset();
-                                          ScopedUnbinding unbinding_scope(this, is_legacy);
+                                          ScopedUnbinding unbinding_scope(this);
                                           OnUnbound(info, std::move(se));
                                         }));
 }
@@ -368,26 +320,9 @@ void EndpointServer::QuarantineRegisteredVmosLocked() {
 
 void EndpointServer::Connect(async_dispatcher_t* dispatcher,
                              fidl::ServerEnd<fendpoint::Endpoint> server_end) {
-  std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> old_vmos;
-  {
-    std::scoped_lock lock(lock_);
-    completions_.clear();
-    if (binding_ref_.has_value()) {
-      ZX_DEBUG_ASSERT(active_proxy_ != nullptr);
-      fdf::warn("EndpointServer ep(0x{:02x}) Connect() called with an active binding", ep_addr_);
-      binding_replaced_ = true;
-      active_proxy_->RejectRequests(ZX_ERR_PEER_CLOSED);
-      legacy_bindings_.push_back(LegacyBinding{
-          .proxy = std::move(active_proxy_),
-          .binding_ref = std::move(*binding_ref_),
-      });
-      binding_ref_.reset();
-    } else {
-      ZX_DEBUG_ASSERT(active_proxy_ == nullptr);
-    }
-    old_vmos = TakeRegisteredVmosLocked();
-    BindServerLocked(dispatcher, std::move(server_end));
-  }
+  zx_status_t status = TryConnect(dispatcher, std::move(server_end));
+  ZX_ASSERT_MSG(status == ZX_OK, "EndpointServer ep(0x%02x) Connect() failed: %s", ep_addr_,
+                zx_status_get_string(status));
 }
 
 zx_status_t EndpointServer::TryConnect(async_dispatcher_t* dispatcher,
@@ -409,16 +344,16 @@ zx_status_t EndpointServer::TryConnect(async_dispatcher_t* dispatcher,
 }
 
 void EndpointServer::Disconnect(zx_status_t close_epitaph) {
-  std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> old_bindings;
+  std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> old_binding;
   std::vector<fendpoint::Completion> stale_completions;
   {
     std::scoped_lock lock(lock_);
-    old_bindings = TakeAllBindingsLocked(close_epitaph);
+    old_binding = TakeActiveBindingLocked(close_epitaph);
     stale_completions = std::exchange(completions_, {});
     QuarantineRegisteredVmosLocked();
   }
-  for (auto& binding : old_bindings) {
-    binding.Close(close_epitaph);
+  if (old_binding.has_value()) {
+    old_binding->Close(close_epitaph);
   }
 }
 
@@ -478,9 +413,6 @@ void SendCompletionsBatch(const Target& target, std::vector<fendpoint::Completio
 
 void EndpointServer::OnUnbound(fidl::UnbindInfo info,
                                fidl::ServerEnd<fendpoint::Endpoint> server_end) {
-  if (ScopedUnbinding::IsLegacyFor(this)) {
-    return;
-  }
   const bool is_unbinding = ScopedUnbinding::IsActiveFor(this);
   const bool unpin_vmos = !HasPendingRequests();
   std::vector<fendpoint::Completion> completions;
@@ -698,12 +630,12 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
   auto& req = std::get<usb::FidlRequest>(request);
 
   const bool defer_completion = req->defer_completion().value_or(false);
-  auto origin_active = req.origin_active();
+  const uint64_t origin_generation = req.origin_generation();
   auto fidl_req = req.take_request();
 
   {
     std::scoped_lock lock(lock_);
-    if (!binding_ref_ || !IsOriginActiveLocked(origin_active)) {
+    if (!binding_ref_ || !IsOriginActiveLocked(origin_generation)) {
       return;
     }
     completions_.emplace_back(std::move(
@@ -716,29 +648,15 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
   SendCompletions();
 }
 
-bool EndpointServer::IsOriginActiveLocked(
-    const std::shared_ptr<const std::atomic<bool>>& origin_active) const {
-  if (!origin_active) {
-    if (!binding_replaced_) {
-      return true;
-    }
-    const auto& scoped_origin = usb::internal::ScopedOrigin::Current();
-    return scoped_origin && active_proxy_ &&
-           scoped_origin.get() == active_proxy_->active_token().get();
+bool EndpointServer::IsOriginActiveLocked(uint64_t origin_generation) const {
+  if (!binding_ref_.has_value()) {
+    return false;
   }
-  return origin_active->load(std::memory_order_acquire) && active_proxy_ &&
-         origin_active.get() == active_proxy_->active_token().get();
-}
-
-void EndpointServer::TagRequest(usb::FidlRequest& request) const {
-  std::scoped_lock lock(lock_);
-  TagRequestLocked(request);
-}
-
-void EndpointServer::TagRequestLocked(usb::FidlRequest& request) const {
-  if (!request.origin_active() && active_proxy_ && IsOriginActiveLocked(nullptr)) {
-    request.set_origin_active(active_proxy_->active_token());
+  if (origin_generation == 0) {
+    return binding_generation_ == initial_generation_ ||
+           usb::internal::ScopedOrigin::Current() == binding_generation_;
   }
+  return origin_generation == binding_generation_;
 }
 
 void EndpointServer::SendCompletions() {
@@ -766,19 +684,19 @@ std::vector<EndpointServer::VmoInfo> EndpointServer::GetRegisteredVmosInfo() con
 }
 
 EndpointServer::~EndpointServer() {
-  std::vector<fidl::ServerBindingRef<fendpoint::Endpoint>> bindings;
+  std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> binding;
   std::map<frequest::VmoId, std::shared_ptr<RegisteredVmo>> vmos;
   std::vector<std::pair<frequest::VmoId, std::shared_ptr<RegisteredVmo>>> deferred_vmos;
   {
     std::scoped_lock lock(lock_);
-    bindings = TakeAllBindingsLocked(ZX_ERR_PEER_CLOSED);
+    binding = TakeActiveBindingLocked(ZX_ERR_PEER_CLOSED);
     completions_.clear();
     vmos = std::exchange(registered_vmos_, {});
     deferred_vmos = std::exchange(deferred_unpin_vmos_, {});
     total_pinned_bytes_ = 0;
   }
-  for (auto& binding : bindings) {
-    binding.Unbind();
+  if (binding.has_value()) {
+    binding->Unbind();
   }
 }
 

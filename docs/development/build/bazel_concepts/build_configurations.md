@@ -303,8 +303,6 @@ INFO: Displaying config with id 20222e2616387f00ae3814d79f82a650829d1aea962d558e
 436
 ```
 
-Link to the real output here.
-
 Note that in practice, each configuration is _a set of dictionaries_, each one
 covering a specific topic. These are called _fragments_, and
 [only a few of them][bazel-fragments] can be accessed directly from Starlark:
@@ -320,6 +318,64 @@ FragmentOptions com.google.devtools.build.lib.bazel.rules.BazelRuleClassProvider
 FragmentOptions com.google.devtools.build.lib.bazel.rules.python.BazelPythonConfiguration$Options {
 FragmentOptions com.google.devtools.build.lib.rules.android.AndroidConfiguration$Options {
 ```
+
+# How Fuchsia maps GN toolchains and variants to Bazel configurations
+
+In the Fuchsia build, Generate Ninja (GN) evaluates build files imperatively
+across multiple `toolchain()` contexts (e.g. host tools, target platform
+binaries, Software Development Kit (SDK) tools, and variant toolchains such as
+AddressSanitizer (ASan) or coverage). Bazel achieves equivalent behavior by
+combining platforms, compilation modes, toolchain feature flags, and Starlark
+transitions:
+
+1. **Target Platforms**:
+
+    - Bazel evaluates host artifacts under `//build/bazel/platforms:host`
+      (aliasing `//build/bazel/platforms:linux_x64` or `linux_arm64`).
+    - Fuchsia platform artifacts target
+      `//build/bazel/platforms:fuchsia_platform_x64`,
+      `fuchsia_platform_arm64`, or `fuchsia_platform_riscv64`.
+    - In-tree Fuchsia SDK artifacts target
+      `//build/bazel/platforms:fuchsia_sdk_x64`, `fuchsia_sdk_arm64`, or
+      `fuchsia_sdk_riscv64`.
+
+2. **Compilation Modes**:
+
+    - `optimize = "debug"` maps to `--compilation_mode=dbg`.
+    - `debug` mode (`is_debug = true`, default `optimize = "none"`) and
+      `sanitizer` mode (`optimize = "sanitizer"`), along with `minimal`,
+      `coverage`, and `profile`, map to `--compilation_mode=fastbuild`.
+    - `balanced` mode (`fuchsia_optimize = "size_thinlto_clang"`,
+      `host_optimize = "size"`) and `release` mode
+      (`fuchsia_optimize = "size_lto"`, `host_optimize = "size"`), along with
+      `moderate` and `speed` variants, map to `--compilation_mode=opt`.
+
+3. **Variants and Variant Features**:
+
+    - `//build/bazel/config/bazel_args.gni` propagates GN `toolchain_variant.tags`
+      and `toolchain_variant.configs` (for variants such as `asan`, `hwasan`,
+      `ubsan`, `coverage`, `profile`, `thinlto`, and `lto-cfi`) to Bazel via
+      `--@fuchsia_rules_common//build_flags:enabled_features`.
+    - Cycle-free `feature_flag()` targets in
+      `//build/bazel/config/variant_features/` evaluate these features and
+      expose them to `select()` statements without causing dependency cycles
+      against C++ toolchains.
+    - C/C++ variant compile/link flags live in `cc_toolchain` features
+      (`sanitizer.bzl` / `toolchain_utils.bzl`), while `//build/config/BUILD.bazel`
+      declares Rust variant flags and executable runtime dependencies with
+      `build_flags()` and `extra_linker_flags()`, wiring them into
+      `//build/config:default_variant_build_flags` and
+      `//build/config:default_variant_executable_deps`.
+
+4. **Starlark Transitions**:
+   - When a specific binary or test must opt out of instrumentation or variant
+     toolchains (such as bootloaders, compatibility tests, or uninstrumented
+     companion binaries), target wrapper macros (`fx_cc_binary`)
+     apply Starlark transitions using `disable_instrumentation` or
+     `transitive_features` from `@fuchsia_rules_common//:transition_utils.bzl`.
+   - The transition modifies `--features` across the target and its dependency
+     subtree, producing an isolated configuration with consistent compilation
+     and linking flags.
 
 [bazel-example-project]: https://github.com/digit-google/bazel-experiments/tree/main/pic-vs-pie/transitions-5
 [bazel-fragments]: https://bazel.build/rules/lib/starlark-configuration-fragment

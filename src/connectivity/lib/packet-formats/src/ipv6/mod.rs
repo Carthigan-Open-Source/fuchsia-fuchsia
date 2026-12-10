@@ -30,7 +30,6 @@ use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Ref, SplitByteSlice, SplitByteSliceMut, Unaligned,
 };
 
-use crate::TRANSPORT_HEADER_MAX_SIZE;
 use crate::error::{IpParseErrorAction, IpParseResult, Ipv6ParseError, ParseError};
 use crate::icmp::Icmpv6ParameterProblemCode;
 use crate::ip::{
@@ -41,6 +40,7 @@ use crate::ip::{
 use crate::ipv4::{HDR_PREFIX_LEN, Ipv4PacketBuilder};
 use crate::ipv6::ext_hdrs::ExtensionHeaderOptionAction;
 use crate::tcp::{TcpParseArgs, TcpSegment};
+use crate::transport::TRANSPORT_HEADER_MAX_SIZE;
 use crate::udp::{UdpPacket, UdpParseArgs};
 
 use ext_hdrs::{

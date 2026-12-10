@@ -54,6 +54,7 @@ pub struct StartAction {
     start_reason: StartReason,
     execution_controller_task: Option<controller::ExecutionControllerTask>,
     incoming: IncomingCapabilities,
+    started_sender: Option<oneshot::Sender<()>>,
     abort_handle: AbortHandle,
     abortable_scope: AbortableScope,
 }
@@ -65,7 +66,26 @@ impl StartAction {
         incoming: IncomingCapabilities,
     ) -> Self {
         let (abortable_scope, abort_handle) = AbortableScope::new();
-        Self { start_reason, execution_controller_task, incoming, abort_handle, abortable_scope }
+        Self {
+            start_reason,
+            execution_controller_task,
+            incoming,
+            started_sender: None,
+            abort_handle,
+            abortable_scope,
+        }
+    }
+
+    /// Sets a sender that is sent a message when this action starts the component.
+    ///
+    /// The sender is dropped without being sent anything if this action does not start the
+    /// component. This happens if the action fails, if the component is already started when the
+    /// action runs, or if the action is deduplicated with a start action that's already registered
+    /// on the component (in which case this action never runs). When this happens the
+    /// `execution_controller_task` and `incoming` capabilities given to this action are discarded.
+    pub fn with_started_sender(mut self, started_sender: oneshot::Sender<()>) -> Self {
+        self.started_sender = Some(started_sender);
+        self
     }
 }
 
@@ -77,6 +97,7 @@ impl Action for StartAction {
             &self.start_reason,
             self.execution_controller_task,
             self.incoming,
+            self.started_sender,
             self.abortable_scope,
         )
         .await
@@ -99,6 +120,7 @@ struct StartContext {
     encoded_config: Option<fmem::Data>,
     start_reason: StartReason,
     execution_controller_task: Option<controller::ExecutionControllerTask>,
+    started_sender: Option<oneshot::Sender<()>>,
 }
 
 fn open_protocols_with_numbered_handle(
@@ -213,6 +235,7 @@ async fn do_start(
     start_reason: &StartReason,
     execution_controller_task: Option<controller::ExecutionControllerTask>,
     mut incoming: IncomingCapabilities,
+    started_sender: Option<oneshot::Sender<()>>,
     abortable_scope: AbortableScope,
 ) -> Result<(), StartActionError> {
     let start_reason_str = start_reason.as_str();
@@ -410,6 +433,7 @@ async fn do_start(
         encoded_config,
         start_reason: start_reason.clone(),
         execution_controller_task,
+        started_sender,
     };
 
     start_component(&component, decl.as_ref(), start_context).await
@@ -500,6 +524,7 @@ async fn start_component(
             encoded_config,
             start_reason,
             execution_controller_task,
+            started_sender,
         } = start_context;
 
         let program = if let Some(runner) = runner {
@@ -561,6 +586,11 @@ async fn start_component(
             InstanceState::Resolved(resolved) => InstanceState::Started(resolved, started),
             other_state => panic!("starting an unresolved component: {:?}", other_state),
         });
+
+        if let Some(started_sender) = started_sender {
+            // The receiver may have been dropped, which is fine.
+            let _ = started_sender.send(());
+        }
     }
 
     // Dispatch Started and DebugStarted events outside of the state lock, but under the
@@ -1326,5 +1356,57 @@ mod tests {
 
         let m = Moniker::try_from(["TEST_CHILD_NAME"]).unwrap();
         assert_matches!(should_return_early(&*child.lock_state().await, &m), Some(Ok(())));
+    }
+
+    #[fuchsia::test]
+    async fn started_sender_is_notified_only_if_action_starts_component() {
+        let (_test_harness, child) = build_tree_with_single_child(TEST_CHILD_NAME).await;
+
+        let (started_sender, mut started_receiver) = oneshot::channel();
+        ActionsManager::register(
+            child.clone(),
+            StartAction::new(StartReason::Debug, None, IncomingCapabilities::default())
+                .with_started_sender(started_sender),
+        )
+        .await
+        .expect("failed to start child");
+        assert_eq!(started_receiver.try_recv(), Ok(Some(())));
+
+        // The child is already started, so this action succeeds without starting it.
+        let (started_sender, mut started_receiver) = oneshot::channel();
+        ActionsManager::register(
+            child.clone(),
+            StartAction::new(StartReason::Debug, None, IncomingCapabilities::default())
+                .with_started_sender(started_sender),
+        )
+        .await
+        .expect("failed to start child");
+        assert_eq!(started_receiver.try_recv(), Err(oneshot::Canceled));
+    }
+
+    #[fuchsia::test]
+    async fn start_exclusive_when_already_started() {
+        let (_test_harness, child) = build_tree_with_single_child(TEST_CHILD_NAME).await;
+
+        child
+            .start_exclusive(&StartReason::Debug, None, IncomingCapabilities::default())
+            .await
+            .expect("failed to start child");
+        assert!(child.is_started().await);
+
+        assert_matches!(
+            child
+                .start_exclusive(&StartReason::Debug, None, IncomingCapabilities::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ActionErrorKind::StartError { err: StartActionError::InstanceAlreadyStarted { .. } }
+        );
+
+        // Unlike `start_exclusive`, `start` succeeds if the child is already started.
+        child
+            .start(&StartReason::Debug, None, IncomingCapabilities::default())
+            .await
+            .expect("failed to start child");
     }
 }

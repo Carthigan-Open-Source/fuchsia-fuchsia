@@ -38,7 +38,7 @@ flowchart TD
     three["`**Processing**
           Endpoint Server (HCI or DCI driver) processes requests and transfers data over physical hardware.`"]
     four["`**Completion**
-         Endpoint Server sends vectorized OnCompletion FIDL event. EndpointClient invalidates cache (CacheFlushInvalidate()) and returns requests back to pool via PutRequest().`"]
+         Endpoint Server sends vectorized OnCompletion FIDL event. The driver's completion callback invalidates cache (CacheFlushInvalidate()) and returns requests back to pool via PutRequest().`"]
     five["`**Teardown / Cancellation**
          Driver cancels pending requests via CancelAll() and releases endpoint resources via ep_client.Close().`"]
     one --> two --> three --> four --> five
@@ -65,7 +65,8 @@ registered VMOs are automatically unregistered and their mapped virtual addresse
 ## 2. Submission & Cache Management
 
 Requests are submitted to an endpoint queue using the `QueueRequests` FIDL method (or via
-`usb::EndpointClient::operator->()`).
+`usb::EndpointClient::QueueRequests()`, `QueueRequest()`, or `QueueFreeRequest()` for pooled
+requests).
 
 ### Cache Maintenance Obligations
 
@@ -89,13 +90,13 @@ vectorized FIDL event:
 
 ```fidl
 strict -> OnCompletion(resource struct {
-    completion vector<Completion>:REQUEST_MAX;
+    completion vector<Completion>:MAX_COMPLETIONS_PER_EVENT;
 });
 ```
 
 Each [`Completion`][endpoint-fidl] table contains:
 *   `request`: The completed `fuchsia.hardware.usb.request.Request`.
-*   `status`: Transfer completion status code (`zx.Status`).
+*   `status`: Transfer completion status code (`zx.Result`).
 *   `transfer_size`: Total bytes successfully transferred.
 *   `wake_lease`: Optional wake eventpair if the transfer brought system out of suspend.
 
@@ -110,8 +111,9 @@ Drivers can cancel outstanding transfer requests by invoking `CancelAll()` on th
 All pending transfers are completed asynchronously with `ZX_ERR_CANCELED` status and returned to
 the caller.
 
-During driver unbind or teardown, the driver must close endpoint clients using `ep_client.Close()`
-to safely cancel pending transfers, unregister VMOs, and unbind FIDL event listeners.
+During driver unbind or teardown, the driver must cancel pending transfers with `CancelAll()` and
+then close endpoint clients using `ep_client.Close()` to unmap pooled VMOs and unbind FIDL event
+listeners (closing the channel triggers server-side VMO unregistration).
 
 ---
 
@@ -122,23 +124,22 @@ and `usb::FidlRequest`:
 
 ```cpp
 #include <fidl/fuchsia.hardware.usb.endpoint/cpp/fidl.h>
-#include <fidl/fuchsia.hardware.usb.function/cpp/fidl.h>
-#include <lib/driver/component/cpp/driver_base.h>
+#include <fidl/fuchsia.hardware.usb/cpp/fidl.h>
+#include <lib/driver/component/cpp/driver_base2.h>
 #include <usb-endpoint/usb-endpoint-client.h>
 #include <usb/request-fidl.h>
 
-class SampleUsbDriver : public fdf::DriverBase {
+class SampleUsbDriver : public fdf::DriverBase2 {
  public:
-  SampleUsbDriver(fdf::DriverStartArgs start_args,
-                  fdf::UnownedSynchronizedDispatcher dispatcher)
-      : DriverBase("SampleUsbDriver", std::move(start_args), std::move(dispatcher)),
+  SampleUsbDriver()
+      : DriverBase2("SampleUsbDriver"),
         bulk_in_ep_(usb::EndpointType::BULK, this,
                     std::mem_fn(&SampleUsbDriver::OnBulkInComplete)) {}
 
-  zx::result<> Start() override {
+  zx::result<> Start(fdf::DriverContext context) override {
     // 1. Connect and initialize endpoint client channel
     uint8_t ep_addr = 0x81;  // IN bulk endpoint address
-    zx_status_t status = bulk_in_ep_.Init(ep_addr, function_client_, dispatcher());
+    zx_status_t status = bulk_in_ep_.Init(ep_addr, usb_client_, dispatcher());
     if (status != ZX_OK) {
       return zx::error(status);
     }
@@ -156,26 +157,29 @@ class SampleUsbDriver : public fdf::DriverBase {
     return zx::ok();
   }
 
-  void PrepareStop(fdf::PrepareStopCompleter completer) override {
+  void Stop(fdf::StopCompleter completer) override {
     // Graceful cancellation and teardown during driver stop
-    bulk_in_ep_.Close();
-    completer(zx::ok());
+    stopping_ = true;
+    bulk_in_ep_->CancelAll().Then(
+        [this, completer = std::move(completer)](auto&) mutable {
+          bulk_in_ep_.Close();
+          completer(zx::ok());
+        });
   }
 
  private:
   void QueueBulkInRequests() {
-    std::vector<fuchsia_hardware_usb_request::Request> reqs;
+    std::vector<usb::FidlRequest> reqs;
 
     while (!bulk_in_ep_.RequestsEmpty()) {
       auto fidl_req = bulk_in_ep_.GetRequest();
       if (!fidl_req) break;
 
-      // Extract raw request object for FIDL transmission
-      reqs.push_back(fidl_req->take_request());
+      reqs.push_back(std::move(*fidl_req));
     }
 
     if (!reqs.empty()) {
-      auto result = bulk_in_ep_->QueueRequests(std::move(reqs));
+      auto result = bulk_in_ep_.QueueRequests(std::move(reqs));
       if (!result.ok()) {
         fdf::error("Failed to queue endpoint requests: {}", result.FormatDescription());
       }
@@ -188,9 +192,9 @@ class SampleUsbDriver : public fdf::DriverBase {
       zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
       uint64_t bytes_transferred = completion.transfer_size().value_or(0);
 
-      if (status == ZX_OK) {
-        usb::FidlRequest fidl_req(std::move(completion.request().value()));
+      usb::FidlRequest fidl_req(std::move(completion.request().value()));
 
+      if (status == ZX_OK) {
         // Invalidate CPU cache after inbound read transfer
         fidl_req.CacheFlushInvalidate(bulk_in_ep_.GetMapped());
 
@@ -198,21 +202,26 @@ class SampleUsbDriver : public fdf::DriverBase {
         std::vector<uint8_t> buffer(bytes_transferred);
         fidl_req.CopyFrom(0, buffer.data(), bytes_transferred, bulk_in_ep_.GetMapped());
         ProcessData(buffer);
-
-        // Recycle request back to free pool
-        bulk_in_ep_.PutRequest(std::move(fidl_req));
+      } else if (status == ZX_ERR_CANCELED || status == ZX_ERR_IO_NOT_PRESENT) {
+        stopping_ = true;
       }
+
+      // Recycle request back to free pool
+      bulk_in_ep_.PutRequest(std::move(fidl_req));
     }
 
     // Re-queue available requests to keep pipeline filled
-    QueueBulkInRequests();
+    if (!stopping_) {
+      QueueBulkInRequests();
+    }
   }
 
   void ProcessData(const std::vector<uint8_t>& data) {
     // Process received packet...
   }
 
-  fidl::ClientEnd<fuchsia_hardware_usb_function::UsbFunction> function_client_;
+  bool stopping_ = false;
+  fidl::ClientEnd<fuchsia_hardware_usb::Usb> usb_client_;
   usb::EndpointClient<SampleUsbDriver> bulk_in_ep_;
 };
 ```
@@ -224,7 +233,7 @@ class SampleUsbDriver : public fdf::DriverBase {
 ### Host Stack (HCI)
 
 ```
-xHCI Host Controller -> USB Bus -> USB Core Device Driver -> Class Driver (e.g. usb-audio, usb-hid)
+xHCI Host Controller -> USB Bus -> [USB Composite] -> Class Driver (e.g. usb-audio, usb-hid)
 ```
 
 ### Peripheral Stack (DCI)

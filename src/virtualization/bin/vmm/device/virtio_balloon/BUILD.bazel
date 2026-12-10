@@ -60,7 +60,6 @@ rustc_test(
 fx_unittest_package(
     name = "virtio_balloon_unittests",
     unit_tests = [":virtio_balloon_bin_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )
 
 fx_packaged_binary(

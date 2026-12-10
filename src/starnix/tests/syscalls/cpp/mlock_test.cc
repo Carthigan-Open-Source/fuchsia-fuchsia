@@ -26,6 +26,10 @@
 #define MLOCK_ONFAULT 0x01
 #endif
 
+#ifndef MREMAP_DONTUNMAP
+#define MREMAP_DONTUNMAP 4
+#endif
+
 // Whether the container is configured to never populate memory on mlock().
 #ifdef MLOCK_ALWAYS_ONFAULT
 constexpr bool kMlockAlwaysOnFault = true;
@@ -54,20 +58,98 @@ class MlockProcTest : public ProcTestBase {
     return mapping->rss * 1024;
   }
 
-  // Maps `size` bytes of read-write private anonymous memory between two PROT_NONE guard pages,
-  // so that its /proc/self/smaps entry is not merged with neighboring mappings. Returns the start
-  // of the read-write memory in `start`.
-  static fit::result<int, test_helper::ScopedMMap> MapIsolated(size_t size, uint8_t** start) {
+  // Reserves `[guard, mapping(initial_size), free(free_size), guard]` and maps `mapping` with
+  // `prot`, `flags`, and `fd`, leaving `free_size` unmapped immediately after it for in-place
+  // `mremap()` growth. Returns the start of `mapping` in `*start`.
+  static fit::result<int, test_helper::ScopedMMap> MapWithFreeSpace(size_t initial_size,
+                                                                    size_t free_size, int prot,
+                                                                    int flags, int fd,
+                                                                    uint8_t** start) {
     const size_t page_size = sysconf(_SC_PAGE_SIZE);
-    auto mapping = test_helper::ScopedMMap::MMapAnon(size + 2 * page_size, PROT_NONE);
-    if (mapping.is_error()) {
-      return mapping;
+    const size_t total = page_size + initial_size + free_size + page_size;
+    auto reservation = test_helper::ScopedMMap::MMapAnon(total, PROT_NONE);
+    if (reservation.is_error()) {
+      return reservation;
     }
-    *start = mapping->as<uint8_t>() + page_size;
-    if (mprotect(*start, size, PROT_READ | PROT_WRITE) != 0) {
+    *start = reservation->as<uint8_t>() + page_size;
+    if (munmap(*start, initial_size + free_size) != 0) {
       return fit::error(errno);
     }
-    return mapping;
+    if (mmap(*start, initial_size, prot, flags | MAP_FIXED, fd, 0) == MAP_FAILED) {
+      return fit::error(errno);
+    }
+    return reservation;
+  }
+
+  // Maps `size` bytes between two PROT_NONE guard pages so its /proc/self/smaps entry is not
+  // merged with neighboring mappings. Returns the start of the mapping in `start`.
+  static fit::result<int, test_helper::ScopedMMap> MapIsolated(size_t size, uint8_t** start,
+                                                               int prot = PROT_READ | PROT_WRITE,
+                                                               int flags = MAP_PRIVATE |
+                                                                           MAP_ANONYMOUS,
+                                                               int fd = -1) {
+    return MapWithFreeSpace(size, 0, prot, flags, fd, start);
+  }
+
+  // Wraps `mremap(2)` in a `fit::result`, always passing a 5th argument when `MREMAP_FIXED` or
+  // `MREMAP_DONTUNMAP` is set so glibc's variadic wrapper never reads an uninitialized argument.
+  static fit::result<int, void*> Mremap(void* old_addr, size_t old_size, size_t new_size, int flags,
+                                        void* new_addr = nullptr) {
+    void* rv = (flags & (MREMAP_FIXED | MREMAP_DONTUNMAP))
+                   ? mremap(old_addr, old_size, new_size, flags, new_addr)
+                   : mremap(old_addr, old_size, new_size, flags);
+    if (rv == MAP_FAILED) {
+      return fit::error(errno);
+    }
+    return fit::ok(rv);
+  }
+
+  ::testing::AssertionResult ExpectMappingLocked(
+      const volatile void* addr, bool expected_locked = true,
+      std::optional<size_t> expected_size = std::nullopt) const {
+    auto smap = FindMemoryMappingExt(addr);
+    if (!smap.has_value()) {
+      return ::testing::AssertionFailure() << "no mapping at " << addr;
+    }
+    if (expected_size.has_value() && smap->end - smap->start != *expected_size) {
+      return ::testing::AssertionFailure() << "expected mapping size " << *expected_size << ", got "
+                                           << (smap->end - smap->start) << " (" << *smap << ")";
+    }
+    if (smap->ContainsFlag("lo") != expected_locked) {
+      return ::testing::AssertionFailure()
+             << "expected VmFlags 'lo' " << (expected_locked ? "present" : "absent") << " ("
+             << *smap << ")";
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  // Runs `fn(page_size, child_rlim)` in a forked child without `CAP_IPC_LOCK` after setting
+  // `RLIMIT_MEMLOCK` to `initial_pages * page_size` (with `rlim_max` at least
+  // `required_pages * page_size`), or skips if the parent cannot raise `rlim_max` that high.
+  template <typename Fn>
+  void RunWithoutCapIpcLock(size_t required_pages, size_t initial_pages, Fn&& fn) {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+    struct rlimit rlim;
+    ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    if (rlim.rlim_max < required_pages * page_size &&
+        !test_helper::HasCapabilityEffective(CAP_SYS_RESOURCE)) {
+      GTEST_SKIP() << "RLIMIT_MEMLOCK max too small";
+    }
+
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess(
+        [page_size, required_pages, initial_pages, rlim, fn = std::forward<Fn>(fn)] {
+          struct rlimit child_rlim = {
+              .rlim_cur = initial_pages * page_size,
+              .rlim_max = std::max<rlim_t>(rlim.rlim_max, required_pages * page_size),
+          };
+          ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &child_rlim), SyscallSucceeds());
+          test_helper::UnsetCapabilityEffective(CAP_IPC_LOCK);
+          ASSERT_FALSE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+
+          fn(page_size, child_rlim);
+        });
+    ASSERT_TRUE(helper.WaitForChildren());
   }
 
   std::optional<size_t> GetVmLckInKb() const { return GetStatusFieldInKb("VmLck"); }
@@ -708,3 +790,386 @@ INSTANTIATE_TEST_SUITE_P(
       name += file_backed ? "_File" : "_Anon";
       return name;
     });
+
+TEST_F(MlockProcTest, MremapGrowLockedExceedingRlimitFailsWithEagain) {
+  RunWithoutCapIpcLock(1, 1, [this](size_t page_size, struct rlimit rlim) {
+    uint8_t* start;
+    auto reservation = MapWithFreeSpace(page_size, 2 * page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, &start);
+    ASSERT_THAT(reservation, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size), SyscallSucceeds());
+    auto vmlck_before = GetVmLckInKb();
+    ASSERT_NE(vmlck_before, std::nullopt);
+
+    // In-place growth exceeding RLIMIT_MEMLOCK fails with EAGAIN.
+    EXPECT_THAT(Mremap(start, page_size, 2 * page_size, 0), SyscallResultIsErrno(EAGAIN));
+    EXPECT_EQ(GetVmLckInKb(), vmlck_before);
+
+    // When RLIMIT_MEMLOCK is 0, mremap() still returns EAGAIN (not EPERM).
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = rlim.rlim_max};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+    EXPECT_THAT(Mremap(start, page_size, 2 * page_size, 0), SyscallResultIsErrno(EAGAIN));
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    // Block in-place growth; both non-moving (preceding ENOMEM) and moving growth fail with EAGAIN.
+    ASSERT_EQ(mmap(start + page_size, page_size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                   -1, 0),
+              start + page_size);
+    EXPECT_THAT(Mremap(start, page_size, 2 * page_size, 0), SyscallResultIsErrno(EAGAIN));
+    EXPECT_THAT(Mremap(start, page_size, 2 * page_size, MREMAP_MAYMOVE),
+                SyscallResultIsErrno(EAGAIN));
+
+    // MREMAP_FIXED growth exceeding RLIMIT_MEMLOCK fails with EAGAIN.
+    auto dst = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE);
+    ASSERT_THAT(dst, SyscallResultIsOk());
+    EXPECT_THAT(
+        Mremap(start, page_size, 2 * page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst->mapping()),
+        SyscallResultIsErrno(EAGAIN));
+
+    // Growing an MLOCK_ONFAULT mapping past RLIMIT_MEMLOCK also fails with EAGAIN.
+    ASSERT_THAT(munlock(start, page_size), SyscallSucceeds());
+    ASSERT_THAT(syscall(SYS_mlock2, start, page_size, MLOCK_ONFAULT), SyscallSucceeds());
+    EXPECT_THAT(Mremap(start, page_size, 2 * page_size, MREMAP_MAYMOVE),
+                SyscallResultIsErrno(EAGAIN));
+    EXPECT_EQ(GetVmLckInKb(), vmlck_before);
+  });
+}
+
+TEST_F(MlockProcTest, MremapGrowLockedWithinRlimitSucceeds) {
+  RunWithoutCapIpcLock(4, 4, [this](size_t page_size, struct rlimit) {
+    uint8_t* start;
+    auto reservation = MapWithFreeSpace(page_size, 3 * page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, &start);
+    ASSERT_THAT(reservation, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size), SyscallSucceeds());
+    auto vmlck_base = GetVmLckInKb();
+    ASSERT_NE(vmlck_base, std::nullopt);
+
+    // Grow in-place from 1 to 2 pages within RLIMIT_MEMLOCK.
+    ASSERT_THAT(Mremap(start, page_size, 2 * page_size, 0), SyscallResultIsOkWithValue(start));
+    EXPECT_TRUE(ExpectMappingLocked(start, true, 2 * page_size));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + page_size / 1024);
+    if (!kMlockAlwaysOnFault) {
+      EXPECT_EQ(GetRss(start), 2 * page_size);
+    }
+
+    // Block in-place growth and grow via relocation from 2 to 4 pages within RLIMIT_MEMLOCK.
+    ASSERT_EQ(mmap(start + 2 * page_size, page_size, PROT_READ,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+              start + 2 * page_size);
+    auto moved = Mremap(start, 2 * page_size, 4 * page_size, MREMAP_MAYMOVE);
+    ASSERT_THAT(moved, SyscallResultIsOk());
+    ASSERT_NE(*moved, start);
+    EXPECT_TRUE(ExpectMappingLocked(*moved, true, 4 * page_size));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + 3 * page_size / 1024);
+    if (!kMlockAlwaysOnFault) {
+      EXPECT_EQ(GetRss(*moved), 4 * page_size);
+    }
+    EXPECT_THAT(munmap(*moved, 4 * page_size), SyscallSucceeds());
+
+    // Growing an MLOCK_ONFAULT mapping keeps it locked and does not populate the growth on Linux.
+    uint8_t* onfault_start;
+    auto onfault_res = MapWithFreeSpace(page_size, page_size, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, &onfault_start);
+    ASSERT_THAT(onfault_res, SyscallResultIsOk());
+    ASSERT_THAT(syscall(SYS_mlock2, onfault_start, page_size, MLOCK_ONFAULT), SyscallSucceeds());
+    ASSERT_EQ(GetRss(onfault_start), 0u);
+    ASSERT_THAT(Mremap(onfault_start, page_size, 2 * page_size, 0),
+                SyscallResultIsOkWithValue(onfault_start));
+    EXPECT_TRUE(ExpectMappingLocked(onfault_start, true, 2 * page_size));
+    if (kMlockAlwaysOnFault || !test_helper::IsStarnix()) {
+      EXPECT_EQ(GetRss(onfault_start), 0u);
+    } else {
+      // TODO(https://fxbug.dev/591128691): Starnix does not track per-mapping MLOCK_ONFAULT state,
+      // so mremap growth currently populates the new page unless `mlock_always_onfault` is set.
+      EXPECT_EQ(GetRss(onfault_start), page_size);
+    }
+  });
+}
+
+TEST_F(MlockProcTest, MremapGrowLockedWithCapIpcLockSucceeds) {
+  if (!test_helper::HasCapabilityEffective(CAP_IPC_LOCK)) {
+    ASSERT_FALSE(test_helper::IsStarnix()) << "Requires CAP_IPC_LOCK on Starnix";
+    GTEST_SKIP() << "Requires CAP_IPC_LOCK";
+  }
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([this, page_size] {
+    ASSERT_TRUE(test_helper::HasCapabilityEffective(CAP_IPC_LOCK));
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = 0};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+
+    uint8_t* start;
+    auto mapping = MapIsolated(page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size), SyscallSucceeds());
+    auto vmlck_before = GetVmLckInKb();
+    ASSERT_NE(vmlck_before, std::nullopt);
+
+    auto grown = Mremap(start, page_size, 2 * page_size, MREMAP_MAYMOVE);
+    ASSERT_THAT(grown, SyscallResultIsOk());
+    EXPECT_TRUE(ExpectMappingLocked(*grown));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_before + page_size / 1024);
+    if (*grown != start) {
+      EXPECT_THAT(munmap(*grown, 2 * page_size), SyscallSucceeds());
+    }
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(MlockProcTest, MremapSharedZeroOldSizeCopyLocked) {
+  RunWithoutCapIpcLock(2, 1, [this](size_t page_size, struct rlimit rlim) {
+    auto src = test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_WRITE,
+                                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    ASSERT_THAT(src, SyscallResultIsOk());
+    ASSERT_THAT(mlock(src->mapping(), page_size), SyscallSucceeds());
+    auto vmlck_before = GetVmLckInKb();
+    ASSERT_NE(vmlck_before, std::nullopt);
+
+    // Duplicating a locked MAP_SHARED mapping with old_size == 0 checks RLIMIT_MEMLOCK.
+    EXPECT_THAT(Mremap(src->mapping(), 0, page_size, MREMAP_MAYMOVE), SyscallResultIsErrno(EAGAIN));
+    EXPECT_EQ(GetVmLckInKb(), vmlck_before);
+
+    rlim.rlim_cur = 2 * page_size;
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    auto copy = Mremap(src->mapping(), 0, page_size, MREMAP_MAYMOVE);
+    ASSERT_THAT(copy, SyscallResultIsOk());
+    ASSERT_NE(*copy, src->mapping());
+
+    EXPECT_TRUE(ExpectMappingLocked(src->mapping()));
+    EXPECT_TRUE(ExpectMappingLocked(*copy));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_before + page_size / 1024);
+    EXPECT_THAT(munmap(*copy, page_size), SyscallSucceeds());
+  });
+}
+
+TEST_F(MlockProcTest, MremapLockedSameSizeMoveAndShrinkSucceedUnderZeroRlimit) {
+  RunWithoutCapIpcLock(2, 2, [this](size_t page_size, struct rlimit two_pages) {
+    uint8_t* start;
+    auto mapping = MapIsolated(2 * page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, 2 * page_size), SyscallSucceeds());
+
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = two_pages.rlim_max};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+    auto vmlck_two = GetVmLckInKb();
+    ASSERT_NE(vmlck_two, std::nullopt);
+
+    // Same-size MREMAP_FIXED move succeeds without extra RLIMIT_MEMLOCK.
+    auto dst = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_NONE);
+    ASSERT_THAT(dst, SyscallResultIsOk());
+    ASSERT_THAT(
+        Mremap(start, 2 * page_size, 2 * page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst->mapping()),
+        SyscallResultIsOkWithValue(dst->mapping()));
+    EXPECT_TRUE(ExpectMappingLocked(dst->mapping()));
+    EXPECT_EQ(GetVmLckInKb(), vmlck_two);
+
+    // In-place shrink under RLIMIT_MEMLOCK == 0 succeeds and releases the trailing locked page.
+    ASSERT_THAT(Mremap(dst->mapping(), 2 * page_size, page_size, 0),
+                SyscallResultIsOkWithValue(dst->mapping()));
+    EXPECT_TRUE(ExpectMappingLocked(dst->mapping()));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_two - page_size / 1024);
+
+    // Shrink + move under RLIMIT_MEMLOCK == 0 also succeeds.
+    ASSERT_THAT(munlock(dst->mapping(), page_size), SyscallSucceeds());
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &two_pages), SyscallSucceeds());
+    uint8_t* src2;
+    auto mapping2 = MapIsolated(2 * page_size, &src2);
+    ASSERT_THAT(mapping2, SyscallResultIsOk());
+    ASSERT_THAT(mlock(src2, 2 * page_size), SyscallSucceeds());
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+
+    auto dst2 = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
+    ASSERT_THAT(dst2, SyscallResultIsOk());
+    ASSERT_THAT(
+        Mremap(src2, 2 * page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst2->mapping()),
+        SyscallResultIsOkWithValue(dst2->mapping()));
+    EXPECT_TRUE(ExpectMappingLocked(dst2->mapping()));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_two - page_size / 1024);
+  });
+}
+
+TEST_F(MlockProcTest, MremapLockedErrorPrecedenceOverEagain) {
+  RunWithoutCapIpcLock(2, 2, [](size_t page_size, struct rlimit rlim) {
+    uint8_t* start;
+    auto mapping = MapIsolated(2 * page_size, &start);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, 2 * page_size), SyscallSucceeds());
+
+    // Lower RLIMIT_MEMLOCK to 0 so growing `start` would hit EAGAIN if validation reached it.
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = rlim.rlim_max};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+
+    // Zero old_size on a private mapping returns EINVAL ahead of EAGAIN.
+    EXPECT_THAT(Mremap(start, 0, page_size, MREMAP_MAYMOVE), SyscallResultIsErrno(EINVAL));
+
+    // Unlocking the second page splits [start, start + 2 * page_size) across a locked and an
+    // unlocked VMA, so remapping 2 * page_size returns EFAULT ahead of EAGAIN.
+    ASSERT_THAT(munlock(start + page_size, page_size), SyscallSucceeds());
+    EXPECT_THAT(Mremap(start, 2 * page_size, 3 * page_size, MREMAP_MAYMOVE),
+                SyscallResultIsErrno(EFAULT));
+  });
+}
+
+TEST_F(MlockProcTest, MremapFixedOverLockedDestinationReleasesLockedQuota) {
+  RunWithoutCapIpcLock(2, 2, [this](size_t page_size, struct rlimit) {
+    auto vmlck_base = GetVmLckInKb();
+    ASSERT_NE(vmlck_base, std::nullopt);
+
+    // Replacing a locked destination with an unlocked mapping via MREMAP_FIXED drops VmLck and
+    // leaves the relocated mapping unlocked.
+    uint8_t* unlocked_src;
+    auto unlocked_mapping = MapIsolated(page_size, &unlocked_src);
+    ASSERT_THAT(unlocked_mapping, SyscallResultIsOk());
+    uint8_t* locked_dst;
+    auto dst_mapping = MapIsolated(page_size, &locked_dst);
+    ASSERT_THAT(dst_mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(locked_dst, page_size), SyscallSucceeds());
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + page_size / 1024);
+
+    ASSERT_THAT(
+        Mremap(unlocked_src, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, locked_dst),
+        SyscallResultIsOkWithValue(locked_dst));
+    EXPECT_TRUE(ExpectMappingLocked(locked_dst, false));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base);
+
+    // Growing a 1-page locked source to 2 pages over an existing 1-page locked destination while
+    // RLIMIT_MEMLOCK == 2 pages: Linux <= 6.16 (and Starnix) unmaps the destination first, freeing
+    // its quota so the remap succeeds; Linux >= 6.17 checks RLIMIT_MEMLOCK before unmapping and
+    // returns EAGAIN.
+    uint8_t* locked_src;
+    auto src_mapping = MapIsolated(page_size, &locked_src);
+    ASSERT_THAT(src_mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(locked_src, page_size), SyscallSucceeds());
+
+    auto dst2 = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE);
+    ASSERT_THAT(dst2, SyscallResultIsOk());
+    ASSERT_THAT(mlock(dst2->mapping(), page_size), SyscallSucceeds());
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + 2 * page_size / 1024);
+
+    auto res = Mremap(locked_src, page_size, 2 * page_size, MREMAP_MAYMOVE | MREMAP_FIXED,
+                      dst2->mapping());
+    if (test_helper::IsStarnix() || !test_helper::IsKernelVersionAtLeast(6, 17)) {
+      ASSERT_THAT(res, SyscallResultIsOkWithValue(dst2->mapping()));
+      EXPECT_TRUE(ExpectMappingLocked(dst2->mapping()));
+      EXPECT_EQ(GetVmLckInKb(), *vmlck_base + 2 * page_size / 1024);
+    } else {
+      EXPECT_THAT(res, SyscallResultIsErrno(EAGAIN));
+    }
+  });
+}
+
+enum class DontUnmapBacking {
+  kPrivateAnon,
+  kSharedAnon,
+  kPrivateFile,
+};
+
+class MremapDontUnmapLockedTest : public MlockProcTest,
+                                  public ::testing::WithParamInterface<DontUnmapBacking> {};
+
+TEST_P(MremapDontUnmapLockedTest, ClearsSourceLockAndPreservesDestinationLock) {
+  const DontUnmapBacking backing = GetParam();
+  if (backing != DontUnmapBacking::kPrivateAnon && !test_helper::IsStarnix() &&
+      !test_helper::IsKernelVersionAtLeast(5, 13)) {
+    GTEST_SKIP() << "MREMAP_DONTUNMAP on non-private-anonymous mappings requires Linux >= 5.13";
+  }
+
+  std::optional<test_helper::ScopedTempFD> file;
+  int fd = -1;
+  if (backing == DontUnmapBacking::kPrivateFile) {
+    file.emplace();
+    ASSERT_TRUE(*file);
+    ASSERT_THAT(ftruncate(file->fd(), static_cast<off_t>(SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE)))),
+                SyscallSucceeds());
+    fd = file->fd();
+  }
+
+  RunWithoutCapIpcLock(1, 1, [this, backing, fd](size_t page_size, struct rlimit one_page) {
+    const int prot =
+        backing == DontUnmapBacking::kPrivateFile ? PROT_READ : (PROT_READ | PROT_WRITE);
+    const int flags = backing == DontUnmapBacking::kSharedAnon    ? (MAP_SHARED | MAP_ANONYMOUS)
+                      : backing == DontUnmapBacking::kPrivateFile ? MAP_PRIVATE
+                                                                  : (MAP_PRIVATE | MAP_ANONYMOUS);
+    uint8_t* start = nullptr;
+    auto mapping = MapIsolated(page_size, &start, prot, flags, fd);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size), SyscallSucceeds());
+
+    // MREMAP_DONTUNMAP transfers the lock from source to destination without increasing locked
+    // memory, so it succeeds even when RLIMIT_MEMLOCK is lowered to 0.
+    struct rlimit zero = {.rlim_cur = 0, .rlim_max = one_page.rlim_max};
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &zero), SyscallSucceeds());
+    auto dst = Mremap(start, page_size, page_size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    ASSERT_THAT(dst, SyscallResultIsOk());
+    ASSERT_NE(*dst, start);
+
+    EXPECT_TRUE(ExpectMappingLocked(start, false));
+    EXPECT_TRUE(ExpectMappingLocked(*dst, true));
+
+    // The destination still consumes the 1-page RLIMIT_MEMLOCK quota, so re-locking the source
+    // fails with ENOMEM.
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &one_page), SyscallSucceeds());
+    EXPECT_THAT(mlock(start, page_size), SyscallFailsWithErrno(ENOMEM));
+    EXPECT_THAT(munmap(*dst, page_size), SyscallSucceeds());
+  });
+}
+
+TEST_F(MlockProcTest, MremapLockedFilePastEofSucceeds) {
+  test_helper::ScopedTempFD file;
+  ASSERT_TRUE(file);
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  ASSERT_THAT(ftruncate(file.fd(), static_cast<off_t>(page_size)), SyscallSucceeds());
+
+  RunWithoutCapIpcLock(3, 3, [this, fd = file.fd()](size_t page_size_arg, struct rlimit) {
+    uint8_t* start;
+    auto reservation =
+        MapWithFreeSpace(page_size_arg, page_size_arg, PROT_READ, MAP_PRIVATE, fd, &start);
+    ASSERT_THAT(reservation, SyscallResultIsOk());
+    ASSERT_THAT(mlock(start, page_size_arg), SyscallSucceeds());
+    auto vmlck_base = GetVmLckInKb();
+    ASSERT_NE(vmlck_base, std::nullopt);
+
+    // Growing in place past EOF succeeds even though populating the tail page fails.
+    auto grown = Mremap(start, page_size_arg, 2 * page_size_arg, MREMAP_MAYMOVE);
+    ASSERT_THAT(grown, SyscallResultIsOk());
+    EXPECT_TRUE(ExpectMappingLocked(*grown, true, 2 * page_size_arg));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + page_size_arg / 1024);
+
+    // Relocating and growing further past EOF also succeeds and returns the destination address
+    // rather than failing after unmapping the source.
+    auto fixed_dst = test_helper::ScopedMMap::MMapAnon(3 * page_size_arg, PROT_NONE);
+    ASSERT_THAT(fixed_dst, SyscallResultIsOk());
+    auto moved = Mremap(*grown, 2 * page_size_arg, 3 * page_size_arg, MREMAP_MAYMOVE | MREMAP_FIXED,
+                        fixed_dst->mapping());
+    ASSERT_THAT(moved, SyscallResultIsOkWithValue(fixed_dst->mapping()));
+    EXPECT_EQ(FindMemoryMappingExt(*grown), std::nullopt);
+    EXPECT_TRUE(ExpectMappingLocked(*moved, true, 3 * page_size_arg));
+    EXPECT_EQ(GetVmLckInKb(), *vmlck_base + (2 * page_size_arg) / 1024);
+
+    if (test_helper::IsStarnix() || test_helper::IsKernelVersionAtLeast(5, 13)) {
+      auto dst =
+          Mremap(*moved, 3 * page_size_arg, 3 * page_size_arg, MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+      ASSERT_THAT(dst, SyscallResultIsOk());
+      EXPECT_TRUE(ExpectMappingLocked(*moved, false));
+      EXPECT_TRUE(ExpectMappingLocked(*dst, true, 3 * page_size_arg));
+      EXPECT_THAT(munmap(*dst, 3 * page_size_arg), SyscallSucceeds());
+    }
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(All, MremapDontUnmapLockedTest,
+                         ::testing::Values(DontUnmapBacking::kPrivateAnon,
+                                           DontUnmapBacking::kSharedAnon,
+                                           DontUnmapBacking::kPrivateFile),
+                         [](const ::testing::TestParamInfo<DontUnmapBacking>& info) {
+                           switch (info.param) {
+                             case DontUnmapBacking::kPrivateAnon:
+                               return "PrivateAnon";
+                             case DontUnmapBacking::kSharedAnon:
+                               return "SharedAnon";
+                             case DontUnmapBacking::kPrivateFile:
+                               return "PrivateFile";
+                           }
+                         });

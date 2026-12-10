@@ -26,6 +26,7 @@ import environment
 import event
 import execution
 import find_affected
+import gce
 import log
 import main
 import package_server
@@ -189,7 +190,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
         self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "localhost", "8080", "foo", "/foo.key"
+                environment.NetworkAddress("localhost", 8080), "foo", "/foo.key"
             )
         )
 
@@ -5870,7 +5871,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
         mock_get_dev_env = self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "localhost", "8080", "foo", "/foo.key"
+                environment.NetworkAddress("localhost", 8080), "foo", "/foo.key"
             )
         )
 
@@ -5918,7 +5919,9 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self._mock_has_tests_in_base([])
         self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "127.0.0.1", "8022", "fuchsia-target", "/foo.key"
+                environment.NetworkAddress("127.0.0.1", 8022),
+                "fuchsia-target",
+                "/foo.key",
             )
         )
 
@@ -6552,4 +6555,641 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
                     is_host=True,
                 ),
             ],
+        )
+
+    def _create_built_product_bundle(
+        self,
+        rel_path: str = "obj/products/minimal/product_bundle.x64/product_bundle",
+    ) -> str:
+        pb_dir = os.path.join(self.out_dir, rel_path)
+        os.makedirs(pb_dir, exist_ok=True)
+        with open(
+            os.path.join(pb_dir, "product_bundle.json"), "w", encoding="utf-8"
+        ) as f:
+            json.dump({"version": "2"}, f)
+        return rel_path
+
+    @staticmethod
+    def _make_cmd_out(
+        stdout: str = "",
+        stderr: str = "",
+        return_code: int = 0,
+        was_timeout: bool = False,
+    ) -> command.CommandOutput:
+        return command.CommandOutput(
+            stdout=stdout,
+            stderr=stderr,
+            return_code=return_code,
+            runtime=0.01,
+            wrapper_return_code=None,
+            was_timeout=was_timeout,
+        )
+
+    @staticmethod
+    def _make_tempdir_mock(name: str) -> mock.MagicMock:
+        mock_tempdir = mock.create_autospec(
+            tempfile.TemporaryDirectory, instance=True
+        )
+        mock_tempdir.name = name
+        return mock_tempdir
+
+    async def test_gce_backend_reuses_active_device_and_binds_loopback_serve(
+        self,
+    ) -> None:
+        """Active GCE device skips product-bundle precheck and gce start, while fx serve binds 127.0.0.1."""
+        seen_commands: list[tuple[str, ...]] = []
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            str_args = tuple(str(a) for a in cmd_args)
+            seen_commands.append(str_args)
+            if "serve" in str_args:
+                abort_signal = kwargs.get("abort_signal")
+                if abort_signal is not None:
+                    await abort_signal.wait()
+            if "target" in str_args and "list" in str_args:
+                return self._make_cmd_out(
+                    stdout=json.dumps(
+                        [
+                            {
+                                "nodename": "workspace-gce-1",
+                                "rcs_state": "Y",
+                                "addresses": [
+                                    {"ip": "127.0.0.1", "ssh_port": 41234}
+                                ],
+                            }
+                        ]
+                    )
+                )
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(True)
+        self._mock_wait_for_repository_registration(True)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(False)
+        self._mock_has_tests_in_base([])
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            ret = await main.async_main_wrapper(
+                args.parse_args(
+                    [
+                        "--simple",
+                        "--no-build",
+                        "--temporary-target-backend",
+                        "gce",
+                        "--temporary-target-lifetime",
+                        "session",
+                    ]
+                )
+            )
+        self.assertEqual(ret, 0)
+        self.assertFalse(
+            any("gce" in cmd and "start" in cmd for cmd in seen_commands)
+        )
+        self.assertFalse(any("product.path" in cmd for cmd in seen_commands))
+        serve_cmds = [cmd for cmd in seen_commands if "serve" in cmd]
+        self.assertEqual(len(serve_cmds), 1)
+        self.assertIn("--address", serve_cmds[0])
+        self.assertEqual(
+            serve_cmds[0][serve_cmds[0].index("--address") + 1], "127.0.0.1"
+        )
+
+    @parameterized.expand(
+        [
+            ("active_gce_target_binds_loopback", "session-gce-vm", True),
+            ("non_gce_emulator_uses_default_bind", "fuchsia-emulator", False),
+        ]
+    )
+    async def test_plain_followup_run_detects_active_gce_target_for_loopback_serve(
+        self, _name: str, active_nodename: str, expect_loopback: bool
+    ) -> None:
+        """Plain follow-up `fx test` without `--temporary-target-backend=gce` binds 127.0.0.1 only for GCE targets."""
+        seen_commands: list[tuple[str, ...]] = []
+        with tempfile.TemporaryDirectory(prefix="gce-shared-") as state_home:
+            gce_dir = os.path.join(
+                state_home, "Fuchsia", "ffx", "shared", "gce_instances"
+            )
+            os.makedirs(gce_dir)
+            with open(
+                os.path.join(gce_dir, "proj_zone_session-gce-vm.json"),
+                "w",
+                encoding="utf-8",
+            ) as f:
+                json.dump(
+                    {
+                        "instance_name": "session-gce-vm",
+                        "pid": os.getpid(),
+                        "ssh_port": 41234,
+                    },
+                    f,
+                )
+
+            async def handler(
+                *cmd_args: typing.Any, **kwargs: typing.Any
+            ) -> command.CommandOutput:
+                str_args = tuple(str(a) for a in cmd_args)
+                seen_commands.append(str_args)
+                if "serve" in str_args:
+                    abort_signal = kwargs.get("abort_signal")
+                    if abort_signal is not None:
+                        await abort_signal.wait()
+                if "target" in str_args and "list" in str_args:
+                    return self._make_cmd_out(
+                        stdout=json.dumps(
+                            [
+                                {
+                                    "nodename": active_nodename,
+                                    "rcs_state": "Y",
+                                    "addresses": [
+                                        {"ip": "127.0.0.1", "ssh_port": 41234}
+                                    ],
+                                }
+                            ]
+                        )
+                    )
+                return self._make_cmd_out()
+
+            self._mock_has_active_device(True)
+            self._mock_wait_for_repository_registration(True)
+            self._mock_run_command(0).side_effect = handler
+            self._mock_has_package_server_connected_to_device(False)
+            self._mock_has_tests_in_base([])
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_STATE_HOME": state_home,
+                    "XDG_CONFIG_HOME": os.path.join(state_home, "empty-cfg"),
+                },
+                clear=False,
+            ):
+                os.environ.pop("FUCHSIA_NODENAME", None)
+                os.environ.pop("FFX_ISOLATE_DIR", None)
+                ret = await main.async_main_wrapper(
+                    args.parse_args(["--simple", "--no-build"])
+                )
+
+        self.assertEqual(ret, 0)
+        serve_cmds = [cmd for cmd in seen_commands if "serve" in cmd]
+        self.assertEqual(len(serve_cmds), 1)
+        if expect_loopback:
+            self.assertIn("--address", serve_cmds[0])
+            self.assertEqual(
+                serve_cmds[0][serve_cmds[0].index("--address") + 1], "127.0.0.1"
+            )
+        else:
+            self.assertNotIn("--address", serve_cmds[0])
+
+    async def test_gce_backend_host_only_skips_gce_and_product_bundle_check(
+        self,
+    ) -> None:
+        seen_commands: list[tuple[str, ...]] = []
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            seen_commands.append(tuple(str(a) for a in cmd_args))
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        ret = await main.async_main_wrapper(
+            args.parse_args(
+                [
+                    "--simple",
+                    "--no-build",
+                    "--host",
+                    "--temporary-target-backend",
+                    "gce",
+                ]
+            )
+        )
+        self.assertEqual(ret, 0)
+        self.assertFalse(any("gce" in cmd for cmd in seen_commands))
+        self.assertFalse(any("product.path" in cmd for cmd in seen_commands))
+
+    @parameterized.expand(
+        [
+            (
+                "invalid_env_name",
+                {"FX_TEMPORARY_GCE_NAME": "BAD_NAME"},
+                "",
+                0,
+                "FX_TEMPORARY_GCE_NAME",
+            ),
+            (
+                "unset_product_path",
+                {},
+                '""\n',
+                0,
+                "fx set-main-pb minimal.x64 && "
+                "fx build //products/minimal:product_bundle.x64 "
+                "//src/developer/ffx:ffx_build_dir_config_file",
+            ),
+            (
+                "unbuilt_configured_product_bundle",
+                {},
+                json.dumps(
+                    "obj/products/core/product_bundle.x64/product_bundle"
+                )
+                + "\n",
+                0,
+                "fx build //products/core:product_bundle.x64",
+            ),
+        ]
+    )
+    async def test_gce_backend_pre_build_fail_fast(
+        self,
+        _name: str,
+        env_overrides: dict[str, str],
+        product_path_stdout: str,
+        product_path_rc: int,
+        expected_error: str,
+    ) -> None:
+        with open(
+            os.path.join(self.out_dir, "product_bundles.json"),
+            "w",
+            encoding="utf-8",
+        ) as f:
+            json.dump(
+                [
+                    {
+                        "name": "minimal.x64",
+                        "label": "//products/minimal:product_bundle.x64(//build/toolchain/fuchsia:x64)",
+                        "path": "obj/products/minimal/product_bundle.x64/product_bundle",
+                        "json": "obj/products/minimal/product_bundle.x64/product_bundle/product_bundle.json",
+                    },
+                    {
+                        "name": "core.x64",
+                        "label": "//products/core:product_bundle.x64(//build/toolchain/fuchsia:x64)",
+                        "path": "obj/products/core/product_bundle.x64/product_bundle",
+                        "json": "obj/products/core/product_bundle.x64/product_bundle/product_bundle.json",
+                    },
+                ],
+                f,
+            )
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            if "product.path" in cmd_args:
+                return self._make_cmd_out(
+                    stdout=product_path_stdout, return_code=product_path_rc
+                )
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        recorder = event.EventRecorder()
+        with (
+            mock.patch.dict(os.environ, env_overrides, clear=False),
+            mock.patch.object(
+                main.AsyncMain,
+                "_do_build",
+                autospec=True,
+                return_value=True,
+            ) as mock_build,
+        ):
+            ret = await main.async_main_wrapper(
+                args.parse_args(
+                    ["--simple", "--temporary-target-backend", "gce"]
+                ),
+                recorder=recorder,
+            )
+
+        self.assertEqual(ret, 1)
+        mock_build.assert_not_awaited()
+        end_errors = [e.error for e in recorder._events if e.error is not None]
+        self.assertTrue(
+            any(expected_error in err for err in end_errors),
+            end_errors,
+        )
+
+    async def test_temporary_target_skips_both_pre_start_ota_paths(
+        self,
+    ) -> None:
+        """Both updateifinbase (`fx ota --no-build`) and `_post_build_checklist` (`fx ota`) are skipped."""
+        pb_rel = self._create_built_product_bundle()
+        seen_commands: list[tuple[str, ...]] = []
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            del kwargs
+            str_args = tuple(str(a) for a in cmd_args)
+            seen_commands.append(str_args)
+            if "product.path" in str_args:
+                return self._make_cmd_out(stdout=json.dumps(pb_rel))
+            if "gce" in str_args and "start" in str_args:
+                return self._make_cmd_out(
+                    stdout=json.dumps({"name": "ota-skip-vm", "sshPort": 41234})
+                )
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_wait_for_repository_registration(True)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base(["foo-test"])
+        self._mock_run_commands_in_parallel("")
+
+        mock_tempdir = self._make_tempdir_mock("/tmp/fxtest-gce-ota")
+        with (
+            mock.patch.object(
+                gce, "tempfile", autospec=True, spec_set=True
+            ) as mock_gce_tempfile,
+            mock.patch.object(
+                main,
+                "run_build",
+                autospec=True,
+                return_value=self._make_cmd_out(),
+            ),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            mock_gce_tempfile.TemporaryDirectory.return_value = mock_tempdir
+            ret = await main.async_main_wrapper(
+                args.parse_args(
+                    [
+                        "--simple",
+                        "--updateifinbase",
+                        "--temporary-target-backend",
+                        "gce",
+                        "--temporary-gce-name",
+                        "ota-skip-vm",
+                    ]
+                )
+            )
+
+        self.assertEqual(ret, 0)
+        self.assertFalse(
+            any("ota" in cmd for cmd in seen_commands),
+            f"Unexpected OTA invocation: {seen_commands}",
+        )
+
+    @parameterized.expand(
+        [
+            ("invocation", True),
+            ("session", False),
+        ]
+    )
+    async def test_gce_end_to_end_wiring_resolves_name_once_and_respects_lifetime(
+        self, lifetime: str, expect_stop: bool
+    ) -> None:
+        """End-to-end wiring resolves GCE name once, starts, binds 127.0.0.1 serve, and tears down per lifetime."""
+        pb_rel = self._create_built_product_bundle()
+        seen_commands: list[tuple[str, ...]] = []
+        nodename_during_test: str | None = None
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal nodename_during_test
+            str_args = tuple(str(a) for a in cmd_args)
+            seen_commands.append(str_args)
+            if "product.path" in str_args:
+                return self._make_cmd_out(stdout=json.dumps(pb_rel))
+            if "gce" in str_args and "start" in str_args:
+                name_val = str_args[str_args.index("--name") + 1]
+                return self._make_cmd_out(
+                    stdout=json.dumps({"name": name_val, "sshPort": 45678})
+                )
+            if "serve" in str_args:
+                abort_signal = kwargs.get("abort_signal")
+                if abort_signal is not None:
+                    await abort_signal.wait()
+            if "test" in str_args and "run" in str_args:
+                nodename_during_test = os.environ.get("FUCHSIA_NODENAME")
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_wait_for_repository_registration(True)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(False)
+        self._mock_has_tests_in_base([])
+
+        mock_tempdir = self._make_tempdir_mock("/tmp/fxtest-gce-e2e")
+        with (
+            mock.patch.object(
+                gce,
+                "resolve_temporary_gce_name",
+                autospec=True,
+                wraps=gce.resolve_temporary_gce_name,
+            ) as mock_resolve_name,
+            mock.patch.object(
+                gce, "tempfile", autospec=True, spec_set=True
+            ) as mock_gce_tempfile,
+            mock.patch.object(gce, "atexit", autospec=True, spec_set=True),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            mock_gce_tempfile.TemporaryDirectory.return_value = mock_tempdir
+            ret = await main.async_main_wrapper(
+                args.parse_args(
+                    [
+                        "--simple",
+                        "--no-build",
+                        "--temporary-target-backend",
+                        "gce",
+                        "--temporary-target-lifetime",
+                        lifetime,
+                    ]
+                )
+            )
+
+        self.assertEqual(ret, 0)
+        # Verify GCE name was resolved exactly once (no throwaway UUID generated).
+        mock_resolve_name.assert_called_once()
+        self.assertEqual(nodename_during_test, "127.0.0.1:45678")
+        serve_cmds = [cmd for cmd in seen_commands if "serve" in cmd]
+        self.assertEqual(len(serve_cmds), 1)
+        self.assertEqual(
+            serve_cmds[0][serve_cmds[0].index("--address") + 1], "127.0.0.1"
+        )
+        stop_cmds = [
+            cmd for cmd in seen_commands if "gce" in cmd and "stop" in cmd
+        ]
+        self.assertEqual(len(stop_cmds), 1 if expect_stop else 0)
+
+    async def test_gce_teardown_cancelled_mid_stop_retries_in_shielded_teardown_resources(
+        self,
+    ) -> None:
+        """Cancellation during unshielded GCE teardown retries cleanly in AsyncMain.main() shielded teardown."""
+        pb_rel = self._create_built_product_bundle()
+        events_order: list[str] = []
+        stop_cmds: list[tuple[str, ...]] = []
+        first_stop_started = asyncio.Event()
+        stop_attempts = 0
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal stop_attempts
+            del kwargs
+            str_args = tuple(str(a) for a in cmd_args)
+            if "product.path" in str_args:
+                return self._make_cmd_out(stdout=json.dumps(pb_rel))
+            if "gce" in str_args and "start" in str_args:
+                return self._make_cmd_out(
+                    stderr="Creating GCE instance...\nSSH tunnel failed",
+                    return_code=1,
+                )
+            if "gce" in str_args and "stop" in str_args:
+                stop_attempts += 1
+                stop_cmds.append(str_args)
+                if stop_attempts == 1:
+                    first_stop_started.set()
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        events_order.append("stop_cancelled")
+                        raise
+                events_order.append("stop_shielded")
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        mock_tempdir = self._make_tempdir_mock("/tmp/fxtest-gce-shielded-stop")
+        mock_tempdir.cleanup.side_effect = lambda: events_order.append(
+            "cleanup"
+        )
+
+        with (
+            mock.patch.object(
+                gce, "tempfile", autospec=True, spec_set=True
+            ) as mock_gce_tempfile,
+            mock.patch.object(
+                gce, "atexit", autospec=True, spec_set=True
+            ) as mock_atexit,
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            mock_gce_tempfile.TemporaryDirectory.return_value = mock_tempdir
+            app = main.AsyncMain(
+                args.parse_args(
+                    [
+                        "--simple",
+                        "--no-build",
+                        "--temporary-target-backend",
+                        "gce",
+                        "--temporary-target-lifetime",
+                        "invocation",
+                    ]
+                ),
+                [],
+                event.EventRecorder(),
+                asyncio.Event(),
+                asyncio.Event(),
+            )
+            task = asyncio.create_task(app.main())
+            await asyncio.wait_for(first_stop_started.wait(), timeout=2.0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        self.assertEqual(len(stop_cmds), 2)
+        for stop_cmd in stop_cmds:
+            self.assertIn(
+                "gce.instance_dir=/tmp/fxtest-gce-shielded-stop", stop_cmd
+            )
+        self.assertSequenceEqual(
+            events_order, ["stop_cancelled", "stop_shielded", "cleanup"]
+        )
+        mock_atexit.register.assert_called_once()
+        mock_atexit.unregister.assert_called_once()
+
+    async def test_emu_backend_with_session_lifetime_warns_and_still_stops(
+        self,
+    ) -> None:
+        """Starting an emulator with --temporary-target-lifetime=session warns and still stops it."""
+        emu_stopped = False
+
+        async def handler(
+            *cmd_args: typing.Any, **kwargs: typing.Any
+        ) -> command.CommandOutput:
+            nonlocal emu_stopped
+            del kwargs
+            str_args = tuple(str(a) for a in cmd_args)
+            if "target" in str_args and "list" in str_args:
+                return self._make_cmd_out(
+                    stdout=json.dumps(
+                        [
+                            {
+                                "nodename": "fxtest-emu-session",
+                                "rcs_state": "Y",
+                                "addresses": [
+                                    {"ip": "127.0.0.1", "ssh_port": 12345}
+                                ],
+                            }
+                        ]
+                    )
+                )
+            if "emu" in str_args and "stop" in str_args:
+                emu_stopped = True
+            return self._make_cmd_out()
+
+        self._mock_has_active_device(False)
+        self._mock_wait_for_repository_registration(True)
+        self._mock_run_command(0).side_effect = handler
+        self._mock_has_package_server_connected_to_device(True)
+        self._mock_has_tests_in_base([])
+
+        real_tempdir = tempfile.TemporaryDirectory
+        mock_tempdir = self._make_tempdir_mock("/tmp/fxtest-emu-session")
+
+        def tempdir_factory(
+            *td_args: typing.Any, **td_kwargs: typing.Any
+        ) -> typing.Any:
+            if td_kwargs.get("prefix") == "fxtest-emu-":
+                return mock_tempdir
+            return real_tempdir(*td_args, **td_kwargs)
+
+        recorder = event.EventRecorder()
+        with (
+            mock.patch.object(
+                main, "tempfile", autospec=True, spec_set=True
+            ) as mock_tempfile,
+            mock.patch.object(main, "atexit", autospec=True, spec_set=True),
+            mock.patch.dict(os.environ, {}, clear=False),
+        ):
+            mock_tempfile.TemporaryDirectory.side_effect = tempdir_factory
+            ret = await main.async_main_wrapper(
+                args.parse_args(
+                    [
+                        "--simple",
+                        "--no-build",
+                        "--temporary-target-backend",
+                        "emu",
+                        "--temporary-target-lifetime",
+                        "session",
+                    ]
+                ),
+                recorder=recorder,
+            )
+
+        self.assertEqual(ret, 0)
+        self.assertTrue(emu_stopped)
+        warnings = [
+            e.payload.user_message.value
+            for e in recorder._events
+            if e.payload
+            and e.payload.user_message
+            and e.payload.user_message.level == WARNING_LEVEL
+        ]
+        self.assertTrue(
+            any(
+                "--temporary-target-lifetime=session" in w
+                and "--temporary-target-backend=gce" in w
+                for w in warnings
+            ),
+            warnings,
         )

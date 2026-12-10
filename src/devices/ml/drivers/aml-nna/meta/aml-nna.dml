@@ -28,6 +28,11 @@
             availability: "optional",
         },
         {
+            name: "register-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            availability: "optional",
+        },
+        {
             name: "clock-core",
             service: "fuchsia.hardware.clock.Service",
         },

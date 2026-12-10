@@ -9,6 +9,7 @@ import os
 import typing as T
 from pathlib import Path
 
+from build.bazel.scripts import bazel_invocation
 from build.rbe import rbe_profile, rbe_settings
 from build.resultstore import rs_profile
 
@@ -77,9 +78,21 @@ def generate_rbe_config(
             if path.is_file():
                 input_files.add(path)
 
+    resolved_ca_cert = rbe_prof.resolve_tls_ca_cert(fuchsia_dir)
+    resolved_rs_ca_cert = rs_prof.resolve_tls_ca_cert(fuchsia_dir)
+    config["rbe_service"] = rbe_prof.rbe_service
+    config["rbe_cas_service"] = rbe_prof.effective_cas_endpoint.uri
+    config["rbe_tls_ca_cert"] = (
+        str(resolved_ca_cert) if resolved_ca_cert is not None else ""
+    )
     config["rbe_instance"] = rbe_prof.rbe_instance
     config["rbe_auth_type"] = rbe_prof.auth_type
     config["container_image"] = rbe_prof.container_image
+    config["rs_bes_backend"] = rs_prof.bes_backend
+    config["rs_tls_ca_cert"] = (
+        str(resolved_rs_ca_cert) if resolved_rs_ca_cert is not None else ""
+    )
+    config["rs_google_auth_scopes"] = rs_prof.google_auth_scopes
     config["rs_instance"] = rs_prof.rs_instance
     config["rs_project"] = rs_prof.rs_project
     config["rs_auth_type"] = rs_prof.auth_type
@@ -87,6 +100,18 @@ def generate_rbe_config(
     config["results_url"] = rs_prof.results_url
 
     return (config, input_files)
+
+
+def _optional_bazelrc_line(config: str, option: str | None) -> str:
+    """Formats an optional bazelrc directive line, or empty string if absent."""
+    if option is None:
+        return ""
+    return (
+        bazel_invocation.build_config_option(
+            config, bazel_invocation.quote_bazelrc_arg(option)
+        )
+        + "\n"
+    )
 
 
 def generate_rbe_template_substitutions(
@@ -109,26 +134,75 @@ def generate_rbe_template_substitutions(
         k, _, v = pv.partition("=")
         platform_vars[k] = v
 
+    rbe_service = config_dict.get(
+        "rbe_service", rbe_profile.DEFAULT_RBE_SERVICE
+    )
+    remote_cache = config_dict.get("rbe_cas_service") or rbe_service
+    rbe_tls_ca_cert = config_dict.get("rbe_tls_ca_cert", "")
     rbe_auth_type = config_dict.get("rbe_auth_type", "google")
     rs_auth_type = config_dict.get("rs_auth_type", "google")
+    rs_bes_backend = config_dict.get(
+        "rs_bes_backend", rs_profile.DEFAULT_BES_BACKEND
+    )
+    rs_tls_ca_cert = config_dict.get("rs_tls_ca_cert", "")
+    rs_google_auth_scopes = config_dict.get(
+        "rs_google_auth_scopes", rs_profile.DEFAULT_GOOGLE_AUTH_SCOPES
+    )
+    rs_project = config_dict["rs_project"]
+    bes_common_options = (
+        f"--google_auth_scopes={rs_google_auth_scopes}"
+        if rs_auth_type == "google" and rs_google_auth_scopes
+        else None,
+        "--google_default_credentials=true"
+        if rs_auth_type == "google"
+        else None,
+        f"--tls_certificate={rs_tls_ca_cert}" if rs_tls_ca_cert else None,
+        f"--bes_instance_name={rs_project}" if rs_project else None,
+        f"--bes_header=X-Goog-User-Project={rs_project}"
+        if rs_project and rs_auth_type == "google"
+        else None,
+    )
+    bes_common_extra_config = "".join(
+        _optional_bazelrc_line("_bes_common", opt) for opt in bes_common_options
+    )
+    results_url = config_dict["results_url"]
+    rs_bes_results_url_config = _optional_bazelrc_line(
+        bazel_invocation.CONFIG_RESULTSTORE_COMMON,
+        f"--bes_results_url={results_url}/" if results_url else None,
+    )
+    rs_instance = config_dict["rs_instance"]
+    rs_remote_instance_name_config = _optional_bazelrc_line(
+        bazel_invocation.CONFIG_RESULTSTORE_COMMON,
+        f"--remote_instance_name={rs_instance}" if rs_instance else None,
+    )
 
     return {
         "remote_download_outputs": remote_download_outputs,
         "remote_instance_name": config_dict["rbe_instance"],
-        "rbe_google_default_credentials_config": (
-            "build:_remote_common --google_default_credentials=true\n"
+        "remote_executor": rbe_service,
+        "remote_cache": remote_cache,
+        "rbe_remote_cache_override_config": _optional_bazelrc_line(
+            bazel_invocation.CONFIG_REMOTE,
+            f"--remote_cache={remote_cache}"
+            if remote_cache != rbe_service
+            else None,
+        ),
+        "rbe_tls_ca_cert_config": _optional_bazelrc_line(
+            bazel_invocation.CONFIG_REMOTE_COMMON,
+            f"--tls_certificate={rbe_tls_ca_cert}" if rbe_tls_ca_cert else None,
+        ),
+        "rbe_google_default_credentials_config": _optional_bazelrc_line(
+            bazel_invocation.CONFIG_REMOTE_COMMON,
+            "--google_default_credentials=true"
             if rbe_auth_type == "google"
-            else ""
+            else None,
         ),
-        "rs_instance": config_dict["rs_instance"],
-        "rs_project": config_dict["rs_project"],
-        "rs_google_default_credentials_config": (
-            "build:_bes_common --google_default_credentials=true\n"
-            if rs_auth_type == "google"
-            else ""
-        ),
+        "rs_bes_backend": rs_bes_backend,
+        "bes_common_extra_config": bes_common_extra_config,
+        "rs_bes_results_url_config": rs_bes_results_url_config,
+        "rs_remote_instance_name_config": rs_remote_instance_name_config,
+        "rs_instance": rs_instance,
         "cas_instance": config_dict["cas_instance"],
-        "results_url": config_dict["results_url"],
         "container_image": config_dict.get("container_image")
         or platform_vars.get("container-image", ""),
     }

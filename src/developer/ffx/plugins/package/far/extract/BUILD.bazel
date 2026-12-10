@@ -33,7 +33,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_package_far_extract_test",
     crate = ":ffx_package_far_extract",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:serde_json",
         "//third_party/rust_crates/vendor:tempfile",

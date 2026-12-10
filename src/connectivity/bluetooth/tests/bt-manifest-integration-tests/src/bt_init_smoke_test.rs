@@ -6,7 +6,6 @@ use anyhow::Error;
 use cm_rust::push_box;
 use fidl::endpoints::DiscoverableProtocolMarker;
 use fidl_fuchsia_bluetooth_bredr::{ProfileMarker, ProfileProxy};
-use fidl_fuchsia_bluetooth_gatt as fbgatt;
 use fidl_fuchsia_bluetooth_host::{ReceiverMarker, ReceiverProxy};
 use fidl_fuchsia_bluetooth_le as fble;
 use fidl_fuchsia_bluetooth_rfcomm_test::{RfcommTestMarker, RfcommTestProxy};
@@ -48,7 +47,6 @@ enum Event {
     Access { _access: Option<AccessProxy> },
     Bootstrap { _bootstrap: Option<BootstrapProxy> },
     Config { _config: Option<ConfigurationProxy> },
-    GattServer { _gatt_server: Option<fbgatt::Server_Proxy> },
     HostWatcher { _host_watcher: Option<HostWatcherProxy> },
     LeCentral { _le_central: Option<fble::CentralProxy> },
     LePeripheral { _le_peripheral: Option<fble::PeripheralProxy> },
@@ -64,7 +62,7 @@ enum Event {
     SecureStore,
 }
 
-const NUMBER_OF_EVENTS: usize = 14;
+const NUMBER_OF_EVENTS: usize = 13;
 
 impl From<SnoopRequestStream> for Event {
     fn from(src: SnoopRequestStream) -> Self {
@@ -114,12 +112,6 @@ async fn mock_client(
         .send(Event::Config { _config: Some(configuration_svc) })
         .await
         .expect("failed sending Configuration ack to test");
-
-    let gatt_server_svc = handles.connect_to_protocol()?;
-    sender
-        .send(Event::GattServer { _gatt_server: Some(gatt_server_svc) })
-        .await
-        .expect("failed sending GATT ack to test");
 
     let host_watcher_svc = handles.connect_to_protocol()?;
     sender
@@ -271,7 +263,6 @@ async fn bt_init_component_topology() {
     route_from_bt_init_to_mock_client::<AccessMarker>(&builder).await;
     route_from_bt_init_to_mock_client::<BootstrapMarker>(&builder).await;
     route_from_bt_init_to_mock_client::<ConfigurationMarker>(&builder).await;
-    route_from_bt_init_to_mock_client::<fbgatt::Server_Marker>(&builder).await;
     route_from_bt_init_to_mock_client::<HostWatcherMarker>(&builder).await;
     route_from_bt_init_to_mock_client::<fble::CentralMarker>(&builder).await;
     route_from_bt_init_to_mock_client::<fble::PeripheralMarker>(&builder).await;
@@ -434,7 +425,6 @@ async fn bt_init_component_topology() {
         Event::Access { _access: None },
         Event::Bootstrap { _bootstrap: None },
         Event::Config { _config: None },
-        Event::GattServer { _gatt_server: None },
         Event::HostWatcher { _host_watcher: None },
         Event::LeCentral { _le_central: None },
         Event::LePeripheral { _le_peripheral: None },

@@ -149,7 +149,7 @@ fn fill_prdt_with_page_size(
 }
 
 /// Byte layout of a UCD: request UPIU at offset 0, response UPIU right after it, then the PRDT;
-/// the last [`INLINE_DATA_SIZE`] bytes hold small inline write payloads.
+/// the last [`INLINE_DATA_SIZE`] bytes hold small inline DMA payloads.
 ///
 /// Offsets are multiples of 8 (UFSHCI requires dword alignment; 8 keeps 64-bit accesses aligned)
 /// and request + response + a full PRDT + the inline region always fit in

@@ -154,8 +154,21 @@ class EventHandler : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flat
  public:
   EventHandler(scheduling::SessionId session_id,
                std::unordered_map<scheduling::SessionId, fuchsia_ui_composition::FlatlandError>&
-                   flatland_errors)
-      : session_id_(session_id), flatland_errors_(flatland_errors) {}
+                   flatland_errors,
+               std::unordered_map<scheduling::SessionId,
+                                  std::vector<fuchsia_ui_composition::OnNextFrameBeginValues>>*
+                   on_next_frame_begin_events = nullptr)
+      : session_id_(session_id),
+        flatland_errors_(flatland_errors),
+        on_next_frame_begin_events_(on_next_frame_begin_events) {}
+
+  // Handler for `OnNextFrameBegin` events sent from the server.
+  void OnNextFrameBegin(
+      fidl::Event<fuchsia_ui_composition::Flatland::OnNextFrameBegin>& event) override {
+    if (on_next_frame_begin_events_) {
+      (*on_next_frame_begin_events_)[session_id_].push_back(std::move(event.values()));
+    }
+  }
 
   // Handler for |OnError| events sent from the server.
   void OnError(fidl::Event<fuchsia_ui_composition::Flatland::OnError>& event) override {
@@ -176,6 +189,9 @@ class EventHandler : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flat
   scheduling::SessionId session_id_;
   std::unordered_map<scheduling::SessionId, fuchsia_ui_composition::FlatlandError>&
       flatland_errors_;
+  std::unordered_map<scheduling::SessionId,
+                     std::vector<fuchsia_ui_composition::OnNextFrameBeginValues>>*
+      on_next_frame_begin_events_;
 };
 
 class TestErrorReporter : public scenic_impl::ErrorReporter {
@@ -274,6 +290,7 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     flatland_presenter_.reset();
     flatlands_.clear();
     flatland_displays_.clear();
+    on_next_frame_begin_events_.clear();
   }
 
   std::shared_ptr<allocation::Allocator> CreateAllocator() {
@@ -292,7 +309,8 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     std::shared_ptr<Flatland> flatland =
         CreateFlatlandServer(std::move(server_end), session_id, config);
 
-    auto event_handler = std::make_unique<EventHandler>(session_id, flatland_errors_);
+    auto event_handler =
+        std::make_unique<EventHandler>(session_id, flatland_errors_, &on_next_frame_begin_events_);
     fidl::Client client(std::move(client_end), dispatcher(), event_handler.get());
     flatlands_.emplace_back(std::move(client), std::move(event_handler));
     return flatland;
@@ -775,6 +793,12 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
     return error_kv->second;
   }
 
+  // Returns the `OnNextFrameBegin` events received for `session_id`.
+  const std::vector<fuchsia_ui_composition::OnNextFrameBeginValues>& GetOnNextFrameBeginEvents(
+      scheduling::SessionId session_id) {
+    return on_next_frame_begin_events_[session_id];
+  }
+
  protected:
   utils::ScopedThreadDispatcherSetter dispatcher_setter_;
   sys::testing::ComponentContextProvider context_provider_;
@@ -794,6 +818,9 @@ class FlatlandTest : public LoggingEventLoop, public ::testing::Test {
       flatlands_;
   std::vector<fidl::Client<fuchsia_ui_composition::FlatlandDisplay>> flatland_displays_;
   std::unordered_map<scheduling::SessionId, fuchsia_ui_composition::FlatlandError> flatland_errors_;
+  std::unordered_map<scheduling::SessionId,
+                     std::vector<fuchsia_ui_composition::OnNextFrameBeginValues>>
+      on_next_frame_begin_events_;
   glm::vec2 display_pixel_ratio_ = kDefaultDisplayPixelRatio;
 
   // Storage for |mock_flatland_presenter_|.

@@ -232,11 +232,15 @@ mod tests {
         );
 
         let domain = ConfigDomain::load_from(&basic_root_env).unwrap();
+        // ConfigDomain::load_from canonicalizes fuchsia_env.toml, which follows
+        // per-file symlinks in Bazel's test runtime_dir back to the source tree.
+        let canonical_root =
+            basic_root_env.canonicalize_utf8().unwrap().parent().unwrap().to_owned();
         assert_eq!(
             domain.get_build_config_file(),
-            Some(basic_root.join(".fuchsia-build-config.json")).as_deref()
+            Some(canonical_root.join(".fuchsia-build-config.json")).as_deref()
         );
-        assert_eq!(domain.get_build_dir(), Some(basic_root.join("bazel-out")).as_deref());
+        assert_eq!(domain.get_build_dir(), Some(canonical_root.join("bazel-out")).as_deref());
     }
 
     #[fuchsia::test]
@@ -248,10 +252,11 @@ mod tests {
         assert_eq!(ConfigDomain::find_root(&rfc_root.join("stuff")).as_ref(), Some(&rfc_root_env));
 
         let domain = ConfigDomain::load_from(&rfc_root_env).unwrap();
-        assert_eq!(domain.get_build_dir(), Some(rfc_root.join("out")).as_deref());
+        let canonical_root = rfc_root_env.canonicalize_utf8().unwrap().parent().unwrap().to_owned();
+        assert_eq!(domain.get_build_dir(), Some(canonical_root.join("out")).as_deref());
         assert_eq!(
             domain.get_build_config_file(),
-            Some(rfc_root.join("out/fuchsia_build_config.json")).as_deref()
+            Some(canonical_root.join("out/fuchsia_build_config.json")).as_deref()
         );
     }
 
@@ -261,7 +266,9 @@ mod tests {
         let basic_root_env = basic_root.join("fuchsia_env.toml");
 
         let domain = ConfigDomain::load_from(&basic_root_env).unwrap();
-        assert_eq!(domain.get_build_dir(), Some(basic_root.join("build-dir")).as_deref(),);
+        let canonical_root =
+            basic_root_env.canonicalize_utf8().unwrap().parent().unwrap().to_owned();
+        assert_eq!(domain.get_build_dir(), Some(canonical_root.join("build-dir")).as_deref(),);
     }
 
     #[fuchsia::test]

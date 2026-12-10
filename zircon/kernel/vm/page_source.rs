@@ -53,9 +53,10 @@ use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::vm::{
     oom_ktrace_duration, vm_ktrace_duration, vm_ktrace_flow_begin, vm_ktrace_flow_end,
 };
+use crate::vm::vm_address_region::{allocate_exposed, free_exposed};
 use core::cell::{Cell, UnsafeCell};
 use core::convert::Infallible;
-use core::ffi::{c_char, c_uint};
+use core::ffi::c_char;
 use core::fmt;
 use core::mem::MaybeUninit;
 use core::pin::Pin;
@@ -63,7 +64,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fbl::{
     BoxRecyclable, Canary, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    HasRefCount, Recyclable, RefPtr, WavlTree, WavlTreeContainable, WavlTreeNode, ref_counted,
+    HasRefCount, Recyclable, RefPtr, UninitRecyclable, WavlTree, WavlTreeContainable, WavlTreeNode,
+    ref_counted,
 };
 use ksync::{KMutex, LockToken, guarded};
 use page_source_bindings as bindings;
@@ -80,9 +82,6 @@ define_kcounter!(PGREQ_OVERLAP_3, "vm.page_request.overlap_3", Sum);
 define_kcounter!(PGREQ_OVERLAP_4, "vm.page_request.overlap_4", Sum);
 define_kcounter!(PGREQ_OVERLAP_5_TO_10, "vm.page_request.overlap_5_to_10", Sum);
 define_kcounter!(PGREQ_OVERLAP_MORE_THAN_10, "vm.page_request.overlap_more_than_10", Sum);
-
-zr::static_assert!(size_of::<MultiPageRequest>() == vm_constants_rs::kMultiPageRequestSize);
-zr::static_assert!(align_of::<MultiPageRequest>() == vm_constants_rs::kMultiPageRequestAlign);
 
 /// Debug information identifying the VMO a page request is for.
 pub type VmoDebugInfo = bindings::VmoDebugInfo;
@@ -558,17 +557,25 @@ impl PageRequest {
         // The provider can take arbitrarily long to respond (a user pager may never respond), so
         // first destroy anything this thread has queued for deferred destruction. Every user copy
         // that faults on a pager-backed VMO waits here, so a syscall that dropped a `Dispatcher`
-        // before the copy does not hold back its destructor's side effects (`PEER_CLOSED`,
-        // `on_zero_handles`) for the length of the wait. A destructor run here may close or detach
-        // the `PageSource` this request is queued on; `wait_on_request` tolerates that.
-        // SAFETY: Waiting on a page request blocks, so the caller is already required to be on an
-        // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
-        // interrupts enabled and no spinlocks, `ChainLockTransaction`, or other locks held
-        // (asserted above when lockdep is enabled). The storage of an installed
-        // `DeferredDeleteScope` is only reached through raw pointers (the `enter_raw` /
-        // `DeferredDeleteGuard::enter` / `enter_syscall_root` contracts), so no Rust reference
-        // aliases the active scope.
-        unsafe { drain_current() };
+        // or `VmObject` before the copy does not hold back its destructor's side effects
+        // (`PEER_CLOSED`, `on_zero_handles`, `ZX_VMO_ZERO_CHILDREN`) for the length of the wait.
+        // A destructor run here may close or detach the `PageSource` this request is queued on;
+        // `wait_on_request` tolerates that. Skip draining when interrupts are still disabled (the
+        // x86 VMX/SVM exit exception where `AutoVmcs::invalidate` / `AutoVmcb::invalidate` leaves
+        // interrupts disabled until the guard drops; those paths drain at the `VmxVcpu::enter` /
+        // `SvmVcpu::enter` loop boundary once interrupts are re-enabled).
+        if !crate::arch_rs::ints_disabled() {
+            // SAFETY: Waiting on a page request blocks, so the caller is already required to be on
+            // an initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+            // no spinlocks, `ChainLockTransaction`, lockdep-tracked locks (asserted above when
+            // lockdep is enabled), or untracked locks conflicting with queued object destructors
+            // held (outer untracked mutexes such as `StreamDispatcher::seek_lock` and
+            // `KTraceControl::lock` do not conflict with destructors). Interrupts were just
+            // checked enabled above, and the storage of an installed `DeferredDeleteScope` is only
+            // reached through raw pointers (the `enter_raw` / `DeferredDeleteGuard::enter` /
+            // `enter_syscall_root` contracts), so no Rust reference aliases the active scope.
+            unsafe { drain_current() };
+        }
         let this = self.get_ref();
         let (status, clear_src) = {
             // SAFETY: `PageRequest` is `!Sync`, and `src` is only modified by the thread that owns
@@ -927,7 +934,7 @@ type RequestTree = WavlTree<u64, NonNull<PageRequest>>;
 ///      forwards the request to `PageProvider::send_async_request`.
 ///   3) The caller waits for the request with `PageRequest::wait`.
 ///   4) At some point, whatever is backing the PageProvider provides pages
-///      to the vm object (e.g. with VmObjectPaged::SupplyPages).
+///      to the vm object (e.g. with `VmObjectPaged::supply_pages`).
 ///   5) The vm object calls `PageSource::on_pages_supplied`, which signals
 ///      any PageRequests that have been fulfilled.
 ///   6) The caller wakes up and queries the vm object again, by which
@@ -941,7 +948,6 @@ type RequestTree = WavlTree<u64, NonNull<PageRequest>>;
 /// Object which provides pages to a vm_object.
 #[guarded]
 #[ref_counted]
-#[derive(Recyclable)]
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct PageSource {
@@ -988,6 +994,55 @@ pub struct PageSource {
 unsafe impl Send for PageSource {}
 // SAFETY: See the `Send` implementation above.
 unsafe impl Sync for PageSource {}
+
+// SAFETY: `allocate` is not overridden (so it returns `Err(AllocError)`). A `PageSource` is only
+// constructed in place by `PageSource::create_inner` via `fbl::pin_make_ref_counted!`, in
+// storage that `allocate_exposed` returned (which exposes the full allocation provenance for later
+// `free_exposed` via `kalloc::DefaultAllocator`, which is thread-safe), so every `PageSource` that
+// `recycle` is given was allocated that way and is not dropped while any reference remains.
+unsafe impl Recyclable for PageSource {
+    /// Destroys and frees a `PageSource` whose final reference has been released.
+    ///
+    /// Kept cold and out of line so destruction is not inlined into every `RefPtr` drop.
+    ///
+    /// # Safety
+    ///
+    /// See [`Recyclable::recycle`], with one requirement relaxed: `ptr` may have any provenance,
+    /// such as that of a pointer derived from a shared reference (`RefPtr::from_ref`), as the
+    /// `PageSource` is dropped and freed through the provenance that `allocate_exposed` exposed for
+    /// its allocation.
+    #[cold]
+    #[inline(never)]
+    unsafe fn recycle(ptr: NonNull<Self>) {
+        // SAFETY: Per `Recyclable::recycle`, `ptr` points to a valid, initialized `PageSource` in
+        // storage returned by `allocate_exposed`, with no remaining references, and is not used
+        // afterwards.
+        unsafe { free_exposed(ptr) };
+    }
+}
+
+// SAFETY: As for `Recyclable` above: `allocate_uninit` allocates via `allocate_exposed`
+// (`kalloc::Box::try_new_uninit`), and `recycle_uninit` reclaims that uninitialized `kalloc::Box`
+// without dropping `Self`.
+unsafe impl UninitRecyclable for PageSource {
+    fn allocate_uninit() -> Result<NonNull<MaybeUninit<Self>>, kalloc::AllocError> {
+        allocate_exposed()
+    }
+
+    /// Reclaims uninitialized storage returned by [`Self::allocate_uninit`] without dropping
+    /// `Self`.
+    ///
+    /// # Safety
+    ///
+    /// See [`UninitRecyclable::recycle_uninit`]: `ptr` must have been returned by
+    /// [`Self::allocate_uninit`], must have no remaining references, and must not be used
+    /// afterwards.
+    unsafe fn recycle_uninit(ptr: NonNull<MaybeUninit<Self>>) {
+        // SAFETY: Per `UninitRecyclable::recycle_uninit`, `ptr` was allocated as a `kalloc::Box` by
+        // `allocate_uninit` and has no remaining references.
+        drop(unsafe { kalloc::Box::from_non_null(ptr) });
+    }
+}
 
 #[pinned_drop]
 impl PinnedDrop for PageSource {
@@ -1341,6 +1396,11 @@ impl PageSource {
 
     /// Closes the source. Will call `detach()` if the source is not already detached. All pending
     /// transactions will be aborted and all future calls will fail.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// When this returns the provider of the source is detached: `PageProvider::on_detach` has
+    /// been called on it, by this call or by an earlier `detach` or `close`, and has returned.
     pub fn close(&self) {
         self.canary.assert();
         debug::ltracef!("{:p}\n", self);
@@ -2085,7 +2145,6 @@ impl PageSource {
 /// PageRequest needs to be allocated eagerly in case it is used, even if the common case is that
 /// it will not be needed.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct LazyPageRequest {
     #[pin]
     request: UnsafeCell<MaybeUninit<PageRequest>>,
@@ -2214,7 +2273,6 @@ impl LazyPageRequest {
 /// and callers are expected to use the correct method.
 /// TODO(adanis): Implement an enforcement strategy.
 #[pin_data]
-#[repr(C)]
 pub struct MultiPageRequest {
     /// Declared before `anonymous` so that it is dropped (and cancelled) first.
     #[pin]
@@ -2230,6 +2288,11 @@ pub struct MultiPageRequest {
 impl MultiPageRequest {
     /// Returns an in-place initializer for a `MultiPageRequest` that does not support early
     /// waking.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The initialized `MultiPageRequest` does not support early waking, and has no active
+    /// request.
     pub fn new() -> impl PinInit<Self, Infallible> {
         Self::with_early_wake(false)
     }
@@ -2252,6 +2315,15 @@ impl MultiPageRequest {
     }
 
     /// Wait on the currently active page request. The waiting thread is suspendable by default.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `self` does not support early waking (it was initialized by [`Self::new`]) and this
+    /// returns `Ok(())`, then no request is active on `self` on return. (An anonymous request is
+    /// deactivated by `AnonymousPageRequest::allocate` however it returns, and otherwise the
+    /// `read_active` and `dirty_active` flags are cleared before waiting on the lazy request,
+    /// which per `PageRequest::wait`'s `# Safety-usable invariant` is no longer queued on a
+    /// `PageSource` on `Ok`.)
     pub fn wait(self: Pin<&Self>, suspendable: bool) -> Result<(), Status> {
         let this = self.get_ref();
         // SAFETY: `MultiPageRequest` is `!Sync`, so only the owning thread accesses `anonymous`,
@@ -2336,17 +2408,6 @@ impl MultiPageRequest {
         this.dirty_active.set(false);
     }
 
-    /// Returns a raw pointer to the `MultiPageRequest` for passing to C++.
-    ///
-    /// C++ never reads or writes the storage itself and only passes this pointer back to the
-    /// `rust_multi_page_request_*` shims as `Pin<&MultiPageRequest>`, through which every mutation
-    /// goes via `Cell` / `UnsafeCell`, so a `*mut` derived from a shared reference is never written
-    /// outside interior mutability. Callers must not use the returned raw pointer to move the
-    /// object in memory.
-    pub fn as_raw(self: Pin<&Self>) -> *mut bindings::MultiPageRequest {
-        (self.get_ref() as *const Self).cast_mut().cast()
-    }
-
     /// Returns whether the inner `PageRequest` currently holds a `RefPtr<PageSource>`.
     #[cfg(ktest)]
     pub(crate) fn debug_has_page_source(self: Pin<&Self>) -> bool {
@@ -2424,12 +2485,6 @@ pub extern "C" fn rust_page_source_properties(src: &PageSource) -> PageSourcePro
     src.properties()
 }
 
-/// FFI for `PageSource::dump`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_page_source_dump(src: &PageSource, depth: c_uint, max_items: u32) {
-    src.dump(depth, max_items);
-}
-
 /// FFI for `PageSource::paged_vmo_lock`.
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_page_source_paged_vmo_lock(
@@ -2451,82 +2506,6 @@ pub extern "C" fn rust_page_source_get_provider_koid(
         }
         None => false,
     }
-}
-
-/// FFI for `LazyPageRequest::get`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_lazy_page_request_get(req: Pin<&LazyPageRequest>) -> Pin<&PageRequest> {
-    req.get()
-}
-
-/// Constructs a `MultiPageRequest` in place.
-///
-/// # Safety
-///
-/// `req` must point to uninitialized, suitably sized and aligned storage that will not move.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_multi_page_request_init(
-    req: *mut MultiPageRequest,
-    early_wake: bool,
-) {
-    // SAFETY: The caller guarantees `req` is valid storage that will not move. The initializer is
-    // infallible.
-    let Ok(()) = unsafe { MultiPageRequest::with_early_wake(early_wake).__pinned_init(req) };
-}
-
-/// Destroys a `MultiPageRequest` in place.
-///
-/// # Safety
-///
-/// `req` must point to a live `MultiPageRequest` that is not used again.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_multi_page_request_destroy(req: *mut MultiPageRequest) {
-    // SAFETY: The caller guarantees `req` is live and not used again.
-    unsafe { core::ptr::drop_in_place(req) };
-}
-
-/// FFI for `MultiPageRequest::wait`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_wait(
-    req: Pin<&MultiPageRequest>,
-    suspendable: bool,
-) -> zx_status_t {
-    Status::result_into_raw(req.wait(suspendable))
-}
-
-/// FFI for `MultiPageRequest::get_anonymous`.
-///
-/// # Safety
-///
-/// The returned pointer must not be used after `req` is next passed to any
-/// `rust_multi_page_request_*` function (see `MultiPageRequest::get_anonymous`).
-#[unsafe(no_mangle)]
-#[allow(clippy::mut_from_ref)]
-pub unsafe extern "C" fn rust_multi_page_request_get_anonymous(
-    req: Pin<&MultiPageRequest>,
-) -> &mut AnonymousPageRequest {
-    // SAFETY: The caller upholds the contract of `MultiPageRequest::get_anonymous`.
-    unsafe { req.get_anonymous() }
-}
-
-/// FFI for `MultiPageRequest::get_lazy_dirty_request`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_get_lazy_dirty_request(
-    req: Pin<&MultiPageRequest>,
-) -> Pin<&LazyPageRequest> {
-    req.get_lazy_dirty_request()
-}
-
-/// FFI for `MultiPageRequest::made_dirty_request`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_made_dirty_request(req: Pin<&MultiPageRequest>) {
-    req.made_dirty_request();
-}
-
-/// FFI for `MultiPageRequest::cancel_requests`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_multi_page_request_cancel_requests(req: Pin<&MultiPageRequest>) {
-    req.cancel_requests();
 }
 
 /// Kernel console `vm_page_source` command implementation.

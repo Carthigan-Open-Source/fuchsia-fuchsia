@@ -614,16 +614,20 @@ pub(super) fn fs_node_needs_killpriv(
 
 /// Removes any `security.capability` extended attribute from `fs_node`.
 ///
+/// Returns `Ok(true)` if `security.capability` was removed, or `Ok(false)` if it was absent
+/// (`ENODATA`) or extended attributes are unsupported (`ENOTSUP`).
+///
 /// Corresponds to the `inode_killpriv()` LSM hook.
 pub(super) fn fs_node_killpriv(
     current_task: &CurrentTask,
     fs_node: NonPrivateFsNode<'_>,
-) -> Result<(), Errno> {
+) -> Result<bool, Errno> {
     // TODO(https://fxbug.dev/565936266): Once `fs_node_needs_killpriv` and `fs_node_killpriv` are
     // serialized under a per-node lock, `ENODATA` will no longer need to be ignored here.
     match fs_node.ops().remove_xattr(&fs_node, current_task, XATTR_NAME_CAPS.to_bytes().into()) {
-        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) => Ok(()),
-        result => result,
+        Ok(()) => Ok(true),
+        Err(err) if err == errno!(ENODATA) || err == errno!(ENOTSUP) => Ok(false),
+        Err(err) => Err(err),
     }
 }
 

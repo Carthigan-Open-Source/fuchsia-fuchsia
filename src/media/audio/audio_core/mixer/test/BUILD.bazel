@@ -27,8 +27,8 @@ fx_cc_library(
     alwayslink = True,
 )
 
-# Bazel-only test: GN group("test") was unreferenced, and fx_test is temporarily
-# build_only until arm64-release SINAD baselines are updated in a follow-up CL.
+# Bazel-only test: GN group("test") was unreferenced, and audio_fidelity_tests
+# is kept build_only (out of CQ) for on-demand local runs.
 # @bazel2gn:skip
 fx_cc_test_binary(
     name = "audio_fidelity_test_bin",
@@ -93,9 +93,8 @@ fx_package(
     test_components = [":audio_fidelity_test_comp"],
 )
 
-# Temporarily build-only until arm64-release SINAD baselines in audio_result.cc
-# are re-baselined in a follow-up CL (matching the pre-migration GN state where
-# audio_fidelity_tests was unwired from CQ).
+# Keep build-only (out of CQ) for infrequent on-demand local debugging;
+# audio_core_fidelity_tests provides equivalent coverage and more in CQ.
 #
 # Note: audio_core/mixer sets specific compiler flags for floating-point
 # optimization which may make audio_fidelity_tests sensitive to toolchain

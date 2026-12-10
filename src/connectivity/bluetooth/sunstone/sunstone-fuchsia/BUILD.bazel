@@ -96,11 +96,9 @@ rustc_test(
 fx_unittest_package(
     name = "sunstone-fuchsia-tests",
     unit_tests = [":bin_test"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
 )
 
 fx_unittest_package(
     name = "sunstone-bt-host-tests",
     unit_tests = [":bin_test"],
-    visibility = ["//src/connectivity/bluetooth:__pkg__"],
 )

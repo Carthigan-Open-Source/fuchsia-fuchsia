@@ -58,15 +58,12 @@ def stub_executable(ctx):
     return executable_file
 
 _IGNORED_ATTR_NAMES = (
-    # Evaluated under a feature transition by `_fx_cc_apply_transitive_features`
-    # and consumed only when wrapped by a packaged binary rule; aspects must not
-    # collect Fuchsia runtime libraries from un-packaged transitioned binaries.
-    "_binary_runtime_info",
-    # Fallback runtime info target merged directly into `PackagedRuntimeInfo`
-    # when the wrapped binary does not supply inner-configuration runtime info,
-    # so aspects must not traverse it directly.
-    "_default_runtime_info",
+    # Fallback packaging metadata target consumed directly by
+    # fx_packaged_binary() to populate PackagedRuntimeInfo when the wrapped
+    # binary does not carry TransitionedBinaryInfo.
+    "_default_variant_packaging_info",
     "disable_build_flags",
+    "variant_packaging_info",
 )
 
 def get_target_deps_from_attributes(rule_attr, rule_kind = None, known_rule_kinds = {}, *, ignored_attr_names = ()):

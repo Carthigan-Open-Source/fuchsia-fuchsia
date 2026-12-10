@@ -32,5 +32,4 @@ host_go_test(
     embed = [
         ":netboot",
     ],
-    visibility = ["//tools:__pkg__"],
 )

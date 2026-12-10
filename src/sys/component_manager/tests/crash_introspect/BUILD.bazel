@@ -155,5 +155,4 @@ fx_test(
     name = "crash-introspect-test",
     max_log_severity = "ERROR",
     package = ":crash-introspect-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

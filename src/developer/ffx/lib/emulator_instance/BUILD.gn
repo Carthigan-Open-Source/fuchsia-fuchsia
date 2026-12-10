@@ -54,13 +54,11 @@ if (is_host) {
     ]
     crate_name = "emulator_instance"
     edition = "2024"
-    test_deps = [ "//third_party/rust_crates:tempfile" ]
     version = "0.1.0"
     visibility = [
       ":*",
       "//src/developer/ffx/*",
     ]
-    with_unit_tests = true
     deps = [
       "//build/sdk/meta:rust",
       "//src/developer/ffx/lib/process:lib",
@@ -72,5 +70,29 @@ if (is_host) {
       "//third_party/rust_crates:serde_json",
       "//third_party/rust_crates:thiserror",
     ]
+  }
+}
+if (is_host) {
+  rustc_test("lib_test") {
+    sources = [
+      "src/enumerations.rs",
+      "src/fletcher64.rs",
+      "src/instances.rs",
+      "src/lib.rs",
+      "src/targets.rs",
+    ]
+    edition = "2024"
+    deps = [
+             "//build/sdk/meta:rust",
+             "//src/developer/ffx/lib/process:lib",
+             "//third_party/rust_crates:anyhow",
+             "//third_party/rust_crates:byteorder",
+             "//third_party/rust_crates:log",
+             "//third_party/rust_crates:schemars",
+             "//third_party/rust_crates:serde",
+             "//third_party/rust_crates:serde_json",
+             "//third_party/rust_crates:thiserror",
+           ] + [ "//third_party/rust_crates:tempfile" ]
+    output_name = "emulator_instance_lib_test"
   }
 }

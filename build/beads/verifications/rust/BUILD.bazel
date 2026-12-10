@@ -20,6 +20,7 @@ rustc_binary(
     name = "beads_rust_example_bin",
     srcs = ["src/main.rs"],
     edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
     deps = [":beads_rust_example_lib"],
 )
 
@@ -36,6 +37,7 @@ rustc_binary(
     srcs = ["src/main.rs"],
     build_flags = [":beads_rust_linker_args_build_flags"],
     edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
     deps = [":beads_rust_example_lib"],
 )
 
@@ -55,7 +57,8 @@ rustc_staticlib(
 
 rustc_cdylib(
     name = "beads_rust_example_cdylib",
-    srcs = ["src/lib.rs"],
+    srcs = ["src/cdylib.rs"],
     edition = "2024",
+    visibility = ["//build/beads/verifications:__pkg__"],
     deps = [":beads_rust_example_lib"],
 )

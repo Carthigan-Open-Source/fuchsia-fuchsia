@@ -175,6 +175,16 @@ open protocol CoordinatorListener {
 /// Constrains the use of `Coordinator.SetLayerImage2`; see documentation there.
 const MAX_WAITING_IMAGES_PER_LAYER uint32 = 10;
 
+/// The maximum number of outstanding
+/// [`fuchsia.hardware.display/Coordinator.ImportImage`] calls on one
+/// `Coordinator` connection; see documentation there.
+///
+/// The limit bounds the coordinator memory, and the display driver and Sysmem
+/// work, that one connection can keep outstanding. It guards against a
+/// misbehaving client, and is not sized to keep imports within a frame. No
+/// in-tree client comes close to it.
+const MAX_OUTSTANDING_IMAGE_IMPORTS uint32 = 32;
+
 /// Interface for accessing the display hardware.
 ///
 /// A display configuration can be separated into two parts: the layer layout and
@@ -199,13 +209,49 @@ const MAX_WAITING_IMAGES_PER_LAYER uint32 = 10;
 closed protocol Coordinator {
     /// Imports a Buffer-Collection backed image.
     ///
-    /// Returns `ZX_ERR_NOT_SUPPORTED` if the display hardware doesn't support
-    /// `image_metadata`.
-    /// Returns `ZX_ERR_ALREADY_EXISTS` if `image_id` was used in a successful
-    /// `ImportImage()` without a corresponding `ReleaseImage()`.
-    /// Returns `ZX_ERR_NO_MEMORY` if memory cannot be allocated for managing the image
-    /// Additionally, this method delegates internally to `fuchsia.hardware.display.engine/Engine`,
-    /// and will forward errors received from `ImportImage()` and `ImportImageForCapture()`.
+    /// A call is outstanding from the moment the coordinator receives it until
+    /// the coordinator sends its reply. A client may have several calls
+    /// outstanding, up to `MAX_OUTSTANDING_IMAGE_IMPORTS`. Replies may be sent
+    /// in any order, and the coordinator processes other methods while calls
+    /// are outstanding. A client that never has more than
+    /// `MAX_OUTSTANDING_IMAGE_IMPORTS` calls sent and unanswered stays within
+    /// the limit.
+    ///
+    /// Unless the call fails because `image_id` is already reserved, `image_id`
+    /// is reserved from the moment the coordinator receives the call until the
+    /// coordinator replies with an error or, if the call succeeds, until a
+    /// [`fuchsia.hardware.display/Coordinator.ReleaseImage`] call with the same
+    /// ID. Until the call has replied with success, the only method that may
+    /// name `image_id` is `ReleaseImage`.
+    ///
+    /// Errors:
+    ///
+    /// - `ZX_ERR_NOT_SUPPORTED` if the display hardware doesn't support
+    ///   `image_metadata`.
+    /// - `ZX_ERR_ALREADY_EXISTS` if `image_id` is reserved.
+    /// - `ZX_ERR_NO_MEMORY` if memory cannot be allocated for managing the
+    ///   image.
+    /// - `ZX_ERR_SHOULD_WAIT` if `MAX_OUTSTANDING_IMAGE_IMPORTS` calls are
+    ///   already outstanding on this connection. The limit counts capture
+    ///   images too. `ZX_ERR_SHOULD_WAIT` is also forwarded from
+    ///   `fuchsia.hardware.display.engine/Engine.ImportImage` and
+    ///   `Engine.ImportImageForCapture`, which return it if the
+    ///   BufferCollection's buffers are not yet allocated. For a client that
+    ///   stays within the limit, `ZX_ERR_SHOULD_WAIT` always means the
+    ///   BufferCollection's buffers are not yet allocated.
+    /// - `ZX_ERR_CANCELED` if `ReleaseImage` was called with `image_id` while
+    ///   the call was outstanding. The reply is still sent only once the
+    ///   display driver has finished the import, which the coordinator cannot
+    ///   interrupt. Until then, the call is outstanding: it counts towards
+    ///   `MAX_OUTSTANDING_IMAGE_IMPORTS`, `image_id` stays reserved, and
+    ///   [`fuchsia.hardware.display/Coordinator.ReleaseBufferCollection`] must
+    ///   not be called for its BufferCollection.
+    ///
+    /// Additionally, this method delegates internally to
+    /// `fuchsia.hardware.display.engine/Engine`, and will forward errors
+    /// received from `ImportImage` and `ImportImageForCapture`, except for
+    /// `ZX_ERR_CANCELED`, which is never forwarded and is reported as
+    /// `ZX_ERR_INTERNAL` instead.
     ///
     /// The implementation must ignore any Sysmem information around weak VMO
     /// handles. Display stack consumers are responsible for ensuring that weak
@@ -231,10 +277,25 @@ closed protocol Coordinator {
         image_id ImageId;
     }) -> () error zx.Status;
 
-    /// Releases an imported image.
+    /// Releases an imported image, or cancels an outstanding import.
     ///
-    /// `image_id` must be already imported by
-    /// [`fuchsia.hardware.display/Coordinator.ImportImage`].
+    /// The call acts on whatever `image_id` identifies when the coordinator
+    /// receives it: an imported image is released, an outstanding
+    /// [`fuchsia.hardware.display/Coordinator.ImportImage`] call is canceled,
+    /// and any other `image_id` is ignored, without closing the connection.
+    ///
+    /// A canceled `ImportImage` call replies with `ZX_ERR_CANCELED`. Releasing
+    /// the same `image_id` again while the call is outstanding has no effect.
+    /// The client cannot know whether the coordinator has already sent the
+    /// `ImportImage` reply when the coordinator receives the `ReleaseImage`
+    /// call. If it has, the client receives that reply, success or error,
+    /// instead of `ZX_ERR_CANCELED`. After a success reply, the image is
+    /// released as usual. After an error reply, the `ReleaseImage` call is
+    /// handled as if the failed `ImportImage` call had not been made: if
+    /// `image_id` identifies another imported image or outstanding
+    /// `ImportImage` call, as it can after a `ZX_ERR_ALREADY_EXISTS` reply,
+    /// that image is released or that call is canceled. Otherwise, the
+    /// `ReleaseImage` call is ignored.
     ///
     /// The image must not be the capture target of an ongoing capture specified
     /// in [`fuchsia.hardware.display/Coordinator.StartCapture`].
@@ -555,7 +616,10 @@ closed protocol Coordinator {
     ///
     /// It is illegal to call this with an invalid layer or image id, to
     /// call it on a color layer, or to call it with an image and layer whose
-    /// ImageConfigs do not match. It is illegal to commit a configuration
+    /// ImageConfigs do not match. It is illegal to call this with the image id
+    /// of a [`fuchsia.hardware.display/Coordinator.ImportImage`] call that is
+    /// outstanding or that failed; doing so closes the connection with
+    /// `ZX_ERR_INVALID_ARGS`. It is illegal to commit a configuration
     /// with an image layer that has no image (note that is is not illegal to
     /// validate such a configuration). It is illegal to reuse a wait event which
     /// another layer that has not been presented is waiting on.
@@ -635,6 +699,15 @@ closed protocol Coordinator {
     }) -> () error zx.Status;
 
     /// Release an imported buffer collection.
+    ///
+    /// It is illegal to call this while an outstanding
+    /// [`fuchsia.hardware.display/Coordinator.ImportImage`] call uses
+    /// `buffer_collection_id`. Doing so closes the connection with
+    /// `ZX_ERR_BAD_STATE`. An import canceled by
+    /// [`fuchsia.hardware.display/Coordinator.ReleaseImage`] stays outstanding
+    /// until its `ZX_ERR_CANCELED` reply, so the client must have
+    /// received the reply to every `ImportImage` call that names the collection
+    /// before it releases the collection.
     strict ReleaseBufferCollection(struct {
         buffer_collection_id BufferCollectionId;
     });

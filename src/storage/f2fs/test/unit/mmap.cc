@@ -10,17 +10,18 @@
 
 #include "src/storage/f2fs/f2fs.h"
 #include "src/storage/f2fs/layout.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-using MmapTest = SingleFileTest;
+using MmapTest = F2fsFileTest;
 
 TEST_F(MmapTest, GetVmo) {
   srand(testing::UnitTest::GetInstance()->random_seed());
-  File *test_file = &vnode<File>();
+  File *test_file = &file();
   uint8_t write_buf[kBlockSize];
   for (uint8_t &character : write_buf) {
     character = static_cast<uint8_t>(rand());
@@ -36,14 +37,14 @@ TEST_F(MmapTest, GetVmo) {
       ZX_OK);
   vmo.read(read_buf, 0, kBlockSize);
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 
   ASSERT_EQ(memcmp(read_buf, write_buf, kBlockSize), 0);
 }
 
 TEST_F(MmapTest, GetVmoSize) {
   srand(testing::UnitTest::GetInstance()->random_seed());
-  File *test_file = &vnode<File>();
+  File *test_file = &file();
   uint8_t write_buf[kBlockSize];
   for (uint8_t &character : write_buf) {
     character = static_cast<uint8_t>(rand());
@@ -78,35 +79,33 @@ TEST_F(MmapTest, GetVmoSize) {
   private_vmo.reset();
   vmo.reset();
 
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, GetVmoZeroSize) {
   zx::vmo vmo;
   uint8_t read_buf[kBlockSize];
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   ASSERT_EQ(
       test_vnode->GetVmo(
           fuchsia_io::wire::VmoFlags::kPrivateClone | fuchsia_io::wire::VmoFlags::kRead, &vmo),
       ZX_OK);
   vmo.read(read_buf, 0, kBlockSize);
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, GetVmoOnDirectory) {
   zx::vmo vmo;
   {
-    zx::result test_vnode = root_dir_->Create("dir", fs::CreationType::kDirectory);
-    ASSERT_TRUE(test_vnode.is_ok()) << test_vnode.status_string();
-    fbl::RefPtr<Dir> test_dir = fbl::RefPtr<Dir>::Downcast(*std::move(test_vnode));
+    OpenVnode<Dir> test_dir = env_.CreateDir(root(), "dir");
+    ASSERT_TRUE(test_dir);
     ASSERT_EQ(
         test_dir->GetVmo(
             fuchsia_io::wire::VmoFlags::kPrivateClone | fuchsia_io::wire::VmoFlags::kRead, &vmo),
         ZX_ERR_NOT_SUPPORTED);
     vmo.reset();
-    loop_.RunUntilIdle();
-    test_dir->Close();
+    env_.loop().RunUntilIdle();
   }
 }
 
@@ -117,7 +116,7 @@ TEST_F(MmapTest, GetVmoTruncatePartial) {
   for (size_t i = 0; i < kPageCount; ++i) {
     memset(write_buf + (i * kBlockSize), static_cast<int>(i), kBlockSize);
   }
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   FileTester::AppendToFile(test_vnode, write_buf, kBufferSize);
   ASSERT_EQ(test_vnode->GetSize(), kBufferSize);
 
@@ -149,7 +148,7 @@ TEST_F(MmapTest, GetVmoTruncatePartial) {
   ASSERT_EQ(memcmp(read_buf + truncate_size, zero_buf, zero_size), 0);
 
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, GetVmoTruncatePage) {
@@ -159,7 +158,7 @@ TEST_F(MmapTest, GetVmoTruncatePage) {
   for (size_t i = 0; i < kPageCount; ++i) {
     memset(write_buf + (i * kBlockSize), static_cast<int>(i), kBlockSize);
   }
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   FileTester::AppendToFile(test_vnode, write_buf, kBufferSize);
   ASSERT_EQ(test_vnode->GetSize(), kBufferSize);
 
@@ -192,18 +191,18 @@ TEST_F(MmapTest, GetVmoTruncatePage) {
   ASSERT_EQ(memcmp(read_buf + truncate_size, zero_buf, zero_size), 0);
 
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, GetVmoException) {
   zx::vmo vmo;
   // Execute flag
   fuchsia_io::wire::VmoFlags flags = fuchsia_io::wire::VmoFlags::kExecute;
-  File *test_file = &vnode<File>();
+  File *test_file = &file();
   ASSERT_EQ(test_file->GetVmo(flags, &vmo), ZX_ERR_NOT_SUPPORTED);
 
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, VmoRead) {
@@ -213,7 +212,7 @@ TEST_F(MmapTest, VmoRead) {
     character = static_cast<uint8_t>(rand());
   }
 
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   // trigger page fault to invoke Vnode::VmoRead()
   FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
 
@@ -225,7 +224,7 @@ TEST_F(MmapTest, VmoRead) {
       ZX_OK);
   vmo.read(read_buf, 0, kBlockSize);
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 
   ASSERT_EQ(memcmp(read_buf, write_buf, kBlockSize), 0);
 }
@@ -238,7 +237,7 @@ TEST_F(MmapTest, VmoReadSizeException) {
     character = static_cast<uint8_t>(rand());
   }
 
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
 
   zx::vmo vmo;
@@ -257,7 +256,7 @@ TEST_F(MmapTest, VmoReadSizeException) {
   ASSERT_NE(memcmp(read_buf, write_buf, kBlockSize), 0);
 
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 }
 
 TEST_F(MmapTest, AvoidPagedVmoRaceCondition) {
@@ -268,7 +267,7 @@ TEST_F(MmapTest, AvoidPagedVmoRaceCondition) {
     character = static_cast<uint8_t>(rand());
   }
 
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   // trigger page fault to invoke Vnode::VmoRead()
   FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
 
@@ -281,7 +280,7 @@ TEST_F(MmapTest, AvoidPagedVmoRaceCondition) {
 
   // Close the cloned VMO
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 
   // Make sure pager-backed VMO is not freed without any clones
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);
@@ -301,12 +300,12 @@ TEST_F(MmapTest, ReleasePagedVmoInVnodeRecycle) TA_NO_THREAD_SAFETY_ANALYSIS {
     character = static_cast<uint8_t>(rand());
   }
 
-  File *test_vnode = &vnode<File>();
+  File *test_vnode = &file();
   FileTester::AppendToFile(test_vnode, write_buf, kBlockSize);
 
   // Sync to remove vnode from dirty list.
   test_vnode->Writeback();
-  fs_->SyncFs();
+  fs().SyncFs();
 
   zx::vmo vmo;
   ASSERT_EQ(
@@ -316,7 +315,7 @@ TEST_F(MmapTest, ReleasePagedVmoInVnodeRecycle) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // Pager-backed VMO is not freed becasue vnode is in vnode cache
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 
   // Make sure pager-backed VMO is not freed
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);
@@ -336,10 +335,10 @@ TEST_F(MmapTest, ReleasePagedVmoInVnodeRecycle) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);
 
   vmo.reset();
-  loop_.RunUntilIdle();
+  env_.loop().RunUntilIdle();
 
   // Reset the reference of the fixture, and invoke VnodeF2fs::fbl_recycle()
-  CloseVnode();
+  file_.Close();
 
   // Pager-backed VMO should maintain as long as it is alive in VnodeCache
   ASSERT_EQ(test_vnode->HasPagedVmo(), true);

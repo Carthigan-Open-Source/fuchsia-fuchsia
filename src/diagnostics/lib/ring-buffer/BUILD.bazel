@@ -75,5 +75,4 @@ fx_package(
 fx_test(
     name = "ring-buffer-tests",
     package = ":ring-buffer-tests-package",
-    visibility = ["//src/diagnostics:__pkg__"],
 )

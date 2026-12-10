@@ -39,7 +39,7 @@ load(
 load("//build/bazel/rules/packages:fx_bootfs_files_package.bzl", "fx_bootfs_files_package")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
-load("//build/bazel/rules/rust:defs.bzl", "rustc_dylib", "rustc_library", "rustc_test")
+load("//build/bazel/rules/rust:defs.bzl", "rustc_binary", "rustc_dylib", "rustc_library", "rustc_test")
 load(
     "//build/bazel/rules/testing:defs.bzl",
     "analysis_failure_test",
@@ -823,6 +823,7 @@ filegroup(
         ":uninstrumented_binary_runtime_info_features_test",
         ":uninstrumented_binary_runtime_info_test",
         ":uninstrumented_packaged_binary_test",
+        ":uninstrumented_rust_packaged_binary_test",
         ":verify_example_bootfs_files_package_full",
         ":verify_example_bootfs_files_package_full_target_compatible_with",
         ":verify_example_bootfs_files_package_resources_only",
@@ -2617,7 +2618,32 @@ uninstrumented_binary_runtime_info_features_test(
 
 uninstrumented_packaged_binary_test(
     name = "uninstrumented_packaged_binary_test",
+    expected_bin_dest = "bin/example_uninstrumented",
     target_under_test = ":example_uninstrumented_packaged_bin",
+)
+
+rustc_binary(
+    name = "example_uninstrumented_rust_bin",
+    testonly = True,
+    srcs = ["example_bin.rs"],
+    crate_root = "example_bin.rs",
+    edition = "2024",
+    exclude_toolchain_tags = ["instrumented"],
+    tags = ["manual"],
+)
+
+fx_packaged_binary(
+    name = "example_uninstrumented_rust_packaged_bin",
+    testonly = True,
+    binary = ":example_uninstrumented_rust_bin",
+    binary_name = "uninstrumented_rust_bin",
+    tags = ["manual"],
+)
+
+uninstrumented_packaged_binary_test(
+    name = "uninstrumented_rust_packaged_binary_test",
+    expected_bin_dest = "bin/uninstrumented_rust_bin",
+    target_under_test = ":example_uninstrumented_rust_packaged_bin",
 )
 
 mixed_instrumentation_package_default_test(

@@ -83,8 +83,4 @@ fuchsia_unittest_package("media_audio_cpp_unittests") {
   package_name = "media_audio_cpp_unittests-gn"
   component_name = "media_audio_cpp_unittests"
   deps = [ ":unittest_bin" ]
-  visibility = [
-    ":*",
-    "//src/media:*",
-  ]
 }

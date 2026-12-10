@@ -36,9 +36,6 @@ fuchsia_driver_bind_bytecode(
 fx_cc_library(
     name = "common",
     srcs = [
-        "a1-blocks.h",
-        "a113-blocks.h",
-        "a5-blocks.h",
         "aml-gpio.cc",
         "s905d2-blocks.h",
     ],

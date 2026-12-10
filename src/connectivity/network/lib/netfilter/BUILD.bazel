@@ -60,5 +60,4 @@ rustc_test(
 fx_unittest_package(
     name = "netfilter-tests",
     unit_tests = [":netfilter_test"],
-    visibility = ["//src/connectivity/network:__pkg__"],
 )

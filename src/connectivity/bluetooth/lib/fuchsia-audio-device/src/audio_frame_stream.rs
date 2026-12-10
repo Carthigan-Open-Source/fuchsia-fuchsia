@@ -2,11 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use core::task::{Context, Poll};
 use fuchsia_inspect as inspect;
 use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::Mutex;
 use futures::stream::FusedStream;
-use futures::task::{Context, Poll};
 use futures::{FutureExt, Stream};
 use log::info;
 use std::pin::Pin;

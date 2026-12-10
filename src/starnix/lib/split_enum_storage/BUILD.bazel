@@ -53,11 +53,9 @@ rustc_test(
 wrap_host_rust_test(
     name = "split_enum_storage_host_test",
     binary_name = "split_enum_storage_test",
-    visibility = ["//src/starnix/lib:__pkg__"],
 )
 
 fx_unittest_package(
     name = "split_enum_storage_unittests",
     unit_tests = [":split_enum_storage_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

@@ -113,7 +113,7 @@ pub fn do_clone(current_task: &mut CurrentTask, args: &clone_args) -> Result<pid
 
     let tid = new_task.task.tid.id;
     let task_ref = Arc::downgrade(&new_task.task);
-    let trace_kind = current_task.ptrace().on_clone(args, &new_task.task);
+    let trace_kind = current_task.ptrace().on_clone(args, &new_task);
     execute_task(new_task, |_| Ok(()), |_| {})?;
 
     current_task.ptrace().on_event(trace_kind, tid as u64);

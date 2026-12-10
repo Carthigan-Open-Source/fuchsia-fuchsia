@@ -137,7 +137,7 @@ func resolveAffectedTestNames(testSpecs []build.TestSpec, targetLabels []string)
 	for _, spec := range testSpecs {
 		test := spec.Test
 		labelNoToolchain := strings.Split(test.Label, "(")[0]
-		if slices.Contains(neverAffectedTestLabels, labelNoToolchain) {
+		if slices.Contains(neverAffectedTestLabels, strings.TrimPrefix(labelNoToolchain, "@@")) {
 			continue
 		}
 		if test.Label != "" {
@@ -160,7 +160,7 @@ func resolveAffectedTestNames(testSpecs []build.TestSpec, targetLabels []string)
 	var affectedTests []string
 	for _, targetLabel := range targetLabels {
 		labelNoToolchain := strings.Split(targetLabel, "(")[0]
-		if slices.Contains(neverAffectedTestLabels, labelNoToolchain) {
+		if slices.Contains(neverAffectedTestLabels, strings.TrimPrefix(labelNoToolchain, "@@")) {
 			continue
 		}
 		if names, ok := testsByLabel[targetLabel]; ok {

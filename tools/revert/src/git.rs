@@ -134,15 +134,23 @@ pub fn is_valid_full_commit_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Returns the SHA named by a `This reverts commit <sha>.` line in `message`, if any.
+/// Returns the SHA named by a `This reverts commit <sha>...` line in `message`, if any.
 ///
-/// Quoted lines (e.g. `> This reverts commit ...` from an embedded original message) are
-/// ignored so that a revert-of-a-revert resolves to the revert it directly reverts.
+/// Accepts a 40-hex SHA followed by end-of-line, `.`, `,` (e.g. `git revert -m 1` emitting
+/// `<sha>, reversing`), or whitespace. Quoted lines (e.g. `> This reverts commit ...` from an
+/// embedded original message) are ignored so that a revert-of-a-revert resolves to the revert it
+/// directly reverts.
 pub fn extract_reverted_commit_sha(message: &str) -> Option<String> {
     message.lines().find_map(|line| {
         let rest = line.trim().strip_prefix(REVERTS_COMMIT_PREFIX)?;
-        let sha = rest.trim_end().strip_suffix('.').unwrap_or(rest).trim();
-        is_valid_full_commit_sha(sha).then(|| sha.to_ascii_lowercase())
+        let hex_len = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let sha = &rest[..hex_len];
+        let trailing = &rest[hex_len..];
+        let valid_boundary = trailing.is_empty()
+            || trailing.starts_with('.')
+            || trailing.starts_with(',')
+            || trailing.starts_with(char::is_whitespace);
+        (is_valid_full_commit_sha(sha) && valid_boundary).then(|| sha.to_ascii_lowercase())
     })
 }
 
@@ -643,6 +651,40 @@ impl GitRepo {
     pub fn commit_message(&self, sha: &str) -> Result<String> {
         ensure_valid_sha(sha)?;
         self.run_git_lossy(&["log", "-1", "--no-show-signature", "--format=%B", sha, "--"])
+    }
+
+    /// Returns up to `max_count` most recent commits reachable from `tip` as `(sha, raw_message)`,
+    /// newest first. Does not pass `--grep`, so the walk is strictly bounded to `max_count`
+    /// commits.
+    pub fn recent_commits(&self, tip: &str, max_count: usize) -> Result<Vec<(String, String)>> {
+        ensure_safe_ref(tip)?;
+        if max_count == 0 {
+            return Ok(Vec::new());
+        }
+        // `git log --max-count` parses a signed C `int`.
+        let max_count_arg = format!("--max-count={}", max_count.min(i32::MAX as usize));
+        let output = self.run_git_lossy(&[
+            "log",
+            "--no-show-signature",
+            &max_count_arg,
+            "-z",
+            "--format=%H%n%B",
+            tip,
+            "--",
+        ])?;
+        let mut commits = Vec::new();
+        for record in output.split('\0') {
+            if record.is_empty() {
+                continue;
+            }
+            if let Some((sha, msg)) = record.split_once('\n') {
+                let sha = sha.trim();
+                if is_valid_full_commit_sha(sha) {
+                    commits.push((sha.to_string(), msg.to_string()));
+                }
+            }
+        }
+        Ok(commits)
     }
 
     /// Finds up to `max_count` newest commits between `since_sha` and `until_ref` that touched
@@ -1296,6 +1338,55 @@ mod tests {
         );
         assert_eq!(extract_reverted_commit_sha("This reverts commit abcdef1."), None);
         assert_eq!(extract_reverted_commit_sha("Unrelated change"), None);
+        // Merge-revert and inline prose suffixes.
+        assert_eq!(
+            extract_reverted_commit_sha(&format!(
+                "This reverts commit {sha}, reversing\nchanges made to {older}."
+            )),
+            Some(sha.to_string())
+        );
+        assert_eq!(
+            extract_reverted_commit_sha(&format!("This reverts commit {sha}, which broke CI.")),
+            Some(sha.to_string())
+        );
+        assert_eq!(
+            extract_reverted_commit_sha(&format!("This reverts commit {sha}. There was a flake.")),
+            Some(sha.to_string())
+        );
+        // 41 hex characters and non-matching plural form are rejected.
+        assert_eq!(extract_reverted_commit_sha(&format!("This reverts commit {sha}a.")), None);
+        assert_eq!(
+            extract_reverted_commit_sha(&format!("This reverts commits made by: {sha}.")),
+            None
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_recent_commits() {
+        require_git!();
+        let tmp = tempdir().unwrap();
+        let repo = init_repo(tmp.path());
+        let sha1 =
+            commit_files(&repo, &[("a.txt", "1\n")], "First\n\nParagraph 2.\n\nChange-Id: I1");
+        let sha2 = commit_files(&repo, &[("a.txt", "2\n")], "Second\n\nBody.\n\nChange-Id: I2");
+        let sha3 = commit_files(
+            &repo,
+            &[("a.txt", "3\n")],
+            "Third\n\nMulti\n\nParagraph\n\nDepends-on: I1\nChange-Id: I3",
+        );
+
+        assert!(repo.recent_commits("HEAD", 0).unwrap().is_empty());
+        assert!(repo.recent_commits("--all", 5).is_err());
+
+        let two = repo.recent_commits("HEAD", 2).unwrap();
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].0, sha3);
+        assert!(two[0].1.contains("Multi\n\nParagraph\n\nDepends-on: I1"), "{}", two[0].1);
+        assert_eq!(two[1].0, sha2);
+
+        let all = repo.recent_commits("HEAD", 10).unwrap();
+        let shas: Vec<&str> = all.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(shas, vec![sha3.as_str(), sha2.as_str(), sha1.as_str()]);
     }
 
     #[fuchsia::test]

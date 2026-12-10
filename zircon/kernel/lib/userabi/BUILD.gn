@@ -20,7 +20,6 @@ static_library("userabi") {
     sources = [ "userabi_ffi.cc" ]
     deps = [
       ":userabi-rs",
-      "//zircon/kernel/lib/boot-options",
       "//zircon/kernel/lib/console",
       "//zircon/kernel/lib/counters",
       "//zircon/kernel/lib/crashlog",
@@ -40,7 +39,6 @@ kernel_rust_mod("userabi-rs") {
     "elf.rs",
     "resource.rs",
     "userabi.rs",
-    "userabi_ffi.rs",
     "vdso.rs",
   ]
   deps = [
@@ -67,10 +65,7 @@ kernel_rust_mod("userabi-rs") {
 library_headers("headers") {
   visibility = [ "//zircon/kernel/*" ]
 
-  headers = [
-    "lib/userabi/userboot.h",
-    "lib/userabi/vdso-constants.h",
-  ]
+  headers = [ "lib/userabi/vdso-constants.h" ]
   if (!is_kernel) {
     # Our own embedded "user" code needs some shared headers.
     public_configs = [ ":userabi.user.config" ]

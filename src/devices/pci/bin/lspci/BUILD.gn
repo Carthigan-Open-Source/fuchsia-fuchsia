@@ -117,8 +117,4 @@ fuchsia_unittest_package("lspci-tests") {
     ":database",
     ":lib_test",
   ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

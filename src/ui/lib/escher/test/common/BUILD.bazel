@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Extends GTest with VK_TEST() and VK_TEST_F() macros, which behave just like
+# TEST() and TEST_F(), except that they are dynamically disabled when Vulkan
+# is not available.
+fx_cc_library(
+    name = "gtest_vulkan",
+    testonly = True,
+    srcs = [
+        "gtest_vulkan.cc",
+    ],
+    hdrs = [
+        "gtest_vulkan.h",
+        "gtest_vulkan_internal.h",
+    ],
+    visibility = [
+        "//src/ui/scenic/lib/utils/tests:__pkg__",
+    ],
+    deps = [
+        "//src/lib/vulkan",
+        "//src/ui/lib/escher/util:check_vulkan_support",
+        "@com_google_googletest//:gtest",
+    ],
+    alwayslink = True,
+)

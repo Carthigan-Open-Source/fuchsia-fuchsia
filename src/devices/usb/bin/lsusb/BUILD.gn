@@ -117,6 +117,7 @@ cc_test_executable("lsusb-test-bin") {
   output_name = "lsusb-test"
   deps = [
     "//sdk/lib/fdio",
+    "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
   ]
   testonly = true

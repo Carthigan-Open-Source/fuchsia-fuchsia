@@ -45,5 +45,4 @@ fx_unittest_package(
     name = "mock-registers-test-package",
     package_name = "mock-registers-test",
     unit_tests = [":mock-registers-test"],
-    visibility = ["//src/devices:__pkg__"],
 )

@@ -20,6 +20,7 @@
 #include <fbl/intrusive_hash_table.h>
 #include <fbl/intrusive_single_list.h>
 
+#include "src/graphics/display/lib/api-types/cpp/driver-config-stamp.h"
 #include "src/graphics/display/lib/api-types/cpp/driver-image-id.h"
 
 namespace amlogic_display {
@@ -42,6 +43,11 @@ struct ImageInfo : public fbl::SinglyLinkedListable<std::unique_ptr<ImageInfo>> 
   bool is_afbc = false;
   zx::pmt pmt;
   zx_paddr_t paddr = 0;
+
+  // The config stamp of the most recent SubmitConfiguration() call that
+  // scheduled this image for scanout, or kInvalidDriverConfigStamp if never
+  // submitted.
+  display::DriverConfigStamp last_submitted_config_stamp = display::kInvalidDriverConfigStamp;
 
   ~ImageInfo();
 };

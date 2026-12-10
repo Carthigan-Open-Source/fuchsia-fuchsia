@@ -148,8 +148,7 @@ fn send_signal_prio<'a>(
                 }
                 let signal = user_signal_info.signal;
                 // `SignalPriority::First` is used only to enqueue `ptrace` signals (re-injected
-                // via `PTRACE_CONT`, or the forced `SIGTRAP` used for `PTRACE_EVENT_STOP` on
-                // `PTRACE_SEIZE`), which must not unmask the signal or reset its disposition at
+                // via `PTRACE_CONT`), which must not unmask the signal or reset its disposition at
                 // enqueue time; `deliver_signal` will prepare forced signals if they reach
                 // delivery.
                 let sigaction = if prio != SignalPriority::First {

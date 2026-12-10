@@ -81,6 +81,6 @@ emulator_go_test(
 
 emulator_go_test_wrapper_test(
     name = "emulator_go_test_wrapper_test",
-    expected_pb_dest = "emulator_pb_test_product_bundle",
+    expected_pb_dest = "emulator_pb_test.product_bundle",
     target_under_test = ":emulator_pb_test",
 )

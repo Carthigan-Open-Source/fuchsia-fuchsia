@@ -3,70 +3,77 @@
 // found in the LICENSE file.
 
 use anyhow::{Error, format_err};
+use bt_common::PeerId;
 use bt_rfcomm::ServerChannel;
-use bt_rfcomm::profile::build_rfcomm_protocol;
+use bt_rfcomm::frame::mux_commands::RlsError;
 use detachable_map::{DetachableMap, DetachableWeak};
-use fidl_fuchsia_bluetooth::ErrorCode;
-use fidl_fuchsia_bluetooth_bredr as bredr;
-use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
-use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
-use fuchsia_bluetooth::types::{Channel, PeerId};
-use fuchsia_inspect as inspect;
-use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::FutureExt;
 use futures::future::FusedFuture;
 use futures::lock::Mutex;
-use log::{debug, info, trace, warn};
+use log::{debug, info, trace};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
-use crate::rfcomm::session::{Session, SessionRunner};
-use crate::rfcomm::types::status_to_rls_error;
-use crate::types::ConnectionReceiverClient;
+use crate::rfcomm::session::{OutboundChannelFn, Session, SessionRunner};
+use crate::rfcomm::transport::BrEdrChannel;
+use crate::rfcomm::types::{Error as RfcommError, SecurityRequirements};
+
+/// Callback invoked to deliver an inbound RFCOMM channel opened by a remote peer.
+///
+/// Returning `Err` rejects the incoming DLC. The callback runs synchronously while holding
+/// `Clients`' lock, so implementations must not block or re-enter `RfcommServer`.
+pub type InboundChannelFn<C> =
+    Box<dyn Fn(PeerId, ServerChannel, C) -> Result<(), RfcommError> + Send + Sync>;
 
 /// An RFCOMM client that is registered with the RFCOMM server.
-struct RegisteredClient {
-    /// The proxy used to relay RFCOMM channels to the client.
-    connection_receiver: ConnectionReceiverClient,
+struct RegisteredClient<C, D: Diagnostics> {
+    /// Callback used to relay inbound RFCOMM channels to the client.
+    inbound_channel_fn: InboundChannelFn<C>,
     /// The security requirements associated with the client's registration.
-    security_requirements: Option<SecurityRequirements>,
+    security_requirements: SecurityRequirements,
     /// The inspect entry for this registration.
-    _inspect: ChannelRegistrationInspect,
+    _inspect: ChannelRegistrationInspect<D>,
 }
 
 /// Manages the current clients of the RFCOMM server. Provides an API for registering,
 /// unregistering, and relaying RFCOMM channels to clients.
-#[derive(Clone, Inspect)]
-pub struct Clients {
-    #[inspect(forward)]
-    inner: Arc<Mutex<ClientsInner>>,
+pub struct Clients<C, D: Diagnostics> {
+    inner: Arc<Mutex<ClientsInner<C, D>>>,
 }
 
-pub struct ClientsInner {
-    /// The currently registered clients. Each registered client is identified by a unique
-    /// ServerChannel and can be inspected.
-    channel_receivers: HashMap<ServerChannel, RegisteredClient>,
-    /// The inspect node for the set of clients.
-    inspect: ClientsInspect,
-}
-
-impl Inspect for &mut ClientsInner {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)
+impl<C, D: Diagnostics> Clone for Clients<C, D> {
+    fn clone(&self) -> Self {
+        Self { inner: self.inner.clone() }
     }
 }
 
-impl Clients {
+pub struct ClientsInner<C, D: Diagnostics> {
+    /// The currently registered clients. Each registered client is identified by a unique
+    /// ServerChannel and can be inspected.
+    channel_receivers: HashMap<ServerChannel, RegisteredClient<C, D>>,
+    /// The inspect node for the set of clients.
+    inspect: ClientsInspect<D>,
+}
+
+impl<C, D: Diagnostics> Clients<C, D> {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ClientsInner {
                 channel_receivers: HashMap::new(),
                 inspect: ClientsInspect::default(),
             })),
+        }
+    }
+
+    /// Records the registered clients in `inspect`.
+    fn attach_inspect(&self, inspect: ClientsInspect<D>) {
+        if let Some(mut inner) = self.inner.try_lock() {
+            inner.inspect = inspect;
         }
     }
 
@@ -86,13 +93,14 @@ impl Clients {
         self.inner.lock().await.channel_receivers.clear();
     }
 
-    /// Reserves the next available ServerChannel for a client represented by a `proxy`.
+    /// Reserves the next available ServerChannel for a client. Incoming peer connections are
+    /// delivered to `inbound_channel_fn`.
     ///
     /// If allocated, returns the ServerChannel assigned to the client, None otherwise.
     pub async fn new_client(
         &self,
-        proxy: ConnectionReceiverClient,
-        security_requirements: Option<SecurityRequirements>,
+        inbound_channel_fn: InboundChannelFn<C>,
+        security_requirements: SecurityRequirements,
     ) -> Option<ServerChannel> {
         let mut inner = self.inner.lock().await;
         let new_channel =
@@ -100,7 +108,7 @@ impl Clients {
         new_channel.map(|channel| {
             trace!(server_channel:% = channel; "Reserving RFCOMM channel");
             let tagged_client = RegisteredClient {
-                connection_receiver: proxy,
+                inbound_channel_fn,
                 security_requirements,
                 _inspect: inner.inspect.register_channel(channel),
             };
@@ -116,33 +124,24 @@ impl Clients {
         &self,
         peer_id: PeerId,
         server_channel: ServerChannel,
-        channel: Channel,
-        session_security: Option<&SecurityRequirements>,
-    ) -> Result<(), Error> {
+        channel: C,
+        session_security: SecurityRequirements,
+    ) -> Result<(), RfcommError> {
         trace!(peer_id:%, server_channel:%; "Delivering RFCOMM channel to client");
         let inner = self.inner.lock().await;
         let client = inner
             .channel_receivers
             .get(&server_channel)
-            .ok_or_else(|| format_err!("{server_channel:?} not registered"))?;
-        if !security_requirements_satisfied(session_security, client.security_requirements.as_ref())
-        {
+            .ok_or_else(|| RfcommError::from(format_err!("{server_channel:?} not registered")))?;
+        if !session_security.satisfies(&client.security_requirements) {
             return Err(format_err!(
                 "Session security {:?} does not satisfy requirements {:?} for {server_channel:?}",
                 session_security,
                 client.security_requirements
-            ));
+            )
+            .into());
         }
-        // Build the RFCOMM protocol descriptor and relay the channel.
-        let protocol: Vec<bredr::ProtocolDescriptor> =
-            build_rfcomm_protocol(server_channel).iter().map(Into::into).collect();
-        if client.connection_receiver.is_closed() {
-            return Err(format_err!("connection receiver peer closed"));
-        }
-        client
-            .connection_receiver
-            .connected(peer_id, bredr::Channel::try_from(channel).unwrap(), protocol)
-            .map_err(|e| format_err!("{e:?}"))
+        (client.inbound_channel_fn)(peer_id, server_channel, channel)
     }
 }
 
@@ -153,12 +152,23 @@ impl Clients {
 #[must_use = "SessionFuture must be polled to drive the RFCOMM session"]
 pub struct SessionFuture {
     runner: SessionRunner,
-    detached_session: Option<DetachableWeak<PeerId, Session>>,
+    /// Removes the peer's session entry from `RfcommServer`. Boxed so that `SessionFuture` is not
+    /// generic over the server's `BrEdrChannel` or `Diagnostics` types.
+    detach_session: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SessionFuture {
+    fn new<C: BrEdrChannel, D: Diagnostics>(
+        runner: SessionRunner,
+        session: DetachableWeak<PeerId, Session<C, D>>,
+    ) -> Self {
+        Self { runner, detach_session: Some(Box::new(move || session.detach())) }
+    }
 }
 
 impl std::fmt::Debug for SessionFuture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionFuture").field("active", &self.detached_session.is_some()).finish()
+        f.debug_struct("SessionFuture").field("active", &self.detach_session.is_some()).finish()
     }
 }
 
@@ -168,9 +178,9 @@ impl Future for SessionFuture {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let res = self.runner.poll_unpin(cx);
         if res.is_ready()
-            && let Some(session) = self.detached_session.take()
+            && let Some(detach) = self.detach_session.take()
         {
-            session.detach();
+            detach();
         }
         res
     }
@@ -178,47 +188,45 @@ impl Future for SessionFuture {
 
 impl FusedFuture for SessionFuture {
     fn is_terminated(&self) -> bool {
-        self.detached_session.is_none()
+        self.detach_session.is_none()
     }
 }
 
 impl Drop for SessionFuture {
     fn drop(&mut self) {
-        if let Some(session) = self.detached_session.take() {
-            session.detach();
+        if let Some(detach) = self.detach_session.take() {
+            detach();
         }
     }
 }
 
 /// The RfcommServer handles connection requests from profiles clients and remote peers.
-pub struct RfcommServer {
+pub struct RfcommServer<C: BrEdrChannel, D: Diagnostics> {
     /// The currently registered profile clients of the RFCOMM server.
-    clients: Clients,
+    clients: Clients<C, D>,
 
     /// Active sessions between us and a remote peer. Each Session will multiplex
     /// RFCOMM connections over a single L2CAP channel.
     /// There can only be one session per remote peer. See RFCOMM Section 5.2.
-    sessions: DetachableMap<PeerId, Session>,
+    sessions: DetachableMap<PeerId, Session<C, D>>,
 
     /// Inspect node for Sessions to attach to.
-    inspect: RfcommServerInspect,
+    inspect: RfcommServerInspect<D>,
 }
 
-impl Inspect for &mut RfcommServer {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name)?;
-        self.clients.iattach(self.inspect.node(), "advertised_channels")?;
-        Ok(())
-    }
-}
-
-impl RfcommServer {
+impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
     pub fn new() -> Self {
         Self {
             clients: Clients::new(),
             sessions: DetachableMap::new(),
             inspect: RfcommServerInspect::default(),
         }
+    }
+
+    /// Records the state of this server under `parent` as `name`.
+    pub fn attach_inspect(&mut self, parent: &D, name: &str) {
+        self.inspect = RfcommServerInspect::new(parent, name);
+        self.clients.attach_inspect(self.inspect.create_clients_inspect());
     }
 
     /// Returns true if a session identified by `id` exists and is currently
@@ -245,41 +253,38 @@ impl RfcommServer {
         self.clients.clear().await;
     }
 
-    /// Reserves the next available ServerChannel for a client's `proxy`.
+    /// Reserves the next available ServerChannel for a client. Incoming peer connections are
+    /// delivered to `inbound_channel_fn`.
     ///
     /// Returns the allocated ServerChannel.
     pub async fn allocate_server_channel(
         &mut self,
-        proxy: ConnectionReceiverClient,
-        security_requirements: Option<SecurityRequirements>,
+        inbound_channel_fn: InboundChannelFn<C>,
+        security_requirements: SecurityRequirements,
     ) -> Option<ServerChannel> {
-        self.clients.new_client(proxy, security_requirements).await
+        self.clients.new_client(inbound_channel_fn, security_requirements).await
     }
 
-    /// Opens an RFCOMM channel specified by `server_channel` with the remote peer.
+    /// Opens an RFCOMM channel specified by `server_channel` with the remote peer, delivering
+    /// the result to `channel_request_fn`.
     ///
     /// Returns an error if there is no session established with the peer.
     pub async fn open_rfcomm_channel(
         &mut self,
         peer_id: PeerId,
         server_channel: ServerChannel,
-        responder: bredr::ProfileConnectResponder,
+        channel_request_fn: OutboundChannelFn<C>,
     ) -> Result<(), Error> {
         trace!(peer_id:%, server_channel:%; "Opening RFCOMM channel");
 
         match self.sessions.get(&peer_id).and_then(|s| s.upgrade()) {
             None => {
                 // Peer either disconnected or doesn't exist.
-                let _ = responder.send(Err(ErrorCode::Failed));
+                let _ = channel_request_fn(Err(RfcommError::Failed));
                 Err(format_err!("Invalid peer ID {peer_id}"))
             }
             Some(session) => {
-                let channel_opened_callback =
-                    Box::new(move |channel: Result<Channel, ErrorCode>| {
-                        let channel = channel.map(|c| bredr::Channel::try_from(c).unwrap());
-                        responder.send(channel).map_err(|e| format_err!("{e:?}"))
-                    });
-                session.open_rfcomm_channel(server_channel, channel_opened_callback).await;
+                session.open_rfcomm_channel(server_channel, channel_request_fn).await;
                 Ok(())
             }
         }
@@ -293,13 +298,13 @@ impl RfcommServer {
     pub fn new_l2cap_connection(
         &mut self,
         peer_id: PeerId,
-        l2cap: Channel,
-        security_requirements: Option<SecurityRequirements>,
+        l2cap: C,
+        security_requirements: SecurityRequirements,
     ) -> Result<SessionFuture, Error> {
         if self.is_active_session(&peer_id) {
             return Err(format_err!("RFCOMM Session already exists with peer {peer_id}"));
         }
-        info!(peer_id:%, max_tx:% = l2cap.max_tx_size(); "Handling new L2CAP connection for the RFCOMM PSM");
+        info!(peer_id:%, max_tx:% = l2cap.max_tx_packet_size(); "Handling new L2CAP connection for the RFCOMM PSM");
 
         // Create a new RFCOMM Session with the provided `channel_opened_callback` which will be
         // called anytime an RFCOMM channel is created. Opened RFCOMM channels will be delivered
@@ -308,53 +313,51 @@ impl RfcommServer {
         let channel_opened_callback = Box::new(move |server_channel, channel| {
             let peer_id = peer_id;
             let clients = clients.clone();
-            let session_security = security_requirements.clone();
             async move {
                 clients
-                    .deliver_channel(peer_id, server_channel, channel, session_security.as_ref())
+                    .deliver_channel(peer_id, server_channel, channel, security_requirements)
                     .await
             }
             .boxed()
         });
-        let (mut session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
-        let _ = session.iattach(self.inspect.peers(), peer_id.to_string());
+        let (session, runner) = Session::create(peer_id, l2cap, channel_opened_callback);
+        session.attach_inspect(self.inspect.create_session_inspect(peer_id));
         if self.sessions.insert(peer_id, session).is_some() {
             debug!(peer_id:%; "Overwriting existing RFCOMM session");
         }
 
         let detached_session = self.sessions.get(&peer_id).expect("just inserted");
-        Ok(SessionFuture { runner, detached_session: Some(detached_session) })
+        Ok(SessionFuture::new(runner, detached_session))
     }
 
-    /// Handles a `RfcommTest` FIDL request.
-    pub async fn handle_test_request(&mut self, request: RfcommTestRequest) {
-        info!("Received RFCOMM Test request: {:?}", request);
-        // Note: The test request is a no-op if there is no connected session with the peer.
-        match request {
-            RfcommTestRequest::Disconnect { id, .. } => {
-                let id = id.into();
-                if let Some(session) = self.sessions.get(&id).and_then(|s| s.upgrade()) {
-                    session.close().await;
-                }
-            }
-            RfcommTestRequest::RemoteLineStatus { id, channel_number, status, .. } => {
-                let id = id.into();
-                let server_channel_number = match ServerChannel::try_from(channel_number) {
-                    Ok(sc) => sc,
-                    Err(e) => {
-                        warn!(
-                            "RemoteLineStatus FIDL request with invalid ServerChannel number: {e:?}"
-                        );
-                        return;
-                    }
-                };
-                if let Some(session) = self.sessions.get(&id).and_then(|s| s.upgrade()) {
-                    session
-                        .send_remote_line_status(server_channel_number, status_to_rls_error(status))
-                        .await;
-                }
-            }
-        }
+    /// Requests to close the active RFCOMM session with `peer_id`.
+    /// Returns an error if there is no active session with the peer.
+    pub async fn disconnect_session(&self, peer_id: PeerId) -> Result<(), RfcommError> {
+        let session = self
+            .sessions
+            .get(&peer_id)
+            .and_then(|s| s.upgrade())
+            .ok_or(RfcommError::NoActiveSession)?;
+        session.close().await;
+        Ok(())
+    }
+
+    /// Sends a Remote Line Status command for `server_channel` on the active session with
+    /// `peer_id`.
+    /// Returns an error if there is no active session with the peer.
+    pub async fn send_remote_line_status(
+        &self,
+        peer_id: PeerId,
+        server_channel: ServerChannel,
+        status: Option<RlsError>,
+    ) -> Result<(), RfcommError> {
+        let session = self
+            .sessions
+            .get(&peer_id)
+            .and_then(|s| s.upgrade())
+            .ok_or(RfcommError::NoActiveSession)?;
+        session.send_remote_line_status(server_channel, status).await;
+        Ok(())
     }
 }
 
@@ -371,18 +374,29 @@ mod tests {
     use bt_rfcomm::frame::*;
     use bt_rfcomm::{DLCI, Role};
     use diagnostics_assertions::assert_data_tree;
-    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
-    use fidl_fuchsia_bluetooth_bredr::ConnectionReceiver2Marker;
     use fuchsia_async as fasync;
-    use fuchsia_inspect_derive::WithInspect;
+    use fuchsia_bluetooth::types::Channel;
+    use futures::channel::{mpsc, oneshot};
     use futures::task::Poll;
     use futures::{SinkExt, StreamExt};
     use std::pin::pin;
     use test_case::test_case;
 
-    use crate::rfcomm::test_util::{expect_frame_received_by_peer, send_peer_frame};
+    use crate::rfcomm::test_util::{
+        expect_frame_received_by_peer, expect_peer_frame, inspect, send_peer_frame,
+    };
 
-    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer) {
+    fn inbound_channel_relay()
+    -> (InboundChannelFn<Channel>, mpsc::UnboundedReceiver<(PeerId, ServerChannel, Channel)>) {
+        let (tx, rx) = mpsc::unbounded();
+        let f = Box::new(move |peer_id, server_channel, channel| {
+            tx.unbounded_send((peer_id, server_channel, channel))
+                .map_err(|e| RfcommError::from(format_err!("{e:?}")))
+        });
+        (f, rx)
+    }
+
+    fn setup_rfcomm_manager() -> (fasync::TestExecutor, RfcommServer<Channel, ()>) {
         let exec = fasync::TestExecutor::new();
         let rfcomm = RfcommServer::new();
         (exec, rfcomm)
@@ -390,36 +404,57 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_allocate_server_channel() {
-        let mut rfcomm = RfcommServer::new();
+        let mut rfcomm = RfcommServer::<Channel, ()>::new();
 
         let expected_free_channels = ServerChannel::all().count();
         assert_eq!(rfcomm.available_server_channels().await, expected_free_channels);
 
         // Allocating a server channel should be OK.
-        let (c, _s) = create_proxy::<ConnectionReceiver2Marker>();
-        let c = ConnectionReceiverClient::V2(c);
-        let first_channel =
-            rfcomm.allocate_server_channel(c.clone(), None).await.expect("should allocate");
+        let first_channel = rfcomm
+            .allocate_server_channel(Box::new(|_, _, _| Ok(())), SecurityRequirements::default())
+            .await
+            .expect("should allocate");
 
         // Allocate the remaining n-1 channels.
         let mut n = expected_free_channels - 1;
         while n > 0 {
-            assert!(rfcomm.allocate_server_channel(c.clone(), None).await.is_some());
+            assert!(
+                rfcomm
+                    .allocate_server_channel(
+                        Box::new(|_, _, _| Ok(())),
+                        SecurityRequirements::default(),
+                    )
+                    .await
+                    .is_some()
+            );
             n -= 1;
         }
 
         // Allocating another should fail.
         assert_eq!(rfcomm.available_server_channels().await, 0);
-        assert!(rfcomm.allocate_server_channel(c.clone(), None).await.is_none());
+        assert!(
+            rfcomm
+                .allocate_server_channel(
+                    Box::new(|_, _, _| Ok(())),
+                    SecurityRequirements::default(),
+                )
+                .await
+                .is_none()
+        );
 
         // De-allocating should work.
         let single_channel = vec![first_channel].into_iter().collect();
         rfcomm.free_server_channels(&single_channel).await;
 
         // We should be able to allocate another now that space has freed.
-        let (c, _s) = create_proxy::<ConnectionReceiver2Marker>();
         assert!(
-            rfcomm.allocate_server_channel(ConnectionReceiverClient::V2(c), None).await.is_some()
+            rfcomm
+                .allocate_server_channel(
+                    Box::new(|_, _, _| Ok(())),
+                    SecurityRequirements::default(),
+                )
+                .await
+                .is_some()
         );
     }
 
@@ -431,8 +466,9 @@ mod tests {
 
         let id = PeerId(123);
         let (mut remote, channel) = create_test_channels(transport);
-        let mut session_fut =
-            rfcomm.new_l2cap_connection(id, channel, None).expect("new connection should succeed");
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, channel, SecurityRequirements::default())
+            .expect("new connection should succeed");
 
         // The Session should still be active.
         assert!(rfcomm.is_active_session(&id));
@@ -464,9 +500,9 @@ mod tests {
         let (mut exec, mut rfcomm) = setup_rfcomm_manager();
 
         // Profile-client reserves a server channel.
-        let (c, mut s) = create_proxy_and_stream::<ConnectionReceiver2Marker>();
+        let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
         let first_channel = {
-            let fut = rfcomm.allocate_server_channel(ConnectionReceiverClient::V2(c), None);
+            let fut = rfcomm.allocate_server_channel(deliver_fn, SecurityRequirements::default());
             let mut fut = pin!(fut);
             match exec.run_until_stalled(&mut fut) {
                 Poll::Ready(Some(sc)) => sc,
@@ -474,7 +510,7 @@ mod tests {
             }
         };
 
-        let profile_client_fut = s.next();
+        let profile_client_fut = delivered_channels.next();
         let mut profile_client_fut = pin!(profile_client_fut);
         exec.run_until_stalled(&mut profile_client_fut)
             .expect_pending("waiting for connection request");
@@ -482,8 +518,9 @@ mod tests {
         // Start up a session with remote peer.
         let id = PeerId(1);
         let (local, mut remote) = create_test_channels(transport);
-        let mut session_fut =
-            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
         exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         assert!(rfcomm.is_active_session(&id));
 
@@ -504,15 +541,11 @@ mod tests {
 
         // The Session should open a new RFCOMM channel for the provided `user_dlci`, and
         // the Channel should be relayed to the profile client.
-        let () = match exec.run_until_stalled(&mut profile_client_fut) {
-            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
-                responder,
-                ..
-            }))) => {
-                responder.send().expect("can respond");
-            }
-            x => panic!("Expected connection but got {:?}", x),
-        };
+        assert_matches!(
+            exec.run_until_stalled(&mut profile_client_fut),
+            Poll::Ready(Some((peer_id, server_channel, _)))
+                if peer_id == id && server_channel == first_channel
+        );
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -521,7 +554,7 @@ mod tests {
     fn test_register_and_deliver_inbound_channel_to_clients(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
         exec.run_singlethreaded(async move {
-            let clients = Clients::new();
+            let clients = Clients::<Channel, ()>::new();
 
             // Initial capacity is the range of all valid Server Channels (1..30).
             let mut expected_space = 30;
@@ -533,48 +566,78 @@ mod tests {
             let (local, _remote) = create_test_channels(transport);
             assert!(
                 clients
-                    .deliver_channel(PeerId(1), random_server_channel, local, None)
+                    .deliver_channel(
+                        PeerId(1),
+                        random_server_channel,
+                        local,
+                        SecurityRequirements::default(),
+                    )
                     .await
                     .is_err()
             );
 
             // Registering a new client should be OK.
-            let (c, s) = create_proxy_and_stream::<ConnectionReceiver2Marker>();
+            let (deliver_fn, rx) = inbound_channel_relay();
             let server_channel =
-                clients.new_client(ConnectionReceiverClient::V2(c), None).await.unwrap();
+                clients.new_client(deliver_fn, SecurityRequirements::default()).await.unwrap();
             expected_space -= 1;
             assert_eq!(clients.available_space().await, expected_space);
 
             // Delivering channel to registered client should be OK.
             let (local, _remote) = create_test_channels(transport);
-            assert!(clients.deliver_channel(PeerId(1), server_channel, local, None).await.is_ok());
+            assert!(
+                clients
+                    .deliver_channel(
+                        PeerId(1),
+                        server_channel,
+                        local,
+                        SecurityRequirements::default(),
+                    )
+                    .await
+                    .is_ok()
+            );
 
             // Client disconnects - delivering a new channel should fail.
-            drop(s);
-            let (local, _remote) = create_test_channels(transport);
-            assert!(clients.deliver_channel(PeerId(1), server_channel, local, None).await.is_err());
-
-            // Registering a client with security requirements enforces session security on delivery.
-            let (c_sec, mut s_sec) = create_proxy_and_stream::<ConnectionReceiver2Marker>();
-            let reqs = SecurityRequirements {
-                authentication_required: Some(true),
-                secure_connections_required: Some(true),
-            };
-            let sec_channel = clients
-                .new_client(ConnectionReceiverClient::V2(c_sec), Some(reqs.clone()))
-                .await
-                .unwrap();
-            let (local, _remote) = create_test_channels(transport);
-            assert!(clients.deliver_channel(PeerId(1), sec_channel, local, None).await.is_err());
-            assert!(s_sec.next().now_or_never().is_none());
-
+            drop(rx);
             let (local, _remote) = create_test_channels(transport);
             assert!(
-                clients.deliver_channel(PeerId(1), sec_channel, local, Some(&reqs)).await.is_ok()
+                clients
+                    .deliver_channel(
+                        PeerId(1),
+                        server_channel,
+                        local,
+                        SecurityRequirements::default(),
+                    )
+                    .await
+                    .is_err()
             );
+
+            // Registering a client with security requirements enforces session security on delivery.
+            let (deliver_sec, mut sec_rx) = inbound_channel_relay();
+            let reqs = SecurityRequirements {
+                authentication_required: true,
+                secure_connections_required: true,
+            };
+            let sec_channel = clients.new_client(deliver_sec, reqs).await.unwrap();
+            let (local, _remote) = create_test_channels(transport);
+            assert!(
+                clients
+                    .deliver_channel(
+                        PeerId(1),
+                        sec_channel,
+                        local,
+                        SecurityRequirements::default(),
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(sec_rx.next().now_or_never().is_none());
+
+            let (local, _remote) = create_test_channels(transport);
+            assert!(clients.deliver_channel(PeerId(1), sec_channel, local, reqs).await.is_ok());
             assert_matches!(
-                s_sec.next().await,
-                Some(Ok(bredr::ConnectionReceiver2Request::Connected { .. }))
+                sec_rx.next().await,
+                Some((PeerId(1), ch, _)) if ch == sec_channel
             );
         })
     }
@@ -582,9 +645,8 @@ mod tests {
     #[fuchsia::test]
     async fn clients_inspect_tree() {
         let inspect = inspect::Inspector::default();
-        let clients = Clients::new()
-            .with_inspect(inspect.root(), "advertised_channels")
-            .expect("valid inspect tree");
+        let clients = Clients::<(), _>::new();
+        clients.attach_inspect(ClientsInspect::new(inspect.root(), "advertised_channels"));
 
         // Default inspect tree.
         assert_data_tree!(inspect, root: {
@@ -593,9 +655,10 @@ mod tests {
         });
 
         // New client is ok.
-        let (c1, _s1) = create_proxy_and_stream::<ConnectionReceiver2Marker>();
-        let ch_number1 =
-            clients.new_client(ConnectionReceiverClient::V2(c1), None).await.expect("valid client");
+        let ch_number1 = clients
+            .new_client(Box::new(|_, _, _| Ok(())), SecurityRequirements::default())
+            .await
+            .expect("valid client");
         let ch_number_raw1 = u8::from(ch_number1) as u64;
         assert_data_tree!(inspect, root: {
             advertised_channels: {
@@ -604,9 +667,10 @@ mod tests {
         });
 
         // Multiple clients is ok.
-        let (c2, _s2) = create_proxy_and_stream::<ConnectionReceiver2Marker>();
-        let ch_number2 =
-            clients.new_client(ConnectionReceiverClient::V2(c2), None).await.expect("valid client");
+        let ch_number2 = clients
+            .new_client(Box::new(|_, _, _| Ok(())), SecurityRequirements::default())
+            .await
+            .expect("valid client");
         let ch_number_raw2 = u8::from(ch_number2) as u64;
         assert_data_tree!(inspect, root: {
             advertised_channels: {
@@ -624,27 +688,14 @@ mod tests {
         });
     }
 
-    /// Makes a client Profile::Connect() request and returns the responder for the request
-    /// and a Future associated with the request.
-    #[track_caller]
-    fn make_client_connect_request(
-        exec: &mut fasync::TestExecutor,
-        id: PeerId,
-    ) -> (
-        bredr::ProfileConnectResponder,
-        fidl::client::QueryResponseFut<Result<bredr::Channel, ErrorCode>>,
-    ) {
-        let (profile, mut profile_server) = create_proxy_and_stream::<bredr::ProfileMarker>();
-        let mut profile_stream = Box::pin(profile_server.next());
-        let connect_request = profile.connect(
-            &id.into(),
-            &bredr::ConnectParameters::L2cap(bredr::L2capParameters::default()),
-        );
-        let responder = match exec.run_until_stalled(&mut profile_stream) {
-            Poll::Ready(Some(Ok(bredr::ProfileRequest::Connect { responder, .. }))) => responder,
-            x => panic!("Expected ready connect request but got: {:?}", x),
-        };
-        (responder, connect_request)
+    /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
+    /// channel or error.
+    fn make_channel_request()
+    -> (OutboundChannelFn<Channel>, oneshot::Receiver<Result<Channel, RfcommError>>) {
+        let (tx, rx) = oneshot::channel();
+        let f =
+            Box::new(move |res| tx.send(res).map_err(|e| RfcommError::from(format_err!("{e:?}"))));
+        (f, rx)
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -655,21 +706,22 @@ mod tests {
 
         // Start up a session with remote peer.
         let id = PeerId(1);
-        let local_max_packet_size = 700;
+        let local_max_packet_size: usize = 700;
         let (local, mut remote) =
-            create_test_channels_with_max_tx(transport, local_max_packet_size as usize);
-        let mut session_fut =
-            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+            create_test_channels_with_max_tx(transport, local_max_packet_size);
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
         exec.run_until_stalled(&mut session_fut).expect_pending("session active");
 
         // Simulate a client connect request.
-        let (responder, connect_request_fut) = make_client_connect_request(&mut exec, id);
-        let mut connect_request_fut = pin!(connect_request_fut);
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
         // We expect the open channel request to be OK - still awaiting the channel.
         let server_channel = ServerChannel::try_from(9).unwrap();
         let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
-        let mut outbound_fut = Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, responder));
+        let mut outbound_fut =
+            Box::pin(rfcomm.open_rfcomm_channel(id, server_channel, channel_request_fn));
         assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Ok(_)));
         exec.run_until_stalled(&mut session_fut).expect_pending("session active");
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
@@ -713,7 +765,7 @@ mod tests {
         // The reported max TX should be our preferred max TX since ours is smaller. Less 6 bytes
         // for the RFCOMM header.
         let expected_rfcomm_max_tx = local_max_packet_size - 6;
-        assert_eq!(channel_held_by_client.max_tx_sdu_size, Some(expected_rfcomm_max_tx));
+        assert_eq!(channel_held_by_client.max_tx_packet_size(), expected_rfcomm_max_tx);
     }
 
     #[fuchsia::test]
@@ -722,14 +774,13 @@ mod tests {
 
         // Simulate a client connect request.
         let random_id = PeerId(41);
-        let (responder, connect_request_fut) = make_client_connect_request(&mut exec, random_id);
-        let mut connect_request_fut = pin!(connect_request_fut);
+        let (channel_request_fn, mut connect_request_fut) = make_channel_request();
         exec.run_until_stalled(&mut connect_request_fut).expect_pending("waiting for channel");
 
         // We expect the open channel request to fail.
         let server_channel = ServerChannel::try_from(8).unwrap();
         let mut outbound_fut =
-            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, responder));
+            Box::pin(rfcomm.open_rfcomm_channel(random_id, server_channel, channel_request_fn));
         assert_matches!(exec.run_until_stalled(&mut outbound_fut), Poll::Ready(Err(_)));
         // Responder should be notified of failure.
         assert_matches!(exec.run_until_stalled(&mut connect_request_fut), Poll::Ready(Ok(Err(_))));
@@ -738,15 +789,17 @@ mod tests {
     #[test_case(Transport::Fidl ; "fidl")]
     #[fuchsia::test]
     fn test_server_inspect_hierarchy(transport: Transport) {
-        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let mut exec = fasync::TestExecutor::new();
         let inspect = inspect::Inspector::default();
-        rfcomm.iattach(inspect.root(), "rfcomm_server").expect("should attach");
+        let mut rfcomm = RfcommServer::new();
+        rfcomm.attach_inspect(inspect.root(), "rfcomm_server");
 
         // Start up a session with remote peer.
         let id = PeerId(1);
         let (local, _remote) = create_test_channels(transport);
-        let _session_fut =
-            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        let _session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
 
         assert_data_tree!(@executor exec, inspect, root: {
             rfcomm_server: {
@@ -768,8 +821,9 @@ mod tests {
 
         let id = PeerId(1);
         let (local, remote) = create_test_channels(transport);
-        let session_fut =
-            rfcomm.new_l2cap_connection(id, local, None).expect("new connection should succeed");
+        let session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
         assert!(rfcomm.is_active_session(&id));
 
         let mut remote_closed = pin!(remote.closed());
@@ -782,8 +836,130 @@ mod tests {
 
         // Peer can reconnect cleanly after the previous `SessionFuture` was dropped.
         let (local2, _remote2) = create_test_channels(transport);
-        let _session_fut2 =
-            rfcomm.new_l2cap_connection(id, local2, None).expect("reconnection should succeed");
+        let _session_fut2 = rfcomm
+            .new_l2cap_connection(id, local2, SecurityRequirements::default())
+            .expect("reconnection should succeed");
         assert!(rfcomm.is_active_session(&id));
+    }
+
+    #[fuchsia::test]
+    fn test_disconnect_session_no_active_session() {
+        let (mut exec, rfcomm) = setup_rfcomm_manager();
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(PeerId(1)));
+        assert_matches!(
+            exec.run_until_stalled(&mut disconnect_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_disconnect_session() {
+        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let id = PeerId(1);
+
+        // Start a session and establish the session multiplexer.
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut exec, &mut remote, sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(ua.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(ua.data, FrameData::UnnumberedAcknowledgement);
+
+        // Requesting disconnect sends DISC(0) to the remote peer.
+        let mut disconnect_fut = pin!(rfcomm.disconnect_session(id));
+        assert_matches!(exec.run_until_stalled(&mut disconnect_fut), Poll::Ready(Ok(())));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session awaits DISC ack");
+
+        let disc = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(disc.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(disc.data, FrameData::Disconnect);
+    }
+
+    #[fuchsia::test]
+    fn test_send_remote_line_status_no_active_session() {
+        let (mut exec, rfcomm) = setup_rfcomm_manager();
+        let server_channel = ServerChannel::try_from(1).unwrap();
+        let mut rls_fut = pin!(rfcomm.send_remote_line_status(
+            PeerId(1),
+            server_channel,
+            Some(RlsError::Overrun)
+        ));
+        assert_matches!(
+            exec.run_until_stalled(&mut rls_fut),
+            Poll::Ready(Err(RfcommError::NoActiveSession))
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_send_remote_line_status() {
+        let (mut exec, mut rfcomm) = setup_rfcomm_manager();
+        let id = PeerId(1);
+
+        // Allocate a server channel for an inbound DLC.
+        let (deliver_fn, mut delivered_channels) = inbound_channel_relay();
+        let server_channel = {
+            let mut fut =
+                pin!(rfcomm.allocate_server_channel(deliver_fn, SecurityRequirements::default()));
+            exec.run_until_stalled(&mut fut).expect("ready").expect("server channel")
+        };
+
+        // Start a session, establish the multiplexer, and open the DLC.
+        let (local, mut remote) = create_test_channels(Transport::Socket);
+        let mut session_fut = rfcomm
+            .new_l2cap_connection(id, local, SecurityRequirements::default())
+            .expect("new connection should succeed");
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let mux_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(&mut exec, &mut remote, mux_sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let mux_ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(mux_ua.data, FrameData::UnnumberedAcknowledgement);
+
+        let user_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
+        send_peer_frame(&mut exec, &mut remote, user_sabm);
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+        let user_ua = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(user_ua.dlci, user_dlci);
+        assert_eq!(user_ua.data, FrameData::UnnumberedAcknowledgement);
+        // Drain the ModemStatus command sent after establishing the DLC.
+        let msc = expect_peer_frame(&mut exec, &mut remote);
+        assert_matches!(
+            msc.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::ModemStatus(_),
+                ..
+            }))
+        );
+        let _delivered_channel = assert_matches!(
+            exec.run_until_stalled(&mut delivered_channels.next()),
+            Poll::Ready(Some((_, _, c))) => c
+        );
+
+        // Sending RLS on an active session sends an RLS mux command on DLCI(0).
+        let mut rls_fut =
+            pin!(rfcomm.send_remote_line_status(id, server_channel, Some(RlsError::Overrun)));
+        assert_matches!(exec.run_until_stalled(&mut rls_fut), Poll::Ready(Ok(())));
+        exec.run_until_stalled(&mut session_fut).expect_pending("session active");
+
+        let rls_frame = expect_peer_frame(&mut exec, &mut remote);
+        assert_eq!(rls_frame.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(
+            rls_frame.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::RemoteLineStatus(RemoteLineStatusParams::new(
+                    user_dlci,
+                    Some(RlsError::Overrun),
+                )),
+                command_response: CommandResponse::Command,
+            }))
+        );
     }
 }

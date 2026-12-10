@@ -9,4 +9,13 @@
             environment: "#core-env",
         },
     ],
+    offer: [
+        {
+            protocol: "fuchsia.memory.attribution.PagerStatsSink",
+            from: "#memory_monitor2",
+            to: "#erofs",
+            availability: "optional",
+            source_availability: "unknown",
+        },
+    ],
 }

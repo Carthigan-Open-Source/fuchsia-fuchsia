@@ -43,5 +43,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "actor_base_unittest",
     unit_tests = [":actor_base_unittest_bin"],
-    visibility = ["//src/camera:__pkg__"],
 )

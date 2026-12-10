@@ -33,8 +33,8 @@ pub struct UfsServer<M: Mmio = DriverMmio> {
     /// Cached device state that client flag and attribute writes update.
     flags: Arc<DeviceFlags>,
     /// Held across a client write and its `flags` update, so concurrent clients cannot leave
-    /// the cache out of order with the device.
-    write_lock: AsyncMutex<()>,
+    /// the cache out of order with the device. Shared with [`crate::bootslot::UfsBootSlotServer`].
+    write_lock: Arc<AsyncMutex<()>>,
 }
 
 impl<M: Mmio> fmt::Debug for UfsServer<M> {
@@ -47,7 +47,13 @@ impl<M: Mmio> UfsServer<M> {
     /// Creates a server issuing requests through `processor` and recording client flag and
     /// attribute writes in `flags`.
     pub fn new(processor: Arc<TransferRequestProcessor<M>>, flags: Arc<DeviceFlags>) -> Self {
-        Self { processor, flags, write_lock: AsyncMutex::new(()) }
+        Self { processor, flags, write_lock: Arc::new(AsyncMutex::new(())) }
+    }
+
+    /// Returns the shared write lock serializing client flag/attribute writes and
+    /// [`DeviceFlags`] updates across `UfsServer` and [`crate::bootslot::UfsBootSlotServer`].
+    pub fn write_lock(&self) -> Arc<AsyncMutex<()>> {
+        Arc::clone(&self.write_lock)
     }
 
     /// Serves `stream` until it closes; returns `IoError` on a FIDL stream error.
@@ -227,7 +233,7 @@ impl<M: Mmio> UfsServer<M> {
     ///
     /// Returns `OUT_OF_RANGE` if `buffer_offset` or `length` exceeds 24 bits, `length` exceeds
     /// the PRDT or the size of `data`, or `lun` is a regular LUN above 31; `INVALID_ARGS` if
-    /// `length` is not a multiple of 4 (PRDT byte counts are dword granular) or `lun` is
+    /// `length` is zero or not a multiple of 4 (PRDT byte counts are dword granular) or `lun` is
     /// malformed; otherwise the VMO error or the error from the SCSI transfer.
     async fn transfer_buffer(
         &self,
@@ -248,8 +254,8 @@ impl<M: Mmio> UfsServer<M> {
             warn!(lun, buffer_offset, length; "transfer_buffer out of range");
             return Err(zx::Status::OUT_OF_RANGE);
         }
-        if u64::from(length) & DWORD_ALIGN_MASK != 0 {
-            warn!(lun, length; "transfer_buffer length not dword-aligned");
+        if length == 0 || u64::from(length) & DWORD_ALIGN_MASK != 0 {
+            warn!(lun, length; "transfer_buffer length zero or not dword-aligned");
             return Err(zx::Status::INVALID_ARGS);
         }
         let lun = scsi::ufs_lun_from_scsi_lun(lun)?;
@@ -482,6 +488,7 @@ mod tests {
         let read_buffer =
             |lun, offset, length| client.read_buffer(lun, data, 0, offset, length, vmo());
         let out_of_range = Err(zx::Status::OUT_OF_RANGE.into_raw());
+        assert_eq!(read_buffer(0, 0, 0).await.unwrap(), Err(zx::Status::INVALID_ARGS.into_raw()));
         assert_eq!(read_buffer(0, 0, 6).await.unwrap(), Err(zx::Status::INVALID_ARGS.into_raw()));
         assert_eq!(read_buffer(0, 0, 8192).await.unwrap(), out_of_range);
         assert_eq!(read_buffer(0, 1 << 24, 4).await.unwrap(), out_of_range);

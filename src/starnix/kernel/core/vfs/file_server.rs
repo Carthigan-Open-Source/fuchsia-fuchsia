@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::mm::ProtectionFlags;
+use crate::security;
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
 use crate::task::{CurrentTask, Kernel};
 use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
@@ -611,18 +612,19 @@ impl StarnixNodeConnection {
         Ok(())
     }
 
-    fn get_attributes(
+    async fn get_attributes(
         &self,
         requested_attributes: fio::NodeAttributesQuery,
-    ) -> fio::NodeAttributes2 {
-        self.spawn_task(async move |_, file| {
-            let info = file.node().info();
+    ) -> Result<fio::NodeAttributes2, Errno> {
+        self.spawn_task_async(async move |current_task, file| {
+            security::check_fs_node_getattr_access(current_task, file.node())?;
+            let info = file.node().fetch_and_refresh_info(current_task)?;
 
             // This cast is necessary depending on the architecture.
             #[allow(clippy::unnecessary_cast)]
             let link_count = info.link_count as u64;
 
-            let (protocols, abilities) = if info.mode.contains(FileMode::IFDIR) {
+            let (protocols, abilities) = if info.mode.is_dir() {
                 (
                     fio::NodeProtocolKinds::DIRECTORY,
                     fio::Operations::GET_ATTRIBUTES
@@ -644,8 +646,8 @@ impl StarnixNodeConnection {
             Ok(attributes!(
                 requested_attributes,
                 Mutable {
-                    creation_time: info.time_status_change.into_nanos() as u64,
-                    modification_time: info.time_modify.into_nanos() as u64,
+                    modification_time: u64::try_from(info.time_modify.into_nanos()).unwrap_or(0),
+                    access_time: u64::try_from(info.time_access.into_nanos()).unwrap_or(0),
                     mode: info.mode.bits(),
                     uid: info.uid,
                     gid: info.gid,
@@ -657,11 +659,12 @@ impl StarnixNodeConnection {
                     content_size: info.size as u64,
                     storage_size: info.storage_size() as u64,
                     link_count: link_count,
-                    id: file.fs.dev_id.bits(),
+                    id: file.node().ino,
+                    change_time: u64::try_from(info.time_status_change.into_nanos()).unwrap_or(0),
                 }
             ))
         })
-        .expect("spawn_task")
+        .await
     }
 
     fn update_attributes(&self, attributes: fio::MutableNodeAttributes) {
@@ -696,7 +699,7 @@ impl vfs::node::Node for StarnixNodeConnection {
         &self,
         requested_attributes: fio::NodeAttributesQuery,
     ) -> Result<fio::NodeAttributes2, zx::Status> {
-        Ok(StarnixNodeConnection::get_attributes(self, requested_attributes))
+        Ok(StarnixNodeConnection::get_attributes(self, requested_attributes).await?)
     }
 }
 
@@ -977,9 +980,16 @@ mod tests {
     use super::*;
     use crate::fs::tmpfs::TmpFs;
     use crate::testing::*;
-    use crate::vfs::{FsString, Namespace};
+    use crate::vfs::fs_node::DEFAULT_BYTES_PER_BLOCK;
+    use crate::vfs::{
+        DirEntry, FileOps, FsNode, FsNodeInfo, FsNodeOps, FsString, MountInfo, Namespace,
+        StatxFlags, fs_node_impl_not_dir,
+    };
+    use crate::{fileops_impl_dataless, fileops_impl_nonseekable, fileops_impl_noop_sync};
+    use starnix_sync::{DynamicLockDepRwLock, LockDepReadGuard};
     use starnix_uapi::auth::{Capabilities, Credentials};
     use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
     use syncio::{Zxio, ZxioOpenOptions, zxio_node_attr_has_t};
 
     fn assert_directory_content(zxio: &Zxio, content: &[&[u8]]) {
@@ -1003,8 +1013,8 @@ mod tests {
 
             // Capture information from the filesystem in the main thread. The filesystem must not be
             // transferred to the other thread.
-            let fs_dev_id = fs.dev_id;
-            std::thread::spawn(move || {
+            let root_ino = fs.root().node.ino;
+            let foo_id = std::thread::spawn(move || {
                 let root_zxio = Zxio::create(root_handle.into_channel().into()).expect("create");
 
                 assert_directory_content(&root_zxio, &[b"."]);
@@ -1014,7 +1024,7 @@ mod tests {
                 let attrs = root_zxio
                     .attr_get(zxio_node_attr_has_t { id: true, ..Default::default() })
                     .expect("attr_get");
-                assert_eq!(attrs.id, fs_dev_id.bits());
+                assert_eq!(attrs.id, root_ino);
 
                 let mut attrs = syncio::zxio_node_attributes_t::default();
                 attrs.has.creation_time = true;
@@ -1026,10 +1036,13 @@ mod tests {
                     .attr_get(zxio_node_attr_has_t {
                         creation_time: true,
                         modification_time: true,
+                        change_time: true,
                         ..Default::default()
                     })
                     .expect("attr_get");
-                assert_eq!(attrs.creation_time, 0);
+                assert!(!attrs.has.creation_time);
+                assert!(attrs.has.modification_time);
+                assert!(attrs.has.change_time);
                 assert_eq!(attrs.modification_time, 42);
 
                 assert_eq!(
@@ -1062,7 +1075,8 @@ mod tests {
                 let attrs = foo_zxio
                     .attr_get(zxio_node_attr_has_t { id: true, ..Default::default() })
                     .expect("attr_get");
-                assert_eq!(attrs.id, fs_dev_id.bits());
+                let foo_id = attrs.id;
+                assert_ne!(foo_id, root_ino);
 
                 let mut attrs = syncio::zxio_node_attributes_t::default();
                 attrs.has.creation_time = true;
@@ -1074,10 +1088,13 @@ mod tests {
                     .attr_get(zxio_node_attr_has_t {
                         creation_time: true,
                         modification_time: true,
+                        change_time: true,
                         ..Default::default()
                     })
                     .expect("attr_get");
-                assert_eq!(attrs.creation_time, 0);
+                assert!(!attrs.has.creation_time);
+                assert!(attrs.has.modification_time);
+                assert!(attrs.has.change_time);
                 assert_eq!(attrs.modification_time, 42);
 
                 assert_eq!(
@@ -1121,9 +1138,16 @@ mod tests {
                 assert_directory_content(&bar_zxio, &[b"."]);
                 assert_directory_content(&root_zxio, &[b".", b"foo", b"bar", b"quz"]);
                 assert_directory_content(&baz_zxio, &[b"."]);
+                foo_id
             })
             .join()
             .expect("join");
+            let foo_entry = fs
+                .root()
+                .component_lookup(current_task, &MountInfo::detached(), "foo".into())
+                .expect("lookup foo");
+            assert_eq!(foo_id, foo_entry.node.ino);
+            std::mem::drop(foo_entry);
             scope.shutdown();
             scope.wait().await;
             // This ensures fs cannot be captures in the thread.
@@ -1547,6 +1571,419 @@ mod tests {
             .expect("thread join failed");
             scope.shutdown();
             scope.wait().await;
+        })
+        .await;
+    }
+
+    struct DummyFileOps;
+    impl FileOps for DummyFileOps {
+        fileops_impl_dataless!();
+        fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+    }
+
+    async fn with_proxy<P, F>(
+        current_task: &CurrentTask,
+        file: &FileObject,
+        credentials: Arc<Credentials>,
+        f: F,
+    ) where
+        P: fidl::endpoints::ProtocolMarker,
+        F: AsyncFnOnce(&P::Proxy),
+    {
+        let (client, scope) = serve_file(current_task, file, credentials).expect("serve file");
+        let proxy = ClientEnd::<P>::new(client.into_channel()).into_proxy();
+        f(&proxy).await;
+        drop(proxy);
+        scope.shutdown();
+        scope.wait().await;
+    }
+
+    #[::fuchsia::test]
+    async fn get_attributes_refreshes_node_info_and_propagates_errors() {
+        spawn_kernel_and_run(async |current_task| {
+            struct RefreshingNodeOps {
+                refresh_error: Arc<AtomicBool>,
+                negative_timestamps: Arc<AtomicBool>,
+            }
+
+            impl FsNodeOps for RefreshingNodeOps {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(DummyFileOps))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    if self.refresh_error.load(Ordering::Relaxed) {
+                        return error!(EIO);
+                    }
+                    {
+                        let mut guard = info.write();
+                        guard.chmod(FileMode::from_bits(0o640));
+                        guard.uid = 1234;
+                        guard.gid = 5678;
+                        guard.rdev = DeviceId::new(10, 20);
+                        guard.size = 4096;
+                        guard.blocks = 7;
+                        guard.link_count = 3;
+                        if self.negative_timestamps.load(Ordering::Relaxed) {
+                            guard.time_access = UtcInstant::from_nanos(-1);
+                            guard.time_modify = UtcInstant::from_nanos(-2);
+                            guard.time_status_change = UtcInstant::from_nanos(-3);
+                        } else {
+                            guard.time_access = UtcInstant::from_nanos(1111);
+                            guard.time_modify = UtcInstant::from_nanos(2222);
+                            guard.time_status_change = UtcInstant::from_nanos(3333);
+                        }
+                    }
+                    Ok(info.read())
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+            let refresh_error = Arc::new(AtomicBool::new(false));
+            let negative_timestamps = Arc::new(AtomicBool::new(false));
+            let ino = fs.allocate_ino();
+            let info = FsNodeInfo::new(
+                FileMode::IFREG | FileMode::from_bits(0o644),
+                current_task.current_fscred(),
+            );
+            let node = fs.create_node(
+                ino,
+                RefreshingNodeOps {
+                    refresh_error: refresh_error.clone(),
+                    negative_timestamps: negative_timestamps.clone(),
+                },
+                info,
+            );
+            let dir_entry = DirEntry::new(node, None, "refreshing".into());
+            let name = NamespaceNode::new_anonymous(dir_entry);
+            let file =
+                name.open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY)).expect("open");
+
+            let query = fio::NodeAttributesQuery::CREATION_TIME
+                | fio::NodeAttributesQuery::ACCESS_TIME
+                | fio::NodeAttributesQuery::MODIFICATION_TIME
+                | fio::NodeAttributesQuery::CHANGE_TIME
+                | fio::NodeAttributesQuery::MODE
+                | fio::NodeAttributesQuery::UID
+                | fio::NodeAttributesQuery::GID
+                | fio::NodeAttributesQuery::RDEV
+                | fio::NodeAttributesQuery::CONTENT_SIZE
+                | fio::NodeAttributesQuery::STORAGE_SIZE
+                | fio::NodeAttributesQuery::LINK_COUNT
+                | fio::NodeAttributesQuery::ID;
+
+            with_proxy::<fio::FileMarker, _>(
+                current_task,
+                &file,
+                Credentials::root(),
+                async |proxy| {
+                    let (mutable, immutable) = proxy
+                        .get_attributes(query)
+                        .await
+                        .expect("get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("get_attributes");
+                    assert_eq!(mutable.creation_time, None);
+                    assert_eq!(mutable.access_time, Some(1111));
+                    assert_eq!(mutable.modification_time, Some(2222));
+                    assert_eq!(
+                        mutable.mode,
+                        Some((FileMode::IFREG | FileMode::from_bits(0o640)).bits())
+                    );
+                    assert_eq!(mutable.uid, Some(1234));
+                    assert_eq!(mutable.gid, Some(5678));
+                    assert_eq!(mutable.rdev, Some(DeviceId::new(10, 20).bits()));
+                    assert_eq!(immutable.protocols, None);
+                    assert_eq!(immutable.abilities, None);
+                    assert_eq!(immutable.content_size, Some(4096));
+                    assert_eq!(immutable.storage_size, Some((7 * DEFAULT_BYTES_PER_BLOCK) as u64));
+                    assert_eq!(immutable.link_count, Some(3));
+                    assert_eq!(immutable.id, Some(ino));
+                    assert_eq!(immutable.change_time, Some(3333));
+
+                    // Attributes omitted from `query` must be returned as `None`.
+                    let (partial_mutable, partial_immutable) = proxy
+                        .get_attributes(
+                            fio::NodeAttributesQuery::UID | fio::NodeAttributesQuery::CONTENT_SIZE,
+                        )
+                        .await
+                        .expect("partial get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("partial get_attributes");
+                    assert_eq!(partial_mutable.creation_time, None);
+                    assert_eq!(partial_mutable.access_time, None);
+                    assert_eq!(partial_mutable.modification_time, None);
+                    assert_eq!(partial_mutable.mode, None);
+                    assert_eq!(partial_mutable.uid, Some(1234));
+                    assert_eq!(partial_mutable.gid, None);
+                    assert_eq!(partial_mutable.rdev, None);
+                    assert_eq!(partial_immutable.protocols, None);
+                    assert_eq!(partial_immutable.abilities, None);
+                    assert_eq!(partial_immutable.content_size, Some(4096));
+                    assert_eq!(partial_immutable.storage_size, None);
+                    assert_eq!(partial_immutable.link_count, None);
+                    assert_eq!(partial_immutable.id, None);
+                    assert_eq!(partial_immutable.change_time, None);
+
+                    // Pre-1970 (negative) timestamps must clamp to 0.
+                    negative_timestamps.store(true, Ordering::Relaxed);
+                    let (mutable, immutable) = proxy
+                        .get_attributes(query)
+                        .await
+                        .expect("negative timestamps fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("negative timestamps");
+                    assert_eq!(mutable.creation_time, None);
+                    assert_eq!(mutable.access_time, Some(0));
+                    assert_eq!(mutable.modification_time, Some(0));
+                    assert_eq!(immutable.change_time, Some(0));
+
+                    // Refresh errors propagate to the FIDL caller.
+                    refresh_error.store(true, Ordering::Relaxed);
+                    assert_eq!(
+                        proxy
+                            .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                            .await
+                            .expect("get_attributes fidl")
+                            .map_err(zx::Status::err_from_raw),
+                        Err(zx::Status::IO)
+                    );
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn get_attributes_reports_protocols_and_abilities_by_file_type() {
+        spawn_kernel_and_run(async |current_task| {
+            let fs = TmpFs::new_fs(&current_task.kernel());
+            let ns = Namespace::new(fs.clone());
+            let root = ns.root();
+
+            // Sockets (`IFSOCK`) and block devices (`IFBLK`) have the `IFDIR` bit set in their
+            // IFMT nibble; `get_attributes` must check `mode.is_dir()` and report `FILE` protocol
+            // and file abilities rather than `DIRECTORY`.
+            for (name_str, mode) in [
+                ("sock", FileMode::IFSOCK | FileMode::from_bits(0o666)),
+                ("blk", FileMode::IFBLK | FileMode::from_bits(0o660)),
+            ] {
+                let special_node = root
+                    .create_node(current_task, name_str.into(), mode, DeviceId::NONE)
+                    .expect("create special node");
+                let special_file =
+                    special_node.open(current_task, OpenFlags::PATH).expect("open special");
+                with_proxy::<fio::FileMarker, _>(
+                    current_task,
+                    &special_file,
+                    Credentials::root(),
+                    async |proxy| {
+                        let (_, immutable) = proxy
+                            .get_attributes(
+                                fio::NodeAttributesQuery::PROTOCOLS
+                                    | fio::NodeAttributesQuery::ABILITIES,
+                            )
+                            .await
+                            .expect("special get_attributes fidl")
+                            .map_err(zx::Status::err_from_raw)
+                            .expect("special get_attributes");
+                        assert_eq!(
+                            immutable.protocols,
+                            Some(fio::NodeProtocolKinds::FILE),
+                            "expected FILE protocol for {name_str}"
+                        );
+                        assert_eq!(
+                            immutable.abilities,
+                            Some(
+                                fio::Operations::GET_ATTRIBUTES
+                                    | fio::Operations::UPDATE_ATTRIBUTES
+                                    | fio::Operations::READ_BYTES
+                                    | fio::Operations::WRITE_BYTES
+                            ),
+                            "expected file abilities for {name_str}"
+                        );
+                    },
+                )
+                .await;
+            }
+
+            // Directories (`IFDIR`) report `DIRECTORY` protocol and directory abilities.
+            let dir_file = root.open(current_task, OpenFlags::RDONLY).expect("open dir");
+            with_proxy::<fio::DirectoryMarker, _>(
+                current_task,
+                &dir_file,
+                Credentials::root(),
+                async |proxy| {
+                    let (_, immutable) = proxy
+                        .get_attributes(
+                            fio::NodeAttributesQuery::PROTOCOLS
+                                | fio::NodeAttributesQuery::ABILITIES,
+                        )
+                        .await
+                        .expect("dir get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw)
+                        .expect("dir get_attributes");
+                    assert_eq!(immutable.protocols, Some(fio::NodeProtocolKinds::DIRECTORY));
+                    assert_eq!(
+                        immutable.abilities,
+                        Some(
+                            fio::Operations::GET_ATTRIBUTES
+                                | fio::Operations::UPDATE_ATTRIBUTES
+                                | fio::Operations::ENUMERATE
+                                | fio::Operations::TRAVERSE
+                                | fio::Operations::MODIFY_DIRECTORY
+                        )
+                    );
+                },
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn get_attributes_enforces_selinux_getattr() {
+        spawn_kernel_with_selinux_and_run(async |current_task, security_server| {
+            struct CountingRefreshNodeOps {
+                refreshes: Arc<AtomicU64>,
+            }
+
+            impl FsNodeOps for CountingRefreshNodeOps {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(DummyFileOps))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    assert_eq!(current_task.current_creds().euid, 1000);
+                    self.refreshes.fetch_add(1, Ordering::Relaxed);
+                    Ok(info.read())
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let fs = TmpFs::new_fs(&kernel);
+
+            let refreshes = Arc::new(AtomicU64::new(0));
+            let ino = fs.allocate_ino();
+            let node = fs.create_node(
+                ino,
+                CountingRefreshNodeOps { refreshes: refreshes.clone() },
+                FsNodeInfo::new(
+                    FileMode::IFREG | FileMode::from_bits(0o644),
+                    current_task.current_fscred(),
+                ),
+            );
+            let dir_entry = DirEntry::new(node, None, "selinux_file".into());
+            security::fs_node_init_with_dentry_no_xattr(current_task, &dir_entry)
+                .expect("init selinux label");
+            let file = NamespaceNode::new_anonymous(dir_entry)
+                .open(current_task, OpenAccessCheck::skip(OpenFlags::RDONLY))
+                .expect("open file");
+            let dir_file =
+                fs.root().open_anonymous(current_task, OpenFlags::RDONLY).expect("open root");
+
+            // Load a policy that does not grant `getattr` to `kernel_t` on `unlabeled_file_t`.
+            // `handle_file` reopens the served file with `OpenAccessCheck::skip`, so permissive
+            // mode here is just for the initial permissive `get_attributes` check before we toggle
+            // enforcing mode.
+            let policy_bytes =
+                include_bytes!("../../../lib/selinux/testdata/micro_policies/hooks_tests_policy")
+                    .to_vec();
+            security_server.set_enforcing(false);
+            security::selinuxfs_load_policy(current_task, policy_bytes).expect("load policy");
+
+            let creds = Arc::new(Credentials::with_ids(1000, 1000));
+            with_proxy::<fio::FileMarker, _>(current_task, &file, creds.clone(), async |proxy| {
+                proxy
+                    .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                    .await
+                    .expect("permissive get_attributes fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("permissive get_attributes");
+                assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+                // In enforcing mode, `GetAttributes` must be denied before calling
+                // `fetch_and_refresh_info`.
+                security_server.set_enforcing(true);
+                assert_eq!(
+                    proxy
+                        .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                        .await
+                        .expect("enforcing get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+                assert_eq!(refreshes.load(Ordering::Relaxed), 1);
+
+                // Switching back to permissive allows `GetAttributes` and refreshes node info.
+                security_server.set_enforcing(false);
+                proxy
+                    .get_attributes(fio::NodeAttributesQuery::CONTENT_SIZE)
+                    .await
+                    .expect("permissive get_attributes fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("permissive get_attributes");
+                assert_eq!(refreshes.load(Ordering::Relaxed), 2);
+            })
+            .await;
+
+            // Directory `GetAttributes` must enforce SELinux `getattr` as well.
+            with_proxy::<fio::DirectoryMarker, _>(current_task, &dir_file, creds, async |proxy| {
+                proxy
+                    .get_attributes(fio::NodeAttributesQuery::PROTOCOLS)
+                    .await
+                    .expect("permissive dir get_attributes fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("permissive dir get_attributes");
+
+                security_server.set_enforcing(true);
+                assert_eq!(
+                    proxy
+                        .get_attributes(fio::NodeAttributesQuery::PROTOCOLS)
+                        .await
+                        .expect("enforcing dir get_attributes fidl")
+                        .map_err(zx::Status::err_from_raw),
+                    Err(zx::Status::ACCESS_DENIED)
+                );
+
+                security_server.set_enforcing(false);
+                proxy
+                    .get_attributes(fio::NodeAttributesQuery::PROTOCOLS)
+                    .await
+                    .expect("permissive dir get_attributes fidl")
+                    .map_err(zx::Status::err_from_raw)
+                    .expect("permissive dir get_attributes");
+            })
+            .await;
         })
         .await;
     }

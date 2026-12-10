@@ -60,14 +60,15 @@ _NEEDS_ASSEMBLY_TAG = "fuchsia:needs_assembly"
 class _RuleKind(enum.StrEnum):
     """The Bazel rule kinds that test discovery looks for.
 
-    `HOST_TEST` provides FuchsiaHostTestInfo, and `DEVICE_TEST` and
-    `BOOTFS_TEST` provide FuchsiaTestInfo.
+    `HOST_TEST` provides FuchsiaHostTestInfo (with build-time
+    assembly-dependent host tests distinguished by `_NEEDS_ASSEMBLY_TAG`), and
+    `DEVICE_TEST` and `BOOTFS_TEST` provide FuchsiaTestInfo.
     """
 
-    # TODO(https://fxbug.dev/585649932): Tell E2E tests apart from other host
-    # tests. Bazel E2E tests (e.g. python_mobly_test()) are host_test()s for
-    # now, but they need an assembled product, so `fx gen` should fail if a
-    # build that doesn't assemble one includes them.
+    # TODO(https://fxbug.dev/585649932): Tell device-driving E2E host tests
+    # (e.g. python_mobly_test(), which set expects_ssh rather than
+    # _NEEDS_ASSEMBLY_TAG) apart from plain host tests so regenerator.py can
+    # route and validate them separately from host-only builds.
     # LINT.IfChange(test_rule_kinds)
     HOST_TEST = "host_test"
     DEVICE_TEST = "fx_test"
@@ -540,24 +541,32 @@ def generate_tests_json(
     if not command_runner:
         command_runner = build_utils.CommandRunner()
 
-    # `fx build --fuchsia_platform <label>` runs `bazel build` outside of Ninja
-    # and points @gn_targets at this directory (see tools/devshell/build), so
-    # it has to exist even if the GN graph has no Bazel device tests.
-    # Otherwise that command would fail for any target that uses cmc or
-    # package-tool, e.g. any `fx_package()`.
+    # `fx build --fuchsia_platform <label>` and `fx build --host <label>` run
+    # `bazel build` outside of Ninja and override @gn_targets with
+    # `tests_json.gn_targets` (see tools/devshell/build), so it has to exist
+    # with real directory globs even if the GN graph has no Bazel tests.
     #
-    # Point the workspace's `@gn_targets` symlink at this directory before
-    # running either `cquery` (and leave it pointing there afterward) so that
-    # Bazel does not see the `@gn_targets` local_path_override change between
-    # the host and device queries or across consecutive regenerations.
+    # Point the workspace's `@gn_targets` symlink at a separate
+    # `tests_json_query.gn_targets` directory whose `output_directory`
+    # filegroups are always empty, matching a clean build where Ninja has not
+    # run yet. Leaving the symlink pointed there keeps @gn_targets consistent
+    # across the discovery query, host and device cqueries, consecutive
+    # regenerations, and `affected_tests.py` (which also runs before Ninja).
     (
         manifests,
         has_assembly_host_tests_action,
     ) = _read_tests_json_gn_targets_manifests(bazel_paths)
-    gn_targets_dir = _write_target_tests_gn_targets_dir(
-        bazel_paths, manifests=manifests
+    entries = workspace_utils.merge_gn_target_manifests(manifests)
+    _write_target_tests_gn_targets_dir(bazel_paths, entries=entries)
+    query_gn_targets_dir = _write_target_tests_gn_targets_dir(
+        bazel_paths,
+        entries=entries,
+        dir_name="tests_json_query.gn_targets",
+        empty_output_directories=True,
     )
-    bazel_action_utils.update_gn_targets_symlink(bazel_paths, gn_targets_dir)
+    bazel_action_utils.update_gn_targets_symlink(
+        bazel_paths, query_gn_targets_dir
+    )
 
     # Every suite in `ungrouped_bazel_tests.json` is also in
     # `bazel_tests_to_build.json`, which walks the same roots without stopping
@@ -638,8 +647,8 @@ def generate_tests_json(
             tests_list = "\n".join(f"  - {t}" for t in assembly_host_tests)
             raise RuntimeError(
                 "These Bazel tests need Fuchsia assembly inputs, which are only "
-                "available in builds with a board that aren't bringup builds "
-                "(where //build/bazel/assembly_host_tests is defined):\n"
+                "available in builds with a board (where "
+                "//build/bazel/assembly_host_tests is defined):\n"
                 f"{tests_list}"
             )
     host_tests_by_label, host_inputs = _generate_host_tests_json(
@@ -1852,19 +1861,25 @@ def _read_tests_json_gn_targets_manifests(
     )
 
 
+# LINT.IfChange(tests_json_gn_targets_dir)
+_TESTS_JSON_GN_TARGETS_DIR = "tests_json.gn_targets"
+# LINT.ThenChange(//tools/devshell/build:tests_json_gn_targets_dir)
+
+
 def _write_target_tests_gn_targets_dir(
     bazel_paths: BazelPaths,
-    manifests: list[Path] | None = None,
+    entries: workspace_utils.BazelPackageAndTargetToGnInputsEntriesMap
+    | None = None,
+    *,
+    dir_name: str = _TESTS_JSON_GN_TARGETS_DIR,
+    empty_output_directories: bool = False,
 ) -> Path:
-    """Populate `build/bazel/tests_json.gn_targets` from `//build/bazel/{target,host,assembly_host}_tests`."""
-    if manifests is None:
+    """Populate `build/bazel/<dir_name>` from `//build/bazel/{target,host,assembly_host}_tests`."""
+    if entries is None:
         manifests, _ = _read_tests_json_gn_targets_manifests(bazel_paths)
+        entries = workspace_utils.merge_gn_target_manifests(manifests)
 
-    # LINT.IfChange(tests_json_gn_targets_dir)
-    gn_targets_dir = (
-        bazel_paths.ninja_build_dir / "build/bazel/tests_json.gn_targets"
-    )
-    # LINT.ThenChange(//tools/devshell/build:tests_json_gn_targets_dir)
+    gn_targets_dir = bazel_paths.ninja_build_dir / "build/bazel" / dir_name
     # `record_gn_targets_dir_from_entries()` requires this file to exist and
     # symlinks `all_licenses.spdx.json` to it. Place it outside `gn_targets_dir`
     # so creating it does not make `gn_targets_dir.is_dir()` true before
@@ -1878,15 +1893,13 @@ def _write_target_tests_gn_targets_dir(
         licenses_file.parent.mkdir(parents=True, exist_ok=True)
         licenses_file.write_text(licenses_content)
 
-    # Merge manifests from `//build/bazel/{target,host,assembly_host}_tests` into the
-    # entry map expected by `record_gn_targets_dir_from_entries()`.
     generated = workspace_utils.GeneratedWorkspaceFiles()
-    entries = workspace_utils.merge_gn_target_manifests(manifests)
     workspace_utils.record_gn_targets_dir_from_entries(
         generated,
         bazel_paths.ninja_build_dir,
         entries,
         licenses_file,
+        empty_output_directories=empty_output_directories,
     )
     # Only rewrite the directory when its contents change, so consecutive
     # regenerations do not bump `MODULE.bazel`'s mtime and force Bazel to

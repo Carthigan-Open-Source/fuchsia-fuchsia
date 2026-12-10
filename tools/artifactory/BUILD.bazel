@@ -79,7 +79,6 @@ host_go_test(
         "tools_test.go",
     ],
     embed = [":lib"],
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
         "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",
@@ -93,5 +92,4 @@ host_go_test(
         "cmd/up_test.go",
     ],
     embed = [":main"],
-    visibility = ["//tools:__pkg__"],
 )

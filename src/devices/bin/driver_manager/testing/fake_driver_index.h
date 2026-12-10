@@ -17,7 +17,6 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
  public:
   struct MatchResult {
     std::string url;
-    std::optional<fuchsia_driver_framework::CompositeParent> spec;
     bool is_fallback = false;
     bool colocate = false;
   };
@@ -57,6 +56,36 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
     completer.ReplySuccess(GetMatchedDriver(arena, match.value()));
   }
 
+  using MatchCompositeSpecCallback =
+      fit::function<zx::result<fuchsia_driver_framework::wire::CompositeDriverMatch>(
+          fidl::AnyArena& arena, fuchsia_driver_index::wire::MatchCompositeNodeSpecArgs args)>;
+
+  void set_match_composite_spec_callback(MatchCompositeSpecCallback callback) {
+    match_composite_spec_callback_ = std::move(callback);
+  }
+
+  void MatchCompositeNodeSpec(MatchCompositeNodeSpecRequestView request,
+                              MatchCompositeNodeSpecCompleter::Sync& completer) override {
+    if (!match_composite_spec_callback_) {
+      completer.ReplyError(ZX_ERR_NOT_FOUND);
+      return;
+    }
+    fidl::Arena arena;
+    auto result = match_composite_spec_callback_(arena, *request);
+    if (result.is_error()) {
+      completer.ReplyError(result.error_value());
+      return;
+    }
+    completer.ReplySuccess(fuchsia_driver_index::wire::MatchCompositeNodeSpecResult::Builder(arena)
+                               .driver(result.value())
+                               .Build());
+  }
+
+  void MatchCompositeNodeSpecs(MatchCompositeNodeSpecsRequestView request,
+                               MatchCompositeNodeSpecsCompleter::Sync& completer) override {
+    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
+  }
+
   void AddCompositeNodeSpec(AddCompositeNodeSpecRequestView request,
                             AddCompositeNodeSpecCompleter::Sync& completer) override {
     completer.ReplySuccess();
@@ -64,16 +93,6 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
 
   void RebindCompositeNodeSpec(RebindCompositeNodeSpecRequestView request,
                                RebindCompositeNodeSpecCompleter::Sync& completer) override {
-    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
-  }
-
-  void MatchCompositeNodeSpec(MatchCompositeNodeSpecRequestView request,
-                              MatchCompositeNodeSpecCompleter::Sync& completer) override {
-    completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
-  }
-
-  void MatchCompositeNodeSpecs(MatchCompositeNodeSpecsRequestView request,
-                               MatchCompositeNodeSpecsCompleter::Sync& completer) override {
     completer.ReplyError(ZX_ERR_NOT_SUPPORTED);
   }
 
@@ -121,12 +140,6 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
  private:
   static fuchsia_driver_index::wire::MatchDriverResult GetMatchedDriver(fidl::AnyArena& arena,
                                                                         MatchResult match) {
-    if (match.spec) {
-      return fuchsia_driver_index::wire::MatchDriverResult::WithCompositeParents(
-          arena, fidl::ToWire(arena, std::vector<fuchsia_driver_framework::CompositeParent>{
-                                         match.spec.value()}));
-    }
-
     auto driver_info = GetDriverInfo(arena, match);
     return fuchsia_driver_index::wire::MatchDriverResult::WithDriver(arena, driver_info);
   }
@@ -144,6 +157,7 @@ class FakeDriverIndex final : public fidl::WireServer<fuchsia_driver_index::Driv
   async_dispatcher_t* dispatcher_;
   MatchCallback match_callback_;
   MatchPendingNodeCallback match_pending_node_callback_;
+  MatchCompositeSpecCallback match_composite_spec_callback_;
 
   fidl::WireClient<fuchsia_driver_index::DriverNotifier> notifer_;
 

@@ -37,6 +37,10 @@ type Upload struct {
 	// private key is provided.
 	Signed bool `json:"signed,omitempty"`
 
+	// Sparse determines whether to encode the tar entry as an OLDGNU sparse
+	// file. Only takes effect when both Compress and TarHeader are set.
+	Sparse bool `json:"sparse,omitempty"`
+
 	// TarHeader tells whether or not to compress with tar and contains the
 	// associated header.
 	TarHeader *tar.Header `json:"tar_header,omitempty"`

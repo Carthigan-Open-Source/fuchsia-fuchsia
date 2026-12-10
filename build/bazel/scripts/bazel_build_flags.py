@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-# LINT.IfChange(variant_removed_common_configs)
 # Maps default GN config labels removed by `toolchain_variant.remove_common_configs`
 # in //build/config/BUILDCONFIG.gn to the Bazel `variant_features` condition that
 # omits them from `@fuchsia_build_info//default_build_flags` while keeping the
@@ -19,14 +18,14 @@ from typing import Any
 # apply `-fno-rtti` and `--icf=all`).
 _VARIANT_REMOVED_COMMON_CONFIGS = types.MappingProxyType(
     {
-        "//build/config:icf": "@@//build/bazel/config/variant_features/fuzzer:true",
-        "//build/config:no_rtti": "@@//build/bazel/config/variant_features/ubsan:true",
+        # LINT.IfChange(fuzzer_removed_common_configs)
+        "//build/config:icf": "@@//build/bazel/config/variant_features:fuzzer_true",
+        # LINT.ThenChange(//build/config/BUILDCONFIG.gn:fuzzer_remove_common_configs)
+        # LINT.IfChange(ubsan_removed_common_configs)
+        "//build/config:no_rtti": "@@//build/bazel/config/variant_features:ubsan_true",
+        # LINT.ThenChange(//build/config/BUILDCONFIG.gn:ubsan)
     }
 )
-# LINT.ThenChange(
-#     //build/config/BUILDCONFIG.gn:fuzzer_remove_common_configs,
-#     //build/config/BUILDCONFIG.gn:ubsan,
-# )
 
 
 # LINT.IfChange(DefaultBuildFlagsSet)
@@ -326,6 +325,16 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
             },
         }
 
+        # In Bazel, `@fuchsia_rules_common//build_flags:enabled_features` is not
+        # cleared across exec transitions, so append default_variant_build_flags
+        # only to cxx_common and rust_common and omit it from rust_proc_macro
+        # (used for proc-macro and exec targets).
+        # LINT.IfChange(default_variant_build_flags)
+        variant_flags_label = "//build/config:default_variant_build_flags"
+        has_variant_flags = _check_build_flags_target_exists(
+            fuchsia_dir, variant_flags_label
+        )
+        # LINT.ThenChange(//build/config/BUILD.bazel:default_variant_build_flags)
         for name, config_info in platforms_config.items():
             json_file = config_info["json_file"]
             assert isinstance(json_file, Path)
@@ -336,6 +345,14 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
             assert json_file.exists(), f"Missing input file: {json_file}"
             with json_file.open("rb") as f:
                 data = json.load(f)
+
+            cxx_common = resolve_and_filter_configs(data.get("cxx_common", []))
+            rust_common = resolve_and_filter_configs(
+                data.get("rust_common", [])
+            )
+            if has_variant_flags:
+                cxx_common.append(variant_flags_label)
+                rust_common.append(variant_flags_label)
 
             # LINT.IfChange(DefaultConfigsJsonSchema)
             resolved_source = resolve_optional_config(
@@ -353,18 +370,14 @@ class DefaultBuildFlagsMap(dict[str, DefaultBuildFlagsSet]):
                 non_lto_source, non_lto_target = None, None
 
             result_map[name] = DefaultBuildFlagsSet(
-                cxx_common_build_flags=resolve_and_filter_configs(
-                    data.get("cxx_common", [])
-                ),
+                cxx_common_build_flags=cxx_common,
                 cxx_executable_build_flags=resolve_and_filter_configs(
                     data.get("cxx_executable_extra", [])
                 ),
                 cxx_shared_library_build_flags=resolve_and_filter_configs(
                     data.get("cxx_shared_library_extra", [])
                 ),
-                rust_common_build_flags=resolve_and_filter_configs(
-                    data.get("rust_common", [])
-                ),
+                rust_common_build_flags=rust_common,
                 rust_proc_macro_build_flags=resolve_and_filter_configs(
                     data.get("rust_proc_macro", [])
                 ),

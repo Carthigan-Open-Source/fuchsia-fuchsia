@@ -13,6 +13,7 @@ load(
 load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 load("@fuchsia_rules_common//build_flags:compiler_build_flags.bzl", "compiler_build_flags")
 load("@fuchsia_rules_common//build_flags:extra_linker_flags.bzl", "extra_linker_flags")
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "DYNAMIC_LINKER_OVERRIDE_FEATURES")
 load("//build/bazel/config/derived:compilation_modes.bzl", "is_release")
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//build/config/sanitizers:sanitizer_default_options.bzl", "sanitizer_default_options")
@@ -113,18 +114,8 @@ compiler_build_flags(
 selects.config_setting_group(
     name = "variant_overrides_dynamic_linker",
     match_any = [
-        "//build/bazel/config/variant_features/asan:true",
-        "//build/bazel/config/variant_features/coverage:true",
-        "//build/bazel/config/variant_features/coverage-cts:true",
-        "//build/bazel/config/variant_features/coverage-rust:true",
-        "//build/bazel/config/variant_features/heapdump:true",
-        "//build/bazel/config/variant_features/hwasan:true",
-        "//build/bazel/config/variant_features/profile:true",
-        "//build/bazel/config/variant_features/profile-rust:true",
-        "//build/bazel/config/variant_features/profile-use:true",
-        "//build/bazel/config/variant_features/profile-use-rust:true",
-        "//build/bazel/config/variant_features/tsan:true",
-        "//build/bazel/config/variant_features/ubsan:true",
+        "//build/bazel/config/variant_features:{}_true".format(f)
+        for f in DYNAMIC_LINKER_OVERRIDE_FEATURES
     ],
 )
 

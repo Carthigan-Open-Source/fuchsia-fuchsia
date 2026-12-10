@@ -1,0 +1,54 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/devicetree:devicetree.bzl", "devicetree")
+load("//build/bazel/rules/devicetree:devicetree_fragment.bzl", "devicetree_fragment")
+load("//build/bazel/rules/devicetree:dtb.bzl", "dtb")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+
+package(default_applicable_licenses = ["//:license"])
+
+devicetree_fragment(
+    name = "simple-include",
+    srcs = ["simple.dtsi.S"],
+    hdrs = ["simple.h"],
+)
+
+devicetree(
+    name = "simple",
+    srcs = ["simple.dts"],
+    golden = "simple.golden.dts",
+    deps = [":simple-include"],
+)
+
+resource(
+    name = "simple-dtb",
+    srcs = [":simple"],
+    outputs = ["test-data/{{source_file_part}}"],
+)
+
+devicetree(
+    name = "basic-properties",
+    srcs = ["basic-properties.dts.S"],
+    hdrs = ["basic-properties.h"],
+    golden = "basic-properties.golden.dts",
+    deps = ["//zircon/system/ulib/ddk-platform-defs"],
+)
+
+resource(
+    name = "basic-properties-dtb",
+    srcs = [":basic-properties"],
+    outputs = ["test-data/{{source_file_part}}"],
+)
+
+dtb(
+    name = "status-disabled",
+    srcs = ["status-disabled.dts"],
+)
+
+resource(
+    name = "status-disabled-dtb",
+    srcs = [":status-disabled"],
+    outputs = ["test-data/{{source_file_part}}"],
+)

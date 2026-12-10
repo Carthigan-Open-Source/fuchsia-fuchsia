@@ -399,33 +399,14 @@ impl<D: MessageData> MessageQueue<D> {
         self.messages.front()
     }
 
-    /// Writes the the contents of `InputBuffer` into this socket.
-    /// Will return EAGAIN if not enough capacity is available.
+    /// Writes bytes from `data` into this stream queue after passing the message through `filter`.
     ///
-    /// # Parameters
-    /// - `task`: The task to read memory from.
-    /// - `data`: The `InputBuffer` to read the data from.
+    /// Returns `EAGAIN` if `data` is non-empty and the queue has no available capacity. If `data`
+    /// is empty, discards `ancillary_data` without invoking `filter` or enqueuing a message and
+    /// returns `Ok(0)`. If `filter` returns `None` or truncates the message to zero bytes, no
+    /// message is enqueued.
     ///
-    /// Returns the number of bytes that were written to the socket.
-    pub fn write_stream(
-        &mut self,
-        data: &mut dyn InputBuffer,
-        address: Option<SocketAddress>,
-        ancillary_data: &mut Vec<AncillaryData>,
-    ) -> Result<usize, Errno> {
-        self.write_stream_with_filter(data, address, None, ancillary_data, Some)
-    }
-
-    /// Writes the the contents of `InputBuffer` into this socket.
-    /// Will return EAGAIN if not enough capacity is available.
-    ///
-    /// # Parameters
-    /// - `task`: The task to read memory from.
-    /// - `data`: The `InputBuffer` to read the data from.
-    /// - `filter`: A filter to run on the message before inserting it into the queue. If it
-    ///             returns None, no message is enqueued.
-    ///
-    /// Returns the number of bytes that were written to the socket.
+    /// Returns the number of bytes consumed from `data`.
     pub fn write_stream_with_filter(
         &mut self,
         data: &mut dyn InputBuffer,
@@ -434,8 +415,20 @@ impl<D: MessageData> MessageQueue<D> {
         ancillary_data: &mut Vec<AncillaryData>,
         filter: impl FnOnce(Message<D>) -> Option<Message<D>>,
     ) -> Result<usize, Errno> {
-        let actual = std::cmp::min(self.available_capacity(), data.available());
-        if actual == 0 && data.available() > 0 {
+        let available = data.available();
+        if available == 0 {
+            // Per `unix(7)`:
+            // > "To pass file descriptors or credentials over a `SOCK_STREAM` socket, you must
+            // > send or receive at least one byte of nonancillary data in the same `sendmsg(2)`
+            // > or `recvmsg(2)` call."
+            //
+            // Zero-length stream writes must not enqueue empty messages, which would otherwise
+            // bypass queue capacity accounting and cause stream reads to return 0 bytes (EOF).
+            ancillary_data.clear();
+            return Ok(0);
+        }
+        let actual = std::cmp::min(self.available_capacity(), available);
+        if actual == 0 {
             return error!(EAGAIN);
         }
         let message_data = MessageData::copy_from_user(data, actual)?;
@@ -454,11 +447,7 @@ impl<D: MessageData> MessageQueue<D> {
             message_ancillary_data,
         );
         if let Some(message) = filter(message) {
-            if message.len() > 0
-                || !message.ancillary_data.is_empty()
-                || message.credentials.is_some()
-                || message.address.is_some()
-            {
+            if message.len() > 0 {
                 self.write_message(message);
             }
         }
@@ -553,6 +542,7 @@ impl<D: MessageData> MessageQueue<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::buffers::VecInputBuffer;
 
     /// Tests that a write followed by a read returns the written message.
     #[::fuchsia::test]
@@ -648,5 +638,105 @@ mod tests {
         assert!(!message_queue.has_messages());
         assert!(message_queue.is_empty());
         assert_eq!(message_queue.len(), 0);
+    }
+
+    #[::fuchsia::test]
+    fn test_write_stream_zero_length_discards_ancillary_and_metadata() {
+        let mut message_queue: MessageQueue = MessageQueue::new(4);
+        let creds = uapi::ucred { pid: 1, uid: 2, gid: 3 };
+        let address = Some(SocketAddress::Unix(b"\0sender".into()));
+
+        // Zero-length stream writes discard ancillary data, credentials, and address without
+        // invoking the filter or enqueuing an empty message.
+        let mut empty_input = VecInputBuffer::new(b"");
+        let mut ancillary = vec![
+            AncillaryData::Unix(UnixControlData::Security(b"label".into())),
+            AncillaryData::Unix(UnixControlData::Credentials(creds)),
+        ];
+        let mut filter_called = false;
+        let written = message_queue
+            .write_stream_with_filter(
+                &mut empty_input,
+                address.clone(),
+                Some(creds),
+                &mut ancillary,
+                |message| {
+                    filter_called = true;
+                    Some(message)
+                },
+            )
+            .expect("zero-length stream write");
+        assert_eq!(written, 0);
+        assert!(!filter_called);
+        assert!(ancillary.is_empty());
+        assert!(!message_queue.has_messages());
+        assert!(message_queue.is_empty());
+
+        // A filter truncating a non-empty stream message to zero bytes must not enqueue an empty
+        // message either.
+        let mut truncated_input = VecInputBuffer::new(b"xyz");
+        let mut truncated_ancillary =
+            vec![AncillaryData::Unix(UnixControlData::Security(b"label".into()))];
+        let written = message_queue
+            .write_stream_with_filter(
+                &mut truncated_input,
+                address.clone(),
+                Some(creds),
+                &mut truncated_ancillary,
+                |mut message| {
+                    message.truncate(0);
+                    Some(message)
+                },
+            )
+            .expect("filtered stream write");
+        assert_eq!(written, 3);
+        assert!(truncated_ancillary.is_empty());
+        assert!(!message_queue.has_messages());
+
+        // When the queue is full, zero-length stream writes still succeed and discard ancillary
+        // data without growing the queue, while non-empty writes return `EAGAIN` and preserve
+        // ancillary data for retry.
+        let mut full_input = VecInputBuffer::new(b"abcd");
+        assert_eq!(
+            message_queue
+                .write_stream_with_filter(&mut full_input, None, None, &mut Vec::new(), Some)
+                .expect("fill"),
+            4
+        );
+        assert_eq!(message_queue.available_capacity(), 0);
+        assert_eq!(message_queue.peek_queue().len(), 1);
+
+        let mut empty_input = VecInputBuffer::new(b"");
+        let mut full_zero_ancillary =
+            vec![AncillaryData::Unix(UnixControlData::Security(b"drop".into()))];
+        assert_eq!(
+            message_queue
+                .write_stream_with_filter(
+                    &mut empty_input,
+                    address.clone(),
+                    None,
+                    &mut full_zero_ancillary,
+                    Some,
+                )
+                .expect("zero-length write on full queue"),
+            0
+        );
+        assert!(full_zero_ancillary.is_empty());
+        assert_eq!(message_queue.peek_queue().len(), 1);
+
+        let mut blocked_input = VecInputBuffer::new(b"e");
+        let mut blocked_ancillary =
+            vec![AncillaryData::Unix(UnixControlData::Security(b"keep".into()))];
+        assert_eq!(
+            message_queue.write_stream_with_filter(
+                &mut blocked_input,
+                address,
+                None,
+                &mut blocked_ancillary,
+                Some,
+            ),
+            error!(EAGAIN)
+        );
+        assert_eq!(blocked_ancillary.len(), 1);
     }
 }

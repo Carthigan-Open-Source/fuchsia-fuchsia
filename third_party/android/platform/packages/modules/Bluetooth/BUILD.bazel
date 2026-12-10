@@ -105,7 +105,6 @@ fx_cc_library(
         "src/system/embdrv/sbc/encoder/include/sbc_enc_func_declare.h",
         "src/system/embdrv/sbc/encoder/include/sbc_encoder.h",
         "src/system/embdrv/sbc/encoder/include/sbc_if.h",
-        "src/system/embdrv/sbc/encoder/include/sbc_types.h",
     ],
     build_flags = [
         ":sbc_warnings",

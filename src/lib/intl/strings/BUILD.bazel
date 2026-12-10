@@ -38,5 +38,4 @@ host_rustc_test(
     crate = ":lib",
     crate_name = "intl_strings_lib_test",
     edition = "2024",
-    visibility = ["//src/lib:__pkg__"],
 )

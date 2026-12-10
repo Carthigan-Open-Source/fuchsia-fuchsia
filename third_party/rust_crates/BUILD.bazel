@@ -98,6 +98,7 @@ package_group(
         "//examples/fidl/new/key_value_store/support_trees/rust_next/server",
         "//examples/fidl/new/key_value_store/use_generic_values/rust/server",
         "//examples/fidl/new/key_value_store/use_generic_values/rust_next/server",
+        "//examples/intl/wisdom/rust/server",
         "//src/connectivity/bluetooth/tools/bt-cli",
         "//src/connectivity/lowpan/drivers/lowpan-ot-driver",
         "//src/connectivity/wlan/lib/ieee80211-testutils",

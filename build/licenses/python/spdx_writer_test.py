@@ -323,6 +323,96 @@ class SpdxWriterTest(unittest.TestCase):
 }""",
         )
 
+    def test_canonicalizes_staged_cipd_prebuilt_cross_ref_urls(self) -> None:
+        self.mock_file_access.read_text.side_effect = (
+            lambda label: f"TEXT FROM {label.path_str}"
+        )
+        writer = SpdxWriter.create(
+            root_package_name="root pkg",
+            file_access=self.mock_file_access,
+            cipd_prebuilt_root="out/custom.x64/gen/",
+        )
+        staged_dir = "out/custom.x64/gen/" + "prebuilt"
+        staged_label = GnLabel.from_str(
+            f"//{staged_dir}/third_party/foo/LICENSE"
+        )
+        override_label = GnLabel.from_str(
+            f"//{staged_dir}/third_party/bar/LICENSE",
+            url="https://example.com/bar/LICENSE",
+        )
+        other_gen_label = GnLabel.from_str(
+            "//out/custom.x64/gen/src/baz/LICENSE"
+        )
+
+        writer.add_package_with_licenses(
+            public_package_name="Foo",
+            license_labels=(staged_label,),
+            collection_hints=None,
+        )
+        writer.add_package_with_licenses(
+            public_package_name="Bar",
+            license_labels=(override_label,),
+            collection_hints=None,
+        )
+        writer.add_package_with_licenses(
+            public_package_name="Baz",
+            license_labels=(other_gen_label,),
+            collection_hints=None,
+        )
+
+        doc = json.loads(writer.save_to_string())
+        urls_by_name = {
+            info["name"]: tuple(ref["url"] for ref in info["crossRefs"])
+            for info in doc["hasExtractedLicensingInfos"]
+        }
+        expected_canonical = (
+            "https://cs.opensource.google/fuchsia/fuchsia/+/main:"
+            + "prebuilt"
+            + "/third_party/foo/LICENSE"
+        )
+        self.assertEqual(
+            urls_by_name,
+            {
+                "Foo": (expected_canonical,),
+                "Bar": ("https://example.com/bar/LICENSE",),
+                "Baz": (
+                    "https://cs.opensource.google/fuchsia/fuchsia/+/main:out/custom.x64/gen/src/baz/LICENSE",
+                ),
+            },
+        )
+
+    def test_cipd_prebuilt_root_normalization_and_validation(self) -> None:
+        gn_prefixed_writer = SpdxWriter.create(
+            root_package_name="root pkg",
+            file_access=self.mock_file_access,
+            cipd_prebuilt_root="//out/custom.x64/gen/",
+        )
+        self.assertEqual(
+            gn_prefixed_writer.cipd_prebuilt_root, "out/custom.x64/gen"
+        )
+
+        for empty_root in (None, "", "//", "."):
+            writer = SpdxWriter.create(
+                root_package_name="root pkg",
+                file_access=self.mock_file_access,
+                cipd_prebuilt_root=empty_root,
+            )
+            self.assertIsNone(writer.cipd_prebuilt_root)
+
+        for invalid_root in (
+            "/out/custom.x64/gen",
+            "///out/custom.x64/gen",
+            "../out/custom.x64/gen",
+            "//../out/custom.x64/gen",
+        ):
+            with self.subTest(cipd_prebuilt_root=invalid_root):
+                with self.assertRaises(ValueError):
+                    SpdxWriter.create(
+                        root_package_name="root pkg",
+                        file_access=self.mock_file_access,
+                        cipd_prebuilt_root=invalid_root,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

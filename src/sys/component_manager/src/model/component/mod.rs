@@ -5,6 +5,7 @@
 pub mod instance;
 pub mod manager;
 
+use crate::blocking_executor::BlockingExecutor;
 use crate::framework::capabilities::RemotedRuntimeCapabilities;
 use crate::framework::controller;
 use crate::model::actions::{
@@ -51,6 +52,7 @@ use fidl_fuchsia_io as fio;
 use fidl_fuchsia_mem as fmem;
 use fidl_fuchsia_process as fprocess;
 use fuchsia_async as fasync;
+use futures::channel::oneshot;
 use futures::future::{BoxFuture, join_all};
 use futures::lock::{MappedMutexGuard, Mutex, MutexGuard};
 use hooks::{Event, EventPayload, Hooks};
@@ -1053,6 +1055,10 @@ impl ComponentInstance {
     }
 
     /// Binds to the component instance in this instance, starting it if it's not already running.
+    ///
+    /// `execution_controller_task` and `incoming` are discarded if the component is already
+    /// started, or if a concurrent request starts it. Use [`ComponentInstance::start_exclusive`]
+    /// if the caller needs to know when this happens.
     pub async fn start(
         self: &Arc<Self>,
         reason: &StartReason,
@@ -1072,7 +1078,52 @@ impl ComponentInstance {
             StartAction::new(reason.clone(), execution_controller_task, incoming),
         )
         .await?;
+        self.start_eager_children().await
+    }
 
+    /// Starts this component instance, giving it `execution_controller_task` and `incoming`.
+    ///
+    /// Unlike [`ComponentInstance::start`], this fails with
+    /// [`StartActionError::InstanceAlreadyStarted`] if this call does not start the component,
+    /// either because the component is already started or because a concurrent request starts it.
+    /// In that case `execution_controller_task` and `incoming` are discarded.
+    pub async fn start_exclusive(
+        self: &Arc<Self>,
+        reason: &StartReason,
+        execution_controller_task: Option<controller::ExecutionControllerTask>,
+        incoming: IncomingCapabilities,
+    ) -> Result<(), ActionError> {
+        let already_started = || -> ActionError {
+            StartActionError::InstanceAlreadyStarted { moniker: self.moniker.clone() }.into()
+        };
+        {
+            let state = self.lock_state().await;
+            match start::should_return_early(&state, &self.moniker) {
+                Some(Ok(())) => return Err(already_started()),
+                Some(Err(err)) => return Err(err.into()),
+                None => {}
+            }
+        }
+        // Someone else can still start the component after the check above. If their start action
+        // is still registered, ours is deduplicated with it: ours is dropped without running, and
+        // this waits on theirs instead. If theirs finishes before ours runs, ours finds the
+        // component already started. Either way, `started_sender` is dropped without being sent
+        // anything.
+        let (started_sender, mut started_receiver) = oneshot::channel();
+        ActionsManager::register(
+            self.clone(),
+            StartAction::new(reason.clone(), execution_controller_task, incoming)
+                .with_started_sender(started_sender),
+        )
+        .await?;
+        if !matches!(started_receiver.try_recv(), Ok(Some(()))) {
+            return Err(already_started());
+        }
+        self.start_eager_children().await
+    }
+
+    /// Starts the eager children of this component instance, after the instance was started.
+    async fn start_eager_children(self: &Arc<Self>) -> Result<(), ActionError> {
         let eager_children: Vec<_> = {
             let state = self.lock_state().await;
             match *state {
@@ -1404,8 +1455,20 @@ probably not intended: {}",
         } else {
             resolver_proxy.resolve(component_url).await.map_err(ResolverError::fidl_error)??
         };
-        component.try_into()
+        decode_resolved_component(self.context.blocking_executor(), component).await
     }
+}
+
+/// Decodes and validates `component`, a resolver's response.
+///
+/// This reads the component's manifest and config values from the VMOs in the response. Those
+/// VMOs are often pager-backed (for example, when they are files in a package in blobfs), so the
+/// reads may block on storage. They therefore happen on the blocking executor.
+async fn decode_resolved_component(
+    blocking_executor: &BlockingExecutor,
+    component: fresolution::Component,
+) -> Result<ResolvedComponent, ResolverError> {
+    blocking_executor.run(async move { ResolvedComponent::try_from(component) }).await
 }
 
 impl DirectoryEntry for ComponentInstance {
@@ -2857,5 +2920,60 @@ pub mod tests {
             .await,
             Ok(())
         );
+    }
+
+    /// Returns a VMO containing `contents` whose pages are supplied by a pager thread. When the
+    /// first page request arrives, the pager signals `USER_0` on the returned event, and then waits
+    /// for `USER_1` before supplying all of the VMO's pages.
+    fn create_gated_vmo(contents: Vec<u8>) -> (zx::Vmo, zx::Event, std::thread::JoinHandle<()>) {
+        let pager = zx::Pager::create(zx::PagerOptions::empty()).unwrap();
+        let port = zx::Port::create();
+        let page_size = u64::from(zx::system_get_page_size());
+        let size = u64::try_from(contents.len()).unwrap().next_multiple_of(page_size);
+        let vmo = pager.create_vmo(zx::VmoOptions::empty(), &port, 0, size).unwrap();
+        let pager_vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let event = zx::Event::create();
+        let pager_event = event.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+        let pager_thread = std::thread::spawn(move || {
+            let packet = port.wait(zx::MonotonicInstant::INFINITE).unwrap();
+            assert_matches!(packet.contents(), zx::PacketContents::Pager(_));
+            pager_event.signal(zx::Signals::NONE, zx::Signals::USER_0).unwrap();
+            pager_event
+                .wait_one(zx::Signals::USER_1, zx::MonotonicInstant::INFINITE)
+                .to_result()
+                .unwrap();
+            let aux_vmo = zx::Vmo::create(size).unwrap();
+            aux_vmo.write(&contents, 0).unwrap();
+            pager.supply_pages(&pager_vmo, 0..size, &aux_vmo, 0).unwrap();
+        });
+        (vmo, event, pager_thread)
+    }
+
+    // Decoding a resolver's response reads from VMOs that may be pager-backed. When the pager can't
+    // make progress until the executor that is resolving does something else (as happens when
+    // component_manager routes capabilities for the storage stack), decoding on that executor
+    // would deadlock.
+    #[fuchsia::test]
+    async fn decode_resolved_component_does_not_block_caller_on_page_requests() {
+        let decl = ComponentDeclBuilder::new().build();
+        let decl_bytes = fidl::persist(&decl.clone().native_into_fidl()).unwrap();
+        let decl_size = u64::try_from(decl_bytes.len()).unwrap();
+        let (vmo, event, pager_thread) = create_gated_vmo(decl_bytes);
+        let component = fresolution::Component {
+            decl: Some(fmem::Data::Buffer(fmem::Buffer { vmo, size: decl_size })),
+            ..Default::default()
+        };
+
+        let blocking_executor = BlockingExecutor::new();
+        let decode = decode_resolved_component(&blocking_executor, component);
+        // This test's single-threaded executor can only release the pager if decoding doesn't
+        // block it.
+        let release = async {
+            fasync::OnSignals::new(&event, zx::Signals::USER_0).await.unwrap();
+            event.signal(zx::Signals::NONE, zx::Signals::USER_1).unwrap();
+        };
+        let (resolved, ()) = futures::join!(decode, release);
+        assert_eq!(resolved.unwrap().decl, decl);
+        pager_thread.join().unwrap();
     }
 }

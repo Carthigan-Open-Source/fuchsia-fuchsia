@@ -88,9 +88,5 @@ if (is_host) {
              "//src/lib/fuchsia-async",
              "//third_party/rust_crates:pretty_assertions",
            ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

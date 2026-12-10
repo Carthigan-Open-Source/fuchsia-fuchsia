@@ -60,7 +60,6 @@ host_rustc_test(
     name = "container_test",
     crate = ":container",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/sys/pkg/lib/fuchsia-hash",
         "//src/sys/pkg/lib/fuchsia-pkg",

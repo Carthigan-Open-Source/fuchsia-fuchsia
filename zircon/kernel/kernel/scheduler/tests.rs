@@ -20,7 +20,8 @@ mod tests {
     };
     use super::super::power::PowerLevelControlState;
     use super::super::profile::{
-        BaseProfile, EffectiveProfile, NO_RESERVATION_CPU, SchedDeadlineParams, SchedulerState,
+        BaseProfile, EffectiveProfile, K_MAX_DEADLINE_WEIGHT, NO_RESERVATION_CPU,
+        SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
         Affine, CpuIdleState, K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD,
@@ -150,7 +151,7 @@ mod tests {
         unittest::expect_le!(standard_deviation, error_limit * 341 / 1000); // 1 sigma = 34.1%.
     }
 
-    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params` packing logic.
+    /// Verifies `EffectiveProfile::get_weight_or_packed_deadline_params_raw` packing logic.
     #[test]
     fn test_effective_profile_packing_logic() {
         let make_deadline_ep = |capacity_ns: SchedDuration, deadline_ns: SchedDuration| {
@@ -165,43 +166,123 @@ mod tests {
             );
             ep
         };
+        let pack = |ep: &EffectiveProfile| -> i32 {
+            // SAFETY: `ep` is stack-local and valid for the duration of the read.
+            unsafe {
+                EffectiveProfile::get_weight_or_packed_deadline_params_raw(core::ptr::from_ref(ep))
+            }
+        };
 
         // Test case 1: Nominal deadline values (multiple of 10us)
         // Capacity 1ms (100 in 10us units), Deadline 10ms (1000 in 10us units)
         // Expected packed value: -1001000
         {
-            let mut ep = make_deadline_ep(sched_ms(1), sched_ms(10));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), -1_001_000);
+            let ep = make_deadline_ep(sched_ms(1), sched_ms(10));
+            unittest::expect_eq!(pack(&ep), -1_001_000);
+            unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
         }
 
         // Test case 2: Unaligned capacity
         // Capacity 1ms + 5us (1,005,000 ns) -> 100 units; Deadline 10ms -> 1000 units.
         {
-            let mut ep = make_deadline_ep(sched_ns(1_005_000), sched_ms(10));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), -1_001_000);
+            let ep = make_deadline_ep(sched_ns(1_005_000), sched_ms(10));
+            unittest::expect_eq!(pack(&ep), -1_001_000);
         }
 
         // Test case 3: Clamping small values (< 10us -> 1 unit)
         {
-            let mut ep = make_deadline_ep(sched_ns(1_000), sched_ns(2_000));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), -10_001);
+            let ep = make_deadline_ep(sched_ns(1_000), sched_ns(2_000));
+            unittest::expect_eq!(pack(&ep), -10_001);
         }
 
         // Test case 4: Clamping large values (1s -> 9,999 units)
         {
-            let mut ep = make_deadline_ep(sched_ms(1_000), sched_ms(1_000));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), -99_999_999);
+            let ep = make_deadline_ep(sched_ms(1_000), sched_ms(1_000));
+            unittest::expect_eq!(pack(&ep), -99_999_999);
         }
 
         // Test case 5: Fair weights
         {
             let mut ep = EffectiveProfile::new(&BaseProfile::new_fair(0));
             ep.set_fair(SchedWeight::from_raw(0));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), 0);
+            unittest::expect_eq!(pack(&ep), 0);
 
             ep.set_fair(SchedWeight::from_raw(12345));
-            unittest::expect_eq!(ep.get_weight_or_packed_deadline_params(), 12345);
+            unittest::expect_eq!(pack(&ep), 12345);
         }
+
+        // Test case 6: Updating deadline parameters is reflected immediately without mutating
+        // `weight`
+        {
+            let mut ep = make_deadline_ep(sched_ms(1), sched_ms(10));
+            unittest::expect_eq!(pack(&ep), -1_001_000);
+            unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
+
+            ep.set_deadline(
+                SchedDeadlineParams {
+                    capacity_ns: sched_ms(2),
+                    deadline_ns: sched_ms(5),
+                    utilization: SchedUtilization::from_raw(0),
+                },
+                false,
+            );
+            unittest::expect_eq!(pack(&ep), -2_000_500);
+            unittest::expect_eq!(ep.weight.raw_value(), K_MAX_DEADLINE_WEIGHT.raw_value());
+        }
+    }
+
+    /// Verifies raw-pointer dirty-flag marking on `EffectiveProfile` preserves profile fields.
+    #[test]
+    fn test_effective_profile_mark_dirty_raw() {
+        // The dirty-flag assertions below are active only when
+        // `scheduler_extra_invariant_validation` is enabled; in default builds (`dirty_flags`
+        // absent), the raw helpers are no-ops and this test only verifies that the remaining
+        // profile fields are left intact.
+        let mut ep = EffectiveProfile::new(&BaseProfile::new_deadline(
+            SchedDeadlineParams {
+                capacity_ns: sched_ms(2),
+                deadline_ns: sched_ms(10),
+                utilization: SchedUtilization::from_raw(0),
+            },
+            true,
+        ));
+        let orig_weight = ep.weight;
+        let orig_capacity = ep.capacity_ns;
+        let orig_deadline = ep.deadline_ns;
+        let orig_utilization = ep.utilization;
+        let orig_critical = ep.critical;
+
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
+
+        // Derive a fresh raw pointer per write so interleaved reads through `ep` never
+        // invalidate a reused tag under Stacked Borrows or Tree Borrows.
+        // SAFETY: `ep` is stack-local and exclusively owned by this test.
+        unsafe {
+            EffectiveProfile::mark_base_profile_changed_raw(&raw mut ep);
+        }
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_BASE_DIRTY);
+
+        // SAFETY: `ep` is stack-local and exclusively owned by this test.
+        unsafe {
+            EffectiveProfile::mark_inherited_profile_changed_raw(&raw mut ep);
+        }
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(
+            ep.dirty_flags,
+            EffectiveProfile::DIRTY_FLAG_BASE_DIRTY | EffectiveProfile::DIRTY_FLAG_INHERITED_DIRTY,
+        );
+
+        unittest::expect_eq!(ep.weight.raw_value(), orig_weight.raw_value());
+        unittest::expect_eq!(ep.capacity_ns.raw_value(), orig_capacity.raw_value());
+        unittest::expect_eq!(ep.deadline_ns.raw_value(), orig_deadline.raw_value());
+        unittest::expect_eq!(ep.utilization.raw_value(), orig_utilization.raw_value());
+        unittest::expect_eq!(ep.critical, orig_critical);
+
+        ep.clean();
+        #[cfg(scheduler_extra_invariant_validation)]
+        unittest::expect_eq!(ep.dirty_flags, EffectiveProfile::DIRTY_FLAG_CLEAN);
     }
 
     /// Verifies `BandwidthReservationCache::add` insertion, eviction, and update behavior.

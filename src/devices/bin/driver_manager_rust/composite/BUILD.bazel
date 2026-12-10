@@ -43,9 +43,17 @@ rustc_test(
     crate = ":driver_manager_composite",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//src/devices/bin/driver_manager_rust/driver_host:driver_manager_driver_host",
+        "//src/devices/bin/driver_manager_rust/types:driver_manager_types",
+        "//src/devices/bin/driver_manager_rust/utils:driver_manager_utils",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:rand",
+    ],
 )
 
 fx_unittest_package(
     name = "driver-manager-composite-unittests",
+    max_log_severity = "ERROR",
     unit_tests = [":driver_manager_composite_test"],
 )

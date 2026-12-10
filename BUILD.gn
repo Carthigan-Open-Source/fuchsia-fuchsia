@@ -522,6 +522,11 @@ build_api_module("bazel_build_events_logs") {
 build_api_module("binaries") {
   testonly = true
   data_keys = [ "binaries" ]
+
+  # Include binaries built by validation targets (e.g. host codegen tools or
+  # kernel static-checks binaries) so binaries.json continues describing all
+  # binaries produced by the build.
+  collect_validations_metadata = true
   deps = [ ":default" ]
 }
 
@@ -665,6 +670,11 @@ build_api_module("debug_symbols") {
     "debug_symbol_files",
     "debug_symbol_manifests",
   ]
+
+  # Include debug symbols for ELF binaries built by validation targets (e.g.
+  # host validation tools or kernel static-checks binaries), since Ninja builds
+  # them when executing validations.
+  collect_validations_metadata = true
   deps = [ ":default" ]
 }
 
@@ -884,6 +894,10 @@ build_api_module("extra_python_dirs") {
 build_api_module("golden_files") {
   testonly = true
   data_keys = [ "golden_files" ]
+
+  # Golden checks such as ABI, bindgen, and boot-options markdown verifiers are
+  # attached via `validations` so they do not block downstream targets; traverse
+  # validations so `fx check-goldens` discovers them.
   collect_validations_metadata = true
   deps = [ ":default" ]
 }
@@ -1900,6 +1914,12 @@ build_api_module("rust_target_mapping") {
   testonly = true
   data_keys = [ "rust_target_mapping" ]
   walk_keys = [ "rust_test_barrier" ]
+
+  # Include Rust crates only reachable through `validations` (such as the
+  # kernel static-checks switchset and validation-only host tools like
+  # boot-options:generate-json) so `fx clippy`, fint, and clippy-reporter can
+  # map and lint their source files.
+  collect_validations_metadata = true
   deps = [ "//:default" ]
 }
 
@@ -2071,6 +2091,10 @@ build_api_module("detailed_size_checker_data") {
 generated_file("ninja_edge_weights") {
   testonly = true
   data_keys = [ "ninja_edge_weights" ]
+
+  # Ninja schedules and executes validation actions alongside normal build
+  # edges, so any edge weights emitted by validation targets must be included.
+  collect_validations_metadata = true
   deps = [ ":default" ]
   outputs = [ "${root_build_dir}/ninja_edge_weights_from_metadata.csv" ]
 }
@@ -2306,6 +2330,10 @@ build_api_module("nuc11_fastboot_images_location") {
 #
 generated_file("bazel_target_infos") {
   testonly = true
+
+  # Ensure any bazel_action() targets reachable through `validations` are
+  # recorded for delayed Bazel action merging, `fx build`, and compdb tooling.
+  collect_validations_metadata = true
   deps = [
            ":default",
 
@@ -2411,19 +2439,12 @@ group("target_tests") {
 }
 
 # Bazel host tests tagged "fuchsia:needs_assembly", which need board BIBs and
-# non-bringup assembly inputs.
-_has_assembly_host_tests =
-    has_board && build_info_product != "bringup" &&
-    build_info_product != "bringup_with_tests" &&
-    bazel_product_bundle_prefix != "//products/bringup:product_bundle" &&
-    bazel_product_bundle_prefix !=
-    "//products/bringup:product_bundle_with_tests"
-
+# assembly inputs.
 group("assembly_host_tests") {
   testonly = true
   visibility = [ ":*" ]
 
-  if (_has_assembly_host_tests) {
+  if (has_board) {
     deps = [ "//build/bazel/assembly_host_tests" ]
   }
 }

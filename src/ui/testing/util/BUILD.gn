@@ -109,7 +109,6 @@ if (is_fuchsia) {
       "//src/ui/*",
     ]
     public_deps = [
-      "//sdk/fidl/fuchsia.sysmem:fuchsia.sysmem_hlcpp",
       "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
       "//zircon/system/ulib/zx",
     ]

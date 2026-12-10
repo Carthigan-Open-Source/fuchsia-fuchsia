@@ -80,14 +80,14 @@ alias(
 )
 
 alias(
-    name = "anyhow-1.0.104",
-    actual = "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
+    name = "anyhow-1.0.105",
+    actual = "//third_party/rust_crates/vendor/anyhow-1.0.105:anyhow",
     tags = ["manual"],
 )
 
 alias(
     name = "anyhow",
-    actual = "//third_party/rust_crates/vendor/anyhow-1.0.104:anyhow",
+    actual = "//third_party/rust_crates/vendor/anyhow-1.0.105:anyhow",
     tags = ["manual"],
 )
 
@@ -586,14 +586,14 @@ alias(
 )
 
 alias(
-    name = "clap-4.6.9",
-    actual = "//third_party/rust_crates/vendor/clap-4.6.9:clap",
+    name = "clap-4.6.10",
+    actual = "//third_party/rust_crates/vendor/clap-4.6.10:clap",
     tags = ["manual"],
 )
 
 alias(
     name = "clap",
-    actual = "//third_party/rust_crates/vendor/clap-4.6.9:clap",
+    actual = "//third_party/rust_crates/vendor/clap-4.6.10:clap",
     tags = ["manual"],
 )
 
@@ -1390,14 +1390,14 @@ alias(
 )
 
 alias(
-    name = "hyper-1.12.0",
-    actual = "//third_party/rust_crates/vendor/hyper-1.12.0:hyper",
+    name = "hyper-1.13.0",
+    actual = "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
     tags = ["manual"],
 )
 
 alias(
     name = "hyper",
-    actual = "//third_party/rust_crates/vendor/hyper-1.12.0:hyper",
+    actual = "//third_party/rust_crates/vendor/hyper-1.13.0:hyper",
     tags = ["manual"],
 )
 
@@ -1582,14 +1582,14 @@ alias(
 )
 
 alias(
-    name = "lru-0.19.1",
-    actual = "//third_party/rust_crates/vendor/lru-0.19.1:lru",
+    name = "lru-0.19.2",
+    actual = "//third_party/rust_crates/vendor/lru-0.19.2:lru",
     tags = ["manual"],
 )
 
 alias(
     name = "lru",
-    actual = "//third_party/rust_crates/vendor/lru-0.19.1:lru",
+    actual = "//third_party/rust_crates/vendor/lru-0.19.2:lru",
     tags = ["manual"],
 )
 
@@ -1996,26 +1996,26 @@ alias(
 )
 
 alias(
-    name = "pest-2.9.6",
-    actual = "//third_party/rust_crates/vendor/pest-2.9.6:pest",
+    name = "pest-2.9.7",
+    actual = "//third_party/rust_crates/vendor/pest-2.9.7:pest",
     tags = ["manual"],
 )
 
 alias(
     name = "pest",
-    actual = "//third_party/rust_crates/vendor/pest-2.9.6:pest",
+    actual = "//third_party/rust_crates/vendor/pest-2.9.7:pest",
     tags = ["manual"],
 )
 
 alias(
-    name = "pest_derive-2.9.6",
-    actual = "//third_party/rust_crates/vendor/pest_derive-2.9.6:pest_derive",
+    name = "pest_derive-2.9.7",
+    actual = "//third_party/rust_crates/vendor/pest_derive-2.9.7:pest_derive",
     tags = ["manual"],
 )
 
 alias(
     name = "pest_derive",
-    actual = "//third_party/rust_crates/vendor/pest_derive-2.9.6:pest_derive",
+    actual = "//third_party/rust_crates/vendor/pest_derive-2.9.7:pest_derive",
     tags = ["manual"],
 )
 
@@ -2320,14 +2320,14 @@ alias(
 )
 
 alias(
-    name = "rapidhash-1.4.0",
-    actual = "//third_party/rust_crates/forks/rapidhash-1.4.0:rapidhash",
+    name = "rapidhash-4.5.1",
+    actual = "//third_party/rust_crates/vendor/rapidhash-4.5.1:rapidhash",
     tags = ["manual"],
 )
 
 alias(
     name = "rapidhash",
-    actual = "//third_party/rust_crates/forks/rapidhash-1.4.0:rapidhash",
+    actual = "//third_party/rust_crates/vendor/rapidhash-4.5.1:rapidhash",
     tags = ["manual"],
 )
 
@@ -2598,14 +2598,14 @@ alias(
 )
 
 alias(
-    name = "rutabaga_gfx-0.1.85",
-    actual = "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.85:rutabaga_gfx",
+    name = "rutabaga_gfx-0.1.90",
+    actual = "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90:rutabaga_gfx",
     tags = ["manual"],
 )
 
 alias(
     name = "rutabaga_gfx",
-    actual = "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.85:rutabaga_gfx",
+    actual = "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90:rutabaga_gfx",
     tags = ["manual"],
 )
 
@@ -3296,26 +3296,26 @@ alias(
 )
 
 alias(
-    name = "toml-1.2.1+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0:toml",
+    name = "toml-1.2.2+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
     name = "toml",
-    actual = "//third_party/rust_crates/vendor/toml-1.2.1-spec-1.1.0:toml",
+    actual = "//third_party/rust_crates/vendor/toml-1.2.2-spec-1.1.0:toml",
     tags = ["manual"],
 )
 
 alias(
-    name = "toml_edit-0.25.19+spec-1.1.0",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0:toml_edit",
+    name = "toml_edit-0.25.20+spec-1.1.0",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
 alias(
     name = "toml_edit",
-    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.19-spec-1.1.0:toml_edit",
+    actual = "//third_party/rust_crates/vendor/toml_edit-0.25.20-spec-1.1.0:toml_edit",
     tags = ["manual"],
 )
 
@@ -3596,7 +3596,7 @@ alias(
 )
 
 alias(
-    name = "walkdir-2.5.0",
+    name = "walkdir-2.5.1",
     actual = "//third_party/rust_crates/ask2patch/walkdir:walkdir",
     tags = ["manual"],
 )
@@ -3724,14 +3724,14 @@ alias(
 )
 
 alias(
-    name = "zip-9.8.1",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.1:zip",
+    name = "zip-9.8.2",
+    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
     tags = ["manual"],
 )
 
 alias(
     name = "zip",
-    actual = "//third_party/rust_crates/vendor/zip-9.8.1:zip",
+    actual = "//third_party/rust_crates/vendor/zip-9.8.2:zip",
     tags = ["manual"],
 )
 

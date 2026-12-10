@@ -115,5 +115,7 @@ icu_rustc_library = macro(
         "with_unit_tests": None,
         "with_host_unit_tests": None,
         "test_deps": None,
+        "exclude_toolchain_tags": None,
+        "disable_instrumentation": None,
     },
 )

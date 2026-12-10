@@ -404,7 +404,7 @@ def run_wrapper(module: types.ModuleType) -> int:
     sys.modules["__main__"] = module
     module.__name__ = "__main__"
     try:
-        sys.modules["remote_action"].init_from_main_once()
+        module.remote_action.init_from_main_once()
         result: Any = module.main(sys.argv[1:], os.environ)
     except SystemExit as e:
         result = e.code

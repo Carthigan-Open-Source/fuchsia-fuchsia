@@ -183,10 +183,6 @@ fuchsia_test_package("emergency-tests") {
     ":emergency-tests.emergency-test.component",
     ":emergency-tests.emergency-lib-test.component",
   ]
-  visibility = [
-    ":*",
-    "//src/connectivity/location:*",
-  ]
 }
 
 fuchsia_component_manifest("manifest") {

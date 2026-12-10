@@ -29,11 +29,12 @@ struct CustomThreadConfig {
   std::vector<raw_uuid_t> trusted_apps;
 };
 
-// Convert an Tee Thread Config to fuchsia.hardware.tee.TeeMetadata encoded
+// Convert a TEE configuration to fuchsia.hardware.tee.TeeMetadata encoded
 // in a FIDL byte stream, using the convention for data persistence:
 // https://fuchsia.dev/fuchsia-src/contribute/governance/rfcs/0120_standalone_use_of_fidl_wire_format?hl=en#convention_for_data_persistence
 zx::result<std::vector<uint8_t>> TeeMetadataToFidl(
-    uint32_t default_thread_count, cpp20::span<const CustomThreadConfig> thread_config);
+    uint32_t default_thread_count, cpp20::span<const CustomThreadConfig> thread_config,
+    cpp20::span<const raw_uuid_t> driver_allowed_trusted_apps = {});
 
 }  // namespace fidl_metadata::tee
 

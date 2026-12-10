@@ -5,7 +5,6 @@
 #include <fidl/fuchsia.accessibility.semantics/cpp/fidl.h>
 #include <fidl/fuchsia.ui.composition/cpp/fidl.h>
 #include <fidl/fuchsia.ui.input3/cpp/fidl.h>
-#include <fuchsia/web/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/stdcompat/string_view.h>
 #include <lib/sys/component/cpp/testing/realm_builder.h>
@@ -35,6 +34,10 @@ constexpr zx::duration kTimeout = zx::min(5);
 class ChromiumInputTest : public ui_testing::PortableUITest {
  protected:
   std::string GetTestUIStackUrl() override { return "#meta/test-ui-stack.cm"; }
+
+  // Text input tests exercise input routing and do not inspect rendered pixel
+  // output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
 
   void SetUp() override {
     ui_testing::PortableUITest::SetUp();
@@ -153,14 +156,13 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
                                               fuchsia::web::ContextFeatureFlags::NETWORK |
                                               fuchsia::web::ContextFeatureFlags::KEYBOARD);
     realm_builder().AddRoute(
-        {.capabilities =
-             {
-                 Protocol{fidl::DiscoverableProtocolName<
-                     fuchsia_accessibility_semantics::SemanticsManager>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
-                 Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>},
-             },
+        {.capabilities = {
+             Protocol{
+                 fidl::DiscoverableProtocolName<fuchsia_accessibility_semantics::SemanticsManager>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Allocator>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_composition::Flatland>},
+             Protocol{fidl::DiscoverableProtocolName<fuchsia_ui_input3::Keyboard>},
+         },
          .source = kTestUIStackRef,
          .targets = {ui_testing::WebViewClient::kChildRef}});
   }

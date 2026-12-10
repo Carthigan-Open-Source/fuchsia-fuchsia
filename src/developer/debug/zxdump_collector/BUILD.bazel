@@ -1,0 +1,57 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component",
+    "fx_component_manifest",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_component_manifest(
+    name = "manifest",
+    component_name = "zxdump_collector",
+    includes = ["//sdk/lib/syslog:client.shard"],
+    manifest = "meta/zxdump_collector.cml",
+)
+
+fx_cc_binary(
+    name = "zxdump_collector",
+    srcs = ["main.cc"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/developer/debug/zxdump_collector/fidl:fuchsia.debugger.internal_cpp",
+    ],
+)
+
+fx_packaged_binary(
+    name = "zxdump_collector_packaged",
+    binary = ":zxdump_collector",
+    binary_name = "zxdump_collector",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+)
+
+fx_component(
+    name = "component",
+    compiled_manifest = ":manifest",
+    deps = [":zxdump_collector_packaged"],
+)
+
+fx_package(
+    name = "package",
+    package_name = "zxdump_collector",
+    components = [":component"],
+)

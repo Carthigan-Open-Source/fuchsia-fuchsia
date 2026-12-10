@@ -47,8 +47,4 @@ fuchsia_unittest_package("extend-bits-tests") {
   package_name = "extend-bits-tests-gn"
   component_name = "extend-bits-tests"
   deps = [ ":extend_bits_tests" ]
-  visibility = [
-    ":*",
-    "//src/media:*",
-  ]
 }

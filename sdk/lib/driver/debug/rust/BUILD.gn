@@ -64,8 +64,4 @@ fuchsia_unittest_package("driver_debug_tests") {
   package_name = "driver_debug_tests-gn"
   component_name = "driver_debug_tests"
   deps = [ ":driver_debug_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

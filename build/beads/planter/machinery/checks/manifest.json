@@ -28,7 +28,7 @@
         },
         {
             "name": "gn_dep_parity",
-            "description": "Checks GN dep labels, link deps, public_deps configs, and unreferenced added Rust crate deps (dep_label_removed, dep_label_substituted, dep_link_settings_dropped, unexpected_rust_dep_added).",
+            "description": "Checks GN dep labels, link deps, public_deps configs, unreferenced added Rust crate deps, and dangling local GN deps (dep_label_removed, dep_label_substituted, dep_link_settings_dropped, unexpected_rust_dep_added, dangling_local_gn_dep).",
             "script_file": "gn_dep_parity.sh",
             "enabled": true
         },
@@ -52,7 +52,7 @@
         },
         {
             "name": "build_only_scope",
-            "description": "Blocks non-build source edits except allowed test .cml or README labels, flags unfinished git rebase/merge conflict states, and blocks unconditional GN pre-build deps on global Bazel host build entrypoints (non_build_file_modified, unfinished_git_operation, unconditional_host_gn_prebuild).",
+            "description": "Blocks non-build source edits except allowed test .cml or README labels/test names, flags unfinished git rebase/merge conflict states, blocks unconditional GN pre-build deps on global Bazel host build entrypoints, and flags stale implicit GN unit-test binary names in package README.md files after with_unit_tests decomposition (non_build_file_modified, unfinished_git_operation, unconditional_host_gn_prebuild, stale_readme_test_name).",
             "script_file": "build_only_scope.sh",
             "enabled": true
         },

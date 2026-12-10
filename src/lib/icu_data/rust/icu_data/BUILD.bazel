@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+icu_rustc_library(
+    name = "icu_data",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    icu_deps = [
+        "//third_party/rust_crates/compat/icu:common",
+        "//third_party/rust_crates/compat/icu:ucal",
+        "//third_party/rust_crates/compat/icu:udata",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/rust/zx",
+        "//src/lib/fuchsia-sync",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+rustc_test(
+    name = "icu_data_test",
+    crate = ":icu_data",
+    edition = "2024",
+    deps = [
+        "//third_party/rust_crates/compat/icu:uenum",
+        "//third_party/rust_crates/vendor:assert_matches",
+    ],
+)

@@ -32,9 +32,6 @@ constexpr int kFreeNidPages = 4;
 // maximum # of free node ids to produce during build_free_nids
 constexpr int kMaxFreeNids = kNatEntryPerBlock * kFreeNidPages;
 
-// maximum readahead size for node during getting data blocks
-constexpr int kMaxRaNode = 128;
-
 // maximum cached nat entries to manage memory footprint
 constexpr uint32_t kNmWoutThreshold = 64 * kNatEntryPerBlock;
 

@@ -131,7 +131,7 @@ declare_args() {
   }
 
   # LINT.ThenChange(
-  #   //build/bazel/config/bazel_args.gni:dwarf_version,
+  #   //build/bazel/config/bazel_args.gni:dwarf_version |
   #   //build/bazel/config/variables/BUILD.bazel:dwarf_version)
 }
 
@@ -150,8 +150,8 @@ declare_args() {
   # Enable compression of debug sections.
   compress_debuginfo = default_compress_debuginfo
   # LINT.ThenChange(
-  #    //build/bazel/config/bazel_args:compress_debuginfo,
-  #    //build/bazel/config/variables/BUILD.bazel:compress_debuginfo.bzl)
+  #   //build/bazel/config/bazel_args.gni:compress_debuginfo |
+  #   //build/bazel/config/variables/BUILD.bazel:compress_debuginfo)
 }
 
 _compress_debuginfo_valid = [

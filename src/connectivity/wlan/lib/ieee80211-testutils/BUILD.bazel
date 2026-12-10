@@ -35,5 +35,4 @@ rustc_test(
 fx_unittest_package(
     name = "ieee80211-testutils-tests",
     unit_tests = [":ieee80211-testutils_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )

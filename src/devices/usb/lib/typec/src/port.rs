@@ -43,16 +43,43 @@ pub(crate) const DEFAULT_T_RP_VALUE_CHANGE: zx::BootDuration = zx::BootDuration:
 const T_ERROR_RECOVERY_MIN: zx::BootDuration = zx::BootDuration::from_millis(25);
 
 /// Default `tErrorRecovery` (`100ms`; `25ms` minimum in R2.5 Table 4-34): how long CC stays open
-/// after [`crate::TypecExt::set_enabled`]`(false)` so slower partners reliably observe a detach.
+/// in `ErrorRecovery` or after [`crate::TypecExt::set_enabled`]`(false)` so slower partners
+/// reliably observe a detach.
 pub(crate) const DEFAULT_T_ERROR_RECOVERY: zx::BootDuration = zx::BootDuration::from_millis(100);
 
-/// Default safety bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching
-/// `tVBUSOFF` and `tVsafe0V` (R2.5 Table 4-32).
+/// Default bound on a VBUS discharge that never reaches `vSafe0V`: 650ms, matching `tVBUSOFF` and
+/// the `tVsafe0V` maximum `AttachWait.SRC` has to load VBUS down to `vSafe0V` (R2.5 Table 4-32,
+/// §4.5.2.2.8.1).
 pub(crate) const DEFAULT_DISCHARGE_TIMEOUT: zx::BootDuration = zx::BootDuration::from_millis(650);
+
+/// Default `tBulkDischarge` (275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long `AttachWait.SRC`
+/// waits in `Held(SupplyLost)` for Source VBUS bulk capacitance to decay before exiting via
+/// `ErrorRecovery`.
+pub(crate) const DEFAULT_T_BULK_DISCHARGE: zx::BootDuration = zx::BootDuration::from_millis(275);
 
 /// Default post-`vSafe0V` debounce duration (`0ms`; configurable via
 /// [`TypecPort::with_vsafe0v_debounce`]).
 pub(crate) const DEFAULT_VSAFE0V_DEBOUNCE: zx::BootDuration = zx::BootDuration::ZERO;
+
+/// Default `tDRPTry` (100ms within the 75ms - 150ms window; R2.5 Table 4-33): how long `Try.SNK`
+/// waits before monitoring CC, and the longest `TryWait.SRC` waits for `SRC.Rd`.
+///
+/// Table 4-33 describes `tDRPTry` as the `Try.SRC` wait and `tDRPTryWait` as the `Try.SNK` one,
+/// but the `Try.SNK` and `TryWait.SRC` exit rules (R2.5 §4.5.2.2.12.2, §4.5.2.2.13.2) use
+/// `tDRPTry`; `tDRPTryWait` applies only to a Sink with Accessory Support leaving `Try.SNK` for
+/// `Unsupported.Accessory`.
+pub(crate) const DEFAULT_T_DRP_TRY: zx::BootDuration = zx::BootDuration::from_millis(100);
+
+/// Default `tTryCCDebounce` (15ms within the 10ms - 20ms window; R2.5 Table 4-34).
+pub(crate) const DEFAULT_T_TRY_CC_DEBOUNCE: zx::BootDuration = zx::BootDuration::from_millis(15);
+
+/// Default `TryWait.SRC` CC debounce (170ms, extending R2.5 §4.5.2.2.13.2's `tTryCCDebounce` to
+/// match `tCCDebounce` so autonomously toggling DRP peers are rejected).
+pub(crate) const DEFAULT_TRY_WAIT_SRC_DEBOUNCE: zx::BootDuration = DEFAULT_T_CC_DEBOUNCE;
+
+/// Default window (500ms, ~5x max `tDRP` in R2.5 Table 4-33) after `TryWait.SRC` exits to
+/// `Unattached.SNK` during which a re-entering `AttachWait.SRC` skips repeating `Try.SNK`.
+pub(crate) const DEFAULT_TRY_SNK_COOLDOWN: zx::BootDuration = zx::BootDuration::from_millis(500);
 
 /// Connection state of a Type-C port, named as in USB Type-C R2.5 §4.5.2.2.
 ///
@@ -82,11 +109,23 @@ pub enum TypecState {
     /// [`Some(crate::Accessory::DebugAccessorySnk)`].
     DebugAccessorySnk,
     /// `AttachWait.SRC`: debouncing a Sink's `Rd` (`tCCDebounce`) and waiting for `vSafe0V`. Also
-    /// holds an unsupported `Rd/Rd` or `Ra/Ra` partner until its terminations change.
-    /// A partner whose attach failed is held the same way.
+    /// holds an unsupported `Rd/Rd` or `Ra/Ra` partner until its terminations change. A partner
+    /// whose attach failed is held the same way. So is a Sink partner after a VBUS fault, a lost
+    /// supply while this port sourced it, or repeated `vSafe0V` discharge timeouts.
     AttachWaitSrc,
     /// `Attached.SRC`: attached to a Sink (R2.5 §4.5.2.2.9).
+    /// The only state in which [`crate::TypecPort`] enables VBUS sourcing.
     AttachedSrc,
+    /// `ErrorRecovery`: CC open for `tErrorRecovery` so the partner detaches before entering
+    /// `Unattached`.
+    ErrorRecovery,
+    /// `Try.SNK` (R2.5 §4.5.2.2.12): a Sink-preferring DRP ([`PortType::Drp`]`(`[`TryRole::Sink`]`)`)
+    /// presents `Rd` on both pins instead of entering `Attached.SRC`, to see whether the partner
+    /// can source VBUS.
+    TrySnk,
+    /// `TryWait.SRC` (R2.5 §4.5.2.2.13): the partner did not become a Source in `Try.SNK`; the port
+    /// presents `Rp` again and attaches as a Source if the partner's `Rd` returns within `tDRPTry`.
+    TryWaitSrc,
     /// `Disabled`: CC terminations removed (`ROLE_CONTROL = FORCE_OPEN`).
     /// [`crate::TypecExt::set_enabled`]`(true)` re-enables the port.
     Disabled,
@@ -103,6 +142,9 @@ impl TypecState {
             Self::DebugAccessorySnk => "DebugAccessory.SNK",
             Self::AttachWaitSrc => "AttachWait.SRC",
             Self::AttachedSrc => "Attached.SRC",
+            Self::ErrorRecovery => "ErrorRecovery",
+            Self::TrySnk => "Try.SNK",
+            Self::TryWaitSrc => "TryWait.SRC",
             Self::Disabled => "Disabled",
         }
     }
@@ -116,6 +158,9 @@ impl TypecState {
             | Self::DebugAccessorySnk
             | Self::AttachWaitSrc
             | Self::AttachedSrc
+            | Self::ErrorRecovery
+            | Self::TrySnk
+            | Self::TryWaitSrc
             | Self::Disabled => false,
         }
     }
@@ -136,11 +181,15 @@ impl TypecState {
             | Self::AttachedSnk
             | Self::DebugAccessorySnk
             | Self::AttachWaitSrc
+            | Self::ErrorRecovery
+            | Self::TrySnk
+            | Self::TryWaitSrc
             | Self::Disabled => false,
         }
     }
 
-    /// Returns the attached [`PowerRole`], or `None` while unattached, disabled, or debouncing.
+    /// Returns the attached [`PowerRole`], or `None` while unattached, disabled, recovering, or
+    /// debouncing.
     pub const fn power_role(self) -> Option<PowerRole> {
         match self {
             Self::AttachedSnk | Self::DebugAccessorySnk => Some(PowerRole::Sink),
@@ -149,7 +198,30 @@ impl TypecState {
             | Self::UnattachedSrc
             | Self::AttachWaitSnk
             | Self::AttachWaitSrc
+            | Self::ErrorRecovery
+            | Self::TrySnk
+            | Self::TryWaitSrc
             | Self::Disabled => None,
+        }
+    }
+}
+
+/// Preferred power role for a [`PortType::Drp`] port (USB Type-C R2.5 §4.5.1.4.1).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TryRole {
+    /// Plain DRP with no role preference (DRP-to-DRP role resolves randomly).
+    None,
+    /// Sink-preferring DRP using `Try.SNK` / `TryWait.SRC` (R2.5 §4.5.2.2.12-13).
+    Sink,
+}
+
+impl TryRole {
+    /// Inspect label.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Sink => "sink",
         }
     }
 }
@@ -162,12 +234,10 @@ pub enum PortType {
     /// Sink-only port presenting static `Rd` on both CC pins ([`RoleControl::STATIC_RD`]).
     #[default]
     Sink,
-    /// Dual-Role Power port toggling between `Rp` and `Rd` ([`RoleControl::DRP_RD`]) and
-    /// attaching as Source or Sink.
-    ///
-    /// Without `Try.SNK` (USB Type-C R2.5 §4.5.1.4.1), a DRP-to-DRP connection resolves roles at
-    /// random, so a battery-powered device may attach as Source.
-    Drp,
+    /// Dual-Role Power port toggling between `Rp` and `Rd` ([`RoleControl::DRP_RD`]) and sourcing
+    /// VBUS through [`crate::PortController::write_vbus_source`] once attached as a Source, with
+    /// explicit [`TryRole`] preference (USB Type-C R2.5 §4.5.1.4.1).
+    Drp(TryRole),
 }
 
 impl PortType {
@@ -175,15 +245,25 @@ impl PortType {
     pub(crate) const fn role_control(self) -> RoleControl {
         match self {
             Self::Sink => RoleControl::STATIC_RD,
-            Self::Drp => RoleControl::DRP_RD,
+            Self::Drp(_) => RoleControl::DRP_RD,
         }
+    }
+
+    /// Returns `true` when this port is configured as a [`PortType::Drp`].
+    pub(crate) const fn is_drp(self) -> bool {
+        matches!(self, Self::Drp(_))
+    }
+
+    /// Returns `true` when `Try.SNK` is enabled on this port.
+    pub(crate) const fn try_snk_enabled(self) -> bool {
+        matches!(self, Self::Drp(TryRole::Sink))
     }
 
     /// Inspect label.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Sink => "sink",
-            Self::Drp => "drp",
+            Self::Drp(_) => "drp",
         }
     }
 }
@@ -191,7 +271,8 @@ impl PortType {
 /// Direction of an active Type-C debounce operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DebounceDirection {
-    /// Debouncing a Sink or Source attachment (`tCCDebounce`).
+    /// Debouncing a Sink or Source attachment (`tCCDebounce`), `Try.SNK` (`tDRPTry` /
+    /// `tTryCCDebounce`), or `TryWait.SRC` (`tTryCCDebounce` / `try_wait_src_debounce`).
     Attach,
     /// Debouncing an `AttachWait.SNK` exit (`tPDDebounce`), a Source CC disconnect
     /// (`tSRCDisconnect`), or an in-flight detach callback.
@@ -210,7 +291,12 @@ impl DebounceDirection {
 /// Maximum left-shift exponent when computing exponential recovery backoff delays.
 const MAX_RECOVERY_BACKOFF_SHIFT: u32 = 16;
 
-/// Bounded exponential-backoff retry policy for automatic [`TypecPort`] recovery.
+/// Bounded exponential-backoff retry policy for automatic [`TypecPort`] recovery
+/// ([`TypecPort::with_detection_retry`] and [`TypecPort::with_self_disable_recovery`]).
+///
+/// Self-disable recovery (`VbusSourceStuck`) duplicates and holds the triggering turn's wake lease
+/// across recovery timers until recovery succeeds or `max_attempts` exhausts; `Unattached`
+/// detection retries run without holding a wake lease across backoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecoveryConfig {
@@ -228,6 +314,13 @@ impl RecoveryConfig {
         initial_delay: zx::BootDuration::ZERO,
         max_delay: zx::BootDuration::ZERO,
         max_attempts: 0,
+    };
+
+    /// Standard bounded exponential backoff (`25ms -> 50ms -> 100ms -> 200ms -> 200ms`).
+    pub const DEFAULT: Self = Self {
+        initial_delay: zx::BootDuration::from_millis(25),
+        max_delay: zx::BootDuration::from_millis(200),
+        max_attempts: 5,
     };
 
     /// Creates a bounded exponential-backoff recovery policy.
@@ -275,15 +368,25 @@ pub(crate) struct PortConfig {
     /// Post-`vSafe0V` debounce applied by [`crate::TypecExt::handle_vbus_change`] before
     /// re-verifying [`crate::PortController::is_vbus_safe0v`] and disarming VBUS discharge.
     pub(crate) vsafe0v_debounce: zx::BootDuration,
-    /// `tErrorRecovery`, the time CC stays open after a disable.
+    /// `tErrorRecovery`, the time CC stays open in `ErrorRecovery` or after a disable.
     pub(crate) error_recovery: zx::BootDuration,
     /// Settle delay before re-sampling `CC_STATUS` after changing a static (`DRP = 0`)
     /// `ROLE_CONTROL`.
     pub(crate) role_control_settle: zx::BootDuration,
     /// Bound on a VBUS discharge that never reaches `vSafe0V` (`INFINITE` disables it).
     pub(crate) discharge_timeout: zx::BootDuration,
+    /// Bound `tBulkDischarge` on `AttachWait.SRC` (`Held(SupplyLost)`) before entering
+    /// `ErrorRecovery` (`INFINITE` disables it).
+    pub(crate) bulk_discharge_timeout: zx::BootDuration,
+    /// `tTryCCDebounce`, how long CC must be stable in `Try.SNK` and how often `TryWait.SRC` scans
+    /// for `SRC.Rd`.
+    pub(crate) try_cc_debounce: zx::BootDuration,
+    /// `TryWait.SRC` CC debounce once `SRC.Rd` is seen on one pin (`170ms` default).
+    pub(crate) try_wait_src_debounce: zx::BootDuration,
     /// Bounded retry policy for failed `Unattached` `ROLE_CONTROL` or `Look4Connection` writes.
     pub(crate) detection_retry: RecoveryConfig,
+    /// Retry policy when VBUS sourcing cannot be cut ([`crate::DisableReason::VbusSourceStuck`]).
+    pub(crate) self_disable_recovery: RecoveryConfig,
 }
 
 /// USB Type-C Port state container embedded in a driver implementing [`crate::Typec`].
@@ -312,11 +415,14 @@ impl fmt::Debug for TypecPort {
                 .field("attached_power_role", &typec_state.power_role())
                 .field("is_connected", &typec_state.is_attached())
                 .field("is_sourcing_vbus", &typec_state.is_sourcing_vbus())
+                .field("vbus_source_enabled", &state.runner.hw.is_source_enabled())
                 .field("vbus_discharge_armed", &state.runner.hw.vbus_discharge.is_enabled())
                 .field("vbus_seen_below_present", &state.runner.hw.vbus_seen_below_present)
                 .field("vbus_sink_enabled", &state.runner.hw.vbus_sink.is_enabled())
                 .field("role_control_synced", &state.runner.hw.role_sync.is_role_synced())
                 .field("is_disabled", &state.machine.is_disabled())
+                .field("drp_try", &state.machine.drp_try)
+                .field("try_snk_cooldown", &state.machine.try_snk_cooldown)
                 .field("port_type", &state.machine.port_type)
                 .field("sink_debug_accessory_mode", &state.machine.sink_debug_accessory_mode);
             Some(state.machine.telemetry.last_updated_time)
@@ -333,7 +439,11 @@ impl fmt::Debug for TypecPort {
             .field("error_recovery", &self.config.error_recovery)
             .field("role_control_settle", &self.config.role_control_settle)
             .field("discharge_timeout", &self.config.discharge_timeout)
-            .field("detection_retry", &self.config.detection_retry);
+            .field("bulk_discharge_timeout", &self.config.bulk_discharge_timeout)
+            .field("try_cc_debounce", &self.config.try_cc_debounce)
+            .field("try_wait_src_debounce", &self.config.try_wait_src_debounce)
+            .field("detection_retry", &self.config.detection_retry)
+            .field("self_disable_recovery", &self.config.self_disable_recovery);
         if let Some(last_updated_time) = last_updated_time {
             debug.field("last_updated_time", &last_updated_time);
         }
@@ -344,8 +454,10 @@ impl fmt::Debug for TypecPort {
 impl TypecPort {
     /// Creates a new [`PortType::Sink`] [`TypecPort`] with USB Type-C timing (`tCCDebounce`
     /// 170ms, `tPDDebounce` 20ms, `tSRCDisconnect` 0ms, `tRpValueChange` 15ms, `tErrorRecovery`
-    /// 100ms), a 650ms discharge bound, bounded detection retries (3 attempts: 250ms, 500ms, 1s),
-    /// no `vSafe0V` debounce, and `DebugAccessory.SNK` disabled.
+    /// 100ms, `tDRPTry` 100ms, `tTryCCDebounce` 15ms, `TryWait.SRC` debounce 170ms), a 650ms
+    /// discharge bound, a 275ms bulk-discharge bound, bounded detection retries (3 attempts: 250ms,
+    /// 500ms, 1s), no `vSafe0V` debounce, a 500ms `Try.SNK` cooldown, `DebugAccessory.SNK`
+    /// disabled, and automatic self-disable recovery disabled.
     ///
     /// Cancelling `scope` aborts in-flight runner tasks and timers without invoking detach
     /// callbacks (whereas closing `scope` blocks new actor spawns and timers while letting an
@@ -363,7 +475,11 @@ impl TypecPort {
                 error_recovery: DEFAULT_T_ERROR_RECOVERY,
                 role_control_settle: DEFAULT_ROLE_CONTROL_SETTLE,
                 discharge_timeout: DEFAULT_DISCHARGE_TIMEOUT,
+                bulk_discharge_timeout: DEFAULT_T_BULK_DISCHARGE,
+                try_cc_debounce: DEFAULT_T_TRY_CC_DEBOUNCE,
+                try_wait_src_debounce: DEFAULT_TRY_WAIT_SRC_DEBOUNCE,
                 detection_retry: DEFAULT_DETECTION_RETRY,
+                self_disable_recovery: RecoveryConfig::DISABLED,
             },
             state: Mutex::new(PortState::new()),
             #[cfg(test)]
@@ -423,7 +539,7 @@ impl TypecPort {
         self
     }
 
-    /// Configures `tErrorRecovery`: how long CC stays open after
+    /// Configures `tErrorRecovery`: how long CC stays open in `ErrorRecovery` or after
     /// [`crate::TypecExt::set_enabled`]`(false)` so the partner observes a detach.
     ///
     /// Defaults to `100ms` (`25ms` minimum in USB Type-C R2.5 Table 4-34), and logs a warning below
@@ -451,12 +567,67 @@ impl TypecPort {
 
     /// Configures how long VBUS discharge may run without reaching `vSafe0V` (defaults to 650ms,
     /// matching `tVBUSOFF` and `tVsafe0V` in R2.5 Table 4-32 as a safety bound). On expiry
-    /// [`TypecPort`] stops discharge.
+    /// [`TypecPort`] stops discharge; in `AttachWait.SRC` (R2.5 §4.5.2.2.8.2) or as a library
+    /// extension in `TryWait.SRC` (§4.5.2.2.13.2 defines no discharge timeout) it exits through
+    /// `ErrorRecovery` once and holds an attachable Sink partner in `AttachWait.SRC` until unplug
+    /// on a second consecutive timeout (or resets via `ErrorRecovery` if no Sink partner remains on
+    /// CC).
     ///
     /// `zx::BootDuration::INFINITE` disables the bound, which unit tests use to keep discharge
     /// armed without a real-time timer.
     pub const fn with_discharge_timeout(mut self, discharge_timeout: zx::BootDuration) -> Self {
         self.config.discharge_timeout = discharge_timeout;
+        self
+    }
+
+    /// Configures `tBulkDischarge` (defaults to 275ms; R2.5 Table 4-32, §4.5.2.2.8.2): how long
+    /// `AttachWait.SRC` (`Held(SupplyLost)`) waits for bulk VBUS capacitance decay before exiting
+    /// via `ErrorRecovery`. `zx::BootDuration::INFINITE` disables the timeout.
+    pub const fn with_bulk_discharge_timeout(
+        mut self,
+        bulk_discharge_timeout: zx::BootDuration,
+    ) -> Self {
+        self.config.bulk_discharge_timeout = bulk_discharge_timeout;
+        self
+    }
+
+    /// Configures `tDRPTry` (75ms - 150ms; defaults to 100ms): how long `Try.SNK` waits before
+    /// monitoring CC, and the longest `TryWait.SRC` waits for the partner's `Rd`.
+    pub fn with_drp_try(self, t_drp_try: zx::BootDuration) -> Self {
+        self.state.lock().machine.drp_try = t_drp_try;
+        self
+    }
+
+    /// Configures `tTryCCDebounce` (10ms - 20ms; defaults to 15ms): how long CC must stay stable
+    /// in `Try.SNK`, and how often `TryWait.SRC` re-samples CC while waiting for `SRC.Rd`.
+    pub const fn with_try_cc_debounce(mut self, t_try_cc_debounce: zx::BootDuration) -> Self {
+        self.config.try_cc_debounce = t_try_cc_debounce;
+        self
+    }
+
+    /// Configures the `TryWait.SRC` `SRC.Rd` debounce duration (defaults to `170ms`, extending
+    /// R2.5 §4.5.2.2.13.2's `tTryCCDebounce` to match `tCCDebounce` so toggling DRP peers are
+    /// rejected; `TryWait.SRC` scanning ticks without `SRC.Rd` still use `tTryCCDebounce`).
+    ///
+    /// Out-of-range durations (such as `0ms`) are permitted for deterministic unit testing.
+    pub const fn with_try_wait_src_debounce(
+        mut self,
+        try_wait_src_debounce: zx::BootDuration,
+    ) -> Self {
+        self.config.try_wait_src_debounce = try_wait_src_debounce;
+        self
+    }
+
+    /// Configures how long after `TryWait.SRC` exits to `Unattached.SNK` a re-entering
+    /// `AttachWait.SRC` skips repeating `Try.SNK` (defaults to `500ms`, ~5x max `tDRP` in R2.5
+    /// Table 4-33, without running a timer or holding a wake lease).
+    ///
+    /// Passing `zx::BootDuration::ZERO` resets `Try.SNK` on every `Unattached` entry (strict R2.5
+    /// Figure 4-17); passing `zx::BootDuration::INFINITE` keeps it suppressed across `Unattached`
+    /// until an attach completes, `AttachWait.SNK`, `ErrorRecovery`, disable, `set_port_type`, or
+    /// register reset.
+    pub fn with_try_snk_cooldown(self, cooldown: zx::BootDuration) -> Self {
+        self.state.lock().machine.try_snk_cooldown = cooldown;
         self
     }
 
@@ -471,7 +642,16 @@ impl TypecPort {
         self
     }
 
-    /// Configures the [`PortType`] (defaults to [`PortType::Sink`]).
+    /// Configures automatic recovery after [`crate::DisableReason::VbusSourceStuck`] self-disable
+    /// (defaults to [`RecoveryConfig::DISABLED`]), duplicating and holding the triggering wake lease
+    /// until recovery succeeds or exhausts.
+    pub const fn with_self_disable_recovery(mut self, recovery: RecoveryConfig) -> Self {
+        self.config.self_disable_recovery = recovery;
+        self
+    }
+
+    /// Configures the initial [`PortType`] (defaults to [`PortType::Sink`]); change it at runtime
+    /// with [`crate::TypecExt::set_port_type`].
     pub fn with_port_type(self, port_type: PortType) -> Self {
         self.state.lock().machine.port_type = port_type;
         self

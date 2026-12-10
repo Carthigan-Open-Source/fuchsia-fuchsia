@@ -78,13 +78,19 @@ cc_test_executable("attachment_providers_unittest_exe") {
   sources = [ "attachment_providers_unittest.cc" ]
 
   deps = [
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
     "//sdk/lib/async:async-cpp",
+    "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/syslog/cpp",
+    "//sdk/lib/vfs/cpp",
     "//src/developer/forensics/feedback:attachment_providers",
+    "//src/developer/forensics/feedback:constants",
     "//src/developer/forensics/feedback/attachments",
     "//src/developer/forensics/feedback/previous_boot_logs",
     "//src/developer/forensics/feedback_data:constants",
     "//src/developer/forensics/feedback_data:inspect_budget",
+    "//src/developer/forensics/feedback_data/system_log_recorder/fidl:fuchsia.feedback.internal_cpp",
     "//src/developer/forensics/testing:gmatchers",
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",

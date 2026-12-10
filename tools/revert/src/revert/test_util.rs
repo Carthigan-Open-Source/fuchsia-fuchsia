@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{
-    DEFAULT_MAX_DISCOVERED_CLS, RevertOptions, RevertPlan, RevertPlanner, STATUS_MERGED,
-    current_commit_message,
+    DEFAULT_DEPENDS_ON_SCAN_DEPTH, DEFAULT_MAX_DISCOVERED_CLS, RevertOptions, RevertPlan,
+    RevertPlanner, STATUS_MERGED, current_commit_message,
 };
 use crate::gerrit::{
     ChangeDetail, CommitDetail, GerritFetcher, ParentDetail, RelatedChangeAndCommitInfo,
@@ -66,6 +66,8 @@ pub(super) struct MockFetcher {
     pub(super) failing_query_hosts: HashSet<String>,
     /// Queries that fail on every host.
     pub(super) failing_queries: HashSet<String>,
+    /// Queries that fail once (and are then removed) to simulate transient errors.
+    pub(super) failing_queries_once: Mutex<HashSet<String>>,
     /// `(host, change_id)` pairs for which `revert_single` returns an error.
     pub(super) failing_reverts: HashSet<(String, String)>,
     pub(super) fail_set_commit_message: bool,
@@ -169,10 +171,21 @@ impl GerritFetcher for MockFetcher {
         if let Some((repo, git_ref, sha)) = self.land_on_query.lock().unwrap().remove(query) {
             repo.run_git(&["update-ref", &git_ref, &sha]).unwrap();
         }
+        if self.failing_queries_once.lock().unwrap().remove(query) {
+            return Err(anyhow!("HTTP 503: transient error"));
+        }
         if self.failing_query_hosts.contains(host) || self.failing_queries.contains(query) {
             return Err(anyhow!("HTTP 403: forbidden"));
         }
         if let Some(cid) = query.split_whitespace().find_map(|t| t.strip_prefix("change:")) {
+            if !cid.is_empty() && cid.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(self
+                    .changes
+                    .get(&(host.into(), cid.into()))
+                    .cloned()
+                    .into_iter()
+                    .collect());
+            }
             return Ok(self.changes_by_change_id(host, cid));
         }
         let revert_of = query
@@ -364,6 +377,10 @@ pub(super) fn options(fuchsia_dir: &Path, url: &str, upload: bool) -> RevertOpti
         no_whole_stack: false,
         include: Vec::new(),
         max_discovered_cls: DEFAULT_MAX_DISCOVERED_CLS,
+        allow_no_rollback: false,
+        allow_duplicate_revert: false,
+        allow_reland: false,
+        depends_on_scan_depth: DEFAULT_DEPENDS_ON_SCAN_DEPTH,
         fuchsia_dir: Some(fuchsia_dir.to_path_buf()),
     }
 }

@@ -40,6 +40,7 @@ pub(crate) enum Responder {
     // going to ask the client to handle the transaction for us.
     ReadChannel(proto::HandleId),
     ReadSocket(proto::HandleId),
+    WriteSocketAsync(proto::HandleId, usize),
 
     // We always use the Ignore variant for these, but implementation is here
     // for posterity.
@@ -142,6 +143,17 @@ impl Responder {
                     result,
                 )
             }
+            Responder::WriteSocketAsync(id, len) => Responder::dispatch_handle_etc::<
+                proto::SocketWriteSocketResponse,
+                proto::WriteSocketError,
+            >(
+                "write_socket",
+                ordinals::WRITE_SOCKET,
+                move |msg| {
+                    client_inner.handle_socket_write_response(msg, id, len);
+                },
+                result,
+            ),
             Responder::WriteChannel(sender) => {
                 Responder::dispatch_handle_etc::<_, proto::WriteChannelError>(
                     "write_channel",

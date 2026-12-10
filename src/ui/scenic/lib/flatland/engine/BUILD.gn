@@ -42,6 +42,7 @@ template("engine_library") {
     ]
 
     deps = [
+      "//sdk/lib/fit",
       "//sdk/lib/sys/cpp",
       "//src/ui/scenic/lib/utils",
     ]

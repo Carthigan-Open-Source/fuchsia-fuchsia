@@ -60,5 +60,4 @@ host_rustc_test(
     # and avoid a generic `lib_test` binary collision.
     crate_name = "ffx_package_archive_utils_lib_test",
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

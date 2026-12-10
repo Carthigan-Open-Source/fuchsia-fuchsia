@@ -231,6 +231,9 @@ class GpioRootDevice : public fdf::DriverBase2 {
   // Must be run on the FIDL dispatcher.
   void AddPinDevices(gpio_config::Config config, fdf::StartCompleter completer);
 
+  // Must be run on the driver dispatcher.
+  void SealAndCompleteStart(fdf::StartCompleter completer);
+
   void ClientTeardownHandler();
 
   std::optional<fuchsia_hardware_pinimpl::Metadata> GetMetadata();

@@ -5,6 +5,7 @@
 use crate::commands::types::*;
 use crate::types::Error;
 use argh::{ArgsInfo, FromArgs};
+use safe_string::TermSafe;
 use serde::Serialize;
 use std::fmt;
 
@@ -29,8 +30,29 @@ pub struct ListAccessorsResult(Vec<String>);
 impl fmt::Display for ListAccessorsResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for item in self.0.iter() {
-            writeln!(f, "{item}")?;
+            writeln!(f, "{}", TermSafe::from_str_escaped(item))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[fuchsia::test]
+    fn list_accessors_display_sanitizes_control_characters() {
+        let result = ListAccessorsResult(vec![
+            "bootstrap/archivist:fuchsia.diagnostics.ArchiveAccessor\x1b[2J\u{009d}0;x\u{009c}"
+                .to_string(),
+        ]);
+        let rendered = result.to_string();
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{009d}'));
+        assert!(!rendered.contains('\u{009c}'));
+        assert_eq!(
+            rendered,
+            "bootstrap/archivist:fuchsia.diagnostics.ArchiveAccessor\\u{1b}[2J\\u{9d}0;x\\u{9c}\n"
+        );
     }
 }

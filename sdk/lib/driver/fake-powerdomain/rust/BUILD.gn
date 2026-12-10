@@ -72,8 +72,4 @@ fuchsia_unittest_package("fake_powerdomain_tests") {
   package_name = "fake_powerdomain_tests-gn"
   component_name = "fake_powerdomain_tests"
   deps = [ ":fake_powerdomain_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

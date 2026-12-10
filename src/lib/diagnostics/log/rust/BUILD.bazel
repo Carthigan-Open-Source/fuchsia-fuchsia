@@ -130,7 +130,6 @@ wrap_host_rust_test(
     name = "diagnostics_log_lib_host_test",
     binary_name = "diagnostics_log_lib_test",
     test_args = ["--test-threads=1"],
-    visibility = ["//visibility:private"],
 )
 
 fx_packaged_binary(

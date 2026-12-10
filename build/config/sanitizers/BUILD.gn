@@ -96,6 +96,7 @@ template("sanitizer_rustflags") {
   }
 }
 
+# LINT.IfChange(cfi)
 variant("cfi") {
   c_family_flags = [ "-fsanitize=cfi" ]
   configs = [ ":cfi.rustflags" ]
@@ -104,6 +105,11 @@ variant("cfi") {
 sanitizer_rustflags("cfi.rustflags") {
   variant = "cfi"
 }
+
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:cfi,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:cfi,
+# )
 
 # LINT.IfChange(asan)
 variant("asan") {
@@ -180,7 +186,10 @@ variant("asan") {
   executable_deps = [ ":asan_default_options" ]
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:asan)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:asan,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:asan,
+# )
 
 # Disable "stack malloc" code generation.
 compiler_config("asan-use-after-return-never") {
@@ -280,6 +289,7 @@ sanitizer_extra_options(
 
 # LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:asan_and_lsan_options)
 
+# LINT.IfChange(no_sanitizers)
 config("no_sanitizers") {
   cflags = [ "-fno-sanitize=all" ]
   if (!is_gcc) {
@@ -287,6 +297,8 @@ config("no_sanitizers") {
   }
   configs = [ "//build/config:no-stack-protector" ]
 }
+
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:no_sanitizers)
 
 # rustc flags for AddressSanitizer, primarily used for fuzzing Rust code.
 # TODO(https://fxbug.dev/42121590): This is technically wrong; it will use clang's ASan.
@@ -304,10 +316,13 @@ config("no_sanitizers") {
 # by rustc, as it will fail to find its runtime. It CAN be used to build
 # libraries with rustc that are then linked into executables by clang, e.g.
 # fuzzers.
+# LINT.IfChange(rust_asan)
 variant("rust-asan") {
   rustflags = [ "-Zsanitizer=address" ]
   executable_deps = [ ":asan_default_options" ]
 }
+
+# LINT.ThenChange(//build/config/sanitizers/BUILD.bazel:rust_asan)
 
 # TODO(https://fxbug.dev/42120045): Building with this variant alone can still lead to
 # some build errors, but this is still needed for lsan tests (see
@@ -328,7 +343,10 @@ variant("lsan") {
   executable_deps = [ ":lsan_default_options" ]
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:lsan)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:lsan,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:lsan,
+# )
 
 # LINT.IfChange(ubsan)
 variant("ubsan") {
@@ -372,7 +390,10 @@ variant("ubsan") {
   }
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:ubsan)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:ubsan,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:ubsan,
+# )
 
 sanitizer_rustflags("ubsan.rustflags") {
   variant = "ubsan"
@@ -390,7 +411,10 @@ variant("sancov") {
   c_family_flags = [ "-fsanitize-coverage=trace-pc-guard" ]
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:sancov)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:sancov,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:sancov,
+# )
 
 # LINT.IfChange(tsan)
 variant("tsan") {
@@ -405,7 +429,10 @@ variant("tsan") {
   ]
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:tsan)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:tsan,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:tsan,
+# )
 
 sanitizer_rustflags("tsan.rustflags") {
   variant = "tsan"
@@ -433,7 +460,10 @@ variant("hwasan") {
   executable_deps = [ ":hwasan_default_options" ]
 }
 
-# LINT.ThenChange(//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:hwasan)
+# LINT.ThenChange(
+#   //build/config/sanitizers/BUILD.bazel:hwasan,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:hwasan,
+# )
 
 sanitizer_rustflags("hwasan.rustflags") {
   variant = "hwasan"

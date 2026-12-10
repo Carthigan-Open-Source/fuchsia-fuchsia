@@ -78,9 +78,5 @@ if (is_host) {
              "//src/lib/fdomain/local",
              "//src/lib/fuchsia",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

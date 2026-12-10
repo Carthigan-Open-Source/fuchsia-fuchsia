@@ -55,6 +55,7 @@ void LoadPngFromFile(PNGImageSize* size, uint8_t** out_bytes) {
   }
 
   png_read_image(png, row_pointers);
+  delete[] row_pointers;
   fclose(fp);
   png_destroy_read_struct(&png, &info, NULL);
 }

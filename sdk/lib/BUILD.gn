@@ -6,7 +6,6 @@ group("tests") {
   testonly = true
 
   deps = [
-    "async-loop-testing:tests",
     "async/rust:tests",
     "c:tests",
     "component:tests",

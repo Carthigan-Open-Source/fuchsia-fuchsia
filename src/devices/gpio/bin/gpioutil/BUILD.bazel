@@ -65,5 +65,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "gpioutil-test",
     unit_tests = [":gpioutil-test-bin"],
-    visibility = ["//src/devices:__pkg__"],
 )

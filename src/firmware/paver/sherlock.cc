@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
+#include <string_view>
 
 #include <gpt/gpt.h>
 #include <soc/aml-common/aml-guid.h>
@@ -96,7 +98,7 @@ zx::result<std::unique_ptr<PartitionClient>> SherlockPartitioner::FindPartition(
   // TODO(b/173125535): Remove legacy GPT support
   Uuid legacy_type;
   std::string_view part_name;
-  std::string_view secondary_part_name;
+  std::optional<std::string_view> secondary_part_name;
 
   switch (spec.partition) {
     case Partition::kBootloaderA: {
@@ -172,7 +174,7 @@ zx::result<std::unique_ptr<PartitionClient>> SherlockPartitioner::FindPartition(
                        &secondary_part_name](const GptPartitionMetadata& part) {
     // Only filter by partition name instead of name + type due to bootloader bug (b/173801312)
     return FilterByType(part, legacy_type) || FilterByName(part, part_name) ||
-           FilterByName(part, secondary_part_name);
+           (secondary_part_name.has_value() && FilterByName(part, *secondary_part_name));
   };
   auto status = gpt_->FindPartition(std::move(filter));
   if (status.is_error()) {

@@ -73,9 +73,5 @@ if (is_host) {
       "//tools/lib/cml",
     ]
     source_root = "src/main.rs"
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

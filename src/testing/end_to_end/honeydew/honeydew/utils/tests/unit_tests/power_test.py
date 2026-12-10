@@ -12,8 +12,34 @@ from unittest import mock
 import fuchsia_inspect
 from honeydew import errors
 from honeydew.fuchsia_device import fuchsia_device
+from honeydew.transports.ffx import errors as ffx_errors
 from honeydew.utils import control_flows, power
 from honeydew.utils.deadline import Deadline
+
+
+def _make_sag_inspect_collection(
+    success_count: int = 10,
+    fail_count: int = 1,
+    total_time_in_suspend_ns: int = 1000000,
+) -> fuchsia_inspect.InspectDataCollection:
+    payload: dict[str, Any] = {
+        "root": {
+            "suspend_stats": {
+                "success_count": success_count,
+                "fail_count": fail_count,
+                "total_time_in_suspend_ns": total_time_in_suspend_ns,
+            }
+        }
+    }
+    inspect_data = fuchsia_inspect.InspectData(
+        moniker="bootstrap/system-activity-governor",
+        metadata=fuchsia_inspect.InspectMetadata(
+            timestamp=fuchsia_inspect.Timestamp(12345)
+        ),
+        payload=payload,
+        version=1,
+    )
+    return fuchsia_inspect.InspectDataCollection(data=[inspect_data])
 
 
 class PowerTests(unittest.IsolatedAsyncioTestCase):
@@ -26,25 +52,8 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_sag_suspend_stats_success(self) -> None:
         """Test case for get_sag_suspend_stats() success case."""
-        payload: dict[str, Any] = {
-            "root": {
-                "suspend_stats": {
-                    "success_count": 10,
-                    "fail_count": 1,
-                    "total_time_in_suspend_ns": 1000000,
-                }
-            }
-        }
-        inspect_data = fuchsia_inspect.InspectData(
-            moniker="bootstrap/system-activity-governor",
-            metadata=fuchsia_inspect.InspectMetadata(
-                timestamp=fuchsia_inspect.Timestamp(12345)
-            ),
-            payload=payload,
-            version=1,
-        )
         self.mock_device.get_inspect_data.return_value = (
-            fuchsia_inspect.InspectDataCollection(data=[inspect_data])
+            _make_sag_inspect_collection()
         )
 
         stats = await power.get_sag_suspend_stats(self.mock_device)
@@ -56,7 +65,42 @@ class PowerTests(unittest.IsolatedAsyncioTestCase):
         )
 
         self.mock_device.get_inspect_data.assert_called_once_with(
-            selectors=["bootstrap/system-activity-governor:root"]
+            selectors=["bootstrap/system-activity-governor:root"],
+            timeout=None,
+        )
+
+    async def test_get_sag_suspend_stats_forwards_timeout(self) -> None:
+        """Test case for get_sag_suspend_stats() forwarding an explicit timeout."""
+        # Callers pass a timeout to bound SAG inspect queries after resume;
+        # verify it propagates through to device.get_inspect_data unchanged.
+        self.mock_device.get_inspect_data.return_value = (
+            _make_sag_inspect_collection(
+                success_count=1,
+                fail_count=0,
+                total_time_in_suspend_ns=5000,
+            )
+        )
+
+        await power.get_sag_suspend_stats(self.mock_device, timeout=15.0)
+
+        self.mock_device.get_inspect_data.assert_called_once_with(
+            selectors=["bootstrap/system-activity-governor:root"],
+            timeout=15.0,
+        )
+
+    async def test_get_sag_suspend_stats_propagates_timeout(self) -> None:
+        """Test case for get_sag_suspend_stats() propagating timeout errors."""
+        # Let FfxTimeoutError propagate uncaught so callers distinguish timeouts.
+        self.mock_device.get_inspect_data.side_effect = (
+            ffx_errors.FfxTimeoutError("timed out")
+        )
+
+        with self.assertRaises(ffx_errors.FfxTimeoutError):
+            await power.get_sag_suspend_stats(self.mock_device, timeout=5.0)
+
+        self.mock_device.get_inspect_data.assert_called_once_with(
+            selectors=["bootstrap/system-activity-governor:root"],
+            timeout=5.0,
         )
 
     async def test_get_sag_suspend_stats_empty_data(self) -> None:

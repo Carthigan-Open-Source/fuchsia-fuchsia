@@ -26,6 +26,7 @@ const THRESHOLD_EXCESSIVE_RECENT_CONNECT_FAILURES: usize = 5; // Excessive failu
 const SCORE_PENALTY_FOR_EXCESSIVE_RECENT_CONNECT_FAILURES: i16 = 10;
 const SCORE_PENALTY_FOR_RECENT_CREDENTIAL_REJECTED: i16 = 30; // Higher penalty, since future success is unlikely
 const SCORE_PENALTY_FOR_SHORT_CONNECTION: i16 = 20;
+const SCORE_PENALTY_FOR_REPEAT_DRIVER_DEAUTH: i16 = 20;
 
 pub fn score_bss_scanned_candidate(bss_candidate: types::ScannedCandidate) -> i16 {
     let mut score = calculate_base_signal_score(bss_candidate.bss.signal.rssi_dbm as i16);
@@ -65,7 +66,16 @@ pub fn score_bss_scanned_candidate(bss_candidate: types::ScannedCandidate) -> i1
         .unwrap_or(i16::MAX)
         .saturating_mul(SCORE_PENALTY_FOR_SHORT_CONNECTION);
 
-    score.saturating_sub(short_connection_score)
+    // Penalize APs that the driver has recently deauthenticated from more than once. The first
+    // deauth is free: if the link was stuck, reconnecting to the same AP is the fix.
+    let repeat_driver_deauth_score: i16 = bss_candidate
+        .recent_driver_deauths()
+        .saturating_sub(1)
+        .try_into()
+        .unwrap_or(i16::MAX)
+        .saturating_mul(SCORE_PENALTY_FOR_REPEAT_DRIVER_DEAUTH);
+
+    score.saturating_sub(short_connection_score).saturating_sub(repeat_driver_deauth_score)
 }
 
 /// Scores are based on RSSI, before any bonuses or penalties are applied, using a piecewise linear
@@ -197,6 +207,7 @@ mod test {
         generate_channel, generate_random_bss, generate_random_saved_network_data,
         generate_random_scanned_candidate, random_connection_data,
     };
+    use fidl_fuchsia_wlan_sme as fidl_sme;
     use fuchsia_async as fasync;
     use test_util::assert_gt;
 
@@ -217,6 +228,140 @@ mod test {
             connection_uptime: uptime,
             disconnect_time: fasync::MonotonicInstant::INFINITE, // disconnect will always be considered recent
             ..random_connection_data()
+        }
+    }
+
+    const LONG_UPTIME: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(30);
+    const SHORT_UPTIME: zx::MonotonicDuration = zx::MonotonicDuration::from_minutes(1);
+
+    fn mlme_disconnect(reason_code: fidl_ieee80211::ReasonCode) -> fidl_sme::DisconnectCause {
+        fidl_sme::DisconnectCause {
+            mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
+            reason_code,
+        }
+    }
+
+    /// A recent connection that the driver ended with a deauth for a high WME RX error rate.
+    fn driver_deauth_with_uptime(uptime: zx::MonotonicDuration) -> PastConnectionData {
+        PastConnectionData {
+            connection_uptime: uptime,
+            disconnect_time: fasync::MonotonicInstant::now(),
+            disconnect_source: Some(fidl_sme::DisconnectSource::Mlme(mlme_disconnect(
+                fidl_ieee80211::ReasonCode::FwHighWmeRxErrRate,
+            ))),
+            ..random_connection_data()
+        }
+    }
+
+    /// Scores a BSS that has had the given connections, oldest first.
+    fn score_bss_with_past_connections(past_connections: Vec<PastConnectionData>) -> i16 {
+        let bss = types::Bss {
+            signal: types::Signal { rssi_dbm: -60, snr_db: 30 },
+            channel: generate_channel(3, fidl_fuchsia_wlan_ieee80211::WlanBand::TwoGhz),
+            ..generate_random_bss()
+        };
+        let mut internal_data = generate_random_saved_network_data();
+        for data in past_connections {
+            internal_data
+                .past_connections
+                .entry(bss.bssid)
+                .or_default()
+                .add(PastConnectionData { bssid: bss.bssid, ..data });
+        }
+        score_bss_scanned_candidate(types::ScannedCandidate {
+            bss,
+            saved_network_info: internal_data,
+            ..generate_random_scanned_candidate()
+        })
+    }
+
+    #[fuchsia::test]
+    async fn test_score_bss_first_driver_deauth_is_free() {
+        let unpenalized = score_bss_with_past_connections(vec![]);
+        assert_eq!(
+            score_bss_with_past_connections(vec![driver_deauth_with_uptime(LONG_UPTIME)]),
+            unpenalized
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_score_bss_penalizes_repeat_driver_deauths() {
+        let unpenalized = score_bss_with_past_connections(vec![]);
+        // The connections are too long for the short connection penalty.
+        assert_eq!(
+            score_bss_with_past_connections(vec![driver_deauth_with_uptime(LONG_UPTIME); 2]),
+            unpenalized - SCORE_PENALTY_FOR_REPEAT_DRIVER_DEAUTH
+        );
+        assert_eq!(
+            score_bss_with_past_connections(vec![driver_deauth_with_uptime(LONG_UPTIME); 3]),
+            unpenalized - 2 * SCORE_PENALTY_FOR_REPEAT_DRIVER_DEAUTH
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_score_bss_ignores_old_driver_deauths() {
+        let unpenalized = score_bss_with_past_connections(vec![]);
+        let old = PastConnectionData {
+            disconnect_time: fasync::MonotonicInstant::now() - zx::MonotonicDuration::from_hours(3),
+            ..driver_deauth_with_uptime(LONG_UPTIME)
+        };
+        assert_eq!(score_bss_with_past_connections(vec![old; 3]), unpenalized);
+
+        // An old deauth does not use up the free one either.
+        assert_eq!(
+            score_bss_with_past_connections(vec![old, driver_deauth_with_uptime(LONG_UPTIME)]),
+            unpenalized
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_score_bss_driver_deauth_and_short_connection_penalties_add_up() {
+        let unpenalized = score_bss_with_past_connections(vec![]);
+        // A first deauth after a short connection gets only the short connection penalty.
+        assert_eq!(
+            score_bss_with_past_connections(vec![driver_deauth_with_uptime(SHORT_UPTIME)]),
+            unpenalized - SCORE_PENALTY_FOR_SHORT_CONNECTION
+        );
+        // A repeat deauth after a short connection gets both.
+        assert_eq!(
+            score_bss_with_past_connections(vec![
+                driver_deauth_with_uptime(LONG_UPTIME),
+                driver_deauth_with_uptime(SHORT_UPTIME)
+            ]),
+            unpenalized
+                - SCORE_PENALTY_FOR_SHORT_CONNECTION
+                - SCORE_PENALTY_FOR_REPEAT_DRIVER_DEAUTH
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_score_bss_only_counts_driver_deauths_for_high_wme_rx_error_rate() {
+        let unpenalized = score_bss_with_past_connections(vec![]);
+        let driver_deauth = driver_deauth_with_uptime(LONG_UPTIME);
+        let other_disconnect_sources = [
+            // The same reason code, but sent by the AP.
+            Some(fidl_sme::DisconnectSource::Ap(mlme_disconnect(
+                fidl_ieee80211::ReasonCode::FwHighWmeRxErrRate,
+            ))),
+            // Other disconnects that start in the driver or firmware.
+            Some(fidl_sme::DisconnectSource::Mlme(mlme_disconnect(
+                fidl_ieee80211::ReasonCode::FwRxStalled,
+            ))),
+            Some(fidl_sme::DisconnectSource::Mlme(mlme_disconnect(
+                fidl_ieee80211::ReasonCode::MlmeLinkFailed,
+            ))),
+            Some(fidl_sme::DisconnectSource::User(
+                fidl_sme::UserDisconnectReason::FidlStopClientConnectionsRequest,
+            )),
+            None,
+        ];
+        for disconnect_source in other_disconnect_sources {
+            let other = PastConnectionData { disconnect_source, ..driver_deauth };
+            assert_eq!(
+                score_bss_with_past_connections(vec![other; 3]),
+                unpenalized,
+                "{disconnect_source:?}"
+            );
         }
     }
 
@@ -366,7 +511,11 @@ mod test {
             });
         }
         let short_uptime = zx::MonotonicDuration::from_seconds(30);
-        let data = past_connection_with_bssid_uptime(bss.bssid, short_uptime);
+        let data = PastConnectionData {
+            bssid: bss.bssid,
+            disconnect_time: fasync::MonotonicInstant::INFINITE,
+            ..driver_deauth_with_uptime(short_uptime)
+        };
         for _ in 0..10 {
             internal_data.past_connections.entry(bss.bssid).or_default().add(data);
         }

@@ -9,8 +9,6 @@ import (
 	"reflect"
 	"sort"
 	"testing"
-
-	tuf_data "github.com/theupdateframework/go-tuf/data"
 )
 
 func TestMarshaling(t *testing.T) {
@@ -202,7 +200,7 @@ func TestGetRootKeys(t *testing.T) {
   }
 }
 `
-	var root tuf_data.Root
+	var root Root
 	if err := json.Unmarshal([]byte(rootJSONStr), &root); err != nil {
 		t.Fatalf("failed to unmarshal root metadata: %v", err)
 	}
@@ -223,5 +221,30 @@ func TestGetRootKeys(t *testing.T) {
 	}
 	if !reflect.DeepEqual(expected, actual) {
 		t.Errorf("unexpected keys:\nexpected: %v\nactual: %v", expected, actual)
+	}
+}
+
+// Verifies that HexBytes round-trips valid JSON hex strings and rejects malformed inputs.
+func TestHexBytes(t *testing.T) {
+	var b HexBytes
+	if err := json.Unmarshal([]byte(`"0a1b2c"`), &b); err != nil {
+		t.Fatalf("unexpected error unmarshaling valid hex: %v", err)
+	}
+	if got, want := b.String(), "0a1b2c"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	encoded, err := json.Marshal(b)
+	if err != nil {
+		t.Fatalf("unexpected error marshaling HexBytes: %v", err)
+	}
+	if got, want := string(encoded), `"0a1b2c"`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+
+	for _, bad := range []string{`"a"`, `"abc"`, `"zzzz"`, `123`} {
+		var invalid HexBytes
+		if err := json.Unmarshal([]byte(bad), &invalid); err == nil {
+			t.Errorf("expected error unmarshaling %s, got nil", bad)
+		}
 	}
 }

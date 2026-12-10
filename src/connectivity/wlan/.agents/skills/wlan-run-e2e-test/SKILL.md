@@ -177,7 +177,7 @@ production components (like `cast_agent`) that could interfere with the tests.
   within `fx set` to access the relevant product bundles.
 * **Matching Tests to Bundles:** Determine the correct product bundle for your
   test based on the directory that contains the test, where `<board name>` is
-  `astro`, `nelson`, `sherlock`, or `sorrel`. This list is not exhaustive, so
+  `astro`, `iris`, `nelson`, or `sherlock`. This list is not exhaustive, so
   consider asking the user for confirmation:
     * `//src/connectivity/wlan/tests/core` -> `for-testing-wlan-core.<board
       name>`
@@ -229,14 +229,10 @@ OTA and flashing.
     1.  Reboot the device into the bootloader: `.jiri_root/bin/ffx target reboot
         -b`
     2.  Flash the device using the appropriate tooling:
-        * For `sorrel` boards, `fx flash-kola` is the primary and preferred tool
-          over `fx flash`.
-        * For other generic boards, use `fx flash` (or board-specific tools like
-          `fx flash-nelson`). NOTE: Flashing certain devices over remote
-          connections often fails or hangs because `fx flash` cannot find the
-          DUT in fastboot. Ensure reachability in fastboot using `pontis` (if
-          that is the supported method) before assuming a device is truly
-          unresponsive.
+        * Use `fx flash`. NOTE: Flashing certain devices over remote connections
+          often fails or hangs because `fx flash` cannot find the DUT in
+          fastboot. Ensure reachability in fastboot using `pontis` (if that is
+          the supported method) before assuming a device is truly unresponsive.
     3.  Poll until the device reconnects: `while true; do .jiri_root/bin/ffx
         target echo && break; sleep 1; done`
 

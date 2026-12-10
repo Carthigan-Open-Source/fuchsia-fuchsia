@@ -55,8 +55,4 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/virtualization/..." ]
-  exclude_tests = [
-    # Run by its own suite, which no core or fuchsia build includes.
-    "//src/virtualization/tests/virtio_input_test_util/...",
-  ]
 }

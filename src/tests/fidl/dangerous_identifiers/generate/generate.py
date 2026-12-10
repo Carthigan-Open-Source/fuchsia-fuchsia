@@ -7,7 +7,7 @@ import argparse
 import sys
 from typing import List
 
-from common import *
+from common import Identifier, Style, Use
 from identifiers import IDENTIFIERS
 from styles import STYLES
 from uses import USES

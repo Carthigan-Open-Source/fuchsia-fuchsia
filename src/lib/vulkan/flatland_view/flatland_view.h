@@ -52,7 +52,7 @@ class FlatlandView : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flat
 
   // Guarded because SDK builds may target API levels where `fuchsia.ui.composition/Flatland` is
   // still closed. Keep the level in sync with the `open(added=...)` level of `Flatland`.
-#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
   void handle_unknown_event(
       fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override;
 #endif

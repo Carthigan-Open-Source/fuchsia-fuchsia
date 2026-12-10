@@ -40,6 +40,7 @@ if (is_fuchsia) {
     ]
     source_root = "driver_debug_test.rs"
     edition = "2024"
+    link_deps = [ "//src/devices/bin/driver_runtime" ]
     deps = [
       "//sdk/fidl/fuchsia.driver.debug:fuchsia.driver.debug_rust",
       "//sdk/lib/driver/component/rust",

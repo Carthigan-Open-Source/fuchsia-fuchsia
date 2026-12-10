@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use anyhow::{Error, format_err};
 use fidl::endpoints::{ProtocolMarker, Proxy};
 use fidl_fuchsia_wlan_common as fidl_common;

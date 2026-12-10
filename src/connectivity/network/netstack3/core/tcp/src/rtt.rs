@@ -15,25 +15,35 @@ use crate::internal::timestamp::{TimestampOptionState, TimestampValueState};
 
 const ONE: NonZeroU32 = NonZeroU32::new(1).unwrap();
 
+/// Number of RTTs after the most recent sender-side RTT sample during which
+/// the SRTT estimate is considered fresh for receive-side DRS.
+const SRTT_FRESHNESS_RTTS: u32 = 8;
+
+/// Minimum freshness window for sender-side SRTT when SRTT is sub-millisecond
+/// (for example on loopback with millisecond-granularity TCP timestamps).
+const MIN_SRTT_FRESHNESS: Duration = Duration::from_millis(SRTT_FRESHNESS_RTTS as u64);
+
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
-pub(super) enum Estimator {
+pub(super) enum Estimator<I> {
     NoSample,
     Measured {
         /// The smoothed round-trip time.
         srtt: Duration,
         /// The round-trip time variation.
         rtt_var: Duration,
+        /// The timestamp at which the most recent sample was recorded.
+        last_sampled: I,
     },
 }
 
-impl Default for Estimator {
+impl<I> Default for Estimator<I> {
     fn default() -> Self {
         Self::NoSample
     }
 }
 
-impl Estimator {
+impl<I> Estimator<I> {
     /// The following constants are defined in [RFC 6298 Section 2]:
     ///
     /// [RFC 6298 Section 2]: https://tools.ietf.org/html/rfc6298#section-2
@@ -41,16 +51,16 @@ impl Estimator {
     const G: Duration = Duration::from_millis(100);
 
     /// Updates the estimates with a newly sampled RTT.
-    pub(super) fn sample(&mut self, rtt: Duration, samples_per_round_trip: NonZeroU32) {
+    pub(super) fn sample(&mut self, rtt: Duration, samples_per_round_trip: NonZeroU32, now: I) {
         match self {
             Self::NoSample => {
                 // Per RFC 6298 section 2,
                 //   When the first RTT measurement R is made, the host MUST set
                 //   SRTT <- R
                 //   RTTVAR <- R/2
-                *self = Self::Measured { srtt: rtt, rtt_var: rtt / 2 }
+                *self = Self::Measured { srtt: rtt, rtt_var: rtt / 2, last_sampled: now }
             }
-            Self::Measured { srtt, rtt_var } => {
+            Self::Measured { srtt, rtt_var, last_sampled } => {
                 // Per RFC 6298 section 2,
                 //   When a subsequent RTT measurement R' is made, a host MUST set
                 //     RTTVAR <- (1 - beta) * RTTVAR + beta * |SRTT - R'|
@@ -70,6 +80,7 @@ impl Estimator {
                 *rtt_var =
                     ((*rtt_var * (beta_prime_reciprocal - 1)) + diff) / beta_prime_reciprocal;
                 *srtt = ((*srtt * (alpha_prime_reciprocal - 1)) + rtt) / alpha_prime_reciprocal;
+                *last_sampled = now;
             }
         }
     }
@@ -81,13 +92,13 @@ impl Estimator {
         //   set RTO <- 1 second;
         //   ...
         //   RTO <- SRTT + max (G, K*RTTVAR)
-        match *self {
+        match self {
             Estimator::NoSample => Rto::DEFAULT,
-            Estimator::Measured { srtt, rtt_var } => {
+            Estimator::Measured { srtt, rtt_var, last_sampled: _ } => {
                 // `Duration::MAX` is 2^64 seconds which is about 6 * 10^11
                 // years. If the following expression panics due to overflow,
                 // we must have some serious errors in the estimator itself.
-                Rto::new(srtt + Self::G.max(rtt_var * Self::K))
+                Rto::new(*srtt + Self::G.max(*rtt_var * Self::K))
             }
         }
     }
@@ -95,14 +106,30 @@ impl Estimator {
     pub(super) fn srtt(&self) -> Option<Duration> {
         match self {
             Self::NoSample => None,
-            Self::Measured { srtt, rtt_var: _ } => Some(*srtt),
+            Self::Measured { srtt, rtt_var: _, last_sampled: _ } => Some(*srtt),
         }
     }
 
     pub(super) fn rtt_var(&self) -> Option<Duration> {
         match self {
             Self::NoSample => None,
-            Self::Measured { srtt: _, rtt_var } => Some(*rtt_var),
+            Self::Measured { srtt: _, rtt_var, last_sampled: _ } => Some(*rtt_var),
+        }
+    }
+}
+
+impl<I: Instant> Estimator<I> {
+    /// Returns the smoothed RTT if a sample has been recorded recently enough
+    /// (within [`SRTT_FRESHNESS_RTTS`] RTTs).
+    // TODO(https://fxbug.dev/450616196): Use this in receive-side DRS.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn fresh_srtt(&self, now: I) -> Option<Duration> {
+        match self {
+            Self::NoSample => None,
+            Self::Measured { srtt, rtt_var: _, last_sampled } => {
+                let max_age = srtt.saturating_mul(SRTT_FRESHNESS_RTTS).max(MIN_SRTT_FRESHNESS);
+                (now.saturating_duration_since(*last_sampled) <= max_age).then_some(*srtt)
+            }
         }
     }
 }
@@ -291,8 +318,7 @@ impl<I: Instant> TimestampSampler<I> {
     fn on_ack(&self, now: I, rx_ts_opt: Option<RxTimestampOption>) -> Option<Duration> {
         let Self { ts_state } = self;
         let RxTimestampOption { ts_val: _, ts_echo_reply } = rx_ts_opt?;
-        let now_ts = ts_state.ts_val(now);
-        now_ts.duration_since(&ts_echo_reply)
+        ts_state.rtt_sample(now, ts_echo_reply)
     }
 }
 
@@ -391,62 +417,70 @@ mod test {
         }
     }
 
+    const SAMPLE_TIME: FakeInstant = FakeInstant { offset: Duration::from_secs(10) };
+
     #[test_case(
         Estimator::NoSample,
         Duration::from_secs(2),
         NonZeroU32::new(1).unwrap()
         => Estimator::Measured {
             srtt: Duration::from_secs(2),
-            rtt_var: Duration::from_secs(1)
+            rtt_var: Duration::from_secs(1),
+            last_sampled: SAMPLE_TIME,
         };
         "first_sample"
     )]
     #[test_case(
         Estimator::Measured {
             srtt: Duration::from_secs(1),
-            rtt_var: Duration::from_secs(1)
+            rtt_var: Duration::from_secs(1),
+            last_sampled: FakeInstant::default(),
         },
         Duration::from_secs(2),
         NonZeroU32::new(1).unwrap()
         => Estimator::Measured {
             srtt: Duration::from_millis(1125),
-            rtt_var: Duration::from_secs(1)
+            rtt_var: Duration::from_secs(1),
+            last_sampled: SAMPLE_TIME,
         };
         "different_sample_changes_srtt"
     )]
     #[test_case(
         Estimator::Measured {
             srtt: Duration::from_secs(1),
-            rtt_var: Duration::from_secs(2)
+            rtt_var: Duration::from_secs(2),
+            last_sampled: FakeInstant::default(),
         },
         Duration::from_secs(1),
         NonZeroU32::new(1).unwrap()
         => Estimator::Measured {
             srtt: Duration::from_secs(1),
-            rtt_var: Duration::from_millis(1500)
+            rtt_var: Duration::from_millis(1500),
+            last_sampled: SAMPLE_TIME,
         };
         "same_sample_changes_rtt_var"
     )]
     #[test_case(
         Estimator::Measured {
             srtt: Duration::from_secs(1),
-            rtt_var: Duration::from_secs(1)
+            rtt_var: Duration::from_secs(1),
+            last_sampled: FakeInstant::default(),
         },
         Duration::from_secs(2),
         NonZeroU32::new(2).unwrap()
         => Estimator::Measured {
             srtt: Duration::from_micros(1062500),
-            rtt_var: Duration::from_millis(1000)
+            rtt_var: Duration::from_millis(1000),
+            last_sampled: SAMPLE_TIME,
         };
         "multiple_samples_per_round_trip_scales_decay"
     )]
-
     fn sample_rtt(
-        mut estimator: Estimator,
+        mut estimator: Estimator<FakeInstant>,
         rtt: Duration,
         samples_per_round_trip: NonZeroU32,
-    ) -> Estimator {
-        estimator.sample(rtt, samples_per_round_trip);
+    ) -> Estimator<FakeInstant> {
+        estimator.sample(rtt, samples_per_round_trip, SAMPLE_TIME);
         estimator
     }
 
@@ -454,9 +488,30 @@ mod test {
     #[test_case(Estimator::Measured {
         srtt: Duration::from_secs(1),
         rtt_var: Duration::from_secs(2),
+        last_sampled: FakeInstant::default(),
     } => Duration::from_secs(9))]
-    fn calculate_rto(estimator: Estimator) -> Duration {
+    fn calculate_rto(estimator: Estimator<FakeInstant>) -> Duration {
         estimator.rto().get()
+    }
+
+    #[test]
+    fn fresh_srtt_tracks_sample_age() {
+        let mut estimator = Estimator::<FakeInstant>::default();
+        let t0 = FakeInstant::from(Duration::from_secs(1));
+        assert_eq!(estimator.fresh_srtt(t0), None);
+
+        let rtt = Duration::from_millis(50);
+        estimator.sample(rtt, ONE, t0);
+
+        let freshness_limit = rtt * SRTT_FRESHNESS_RTTS;
+        assert_eq!(estimator.fresh_srtt(t0), Some(rtt));
+        assert_eq!(estimator.fresh_srtt(t0 + freshness_limit), Some(rtt));
+        assert_eq!(estimator.fresh_srtt(t0 + freshness_limit + Duration::from_nanos(1)), None);
+
+        // Recording a new sample refreshes the timestamp.
+        let t1 = t0 + freshness_limit + Duration::from_secs(5);
+        estimator.sample(rtt, ONE, t1);
+        assert_eq!(estimator.fresh_srtt(t1), Some(rtt));
     }
 
     // Useful for representing wrapping-around TCP seqnum ranges.
@@ -591,6 +646,18 @@ mod test {
                 Some(RxTimestampOption {
                     ts_val: Timestamp::new(1234),
                     ts_echo_reply: Timestamp::new(RTT + OFFSET + 1),
+                })
+            ),
+            None
+        );
+
+        // A TSecr predating `initialized_at` should be ignored.
+        assert_eq!(
+            sampler.on_ack(
+                now,
+                Some(RxTimestampOption {
+                    ts_val: Timestamp::new(1234),
+                    ts_echo_reply: Timestamp::new(OFFSET - 1),
                 })
             ),
             None

@@ -1,0 +1,93 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+###############################################################################
+# EXECUTABLES
+###############################################################################
+
+fx_cc_test_binary(
+    name = "cache_unittest_exe",
+    srcs = ["cache_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/testing:unit_test_fixture",
+        "//src/developer/forensics/utils/redact",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "redactor_unittest_exe",
+    srcs = ["redactor_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/utils/redact",
+        "//src/lib/json_parser",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "replacer_unittest_exe",
+    srcs = ["replacer_unittest.cc"],
+    deps = [
+        "//src/developer/forensics/testing:gtest_with_syslog_main",
+        "//src/developer/forensics/utils/redact",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+###############################################################################
+# COMPONENTS
+###############################################################################
+
+fx_unittest_component(
+    name = "cache_unittest",
+    binary = ":cache_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "redactor_unittest",
+    binary = ":redactor_unittest_exe",
+    tags = ["manual"],
+)
+
+fx_unittest_component(
+    name = "replacer_unittest",
+    binary = ":replacer_unittest_exe",
+    tags = ["manual"],
+)
+
+###############################################################################
+# PACKAGES
+###############################################################################
+
+fx_package(
+    name = "redact-tests.package",
+    package_name = "redact-tests",
+    testonly = True,
+    tags = ["manual"],
+    test_components = [
+        ":cache_unittest",
+        ":redactor_unittest",
+        ":replacer_unittest",
+    ],
+)
+
+fx_test(
+    name = "redact-tests",
+    max_log_severity = "ERROR",
+    package = ":redact-tests.package",
+)

@@ -90,8 +90,6 @@ rustc_library(
         "mm/vmex_resource.rs",
         "mm/vmsplice.rs",
         "mutable_state.rs",
-        "perf/event.rs",
-        "perf/mod.rs",
         "power/manager.rs",
         "power/mod.rs",
         "power/state.rs",
@@ -196,6 +194,8 @@ rustc_library(
         "vfs/fs_context.rs",
         "vfs/fs_node.rs",
         "vfs/fs_node_cache.rs",
+        "vfs/fs_node_posix_acl.rs",
+        "vfs/fs_node_posix_acl_tests.rs",
         "vfs/fs_registry.rs",
         "vfs/fsverity.rs",
         "vfs/inotify_hook.rs",
@@ -305,7 +305,6 @@ rustc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_rust",
-        "//sdk/fidl/fuchsia.cpu.profiler:fuchsia.cpu.profiler_rust",
         "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust",
         "//sdk/fidl/fuchsia.ebpf:fuchsia.ebpf_rust",
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
@@ -365,7 +364,6 @@ rustc_library(
         "//src/lib/trace/rust:trace",
         "//src/lib/trace/rust:trace-observer",
         "//src/memory/attribution/server",
-        "//src/performance/lib/fxt/rust",
         "//src/starnix/lib/atomic_bitflags",
         "//src/starnix/lib/crash_throttling",
         "//src/starnix/lib/devicetree",
@@ -378,10 +376,8 @@ rustc_library(
         "//src/starnix/lib/linux_uapi",
         "//src/starnix/lib/memory_pinning",
         "//src/starnix/lib/page_buf",
-        "//src/starnix/lib/paged_ring_buffer",
         "//src/starnix/lib/range_map",
         "//src/starnix/lib/selinux",
-        "//src/starnix/lib/seq_lock",
         "//src/starnix/lib/split_enum_storage",
         "//src/starnix/lib/starnix_crypto",
         "//src/starnix/lib/starnix_lifecycle",
@@ -403,7 +399,9 @@ rustc_library(
         "//src/starnix/lib/usercopy",
         "//src/storage/crypt/starnix:lib",
         "//src/storage/ext4/lib/metadata",
+        "//src/storage/fidl/fuchsia.storage.cache:fuchsia.storage.cache_rust",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
+        "//src/storage/fxfs/remote_volume",
         "//src/storage/fxfs/unicode",
         "//src/storage/lib/block_client/rust:block-client",
         "//src/storage/lib/sync_io_client",
@@ -460,6 +458,11 @@ rustc_test(
     ) else [],
     crate_name = "starnix_core_lib_test",
     edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
     # Linking the lib tests requires a lot of memory.
     # Notes: if (is_asan || target_cpu == "riscv64"), linking is known to
     # OOM on default RBE workers.
@@ -468,11 +471,6 @@ rustc_test(
     exec_properties = RBE_USE_LARGE_WORKER,
     link_deps = ["//src/starnix/kernel/syscall_loop:module_changes_breakpoint"],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
-    ],
     deps = [
         "//src/connectivity/lib/net-declare",
         "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",

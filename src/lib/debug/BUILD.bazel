@@ -24,6 +24,7 @@ cc_library(
     visibility = [
         "//src/bringup/bin/critical-services/storage-watchdog:__pkg__",
         "//src/connectivity/network/drivers/network-device/device:__pkg__",
+        "//src/developer/debug/debug_agent:__pkg__",
         "//src/developer/debug/debug_agent/test_data:__pkg__",
         "//src/graphics/drivers/msd-arm-mali/src:__pkg__",
         "//src/lib/debug/rust:__pkg__",
@@ -52,6 +53,7 @@ cc_library(
     implementation_deps = [":backtrace-request"],
     visibility = [
         "//src/bringup/bin/critical-services/crashsvc:__pkg__",
+        "//src/developer/debug/debug_agent:__pkg__",
         "//src/lib/debug/test:__pkg__",
         "//zircon/system/ulib/inspector:__pkg__",
     ],

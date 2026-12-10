@@ -11,6 +11,7 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use sha2::{Digest as _, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -39,14 +40,67 @@ const GCS_UPLOAD_MAX_RETRIES: u32 = 3;
 /// Delay between retry attempts for a failed GCS upload chunk.
 const GCS_UPLOAD_RETRY_DELAY: Duration = Duration::from_secs(1);
 
-/// Google-internal Cloud Uberproxy IPv4 CIDR block used for SSH ingress to GCE VMs.
-///
-/// Note: External GCP environments or connections via Cloud Identity-Aware Proxy (IAP,
-/// which uses `35.235.240.0/20`) require different source ranges; this could be made
-/// configurable via `ffx config` in the future.
-const SSH_INGRESS_SOURCE_RANGE: &str = "172.253.30.0/23";
+/// Default GCE VPC network name.
+pub const DEFAULT_NETWORK: &str = "default";
+
+/// Default IPv4 CIDR block used for direct SSH ingress to GCE VMs.
+pub const DEFAULT_SSH_INGRESS_SOURCE_RANGE: &str = "172.253.30.0/23";
+
+/// Google Cloud Identity-Aware Proxy (IAP) TCP forwarding IPv4 CIDR block.
+pub const IAP_SSH_INGRESS_SOURCE_RANGE: &str = "35.235.240.0/20";
+
 const SSH_PORT: &str = "22";
 const DEFAULT_FIREWALL_PRIORITY: u32 = 1000;
+const MAX_FIREWALL_RULE_NAME_LEN: usize = 63;
+
+/// Normalizes a GCE VPC network specification into a Compute Engine resource path.
+///
+/// Accepts a bare network name (`"my-vpc"`), a relative path (`"global/networks/my-vpc"` or
+/// `"projects/<proj>/global/networks/my-vpc"`), or a full `https://` self-link. Empty inputs
+/// normalize to `"global/networks/default"`.
+pub fn normalize_network(network: &str) -> String {
+    let trimmed = network.trim().trim_matches('/');
+    if trimmed.starts_with("global/networks/")
+        || trimmed.starts_with("projects/")
+        || trimmed.starts_with("https://")
+    {
+        trimmed.to_string()
+    } else {
+        let net_name = if trimmed.is_empty() { DEFAULT_NETWORK } else { trimmed };
+        format!("global/networks/{net_name}")
+    }
+}
+
+/// Derives the GCP region name from a GCE zone (e.g., `"us-central1-a"` -> `"us-central1"`).
+pub fn region_from_zone(zone: &str) -> String {
+    let trimmed = zone.trim();
+    match trimmed.rsplit_once('-') {
+        Some((region, _)) if !region.is_empty() => region.to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Normalizes a GCE subnetwork specification into a Compute Engine resource path.
+///
+/// Accepts a bare subnetwork name (resolved to `"regions/<region>/subnetworks/<name>"` using
+/// `zone`), a relative path (`"regions/<region>/subnetworks/<name>"` or
+/// `"projects/<proj>/regions/<region>/subnetworks/<name>"`), or a full `https://` self-link.
+/// Returns `None` for empty or whitespace-only inputs.
+pub fn normalize_subnetwork(zone: &str, subnetwork: &str) -> Option<String> {
+    let trimmed = subnetwork.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("regions/")
+        || trimmed.starts_with("projects/")
+        || trimmed.starts_with("https://")
+    {
+        Some(trimmed.to_string())
+    } else {
+        let region = region_from_zone(zone);
+        Some(format!("regions/{region}/subnetworks/{trimmed}"))
+    }
+}
 
 /// The Google Cloud API that serves an endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,25 +148,26 @@ impl OperationScope<'_> {
 #[derive(Debug)]
 pub struct GceClient {
     http: HttpClient,
+    endpoints: endpoints::Endpoints,
 }
 
 impl GceClient {
     pub fn new(access_token: String) -> Self {
-        Self { http: HttpClient::new(access_token) }
+        Self { http: HttpClient::new(access_token), endpoints: endpoints::Endpoints::default() }
     }
 
     /// Fetches a GCE image by name, returning `Ok(None)` if the image does not exist
     /// (`404 Not Found`).
     pub async fn get_image(&self, project: &str, image_name: &str) -> Result<Option<Image>> {
-        self.http.get_optional_json(endpoints::image(project, image_name)?).await
+        self.http.get_optional_json(self.endpoints.image(project, image_name)?).await
     }
 
     pub async fn insert_image(&self, project: &str, image: &Image) -> Result<Operation> {
-        self.http.post_json(endpoints::images(project)?, image).await
+        self.http.post_json(self.endpoints.images(project)?, image).await
     }
 
     pub async fn delete_image(&self, project: &str, image_name: &str) -> Result<Operation> {
-        self.http.delete_json(endpoints::image(project, image_name)?).await
+        self.http.delete_json(self.endpoints.image(project, image_name)?).await
     }
 
     /// Fetches a GCE instance by name, returning `Ok(None)` if the instance does not exist
@@ -123,7 +178,7 @@ impl GceClient {
         zone: &str,
         instance_name: &str,
     ) -> Result<Option<Instance>> {
-        self.http.get_optional_json(endpoints::instance(project, zone, instance_name)?).await
+        self.http.get_optional_json(self.endpoints.instance(project, zone, instance_name)?).await
     }
 
     pub async fn get_serial_port_output(
@@ -134,13 +189,13 @@ impl GceClient {
         port: u32,
         start: Option<i64>,
     ) -> Result<SerialPortOutput> {
-        let url = endpoints::serial_port_output(project, zone, instance_name, port, start)?;
+        let url = self.endpoints.serial_port_output(project, zone, instance_name, port, start)?;
         self.http.get_json(url).await
     }
 
     pub async fn list_instances(&self, project: &str, zone: &str) -> Result<Vec<Instance>> {
         let list: InstanceList =
-            self.http.get_json(endpoints::list_instances(project, zone)?).await?;
+            self.http.get_json(self.endpoints.list_instances(project, zone)?).await?;
         Ok(list.items)
     }
 
@@ -150,7 +205,7 @@ impl GceClient {
         zone: &str,
         instance: &Instance,
     ) -> Result<Operation> {
-        self.http.post_json(endpoints::instances(project, zone)?, instance).await
+        self.http.post_json(self.endpoints.instances(project, zone)?, instance).await
     }
 
     pub async fn delete_instance(
@@ -159,7 +214,7 @@ impl GceClient {
         zone: &str,
         instance_name: &str,
     ) -> Result<Operation> {
-        self.http.delete_json(endpoints::instance(project, zone, instance_name)?).await
+        self.http.delete_json(self.endpoints.instance(project, zone, instance_name)?).await
     }
 
     pub async fn stop_instance(
@@ -168,7 +223,7 @@ impl GceClient {
         zone: &str,
         instance_name: &str,
     ) -> Result<Operation> {
-        self.http.post_empty_json(endpoints::stop_instance(project, zone, instance_name)?).await
+        self.http.post_empty_json(self.endpoints.stop_instance(project, zone, instance_name)?).await
     }
 
     pub async fn start_instance(
@@ -177,11 +232,13 @@ impl GceClient {
         zone: &str,
         instance_name: &str,
     ) -> Result<Operation> {
-        self.http.post_empty_json(endpoints::start_instance(project, zone, instance_name)?).await
+        self.http
+            .post_empty_json(self.endpoints.start_instance(project, zone, instance_name)?)
+            .await
     }
 
     pub async fn get_global_operation(&self, project: &str, op_name: &str) -> Result<Operation> {
-        self.http.get_json(endpoints::global_operation(project, op_name)?).await
+        self.http.get_json(self.endpoints.global_operation(project, op_name)?).await
     }
 
     pub async fn get_zone_operation(
@@ -190,7 +247,7 @@ impl GceClient {
         zone: &str,
         op_name: &str,
     ) -> Result<Operation> {
-        self.http.get_json(endpoints::zone_operation(project, zone, op_name)?).await
+        self.http.get_json(self.endpoints.zone_operation(project, zone, op_name)?).await
     }
 
     /// Polls `op` until it reaches `DONE`, fails, or [`OPERATION_TIMEOUT`] elapses.
@@ -252,7 +309,7 @@ impl GceClient {
         project: &str,
         rule_name: &str,
     ) -> Result<Option<FirewallRule>> {
-        self.http.get_optional_json(endpoints::firewall_rule(project, rule_name)?).await
+        self.http.get_optional_json(self.endpoints.firewall_rule(project, rule_name)?).await
     }
 
     pub async fn insert_firewall_rule(
@@ -260,44 +317,80 @@ impl GceClient {
         project: &str,
         rule: &FirewallRule,
     ) -> Result<Operation> {
-        self.http.post_json(endpoints::firewalls(project)?, rule).await
+        self.http.post_json(self.endpoints.firewalls(project)?, rule).await
     }
 
-    /// Ensures a firewall ingress rule allowing SSH traffic exists for `network`.
-    ///
-    /// Errors querying the rule are propagated. If the rule is absent and cannot be created (for
-    /// example, when the caller lacks `compute.firewalls.create` IAM permissions), the `gcloud`
-    /// command that creates it is written to `warn` and `Ok(())` is returned, so connecting can
-    /// still proceed against an equivalent pre-provisioned rule.
+    /// Ensures a firewall ingress rule allowing SSH traffic from [`DEFAULT_SSH_INGRESS_SOURCE_RANGE`]
+    /// exists for `network`.
     pub async fn ensure_ssh_firewall_rule(
         &self,
         project: &str,
         network: &str,
         warn: &mut dyn std::io::Write,
     ) -> Result<()> {
-        let candidate_names = ssh_firewall_candidate_names(network);
+        self.ensure_ssh_firewall_rule_with_ranges(
+            project,
+            network,
+            &[DEFAULT_SSH_INGRESS_SOURCE_RANGE],
+            warn,
+        )
+        .await
+    }
+
+    /// Ensures a firewall ingress rule allowing SSH traffic from `source_ranges` exists for
+    /// `network`.
+    ///
+    /// If inspecting an existing rule returns `403 Forbidden` (for example, when using a
+    /// restricted service account against pre-provisioned IAP firewall rules), a warning is
+    /// written to `warn` and `Ok(())` is returned. Non-403 query errors are propagated. If the
+    /// rule is absent and cannot be created (for example, missing `compute.firewalls.create`),
+    /// the `gcloud` command that creates it is written to `warn` and `Ok(())` is returned.
+    pub async fn ensure_ssh_firewall_rule_with_ranges<S: AsRef<str>>(
+        &self,
+        project: &str,
+        network: &str,
+        source_ranges: &[S],
+        warn: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        let mut ranges: Vec<String> = source_ranges
+            .iter()
+            .map(|s| s.as_ref().trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if ranges.is_empty() {
+            ranges.push(DEFAULT_SSH_INGRESS_SOURCE_RANGE.to_string());
+        }
+
+        let is_iap = ranges.len() == 1 && ranges[0] == IAP_SSH_INGRESS_SOURCE_RANGE;
+        let normalized_network = normalize_network(network);
+        let firewall_project = firewall_project_for_network(project, &normalized_network);
+        let candidate_names = ssh_firewall_candidate_names_for_mode(network, is_iap);
         for candidate in &candidate_names {
-            // A failure here already names the firewall rule URL that was queried.
-            if self.get_firewall_rule(project, candidate).await?.is_some() {
-                return Ok(());
+            match self.get_firewall_rule(firewall_project, candidate).await {
+                Ok(Some(_)) => return Ok(()),
+                Ok(None) => {}
+                Err(e) if e.is_forbidden() => {
+                    log::warn!(
+                        "Insufficient permissions to inspect SSH firewall rule '{candidate}': {e:?}"
+                    );
+                    writeln!(
+                        warn,
+                        "Warning: Unable to inspect SSH ingress firewall rule '{candidate}' \
+                         (403 Forbidden). Proceeding assuming an equivalent rule already exists; \
+                         set `ffx config set gce.skip_firewall_check true` to skip this check."
+                    )
+                    .io_context(|| "Failed to write firewall rule warning".to_string())?;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
-        let rule_name = ssh_firewall_rule_name(network);
-
-        let trimmed_network = network.trim_matches('/');
-        let network = if trimmed_network.starts_with("global/networks/")
-            || trimmed_network.starts_with("projects/")
-            || trimmed_network.starts_with("https://")
-        {
-            trimmed_network.to_string()
-        } else {
-            let net_name = if trimmed_network.is_empty() { "default" } else { trimmed_network };
-            format!("global/networks/{net_name}")
-        };
+        let rule_name = ssh_firewall_rule_name_for_mode(network, is_iap);
         let rule = FirewallRule {
             name: rule_name.clone(),
-            network: Some(network.clone()),
-            source_ranges: vec![SSH_INGRESS_SOURCE_RANGE.to_string()],
+            network: Some(normalized_network.clone()),
+            source_ranges: ranges,
             allowed: vec![FirewallAllowed {
                 ip_protocol: "tcp".to_string(),
                 ports: vec![SSH_PORT.to_string()],
@@ -306,14 +399,14 @@ impl GceClient {
             priority: Some(DEFAULT_FIREWALL_PRIORITY),
         };
 
-        if let Err(e) = self.insert_firewall_rule(project, &rule).await {
+        if let Err(e) = self.insert_firewall_rule(firewall_project, &rule).await {
             log::warn!("Failed to insert SSH firewall rule {rule_name}: {e:?}");
             writeln!(
                 warn,
                 "Warning: SSH ingress firewall rule '{rule_name}' is missing and could not be \
                  created: {e}\nSSH to the VM will time out unless an equivalent rule already \
                  exists. Ask someone with `compute.firewalls.create` to run:\n  {}",
-                create_firewall_rule_command(project, &rule)
+                create_firewall_rule_command(firewall_project, &rule)
             )
             .io_context(|| "Failed to write firewall rule warning".to_string())?;
         }
@@ -330,7 +423,7 @@ impl GceClient {
     /// surface on the subsequent `upload_gcs_file` call, which [`remediation_hint`] annotates with
     /// advice to pick a different bucket.
     pub async fn ensure_bucket(&self, project: &str, bucket: &str) -> Result<()> {
-        let url = endpoints::create_bucket(project)?;
+        let url = self.endpoints.create_bucket(project)?;
         let body = serde_json::to_vec(&serde_json::json!({ "name": bucket }))
             .map_err(GceError::JsonSerialize)?;
         self.http
@@ -354,7 +447,7 @@ impl GceClient {
             .io_context(|| format!("Failed to read metadata for {}", file_path.display()))?
             .len();
 
-        let init_url = endpoints::upload_gcs_object(bucket, object_name)?;
+        let init_url = self.endpoints.upload_gcs_object(bucket, object_name)?;
         let session_url =
             self.http.start_resumable_upload(init_url, "application/gzip", total_size).await?;
 
@@ -378,7 +471,7 @@ impl GceClient {
     }
 
     pub async fn delete_gcs_file(&self, bucket: &str, object_name: &str) -> Result<()> {
-        let url = endpoints::delete_gcs_object(bucket, object_name)?;
+        let url = self.endpoints.delete_gcs_object(bucket, object_name)?;
         self.http.delete_raw(url, &[StatusCode::NOT_FOUND]).await
     }
 }
@@ -439,9 +532,10 @@ fn create_firewall_rule_command(project: &str, rule: &FirewallRule) -> String {
 /// Returns advice on how to recover from an HTTP error status returned by `api`.
 pub(crate) fn remediation_hint(api: Api, status: StatusCode) -> Option<&'static str> {
     match (api, status) {
-        (_, StatusCode::UNAUTHORIZED) => {
-            Some("Your Google Cloud credentials are missing or expired. Run `ffx auth generate`.")
-        }
+        (_, StatusCode::UNAUTHORIZED) => Some(
+            "Your Google Cloud credentials are missing or expired. Run `ffx auth generate`, or \
+             verify the GCE metadata server service account when using `gce.auth_mode=metadata`.",
+        ),
         (Api::Storage, StatusCode::FORBIDDEN) => Some(
             "Cloud Storage denied access. GCS bucket names are globally unique, so this name may \
              belong to another project; pick a different one with `--bucket <name>` or \
@@ -457,31 +551,65 @@ pub(crate) fn remediation_hint(api: Api, status: StatusCode) -> Option<&'static 
     }
 }
 
-fn ssh_firewall_rule_name(network: &str) -> String {
-    let network_suffix = network
+/// Returns the GCP project that owns `normalized_network` for firewall rule API calls.
+///
+/// For Shared VPC networks (`projects/<host-proj>/global/networks/<net>` or a full Compute Engine
+/// self-link), firewall rules live in `<host-proj>` rather than the VM's service project.
+fn firewall_project_for_network<'a>(
+    default_project: &'a str,
+    normalized_network: &'a str,
+) -> &'a str {
+    let rest = normalized_network
+        .strip_prefix("projects/")
+        .or_else(|| normalized_network.split_once("/projects/").map(|(_, tail)| tail));
+    match rest.and_then(|tail| tail.split('/').next()) {
+        Some(host_project) if !host_project.is_empty() => host_project,
+        _ => default_project,
+    }
+}
+
+fn network_rule_suffix(network: &str) -> &str {
+    network
+        .trim()
         .trim_end_matches('/')
         .rsplit('/')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-    format!("allow-ssh-ingress-{network_suffix}")
+        .unwrap_or(DEFAULT_NETWORK)
+}
+
+fn ssh_firewall_rule_name_for_mode(network: &str, is_iap: bool) -> String {
+    let prefix = if is_iap { "allow-iap-ssh-ingress-" } else { "allow-ssh-ingress-" };
+    let network_suffix = network_rule_suffix(network);
+    let candidate = format!("{prefix}{network_suffix}");
+    if candidate.len() <= MAX_FIREWALL_RULE_NAME_LEN {
+        return candidate;
+    }
+
+    // Cap at GCE's 63-character RFC 1035 limit while staying deterministic and collision-resistant
+    // across long VPC names that share a common prefix.
+    let digest = Sha256::digest(network_suffix.as_bytes());
+    let hash = format!("{:02x}{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2], digest[3]);
+    let max_suffix_len = MAX_FIREWALL_RULE_NAME_LEN - prefix.len() - 1 - hash.len();
+    let truncated: String = network_suffix.chars().take(max_suffix_len).collect();
+    let truncated = truncated.trim_end_matches('-');
+    if truncated.is_empty() {
+        format!("{prefix}{hash}")
+    } else {
+        format!("{prefix}{truncated}-{hash}")
+    }
 }
 
 /// Returns firewall rule names to check for pre-existing SSH ingress on `network`.
 ///
 /// For the `default` VPC network, GCP projects typically pre-provision `default-allow-ssh`
-/// (`tcp:22` ingress), so checking both `allow-ssh-ingress-default` and `default-allow-ssh`
+/// (`tcp:22` ingress), so checking both the primary rule name and `default-allow-ssh`
 /// avoids a spurious `compute.firewalls.create` attempt (and `403 Forbidden` warning) when
 /// `default-allow-ssh` is already present.
-fn ssh_firewall_candidate_names(network: &str) -> Vec<String> {
-    let network_suffix = network
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default");
-    let primary = format!("allow-ssh-ingress-{network_suffix}");
-    if network_suffix == "default" {
+fn ssh_firewall_candidate_names_for_mode(network: &str, is_iap: bool) -> Vec<String> {
+    let network_suffix = network_rule_suffix(network);
+    let primary = ssh_firewall_rule_name_for_mode(network, is_iap);
+    if network_suffix == DEFAULT_NETWORK {
         vec![primary, "default-allow-ssh".to_string()]
     } else {
         vec![primary]
@@ -804,13 +932,30 @@ impl HttpClient {
     }
 }
 
-/// Stateless endpoint construction for GCE and GCS REST APIs.
+/// Endpoint construction for GCE and GCS REST APIs.
 mod endpoints {
     use super::{Api, Endpoint, GceError, Result, Url};
 
     const COMPUTE_BASE: &str = "https://compute.googleapis.com/compute/v1";
     const STORAGE_BASE: &str = "https://storage.googleapis.com/storage/v1";
     const STORAGE_UPLOAD_BASE: &str = "https://storage.googleapis.com/upload/storage/v1";
+
+    #[derive(Debug, Clone)]
+    pub(super) struct Endpoints {
+        pub(super) compute_base: String,
+        pub(super) storage_base: String,
+        pub(super) storage_upload_base: String,
+    }
+
+    impl Default for Endpoints {
+        fn default() -> Self {
+            Self {
+                compute_base: COMPUTE_BASE.to_string(),
+                storage_base: STORAGE_BASE.to_string(),
+                storage_upload_base: STORAGE_UPLOAD_BASE.to_string(),
+            }
+        }
+    }
 
     fn build(api: Api, base: &str, segments: &[&str], query: &[(&str, &str)]) -> Result<Endpoint> {
         let invalid = || GceError::InvalidEndpointUrl { base: base.to_string() };
@@ -825,110 +970,221 @@ mod endpoints {
         Ok(Endpoint { api, url })
     }
 
-    fn compute(segments: &[&str], query: &[(&str, &str)]) -> Result<Endpoint> {
-        build(Api::Compute, COMPUTE_BASE, segments, query)
-    }
-
-    fn storage(segments: &[&str], query: &[(&str, &str)]) -> Result<Endpoint> {
-        build(Api::Storage, STORAGE_BASE, segments, query)
-    }
-
-    pub fn images(project: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "global", "images"], &[])
-    }
-
-    pub fn image(project: &str, image_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "global", "images", image_name], &[])
-    }
-
-    pub fn instances(project: &str, zone: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "zones", zone, "instances"], &[])
-    }
-
-    pub fn list_instances(project: &str, zone: &str) -> Result<Endpoint> {
-        instances(project, zone)
-    }
-
-    pub fn instance(project: &str, zone: &str, instance_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "zones", zone, "instances", instance_name], &[])
-    }
-
-    pub fn start_instance(project: &str, zone: &str, instance_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "zones", zone, "instances", instance_name, "start"], &[])
-    }
-
-    pub fn stop_instance(project: &str, zone: &str, instance_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "zones", zone, "instances", instance_name, "stop"], &[])
-    }
-
-    pub fn serial_port_output(
-        project: &str,
-        zone: &str,
-        instance_name: &str,
-        port: u32,
-        start: Option<i64>,
-    ) -> Result<Endpoint> {
-        let port_str = port.to_string();
-        let start_str = start.map(|s| s.to_string());
-        let mut query = vec![("port", port_str.as_str())];
-        if let Some(ref s) = start_str {
-            query.push(("start", s.as_str()));
+    impl Endpoints {
+        fn compute(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Endpoint> {
+            build(Api::Compute, &self.compute_base, segments, query)
         }
-        compute(
-            &["projects", project, "zones", zone, "instances", instance_name, "serialPort"],
-            &query,
-        )
-    }
 
-    pub fn global_operation(project: &str, op_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "global", "operations", op_name], &[])
-    }
+        fn storage(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Endpoint> {
+            build(Api::Storage, &self.storage_base, segments, query)
+        }
 
-    pub fn zone_operation(project: &str, zone: &str, op_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "zones", zone, "operations", op_name], &[])
-    }
+        pub fn images(&self, project: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "global", "images"], &[])
+        }
 
-    pub fn firewalls(project: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "global", "firewalls"], &[])
-    }
+        pub fn image(&self, project: &str, image_name: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "global", "images", image_name], &[])
+        }
 
-    pub fn firewall_rule(project: &str, rule_name: &str) -> Result<Endpoint> {
-        compute(&["projects", project, "global", "firewalls", rule_name], &[])
-    }
+        pub fn instances(&self, project: &str, zone: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "zones", zone, "instances"], &[])
+        }
 
-    pub fn create_bucket(project: &str) -> Result<Endpoint> {
-        storage(&["b"], &[("project", project)])
-    }
+        pub fn list_instances(&self, project: &str, zone: &str) -> Result<Endpoint> {
+            self.instances(project, zone)
+        }
 
-    pub fn upload_gcs_object(bucket: &str, object_name: &str) -> Result<Endpoint> {
-        build(
-            Api::Storage,
-            STORAGE_UPLOAD_BASE,
-            &["b", bucket, "o"],
-            &[("uploadType", "resumable"), ("name", object_name)],
-        )
-    }
+        pub fn instance(&self, project: &str, zone: &str, instance_name: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "zones", zone, "instances", instance_name], &[])
+        }
 
-    pub fn delete_gcs_object(bucket: &str, object_name: &str) -> Result<Endpoint> {
-        storage(&["b", bucket, "o", object_name], &[])
+        pub fn start_instance(
+            &self,
+            project: &str,
+            zone: &str,
+            instance_name: &str,
+        ) -> Result<Endpoint> {
+            self.compute(
+                &["projects", project, "zones", zone, "instances", instance_name, "start"],
+                &[],
+            )
+        }
+
+        pub fn stop_instance(
+            &self,
+            project: &str,
+            zone: &str,
+            instance_name: &str,
+        ) -> Result<Endpoint> {
+            self.compute(
+                &["projects", project, "zones", zone, "instances", instance_name, "stop"],
+                &[],
+            )
+        }
+
+        pub fn serial_port_output(
+            &self,
+            project: &str,
+            zone: &str,
+            instance_name: &str,
+            port: u32,
+            start: Option<i64>,
+        ) -> Result<Endpoint> {
+            let port_str = port.to_string();
+            let start_str = start.map(|s| s.to_string());
+            let mut query = vec![("port", port_str.as_str())];
+            if let Some(ref s) = start_str {
+                query.push(("start", s.as_str()));
+            }
+            self.compute(
+                &["projects", project, "zones", zone, "instances", instance_name, "serialPort"],
+                &query,
+            )
+        }
+
+        pub fn global_operation(&self, project: &str, op_name: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "global", "operations", op_name], &[])
+        }
+
+        pub fn zone_operation(&self, project: &str, zone: &str, op_name: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "zones", zone, "operations", op_name], &[])
+        }
+
+        pub fn firewalls(&self, project: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "global", "firewalls"], &[])
+        }
+
+        pub fn firewall_rule(&self, project: &str, rule_name: &str) -> Result<Endpoint> {
+            self.compute(&["projects", project, "global", "firewalls", rule_name], &[])
+        }
+
+        pub fn create_bucket(&self, project: &str) -> Result<Endpoint> {
+            self.storage(&["b"], &[("project", project)])
+        }
+
+        pub fn upload_gcs_object(&self, bucket: &str, object_name: &str) -> Result<Endpoint> {
+            build(
+                Api::Storage,
+                &self.storage_upload_base,
+                &["b", bucket, "o"],
+                &[("uploadType", "resumable"), ("name", object_name)],
+            )
+        }
+
+        pub fn delete_gcs_object(&self, bucket: &str, object_name: &str) -> Result<Endpoint> {
+            self.storage(&["b", bucket, "o", object_name], &[])
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Api, Duration, FirewallAllowed, FirewallRule, GceError, Operation, OperationScope,
-        StatusCode, Url, endpoints, parse_range_header, upload_reader_resumable,
+        Api, DEFAULT_SSH_INGRESS_SOURCE_RANGE, Duration, FirewallAllowed, FirewallRule, GceClient,
+        GceError, HttpClient, IAP_SSH_INGRESS_SOURCE_RANGE, Operation, OperationScope, StatusCode,
+        Url, endpoints, normalize_network, normalize_subnetwork, parse_range_header,
+        region_from_zone, upload_reader_resumable,
     };
     use std::cell::RefCell;
     use std::io::Cursor;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
     const GLOBAL: OperationScope<'static> = OperationScope::Global;
 
+    fn default_endpoints() -> endpoints::Endpoints {
+        endpoints::Endpoints::default()
+    }
+
+    fn client_with_base(base_url: &str, token: &str) -> GceClient {
+        GceClient {
+            http: HttpClient::new(token.to_string()),
+            endpoints: endpoints::Endpoints {
+                compute_base: format!("{base_url}/compute/v1"),
+                storage_base: format!("{base_url}/storage/v1"),
+                storage_upload_base: format!("{base_url}/upload/storage/v1"),
+            },
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        body: String,
+    }
+
+    /// Spawns a local single-shot-per-connection mock HTTP server that answers each request using
+    /// `handler` and returns `(base_url, recorded_requests, server_task)`.
+    async fn spawn_mock_http_server<F>(
+        expected_requests: usize,
+        handler: F,
+    ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, fuchsia_async::Task<()>)
+    where
+        F: Fn(&str, &str, &str) -> (u16, &'static str, String) + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_clone = recorded.clone();
+        let task = fuchsia_async::Task::spawn(async move {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().await.expect("accept connection");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut buf).await.expect("read request");
+                    if n == 0 {
+                        break raw.len();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let header_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut content_length = 0usize;
+                for line in header_str.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            content_length = val.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                while raw.len() < header_end + content_length {
+                    let n = stream.read(&mut buf).await.expect("read body");
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let first_line = header_str.lines().next().unwrap_or_default();
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let body = String::from_utf8_lossy(&raw[header_end..]).into_owned();
+                recorded_clone.lock().unwrap().push(RecordedRequest {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body: body.clone(),
+                });
+                let (status, reason, resp_body) = handler(&method, &path, &body);
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write response");
+            }
+        });
+        (format!("http://{addr}"), recorded, task)
+    }
+
     #[fuchsia::test]
     fn test_image_url_construction() {
-        let url = endpoints::image("test-p", "test-img").unwrap();
+        let url = default_endpoints().image("test-p", "test-img").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/global/images/test-img"
@@ -937,7 +1193,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_images_url_construction() {
-        let url = endpoints::images("test-p").unwrap();
+        let url = default_endpoints().images("test-p").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/global/images"
@@ -946,7 +1202,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_list_instances_url_construction() {
-        let url = endpoints::list_instances("test-p", "test-z").unwrap();
+        let url = default_endpoints().list_instances("test-p", "test-z").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances"
@@ -955,7 +1211,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_get_instance_url_construction() {
-        let url = endpoints::instance("test-p", "test-z", "test-inst").unwrap();
+        let url = default_endpoints().instance("test-p", "test-z", "test-inst").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst"
@@ -964,15 +1220,17 @@ mod tests {
 
     #[fuchsia::test]
     fn test_get_serial_port_output_url_construction() {
-        let url =
-            endpoints::serial_port_output("test-p", "test-z", "test-inst", 1, Some(100)).unwrap();
+        let url = default_endpoints()
+            .serial_port_output("test-p", "test-z", "test-inst", 1, Some(100))
+            .unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst/serialPort?port=1&start=100"
         );
 
-        let url_no_start =
-            endpoints::serial_port_output("test-p", "test-z", "test-inst", 1, None).unwrap();
+        let url_no_start = default_endpoints()
+            .serial_port_output("test-p", "test-z", "test-inst", 1, None)
+            .unwrap();
         assert_eq!(
             url_no_start.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst/serialPort?port=1"
@@ -981,7 +1239,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_start_instance_url_construction() {
-        let url = endpoints::start_instance("test-p", "test-z", "test-inst").unwrap();
+        let url = default_endpoints().start_instance("test-p", "test-z", "test-inst").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst/start"
@@ -990,7 +1248,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_stop_instance_url_construction() {
-        let url = endpoints::stop_instance("test-p", "test-z", "test-inst").unwrap();
+        let url = default_endpoints().stop_instance("test-p", "test-z", "test-inst").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst/stop"
@@ -999,7 +1257,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_delete_instance_url_construction() {
-        let url = endpoints::instance("test-p", "test-z", "test-inst").unwrap();
+        let url = default_endpoints().instance("test-p", "test-z", "test-inst").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/instances/test-inst"
@@ -1008,7 +1266,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_global_operation_url_construction() {
-        let url = endpoints::global_operation("test-p", "operation-123").unwrap();
+        let url = default_endpoints().global_operation("test-p", "operation-123").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/global/operations/operation-123"
@@ -1017,7 +1275,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_zone_operation_url_construction() {
-        let url = endpoints::zone_operation("test-p", "test-z", "operation-123").unwrap();
+        let url = default_endpoints().zone_operation("test-p", "test-z", "operation-123").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/zones/test-z/operations/operation-123"
@@ -1026,7 +1284,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_firewall_rule_url_construction() {
-        let url = endpoints::firewall_rule("test-p", "test-firewall").unwrap();
+        let url = default_endpoints().firewall_rule("test-p", "test-firewall").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/global/firewalls/test-firewall"
@@ -1035,7 +1293,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_firewalls_url_construction() {
-        let url = endpoints::firewalls("test-p").unwrap();
+        let url = default_endpoints().firewalls("test-p").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://compute.googleapis.com/compute/v1/projects/test-p/global/firewalls"
@@ -1044,7 +1302,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_create_bucket_url_construction() {
-        let url = endpoints::create_bucket("my-project").unwrap();
+        let url = default_endpoints().create_bucket("my-project").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://storage.googleapis.com/storage/v1/b?project=my-project"
@@ -1053,7 +1311,7 @@ mod tests {
 
     #[fuchsia::test]
     fn test_upload_gcs_url_construction() {
-        let url = endpoints::upload_gcs_object("my-bucket", "folder/item.tar.gz").unwrap();
+        let url = default_endpoints().upload_gcs_object("my-bucket", "folder/item.tar.gz").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://storage.googleapis.com/upload/storage/v1/b/my-bucket/o?uploadType=resumable&name=folder%2Fitem.tar.gz"
@@ -1062,10 +1320,49 @@ mod tests {
 
     #[fuchsia::test]
     fn test_delete_gcs_url_construction() {
-        let url = endpoints::delete_gcs_object("my-bucket", "folder/item.tar.gz").unwrap();
+        let url = default_endpoints().delete_gcs_object("my-bucket", "folder/item.tar.gz").unwrap();
         assert_eq!(
             url.url.as_str(),
             "https://storage.googleapis.com/storage/v1/b/my-bucket/o/folder%2Fitem.tar.gz"
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_normalize_network_and_subnetwork() {
+        assert_eq!(normalize_network("default"), "global/networks/default");
+        assert_eq!(normalize_network(""), "global/networks/default");
+        assert_eq!(normalize_network("///"), "global/networks/default");
+        assert_eq!(normalize_network("custom-vpc"), "global/networks/custom-vpc");
+        assert_eq!(normalize_network("global/networks/custom-vpc/"), "global/networks/custom-vpc");
+        assert_eq!(
+            normalize_network("projects/host-proj/global/networks/shared-vpc"),
+            "projects/host-proj/global/networks/shared-vpc"
+        );
+        assert_eq!(
+            normalize_network("https://www.googleapis.com/compute/v1/projects/p/global/networks/n"),
+            "https://www.googleapis.com/compute/v1/projects/p/global/networks/n"
+        );
+
+        assert_eq!(region_from_zone("us-central1-a"), "us-central1");
+        assert_eq!(region_from_zone("europe-west4-b"), "europe-west4");
+
+        assert_eq!(normalize_subnetwork("us-central1-a", ""), None);
+        assert_eq!(normalize_subnetwork("us-central1-a", "   "), None);
+        assert_eq!(
+            normalize_subnetwork("us-central1-a", "my-subnet").as_deref(),
+            Some("regions/us-central1/subnetworks/my-subnet")
+        );
+        assert_eq!(
+            normalize_subnetwork("us-central1-a", "regions/us-east1/subnetworks/other").as_deref(),
+            Some("regions/us-east1/subnetworks/other")
+        );
+        assert_eq!(
+            normalize_subnetwork(
+                "us-central1-a",
+                "projects/host-proj/regions/us-central1/subnetworks/shared-sub"
+            )
+            .as_deref(),
+            Some("projects/host-proj/regions/us-central1/subnetworks/shared-sub")
         );
     }
 
@@ -1192,30 +1489,303 @@ mod tests {
 
     #[fuchsia::test]
     fn test_ssh_firewall_rule_name() {
-        assert_eq!(super::ssh_firewall_rule_name("default"), "allow-ssh-ingress-default");
         assert_eq!(
-            super::ssh_firewall_rule_name("global/networks/default"),
+            super::ssh_firewall_rule_name_for_mode("default", false),
             "allow-ssh-ingress-default"
         );
         assert_eq!(
-            super::ssh_firewall_rule_name("global/networks/custom-net/"),
+            super::ssh_firewall_rule_name_for_mode("global/networks/default", false),
+            "allow-ssh-ingress-default"
+        );
+        assert_eq!(
+            super::ssh_firewall_rule_name_for_mode("global/networks/custom-net/", false),
             "allow-ssh-ingress-custom-net"
         );
-        assert_eq!(super::ssh_firewall_rule_name(""), "allow-ssh-ingress-default");
-        assert_eq!(super::ssh_firewall_rule_name("///"), "allow-ssh-ingress-default");
+        assert_eq!(super::ssh_firewall_rule_name_for_mode("", false), "allow-ssh-ingress-default");
+        assert_eq!(
+            super::ssh_firewall_rule_name_for_mode("///", false),
+            "allow-ssh-ingress-default"
+        );
+        assert_eq!(
+            super::ssh_firewall_rule_name_for_mode("custom-net", true),
+            "allow-iap-ssh-ingress-custom-net"
+        );
 
         assert_eq!(
-            super::ssh_firewall_candidate_names("default"),
+            super::ssh_firewall_candidate_names_for_mode("default", false),
             vec!["allow-ssh-ingress-default", "default-allow-ssh"]
         );
         assert_eq!(
-            super::ssh_firewall_candidate_names("global/networks/default"),
+            super::ssh_firewall_candidate_names_for_mode("global/networks/default", false),
             vec!["allow-ssh-ingress-default", "default-allow-ssh"]
         );
         assert_eq!(
-            super::ssh_firewall_candidate_names("global/networks/custom-net/"),
+            super::ssh_firewall_candidate_names_for_mode("global/networks/custom-net/", false),
             vec!["allow-ssh-ingress-custom-net"]
         );
+        assert_eq!(
+            super::ssh_firewall_candidate_names_for_mode("default", true),
+            vec!["allow-iap-ssh-ingress-default", "default-allow-ssh"]
+        );
+        assert_eq!(
+            super::ssh_firewall_candidate_names_for_mode("custom-net", true),
+            vec!["allow-iap-ssh-ingress-custom-net"]
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_ensure_ssh_firewall_rule_creates_with_iap_range() {
+        let (base_url, recorded, server) = spawn_mock_http_server(2, |method, path, _body| {
+            if method == "GET"
+                && path
+                    == "/compute/v1/projects/my-proj/global/firewalls/allow-iap-ssh-ingress-my-vpc"
+            {
+                (404, "Not Found", r#"{"error":{"code":404}}"#.to_string())
+            } else if method == "POST" && path == "/compute/v1/projects/my-proj/global/firewalls" {
+                (200, "OK", r#"{"name":"op-1","status":"DONE"}"#.to_string())
+            } else {
+                (500, "Internal Server Error", format!("unexpected {method} {path}"))
+            }
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        let mut warn = Vec::new();
+        client
+            .ensure_ssh_firewall_rule_with_ranges(
+                "my-proj",
+                "my-vpc",
+                &[IAP_SSH_INGRESS_SOURCE_RANGE],
+                &mut warn,
+            )
+            .await
+            .expect("ensure IAP firewall rule");
+        server.await;
+
+        assert!(warn.is_empty(), "unexpected warning: {}", String::from_utf8_lossy(&warn));
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].path,
+            "/compute/v1/projects/my-proj/global/firewalls/allow-iap-ssh-ingress-my-vpc"
+        );
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path, "/compute/v1/projects/my-proj/global/firewalls");
+        let rule: FirewallRule = serde_json::from_str(&reqs[1].body).expect("parse inserted rule");
+        assert_eq!(rule.name, "allow-iap-ssh-ingress-my-vpc");
+        assert_eq!(rule.network.as_deref(), Some("global/networks/my-vpc"));
+        assert_eq!(rule.source_ranges, vec![IAP_SSH_INGRESS_SOURCE_RANGE]);
+    }
+
+    #[fuchsia::test]
+    async fn test_ensure_ssh_firewall_rule_downgrades_get_403_to_warning() {
+        let (base_url, recorded, server) = spawn_mock_http_server(1, |method, _path, _body| {
+            assert_eq!(method, "GET");
+            (403, "Forbidden", r#"{"error":{"code":403,"message":"forbidden"}}"#.to_string())
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        let mut warn = Vec::new();
+        client
+            .ensure_ssh_firewall_rule_with_ranges(
+                "my-proj",
+                "my-vpc",
+                &[IAP_SSH_INGRESS_SOURCE_RANGE],
+                &mut warn,
+            )
+            .await
+            .expect("403 on GET should downgrade to warning");
+        server.await;
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let warn_str = String::from_utf8(warn).unwrap();
+        assert!(warn_str.contains("403 Forbidden"), "{warn_str}");
+        assert!(warn_str.contains("gce.skip_firewall_check"), "{warn_str}");
+    }
+
+    #[fuchsia::test]
+    async fn test_ensure_ssh_firewall_rule_warns_on_insert_403_with_custom_range() {
+        let (base_url, recorded, server) = spawn_mock_http_server(2, |method, _path, _body| {
+            if method == "GET" {
+                (404, "Not Found", r#"{"error":{"code":404}}"#.to_string())
+            } else {
+                (403, "Forbidden", r#"{"error":{"code":403,"message":"no create"}}"#.to_string())
+            }
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        let mut warn = Vec::new();
+        client
+            .ensure_ssh_firewall_rule_with_ranges(
+                "my-proj",
+                "custom-vpc",
+                &["10.20.0.0/16"],
+                &mut warn,
+            )
+            .await
+            .expect("403 on POST should warn and return Ok");
+        server.await;
+
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+        let warn_str = String::from_utf8(warn).unwrap();
+        assert!(warn_str.contains("--source-ranges=10.20.0.0/16"), "{warn_str}");
+        assert!(warn_str.contains("--network=global/networks/custom-vpc"), "{warn_str}");
+    }
+
+    #[fuchsia::test]
+    async fn test_ensure_ssh_firewall_rule_propagates_non_403_get_error() {
+        let (base_url, _recorded, server) = spawn_mock_http_server(1, |_method, _path, _body| {
+            (500, "Internal Server Error", "boom".to_string())
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        let mut warn = Vec::new();
+        let err = client
+            .ensure_ssh_firewall_rule_with_ranges(
+                "my-proj",
+                "my-vpc",
+                &[DEFAULT_SSH_INGRESS_SOURCE_RANGE],
+                &mut warn,
+            )
+            .await
+            .expect_err("500 on GET should propagate");
+        server.await;
+        assert!(matches!(err, GceError::Api { status: StatusCode::INTERNAL_SERVER_ERROR, .. }));
+    }
+
+    #[fuchsia::test]
+    fn test_firewall_project_for_network() {
+        assert_eq!(
+            super::firewall_project_for_network("service-proj", "global/networks/default"),
+            "service-proj"
+        );
+        assert_eq!(
+            super::firewall_project_for_network("service-proj", "global/networks/custom-vpc"),
+            "service-proj"
+        );
+        assert_eq!(
+            super::firewall_project_for_network(
+                "service-proj",
+                "projects/host-proj/global/networks/shared-vpc"
+            ),
+            "host-proj"
+        );
+        assert_eq!(
+            super::firewall_project_for_network(
+                "service-proj",
+                "https://www.googleapis.com/compute/v1/projects/host-proj/global/networks/shared-vpc"
+            ),
+            "host-proj"
+        );
+    }
+
+    #[fuchsia::test]
+    async fn test_ensure_ssh_firewall_rule_uses_shared_vpc_host_project() {
+        let (base_url, recorded, server) = spawn_mock_http_server(2, |method, path, _body| {
+            if method == "GET"
+                && path
+                    == "/compute/v1/projects/host-proj/global/firewalls/allow-iap-ssh-ingress-shared-vpc"
+            {
+                (404, "Not Found", r#"{"error":{"code":404}}"#.to_string())
+            } else if method == "POST" && path == "/compute/v1/projects/host-proj/global/firewalls"
+            {
+                (403, "Forbidden", r#"{"error":{"code":403,"message":"denied"}}"#.to_string())
+            } else {
+                (500, "Internal Server Error", format!("unexpected {method} {path}"))
+            }
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        let mut warn = Vec::new();
+        client
+            .ensure_ssh_firewall_rule_with_ranges(
+                "service-proj",
+                "projects/host-proj/global/networks/shared-vpc",
+                &[IAP_SSH_INGRESS_SOURCE_RANGE],
+                &mut warn,
+            )
+            .await
+            .expect("Shared VPC firewall check should target host project");
+        server.await;
+
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[0].path,
+            "/compute/v1/projects/host-proj/global/firewalls/allow-iap-ssh-ingress-shared-vpc"
+        );
+        assert_eq!(reqs[1].path, "/compute/v1/projects/host-proj/global/firewalls");
+        let warn_str = String::from_utf8(warn).unwrap();
+        assert!(warn_str.contains("--project=host-proj"), "{warn_str}");
+        assert!(!warn_str.contains("--project=service-proj"), "{warn_str}");
+    }
+
+    #[fuchsia::test]
+    fn test_ssh_firewall_rule_name_caps_at_63_chars() {
+        let long_net_a = format!("vpc-{}", "a".repeat(59));
+        let long_net_b = format!("vpc-{}b", "a".repeat(58));
+        assert_eq!(long_net_a.len(), 63);
+        assert_eq!(long_net_b.len(), 63);
+
+        for is_iap in [false, true] {
+            let rule_a = super::ssh_firewall_rule_name_for_mode(&long_net_a, is_iap);
+            let rule_b = super::ssh_firewall_rule_name_for_mode(&long_net_b, is_iap);
+            assert!(rule_a.len() <= 63, "rule_a len {}: {rule_a}", rule_a.len());
+            assert!(rule_b.len() <= 63, "rule_b len {}: {rule_b}", rule_b.len());
+            assert!(!rule_a.ends_with('-'), "{rule_a}");
+            assert!(!rule_a.contains("--"), "{rule_a}");
+            assert_eq!(rule_a, super::ssh_firewall_rule_name_for_mode(&long_net_a, is_iap));
+            assert_ne!(rule_a, rule_b);
+            assert!(
+                rule_a.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{rule_a}"
+            );
+        }
+
+        // Truncation landing right on a hyphen must strip the trailing hyphen before adding `-hash`.
+        // IAP prefix is 22 chars; max_suffix_len is 63 - 22 - 1 - 8 = 32, so index 31 is `-`.
+        let hyphen_boundary_net = format!("{}-{}", "a".repeat(31), "b".repeat(20));
+        let iap_rule = super::ssh_firewall_rule_name_for_mode(&hyphen_boundary_net, true);
+        assert!(iap_rule.len() <= 63, "{iap_rule}");
+        assert!(!iap_rule.contains("--"), "{iap_rule}");
+        assert!(!iap_rule.ends_with('-'), "{iap_rule}");
+    }
+
+    #[fuchsia::test]
+    async fn test_delete_gcs_file_handles_204_404_and_403() {
+        let (base_url, recorded, server) = spawn_mock_http_server(3, |method, path, _body| {
+            assert_eq!(method, "DELETE");
+            if path.ends_with("/ok.tar.gz") {
+                (204, "No Content", String::new())
+            } else if path.ends_with("/missing.tar.gz") {
+                (404, "Not Found", "not found".to_string())
+            } else {
+                (403, "Forbidden", "denied".to_string())
+            }
+        })
+        .await;
+
+        let client = client_with_base(&base_url, "tok");
+        client.delete_gcs_file("my-bucket", "ok.tar.gz").await.expect("204 succeeds");
+        client.delete_gcs_file("my-bucket", "missing.tar.gz").await.expect("404 succeeds");
+        let err = client
+            .delete_gcs_file("my-bucket", "denied.tar.gz")
+            .await
+            .expect_err("403 returns error");
+        server.await;
+
+        assert!(err.is_forbidden());
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].path, "/storage/v1/b/my-bucket/o/ok.tar.gz");
+        assert_eq!(reqs[1].path, "/storage/v1/b/my-bucket/o/missing.tar.gz");
+        assert_eq!(reqs[2].path, "/storage/v1/b/my-bucket/o/denied.tar.gz");
     }
 
     #[fuchsia::test]
@@ -1297,11 +1867,9 @@ mod tests {
 
     #[fuchsia::test]
     fn test_remediation_hint() {
-        assert!(
-            super::remediation_hint(Api::Compute, StatusCode::UNAUTHORIZED)
-                .unwrap()
-                .contains("ffx auth generate")
-        );
+        let unauthorized = super::remediation_hint(Api::Compute, StatusCode::UNAUTHORIZED).unwrap();
+        assert!(unauthorized.contains("ffx auth generate"), "{unauthorized}");
+        assert!(unauthorized.contains("gce.auth_mode=metadata"), "{unauthorized}");
         assert!(
             super::remediation_hint(Api::Compute, StatusCode::FORBIDDEN)
                 .unwrap()
@@ -1315,7 +1883,7 @@ mod tests {
         assert_eq!(super::remediation_hint(Api::Compute, StatusCode::NOT_FOUND), None);
 
         // Endpoints declare which API serves them, so the hint does not depend on the URL.
-        assert_eq!(endpoints::images("my-proj").unwrap().api, Api::Compute);
-        assert_eq!(endpoints::upload_gcs_object("b", "o").unwrap().api, Api::Storage);
+        assert_eq!(default_endpoints().images("my-proj").unwrap().api, Api::Compute);
+        assert_eq!(default_endpoints().upload_gcs_object("b", "o").unwrap().api, Api::Storage);
     }
 }

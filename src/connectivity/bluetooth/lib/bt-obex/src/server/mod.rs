@@ -172,8 +172,8 @@ pub struct ObexServer {
     /// This is Some<T> when an operation is in progress, and None otherwise. There can only be one
     /// active multi-step operation. An operation is considered complete when
     /// `ServerOperation::is_complete` returns true.
-    /// The active operation is cleaned up lazily -- when a request to start a new operation is
-    /// received, the previously finished operation is removed.
+    /// The active operation is cleaned up lazily when a request to start a new operation is
+    /// received, or eagerly when an ABORT request is received.
     active_operation: Option<Box<dyn ServerOperation>>,
     /// The data channel that is used to read & write OBEX packets.
     channel: Channel,
@@ -304,24 +304,20 @@ impl ObexServer {
     }
 
     /// Handles a Disconnect request made by the remote OBEX client.
-    /// Returns a response packet to be sent on success, Error if the request couldn't be handled.
-    async fn disconnect_request(
-        &mut self,
-        request: RequestPacket,
-    ) -> Result<ResponsePacket, Error> {
+    /// Returns a response packet to be sent to the peer.
+    async fn disconnect_request(&mut self, request: RequestPacket) -> ResponsePacket {
+        debug_assert!(self.is_connected());
         let headers = HeaderSet::from(request);
         let response_headers = self.handler.disconnect(headers).await;
         let response_packet = ResponsePacket::new_disconnect(response_headers);
         self.set_connection_status(ConnectionStatus::DisconnectReceived);
-        Ok(response_packet)
+        response_packet
     }
 
     /// Handles a SetPath request made by the remote OBEX client.
-    /// Returns a response packet to be sent on success, Error if the request couldn't be handled.
-    async fn setpath_request(&mut self, request: RequestPacket) -> Result<ResponsePacket, Error> {
-        if !self.is_connected() {
-            return Err(Error::operation(OpCode::SetPath, "CONNECT not completed"));
-        }
+    /// Returns a response packet to be sent to the peer.
+    async fn setpath_request(&mut self, request: RequestPacket) -> ResponsePacket {
+        debug_assert!(self.is_connected());
         // Parse the additional data first - the data length is already validated during decoding.
         // Only the `flags` field is used in OBEX 1.5. `constants` is RFA.
         let data = request.data();
@@ -340,8 +336,18 @@ impl ObexServer {
                 reject_parameters
             }
         };
-        let response_packet = ResponsePacket::new_setpath(code, response_headers);
-        Ok(response_packet)
+        ResponsePacket::new_setpath(code, response_headers)
+    }
+
+    /// Handles an Abort request made by the remote OBEX client.
+    /// Drops any active multi-step operation and replies with `ResponseCode::Ok`.
+    /// See OBEX 1.5 Section 3.4.5.
+    fn abort_request(&mut self) -> ResponsePacket {
+        debug_assert!(self.is_connected());
+        if self.active_operation.take().is_some_and(|op| !op.is_complete()) {
+            trace!("Aborted active OBEX operation");
+        }
+        ResponsePacket::new_empty(ResponseCode::Ok)
     }
 
     /// Potentially initializes a new multi-step operation.
@@ -373,6 +379,7 @@ impl ObexServer {
         &mut self,
         request: RequestPacket,
     ) -> Result<Vec<ResponsePacket>, Error> {
+        debug_assert!(self.is_connected());
         let _ = self.maybe_start_new_operation(request.code());
         let operation = self.active_operation.as_mut().expect("just initialized");
 
@@ -435,14 +442,34 @@ impl ObexServer {
 
         let decoded = RequestPacket::decode(&packet[..])?;
         trace!(packet:? = decoded; "Received request from OBEX client");
-        let response = match decoded.code() {
+        let code = *decoded.code();
+        // Enforce OBEX session establishment before allocating operations or invoking profile
+        // handler callbacks for any non-CONNECT request.
+        if code != OpCode::Connect && !self.is_connected() {
+            warn!(code:?; "Received OBEX request before CONNECT completed");
+            return Err(Error::operation(code, "CONNECT not completed"));
+        }
+        let response = match code {
             OpCode::Connect => self.connect_request(decoded).await?,
-            OpCode::Disconnect => self.disconnect_request(decoded).await?,
-            OpCode::SetPath => self.setpath_request(decoded).await?,
+            OpCode::Disconnect => self.disconnect_request(decoded).await,
+            OpCode::SetPath => self.setpath_request(decoded).await,
             OpCode::Put | OpCode::PutFinal | OpCode::Get | OpCode::GetFinal => {
                 return self.multistep_request(decoded).await;
             }
-            _code => todo!("Support other OBEX requests"),
+            OpCode::Abort => self.abort_request(),
+            OpCode::Action
+            | OpCode::ActionFinal
+            | OpCode::Session
+            | OpCode::Reserved
+            | OpCode::ReservedFinal
+            | OpCode::User(_) => {
+                warn!("Received unsupported OBEX request: {code:?}");
+                self.error_response(
+                    ResponseCode::NotImplemented,
+                    Error::not_implemented(code).description(),
+                    /*is_connect=*/ false,
+                )
+            }
         };
         Ok(vec![response])
     }
@@ -499,6 +526,7 @@ mod tests {
     use async_utils::PollExt;
     use fuchsia_async as fasync;
     use std::pin::pin;
+    use std::task::Poll;
 
     use crate::header::header_set::{expect_body, expect_end_of_body};
     use crate::server::handler::test_utils::TestApplicationProfile;
@@ -646,7 +674,10 @@ mod tests {
     #[fuchsia::test]
     fn peer_disconnect_request_terminates_server(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (obex_server, test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        // Set to the Connected state to bypass CONNECT operation.
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
         let server_fut = obex_server.run();
         let mut server_fut = pin!(server_fut);
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
@@ -734,23 +765,155 @@ mod tests {
         expect_response(&mut exec, &mut remote, expectation, OpCode::SetPath);
     }
 
-    #[test_case(Transport::Socket ; "socket")]
-    #[test_case(Transport::Fidl ; "fidl")]
+    #[test_case(Transport::Socket, OpCode::SetPath ; "socket_setpath")]
+    #[test_case(Transport::Fidl, OpCode::SetPath ; "fidl_setpath")]
+    #[test_case(Transport::Socket, OpCode::Put ; "socket_put")]
+    #[test_case(Transport::Fidl, OpCode::Put ; "fidl_put")]
+    #[test_case(Transport::Socket, OpCode::PutFinal ; "socket_put_final")]
+    #[test_case(Transport::Fidl, OpCode::PutFinal ; "fidl_put_final")]
+    #[test_case(Transport::Socket, OpCode::Get ; "socket_get")]
+    #[test_case(Transport::Fidl, OpCode::Get ; "fidl_get")]
+    #[test_case(Transport::Socket, OpCode::GetFinal ; "socket_get_final")]
+    #[test_case(Transport::Fidl, OpCode::GetFinal ; "fidl_get_final")]
+    #[test_case(Transport::Socket, OpCode::Disconnect ; "socket_disconnect")]
+    #[test_case(Transport::Fidl, OpCode::Disconnect ; "fidl_disconnect")]
+    #[test_case(Transport::Socket, OpCode::Abort ; "socket_abort")]
+    #[test_case(Transport::Fidl, OpCode::Abort ; "fidl_abort")]
     #[fuchsia::test]
-    fn setpath_request_before_connect_is_error(transport: Transport) {
+    fn request_before_connect_is_error(transport: Transport, opcode: OpCode) {
         let mut exec = fasync::TestExecutor::new();
-        let (obex_server, _test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let (obex_server, test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
         let server_fut = obex_server.run();
         let mut server_fut = pin!(server_fut);
         let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
 
-        let setpath_request = RequestPacket::new_set_path(SetPathFlags::BACKUP, HeaderSet::new())
-            .expect("valid request");
-        send_packet(&mut exec, &mut remote, setpath_request);
+        // Configure the handler to accept if called; it must not be invoked before CONNECT.
+        test_app.set_put_response(Ok(()));
+        test_app.set_response(Ok(HeaderSet::new()));
+        test_app.set_get_response((vec![1, 2, 3], HeaderSet::new()));
+
+        let request = match opcode {
+            OpCode::SetPath => RequestPacket::new_set_path(SetPathFlags::BACKUP, HeaderSet::new())
+                .expect("valid request"),
+            OpCode::Put => RequestPacket::new_put(HeaderSet::from_header(Header::name("obj"))),
+            OpCode::PutFinal => RequestPacket::new_put_final(
+                HeaderSet::from_headers(vec![
+                    Header::name("obj"),
+                    Header::EndOfBody(vec![1, 2, 3, 4, 5]),
+                ])
+                .unwrap(),
+            ),
+            OpCode::Get => RequestPacket::new_get(HeaderSet::from_header(Header::name("obj"))),
+            OpCode::GetFinal => {
+                RequestPacket::new_get_final(HeaderSet::from_header(Header::name("obj")))
+            }
+            OpCode::Disconnect => RequestPacket::new_disconnect(HeaderSet::new()),
+            OpCode::Abort => RequestPacket::new_abort(HeaderSet::new()),
+            other => unreachable!("unexpected test opcode {other:?}"),
+        };
+        send_packet(&mut exec, &mut remote, request);
+
         let result = exec
             .run_until_stalled(&mut server_fut)
-            .expect("server terminated from invalid setpath");
-        assert_matches!(result, Err(Error::OperationError { operation: OpCode::SetPath, .. }));
+            .expect("server terminated from pre-connect request");
+        assert_matches!(
+            result,
+            Err(Error::OperationError { operation, .. }) if operation == opcode
+        );
+        assert_eq!(test_app.request_count(), 0);
+        // Server closes the transport without sending a wire response.
+        assert_matches!(exec.run_until_stalled(&mut remote.next()), Poll::Ready(None));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn put_request_after_rejected_connect_is_error(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (obex_server, test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let connect_request = RequestPacket::new_connect(255, HeaderSet::new());
+        send_packet(&mut exec, &mut remote, connect_request);
+        test_app.set_response(Err((ResponseCode::Forbidden, HeaderSet::new())));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Forbidden),
+            OpCode::Connect,
+        );
+        assert_eq!(test_app.request_count(), 1);
+
+        test_app.set_put_response(Ok(()));
+        let headers = HeaderSet::from_headers(vec![
+            Header::name("random object"),
+            Header::EndOfBody(vec![1, 2, 3, 4, 5]),
+        ])
+        .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(headers));
+
+        let result = exec
+            .run_until_stalled(&mut server_fut)
+            .expect("server terminated from put after rejected connect");
+        assert_matches!(result, Err(Error::OperationError { operation: OpCode::PutFinal, .. }));
+        assert_eq!(test_app.request_count(), 1);
+        assert_matches!(exec.run_until_stalled(&mut remote.next()), Poll::Ready(None));
+    }
+
+    // Verifies the full connection flow: a rejected CONNECT leaves the server unconnected,
+    // a subsequent accepted CONNECT establishes the session, and a following PUT succeeds.
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn put_request_after_accepted_connect_succeeds(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (obex_server, test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // First CONNECT is rejected; server remains active and unconnected.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_connect(255, HeaderSet::new()));
+        test_app.set_response(Err((ResponseCode::Forbidden, HeaderSet::new())));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Forbidden),
+            OpCode::Connect,
+        );
+
+        // Retry CONNECT succeeds and unlocks subsequent operations.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_connect(255, HeaderSet::new()));
+        test_app.set_response(Ok(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::Connect,
+        );
+
+        test_app.set_put_response(Ok(()));
+        let headers = HeaderSet::from_headers(vec![
+            Header::name("random object"),
+            Header::EndOfBody(vec![1, 2, 3, 4, 5]),
+        ])
+        .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::PutFinal,
+        );
+        let (rec_data, _) = test_app.put_data();
+        assert_eq!(rec_data, vec![1, 2, 3, 4, 5]);
+        assert_eq!(test_app.request_count(), 3);
     }
 
     #[test_case(Transport::Socket ; "socket")]
@@ -1028,7 +1191,8 @@ mod tests {
     #[fuchsia::test]
     fn invalid_multistep_request_has_description(transport: Transport) {
         let mut exec = fasync::TestExecutor::new();
-        let (server, _test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        let (mut server, _test_app, mut remote) = new_obex_server(transport, /*srm=*/ false);
+        server.set_connection_status(ConnectionStatus::connected_no_id());
         let mut server = pin!(server.run());
 
         // A GET cannot interrupt an active PUT or discard its staged headers.
@@ -1092,6 +1256,7 @@ mod tests {
         let (local, mut remote) = create_test_channels_with_max_tx(transport, max_tx_size);
         let app = TestApplicationProfile::new();
         let mut server = ObexServer::new(local, TransportType::Rfcomm, Box::new(app));
+        server.set_connection_status(ConnectionStatus::connected_no_id());
         if let Some(peer_max_packet_size) = peer_max_packet_size {
             server.set_max_packet_size(peer_max_packet_size);
         }
@@ -1188,5 +1353,336 @@ mod tests {
 
         let send_result = obex_server.send(response).await;
         assert_matches!(send_result, Err(Error::PacketTooLarge { size: 608, max: 255 }));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn abort_without_active_operation_succeeds(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, _test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // ABORT request with no active operation should succeed without panic.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server still active");
+
+        let expectation = |response: ResponsePacket| {
+            assert_eq!(*response.code(), ResponseCode::Ok);
+            assert!(response.headers().is_empty());
+        };
+        expect_response(&mut exec, &mut remote, expectation, OpCode::Abort);
+
+        // ABORT carrying optional headers should also succeed without panic.
+        let abort_headers = HeaderSet::from_header(Header::Description("cancelling".into()));
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(abort_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server still active");
+        expect_response(&mut exec, &mut remote, expectation, OpCode::Abort);
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn abort_active_put_discards_operation(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // Start a multi-packet PUT with headers and body data.
+        let put_headers =
+            HeaderSet::from_headers(vec![Header::name("aborted.txt"), Header::Body(vec![1, 2, 3])])
+                .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put(put_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Continue),
+            OpCode::Put,
+        );
+
+        // Abort the active PUT.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Ok);
+                assert!(response.headers().is_empty());
+            },
+            OpCode::Abort,
+        );
+
+        // A new PUT should start fresh without any staged headers or body from the aborted PUT.
+        let fresh_headers =
+            HeaderSet::from_headers(vec![Header::name("fresh.txt"), Header::EndOfBody(vec![4, 5])])
+                .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(fresh_headers));
+        test_app.set_put_response(Ok(()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let (rec_data, rec_headers) = test_app.put_data();
+        assert_eq!(rec_data, vec![4, 5]);
+        assert_eq!(rec_headers.get(&HeaderIdentifier::Name), Some(&Header::name("fresh.txt")));
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::PutFinal,
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn abort_active_get_discards_operation(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        obex_server.set_max_packet_size(20);
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // Start a multi-packet GET whose payload does not fit in one response packet.
+        let get_request = RequestPacket::new_get_final(HeaderSet::from_header(Header::name("a")));
+        send_packet(&mut exec, &mut remote, get_request);
+        test_app.set_get_response(((0..30).collect::<Vec<u8>>(), HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Continue);
+                expect_body(response.headers(), (0..14).collect::<Vec<u8>>());
+            },
+            OpCode::GetFinal,
+        );
+
+        // Abort the in-progress GET before fetching the remaining chunks.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Ok);
+                assert!(response.headers().is_empty());
+            },
+            OpCode::Abort,
+        );
+
+        // A subsequent PUT succeeds because the GET operation was dropped.
+        let put_request =
+            RequestPacket::new_put_final(HeaderSet::from_header(Header::EndOfBody(vec![9, 9])));
+        send_packet(&mut exec, &mut remote, put_request);
+        test_app.set_put_response(Ok(()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::PutFinal,
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn unsupported_requests_return_not_implemented(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, _test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let unsupported_opcodes = [
+            OpCode::Action,
+            OpCode::ActionFinal,
+            OpCode::Session,
+            OpCode::Reserved,
+            OpCode::ReservedFinal,
+            OpCode::User(0x10),
+            OpCode::User(0x9f),
+        ];
+        for opcode in unsupported_opcodes {
+            send_packet(
+                &mut exec,
+                &mut remote,
+                RequestPacket::new(opcode, vec![], HeaderSet::new()),
+            );
+            let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server still active");
+            expect_response(
+                &mut exec,
+                &mut remote,
+                |response| {
+                    assert_eq!(
+                        *response.code(),
+                        ResponseCode::NotImplemented,
+                        "expected NotImplemented for {opcode:?}"
+                    );
+                    assert_eq!(
+                        response.headers().get(&HeaderIdentifier::Description),
+                        Some(&Header::Description(
+                            Error::not_implemented(opcode).description().into()
+                        )),
+                        "expected error description for {opcode:?}"
+                    );
+                },
+                opcode,
+            );
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn abort_active_srm_put_discards_operation(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ true);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // Start a PUT with SRM enabled.
+        let headers1 = HeaderSet::from_headers(vec![
+            Header::name("aborted_srm.txt"),
+            SingleResponseMode::Enable.into(),
+        ])
+        .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put(headers1));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Continue),
+            OpCode::Put,
+        );
+
+        // Intermediate PUT body packet receives no response because SRM is active.
+        send_packet(
+            &mut exec,
+            &mut remote,
+            RequestPacket::new_put(HeaderSet::from_header(Header::Body(vec![1, 2, 3]))),
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_stream_pending(&mut exec, &mut remote);
+
+        // ABORT must not be suppressed by SRM and must reply Ok.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Ok);
+                assert!(response.headers().is_empty());
+            },
+            OpCode::Abort,
+        );
+
+        // A subsequent PUT starts fresh without any staged data from the aborted SRM PUT.
+        let fresh_headers =
+            HeaderSet::from_headers(vec![Header::name("fresh.txt"), Header::EndOfBody(vec![7, 8])])
+                .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put_final(fresh_headers));
+        test_app.set_put_response(Ok(()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let (rec_data, rec_headers) = test_app.put_data();
+        assert_eq!(rec_data, vec![7, 8]);
+        assert_eq!(rec_headers.get(&HeaderIdentifier::Name), Some(&Header::name("fresh.txt")));
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::PutFinal,
+        );
+
+        // ABORT after a completed operation (lazy cleanup state) should still reply Ok.
+        send_packet(&mut exec, &mut remote, RequestPacket::new_abort(HeaderSet::new()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| {
+                assert_eq!(*response.code(), ResponseCode::Ok);
+                assert!(response.headers().is_empty());
+            },
+            OpCode::Abort,
+        );
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn unsupported_request_preserves_active_put(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (mut obex_server, test_app, mut remote) =
+            new_obex_server(transport, /*srm=*/ false);
+        obex_server.set_connection_status(ConnectionStatus::connected_no_id());
+        let server_fut = obex_server.run();
+        let mut server_fut = pin!(server_fut);
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        // Start a multi-packet PUT.
+        let put_headers =
+            HeaderSet::from_headers(vec![Header::name("keep.txt"), Header::Body(vec![1, 2, 3])])
+                .unwrap();
+        send_packet(&mut exec, &mut remote, RequestPacket::new_put(put_headers));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Continue),
+            OpCode::Put,
+        );
+
+        // An unsupported opcode should be rejected without discarding the active PUT.
+        send_packet(
+            &mut exec,
+            &mut remote,
+            RequestPacket::new(OpCode::Action, vec![], HeaderSet::new()),
+        );
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::NotImplemented),
+            OpCode::Action,
+        );
+
+        // Completing the PUT should deliver both the original headers/body and the final chunk.
+        send_packet(
+            &mut exec,
+            &mut remote,
+            RequestPacket::new_put_final(HeaderSet::from_header(Header::EndOfBody(vec![4, 5]))),
+        );
+        test_app.set_put_response(Ok(()));
+        let _ = exec.run_until_stalled(&mut server_fut).expect_pending("server active");
+
+        let (rec_data, rec_headers) = test_app.put_data();
+        assert_eq!(rec_data, vec![1, 2, 3, 4, 5]);
+        assert_eq!(rec_headers.get(&HeaderIdentifier::Name), Some(&Header::name("keep.txt")));
+        expect_response(
+            &mut exec,
+            &mut remote,
+            |response| assert_eq!(*response.code(), ResponseCode::Ok),
+            OpCode::PutFinal,
+        );
     }
 }

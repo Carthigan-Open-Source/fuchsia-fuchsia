@@ -66,9 +66,5 @@ if (is_host) {
              "//src/sys/pkg/lib/far/rust:fuchsia-archive",
              "//third_party/rust_crates:tempfile",
            ]
-    visibility = [
-      ":*",
-      "//src/lib/assembly:*",
-    ]
   }
 }

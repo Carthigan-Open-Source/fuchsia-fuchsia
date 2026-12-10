@@ -68,6 +68,8 @@
                         "unlock",
                         "reboot_to_bootloader_started",
                         "reboot_to_bootloader_finished",
+                        "reboot_to_fastboot_started",
+                        "reboot_to_fastboot_finished",
                         "got_variable",
                         "upload_started",
                         "upload_finished",

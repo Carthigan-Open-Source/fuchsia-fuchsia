@@ -7,6 +7,5 @@ group("tests") {
   deps = [
     "parser:tests",
     "template_tests:tests",
-    "validator:tests",
   ]
 }

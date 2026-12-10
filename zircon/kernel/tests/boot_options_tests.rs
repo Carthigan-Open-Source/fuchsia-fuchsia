@@ -14,8 +14,8 @@ mod boot_options_tests {
     use kalloc::Box;
     use unittest::{expect_true, unwrap_ok};
 
-    // SAFETY: This matches the definition in boot_options_tests.cc, where
-    // `ffi::Uninitialized<BootOptions>` is storage for a C++ `BootOptions`,
+    // SAFETY: This matches the declaration in <lib/boot-options/boot-options.h>,
+    // where `ffi::Uninitialized<BootOptions>` is storage for a C++ `BootOptions`,
     // the layout of which the Rust `BootOptions` shares (asserted in
     // `boot_options`).
     unsafe extern "C" {

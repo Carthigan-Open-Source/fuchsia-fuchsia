@@ -70,5 +70,4 @@ rustc_test(
 fx_unittest_package(
     name = "guest_cli_tests",
     unit_tests = [":guest_cli_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )

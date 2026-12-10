@@ -6,10 +6,9 @@ use super::Element;
 use crate::ProtectionInfo;
 use bitfield::bitfield;
 use nom::bytes::streaming::take;
-use nom::combinator::{eof, map};
+use nom::combinator::{complete, map, rest};
 use nom::error::{Error, ErrorKind};
 use nom::number::streaming::{le_u8, le_u16};
-use nom::sequence::terminated;
 use nom::{IResult, Parser};
 use wlan_common::append::{BufferTooSmall, TrackedAppend, VecCursor};
 use wlan_common::ie::{RsnxeOctet1, wpa, write_rsnxe, write_wpa1_ie};
@@ -50,10 +49,6 @@ impl Header {
 
     pub fn new_dot11(data_type: u8, data_len: usize) -> Header {
         Header { type_: TYPE, len: (HDR_OUI_TYPE_LEN + data_len) as u8, data_type, oui: Oui::DOT11 }
-    }
-
-    fn data_len(&self) -> usize {
-        if self.len < 4 { 0 } else { (self.len as usize) - 4 }
     }
 }
 
@@ -136,36 +131,34 @@ pub fn parse(i0: &[u8]) -> IResult<&[u8], Element> {
         return parse_padding(&i0[1..]);
     }
 
-    // Read the KDE Header first.
-    let (i1, hdr) = parse_header(i0)?;
-    let (i2, bytes) = take(hdr.data_len()).parse(i1)?;
+    let (i1, (hdr, bytes)) = split_header_and_body(i0)?;
     match hdr.oui {
         Oui::DOT11 => match hdr.data_type {
             GTK_DATA_TYPE => {
-                let (_, gtk) = parse_gtk(hdr.data_len()).parse(bytes)?;
-                Ok((i2, Element::Gtk(hdr, gtk)))
+                let (_, gtk) = parse_gtk(bytes)?;
+                Ok((i1, Element::Gtk(hdr, gtk)))
             }
             IGTK_DATA_TYPE => {
-                let (_, gtk) = parse_igtk(hdr.data_len()).parse(bytes)?;
-                Ok((i2, Element::Igtk(hdr, gtk)))
+                let (_, igtk) = parse_igtk(bytes)?;
+                Ok((i1, Element::Igtk(hdr, igtk)))
             }
-            _ => Ok((i2, Element::UnsupportedKde(hdr))),
+            _ => Ok((i1, Element::UnsupportedKde(hdr))),
         },
         // The WPA1 IE uses the same vendor IE format as a KDE, so we handle it here as a special
         // case.
         Oui::MSFT if hdr.data_type == wpa::VENDOR_SPECIFIC_TYPE => {
             let (_, wpa) = wpa::from_bytes(&bytes[..])?;
-            Ok((i2, Element::LegacyWpa1(wpa)))
+            Ok((i1, Element::LegacyWpa1(wpa)))
         }
-        _ => Ok((i2, Element::UnsupportedKde(hdr))),
+        _ => Ok((i1, Element::UnsupportedKde(hdr))),
     }
 }
 
-fn parse_header(input: &[u8]) -> IResult<&[u8], Header> {
-    map((le_u8, le_u8, take(3usize), le_u8), |(header_type, length, oui, data_type)| {
-        Header::new(header_type, length, oui, data_type)
-    })
-    .parse(input)
+fn split_header_and_body(input: &[u8]) -> IResult<&[u8], (Header, &[u8])> {
+    let (i1, (header_type, length)) = (le_u8, le_u8).parse(input)?;
+    let (i2, body) = take(length as usize).parse(i1)?;
+    let (data, (oui, data_type)) = complete((take(3usize), le_u8)).parse(body)?;
+    Ok((i2, (Header::new(header_type, length, oui, data_type), data)))
 }
 
 fn parse_padding(input: &[u8]) -> IResult<&[u8], Element> {
@@ -178,30 +171,17 @@ fn parse_padding(input: &[u8]) -> IResult<&[u8], Element> {
     }
 }
 
-fn parse_gtk<'a>(data_len: usize) -> impl Parser<&'a [u8], Output = Gtk, Error = Error<&'a [u8]>> {
-    map(
-        terminated(
-            (
-                map(le_u8::<&'a [u8], Error<_>>, GtkInfo),
-                /* 1 byte reserved */ take(1usize),
-                take(data_len - 2),
-            ),
-            eof,
-        ),
+fn parse_gtk(input: &[u8]) -> IResult<&[u8], Gtk> {
+    complete(map(
+        (map(le_u8, GtkInfo), /* 1 byte reserved */ take(1usize), rest),
         |(info, _reserved, gtk)| Gtk { info, gtk: Vec::from(gtk).into_boxed_slice() },
-    )
+    ))
+    .parse(input)
 }
 
-fn parse_igtk<'a>(
-    data_len: usize,
-) -> impl Parser<&'a [u8], Output = Igtk, Error = Error<&'a [u8]>> {
-    map(
-        terminated(
-            (le_u16::<&'a [u8], Error<_>>, take(IGTK_IPN_LEN), take(data_len - IGTK_FIXED_LEN)),
-            eof,
-        ),
-        |(id, ipn, igtk)| Igtk::new(id, ipn, igtk),
-    )
+fn parse_igtk(input: &[u8]) -> IResult<&[u8], Igtk> {
+    complete(map((le_u16, take(IGTK_IPN_LEN), rest), |(id, ipn, igtk)| Igtk::new(id, ipn, igtk)))
+        .parse(input)
 }
 
 /// KDE Writer to assist with writing key data elements.
@@ -484,5 +464,96 @@ mod tests {
         Writer::new_with(FixedSizedTestBuffer::new(2))
             .write_rsnxe(octet_1)
             .expect_err("expected failure writing RSNXE");
+    }
+
+    #[test]
+    fn test_parse_short_kde_header_rejected() {
+        for len in 1..HDR_OUI_TYPE_LEN as u8 {
+            // Include enough trailing bytes to form a full DOT11 GTK/IGTK header so we verify
+            // parse() respects the declared length rather than reading past it.
+            let gtk_like = [TYPE, len, 0x00, 0x0F, 0xAC, GTK_DATA_TYPE, 0x00, 0x00];
+            assert_matches!(parse(&gtk_like), Err(nom::Err::Error(_)));
+            assert_eq!(extract_elements(&gtk_like).unwrap(), vec![]);
+
+            let igtk_like = [TYPE, len, 0x00, 0x0F, 0xAC, IGTK_DATA_TYPE, 0x00, 0x00];
+            assert_matches!(parse(&igtk_like), Err(nom::Err::Error(_)));
+            assert_eq!(extract_elements(&igtk_like).unwrap(), vec![]);
+
+            // Also reject an unknown OUI when declared length is shorter than OUI + data_type.
+            let unknown_like = [TYPE, len, 0x01, 0x02, 0x03, 0x04];
+            assert_matches!(parse(&unknown_like), Err(nom::Err::Error(_)));
+        }
+    }
+
+    #[test]
+    fn test_parse_truncated_gtk_kde_rejected() {
+        for data_len in 0..GTK_FIXED_LEN {
+            let mut buf =
+                vec![TYPE, (HDR_OUI_TYPE_LEN + data_len) as u8, 0x00, 0x0F, 0xAC, GTK_DATA_TYPE];
+            buf.resize(buf.len() + data_len, 0);
+            assert_matches!(parse(&buf), Err(nom::Err::Error(_)));
+            assert_eq!(extract_elements(&buf).unwrap(), vec![]);
+        }
+    }
+
+    #[test]
+    fn test_parse_empty_gtk_kde() {
+        let buf = [
+            TYPE,
+            (HDR_OUI_TYPE_LEN + GTK_FIXED_LEN) as u8,
+            0x00,
+            0x0F,
+            0xAC,
+            GTK_DATA_TYPE,
+            0x05,
+            0x00,
+        ];
+        let elements = extract_elements(&buf).expect("expected empty GTK KDE to parse");
+        assert_eq!(
+            elements,
+            vec![Element::Gtk(
+                Header { type_: TYPE, len: 6, oui: Oui::DOT11, data_type: GTK_DATA_TYPE },
+                Gtk { info: GtkInfo(0x05), gtk: Box::new([]) },
+            )]
+        );
+    }
+
+    #[test]
+    fn test_parse_truncated_igtk_kde_rejected() {
+        for data_len in 0..IGTK_FIXED_LEN {
+            let mut buf =
+                vec![TYPE, (HDR_OUI_TYPE_LEN + data_len) as u8, 0x00, 0x0F, 0xAC, IGTK_DATA_TYPE];
+            buf.resize(buf.len() + data_len, 0);
+            assert_matches!(parse(&buf), Err(nom::Err::Error(_)));
+            assert_eq!(extract_elements(&buf).unwrap(), vec![]);
+        }
+    }
+
+    #[test]
+    fn test_parse_empty_igtk_kde() {
+        let buf = [
+            TYPE,
+            (HDR_OUI_TYPE_LEN + IGTK_FIXED_LEN) as u8,
+            0x00,
+            0x0F,
+            0xAC,
+            IGTK_DATA_TYPE,
+            0x04,
+            0x00,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+        ];
+        let elements = extract_elements(&buf).expect("expected empty IGTK KDE to parse");
+        assert_eq!(
+            elements,
+            vec![Element::Igtk(
+                Header { type_: TYPE, len: 12, oui: Oui::DOT11, data_type: IGTK_DATA_TYPE },
+                Igtk::new(4, &[1, 2, 3, 4, 5, 6], &[]),
+            )]
+        );
     }
 }

@@ -24,6 +24,7 @@ ffx_plugin(
         "//src/developer/ffx/lib/addr:lib",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/process:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fuchsia-async",
@@ -39,7 +40,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_discover_test",
     crate = ":ffx_target_discover",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:assert_matches",

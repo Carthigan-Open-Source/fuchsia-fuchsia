@@ -72,6 +72,11 @@ source_set("tests") {
     ":shared",
     "//third_party/googletest:gtest",
   ]
+  visibility = [
+    ":*",
+    "//src/developer/debug/debug_agent:*",
+    "//src/developer/debug/zxdb:*",
+  ]
 }
 
 source_set("shared") {
@@ -157,6 +162,7 @@ source_set("shared") {
   } else {
     public += [ "message_loop_poll.h" ]
   }
+  deps = [ "//sdk/lib/stdcompat" ]
   visibility = [ "*" ]
   public_deps = []
   public_deps += [
@@ -165,7 +171,9 @@ source_set("shared") {
     "//src/developer/debug/shared/logging",
     "//src/lib/containers/cpp",
     "//src/lib/fxl",
+    "//src/zircon/lib/zircon",
     "//third_party/re2",
+    "//zircon/system/ulib/fbl",
   ]
   if (is_fuchsia) {
     public_deps += [
@@ -177,5 +185,8 @@ source_set("shared") {
       "//sdk/lib/fit",
       "//zircon/system/ulib/zx",
     ]
+  } else {
+    public_deps += [ "//zircon/system/public" ]
   }
+  check_includes_strict = false
 }

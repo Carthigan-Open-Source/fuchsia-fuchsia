@@ -4,10 +4,13 @@
 
 #include <fcntl.h>
 #include <grp.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
@@ -438,5 +441,163 @@ INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, SetTimeOfDayTest, ::testing::Bool(),
                          [](const ::testing::TestParamInfo<bool>& info) {
                            return info.param ? "Allowed" : "Denied";
                          });
+
+/// `chown()` checks owner and group DAC permissions before falling back to audited `CAP_CHOWN`.
+TEST(CapabilitiesTest, ChownAuditsCapChownOnlyWhenNeeded) {
+  auto test_file = ScopedTempFDWithLabel(kFsetidFileLabel);
+  ASSERT_THAT(fchown(test_file.fd(), 0, 1), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // File owner specifying the file's existing UID/GID (even without membership in that group) or
+  // changing GID to a group they belong to succeeds without checking `CAP_CHOWN`, while changing
+  // GID to a non-member group requires `CAP_CHOWN` and emits a `chown` denial.
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([&] {
+    ASSERT_THAT(setgroups(0, nullptr), SyscallSucceeds());
+    ASSERT_THAT(WriteTaskAttr("current", "test_u:test_r:test_capabilities_deny_chown_t:s0"),
+                SyscallResultIsOk());
+    EXPECT_THAT(fchown(test_file.fd(), 0, 1), SyscallSucceeds());
+    EXPECT_THAT(fchown(test_file.fd(), -1, 0), SyscallSucceeds());
+    EXPECT_THAT(fchown(test_file.fd(), -1, 2), SyscallFailsWithErrno(EPERM));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Changing the owner requires `CAP_CHOWN`; denying it fails with `EPERM` and emits a `chown`
+  // denial (verified by audit expectations).
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 1, -1), SyscallFailsWithErrno(EPERM));
+  }));
+
+  // With `capability { chown }` granted, changing the owner succeeds.
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_allow_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 1, -1), SyscallSucceeds());
+  }));
+
+  // On an ordinary (non-SUID/SGID) file owned by UID 1, a non-owner can call `fchown(-1, -1)`
+  // without `CAP_CHOWN` or `CAP_FOWNER`, and can change UID with only `CAP_CHOWN` (no `CAP_FOWNER`
+  // check or denial).
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallSucceeds());
+  }));
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_allow_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallSucceeds());
+  }));
+}
+
+/// Clearing `S_ISUID` during `chown()` by a non-owner checks and audits `CAP_FOWNER` rather than
+/// `CAP_CHOWN`.
+TEST(CapabilitiesTest, ChownSuidFileAuditsCapFowner) {
+  auto test_file = ScopedTempFDWithLabel(kFsetidFileLabel);
+  ASSERT_THAT(fchown(test_file.fd(), 1, 0), SyscallSucceeds());
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | S_IRWXU), SyscallSucceeds());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+
+  // Without either `CAP_CHOWN` or `CAP_FOWNER`, specifying an explicit UID fails on `CAP_CHOWN`
+  // first (emitting only a `chown` denial).
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallFailsWithErrno(EPERM));
+  }));
+
+  // `CAP_CHOWN` alone is insufficient for a non-owner to clear `S_ISUID`, for both `(-1, -1)` and
+  // an explicit UID change; both fail with `EPERM` and emit an `fowner` denial.
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_allow_chown_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallFailsWithErrno(EPERM));
+  }));
+
+  struct stat st{};
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_uid, 1u);
+  EXPECT_NE(st.st_mode & S_ISUID, 0u);
+
+  // `CAP_FOWNER` alone fails when specifying an explicit UID with `EPERM` (emitting a `chown`
+  // denial), but allows `chown(-1, -1)` and clears `S_ISUID`.
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_allow_fowner_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 1, -1), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(fchown(test_file.fd(), -1, -1), SyscallSucceeds());
+  }));
+
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_uid, 1u);
+  EXPECT_EQ(st.st_mode & S_ISUID, 0u);
+
+  // With both `CAP_CHOWN` and `CAP_FOWNER`, changing the owner of a SUID file succeeds and clears
+  // `S_ISUID`.
+  ASSERT_THAT(fchmod(test_file.fd(), S_ISUID | S_IRWXU), SyscallSucceeds());
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_allow_chown_and_fowner_t:s0", [&] {
+    EXPECT_THAT(fchown(test_file.fd(), 2, -1), SyscallSucceeds());
+  }));
+
+  ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_uid, 2u);
+  EXPECT_EQ(st.st_mode & S_ISUID, 0u);
+}
+
+class MremapLockedIpcLockTest : public ::testing::TestWithParam<bool> {};
+
+/// When growing a locked mapping exceeds `RLIMIT_MEMLOCK`, `mremap()` checks `CAP_IPC_LOCK`
+/// (SELinux `capability { ipc_lock }`), succeeding when allowed and failing with `EAGAIN` when
+/// denied.
+TEST_P(MremapLockedIpcLockTest, ExceedsRlimit) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const bool allowed = GetParam();
+  const char* domain = allowed ? "test_u:test_r:test_capabilities_allow_ipc_lock_t:s0"
+                               : "test_u:test_r:test_capabilities_deny_ipc_lock_t:s0";
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  ASSERT_TRUE(RunSubprocessAs(domain, [allowed, page_size] {
+    struct rlimit rlim;
+    ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    ASSERT_GE(rlim.rlim_max, page_size);
+    rlim.rlim_cur = page_size;
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(mapping->mapping(), page_size), SyscallSucceeds());
+
+    void* remapped = mremap(mapping->mapping(), page_size, 2 * page_size, MREMAP_MAYMOVE);
+    if (allowed) {
+      ASSERT_NE(remapped, MAP_FAILED) << strerror(errno);
+      EXPECT_THAT(munmap(remapped, 2 * page_size), SyscallSucceeds());
+    } else {
+      EXPECT_EQ(remapped, MAP_FAILED);
+      EXPECT_EQ(errno, EAGAIN);
+    }
+  }));
+}
+
+INSTANTIATE_TEST_SUITE_P(CapabilitiesTest, MremapLockedIpcLockTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Allowed" : "Denied";
+                         });
+
+// Growing a locked mapping within `RLIMIT_MEMLOCK` succeeds even when SELinux denies
+// `capability { ipc_lock }`. Because Linux checks `CAP_IPC_LOCK` before falling back to
+// `RLIMIT_MEMLOCK` in `mremap(2)`, Linux still emits an `ipc_lock` audit denial when the task
+// holds `CAP_IPC_LOCK` in its effective capability set.
+TEST(CapabilitiesTest, MremapLockedWithinRlimitSucceedsWithoutIpcLock) {
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+  ASSERT_TRUE(RunSubprocessAs("test_u:test_r:test_capabilities_deny_ipc_lock_t:s0", [page_size] {
+    struct rlimit rlim;
+    ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+    ASSERT_GE(rlim.rlim_max, 2 * page_size);
+    rlim.rlim_cur = 2 * page_size;
+    ASSERT_THAT(setrlimit(RLIMIT_MEMLOCK, &rlim), SyscallSucceeds());
+
+    auto mapping = test_helper::ScopedMMap::MMapAnon(page_size);
+    ASSERT_THAT(mapping, SyscallResultIsOk());
+    ASSERT_THAT(mlock(mapping->mapping(), page_size), SyscallSucceeds());
+
+    void* remapped = mremap(mapping->mapping(), page_size, 2 * page_size, MREMAP_MAYMOVE);
+    ASSERT_NE(remapped, MAP_FAILED) << strerror(errno);
+    EXPECT_THAT(munmap(remapped, 2 * page_size), SyscallSucceeds());
+  }));
+}
 
 }  // namespace

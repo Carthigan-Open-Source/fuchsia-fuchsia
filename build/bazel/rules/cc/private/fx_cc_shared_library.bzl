@@ -6,13 +6,10 @@
 
 load(
     "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
     "TRANSITIVE_FEATURES_ATTRS",
 )
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load(
-    "//build/bazel/rules/cc:instrumentation.bzl",
-    "CC_INSTRUMENTATION_ATTRS",
-)
 load(
     "//build/bazel/rules/cc:shared_library.bzl",
     "shared_library_gn_outputs",
@@ -41,6 +38,7 @@ def _fx_cc_shared_library_common_impl(
         deprecation,
         disable_build_flags,
         disable_instrumentation,
+        exclude_toolchain_tags,
         features,
         transitive_features,
         tags,
@@ -49,11 +47,11 @@ def _fx_cc_shared_library_common_impl(
         toolchains,
         **kwargs):
     """Shared implementation for `fx_cc_shared_library()` and `fx_cc_shared_library_no_import()`."""
-    if disable_instrumentation:
+    if disable_instrumentation or exclude_toolchain_tags:
         # TODO(https://fxbug.dev/592686226): Support `disable_instrumentation = True`
-        # once it is also propagated to `{name}.cc_library` (or `fx_cc_library()`
-        # supports it).
-        fail("`disable_instrumentation = True` is not yet supported on `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()`.")
+        # and `exclude_toolchain_tags` once they are also propagated to
+        # `{name}.cc_library` (or `fx_cc_library()` supports them).
+        fail("`disable_instrumentation` and `exclude_toolchain_tags` are not yet supported on `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()`.")
 
     if import_built_shared_library and transitive_features:
         # TODO(https://fxbug.dev/592685302): Support `transitive_features` on
@@ -68,6 +66,7 @@ def _fx_cc_shared_library_common_impl(
     shared_lib_name, _ = get_shared_library_name_and_soname(
         target_name = name,
         shared_lib_name = shared_lib_name,
+        supports_shared_lib_name = True,
     )
 
     cc_library_name = name + ".cc_library"
@@ -133,6 +132,7 @@ def _fx_cc_shared_library_common_impl(
         deprecation = cc_shared_library_deprecation,
         disable_build_flags = disable_build_flags,
         disable_instrumentation = disable_instrumentation,
+        exclude_toolchain_tags = exclude_toolchain_tags,
         features = features,
         transitive_features = cc_shared_library_transitive_features,
         tags = cc_shared_library_tags,
@@ -158,7 +158,7 @@ def _fx_cc_shared_library_common_impl(
 
         if allow_use_in_gn:
             shared_library_gn_outputs(
-                name = name + "_gn_outputs",
+                name = name + ".gn_outputs",
                 shared_library = ":" + cc_shared_library_name,
                 deprecation = deprecation,
                 tags = tags,
@@ -171,10 +171,12 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
     "shared_lib_name": attr.string(
         doc = """The name of the output shared library file (including extension) and default `DT_SONAME`.
 
-        Defaults to `name` if it ends with `.so` or contains `.so.`, and
-        `lib<name>.so` otherwise. Unlike `@rules_cc`'s `cc_shared_library()`,
-        `-Wl,-soname=<soname>` is automatically passed using the basename
-        of `shared_lib_name`.
+        Defaults to `name` verbatim (without prepending `lib`) if it ends
+        with `.so` or contains `.so.`, and `lib<name>.so` otherwise. When
+        omitted, `name` must not start with `lib` unless it ends with `.so` or
+        contains `.so.` (which would otherwise produce `liblib...`). Unlike
+        `@rules_cc`'s `cc_shared_library()`, `-Wl,-soname=<soname>` is
+        automatically passed using the basename of `shared_lib_name`.
 
         Warning: Any `-Wl,-soname=...` flag in `user_link_flags` or
         `build_flags` will override this default `DT_SONAME` without
@@ -204,7 +206,7 @@ _FX_CC_SHARED_LIBRARY_COMMON_ATTRS = {
     "linkstatic": None,
     # `BUILD_FLAGS_CC_MACRO_ATTRS` attributes are already inherited from
     # `fx_cc_library()`.
-} | CC_INSTRUMENTATION_ATTRS | TRANSITIVE_FEATURES_ATTRS
+} | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | TRANSITIVE_FEATURES_ATTRS
 
 def _fx_cc_shared_library_no_import_impl(name, visibility, **kwargs):
     """Implementation for the fx_cc_shared_library_no_import() macro."""
@@ -293,7 +295,7 @@ fx_cc_shared_library = macro(
         built `.so` in `DefaultInfo.files`, transitive runtime shared libraries
         in `DefaultInfo.default_runfiles`, and headers and dynamic link inputs
         in `CcInfo`.
-      * `{name}_gn_outputs` (when `allow_use_in_gn = True`): a
+      * `{name}.gn_outputs` (when `allow_use_in_gn = True`): a
         `shared_library_gn_outputs()` target exposing the stripped `.so`,
         unstripped `.so`, link stub, and `.ifs` file for `bazel_shared_library()`
         in GN.
@@ -344,7 +346,7 @@ fx_cc_shared_library = macro(
     inherit_attrs = fx_cc_library,
     attrs = _FX_CC_SHARED_LIBRARY_COMMON_ATTRS | {
         "allow_use_in_gn": attr.bool(
-            doc = """If `True`, also defines `{name}_gn_outputs` via
+            doc = """If `True`, also defines `{name}.gn_outputs` via
             `shared_library_gn_outputs()` so the Bazel-built shared library can
             be imported into GN with `bazel_shared_library()`.
             """,

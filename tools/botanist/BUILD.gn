@@ -69,16 +69,9 @@ if (is_host) {
 }
 if (is_host) {
   go_library("repo") {
-    sources = [
-      "repo/config.go",
-      "repo/repo.go",
-    ]
+    sources = [ "repo/config.go" ]
     visibility = [ "//*" ]
-    deps = [
-      "//src/sys/pkg/lib/repo",
-      "//third_party/golibs:github.com/theupdateframework/go-tuf",
-      "//third_party/golibs:github.com/theupdateframework/go-tuf/data",
-    ]
+    deps = [ "//src/sys/pkg/lib/repo" ]
   }
 }
 if (is_host) {
@@ -140,23 +133,12 @@ if (is_host) {
       "pkg_test.go",
     ]
     embed = [ ":botanist_lib" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }
 if (is_host) {
   go_test("botanist_repo_tests") {
-    sources = [
-      "repo/config_test.go",
-      "repo/repo_test.go",
-    ]
+    sources = [ "repo/config_test.go" ]
     embed = [ ":repo" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }
 if (is_host) {
@@ -172,10 +154,6 @@ if (is_host) {
       "targets/target_test.go",
     ]
     embed = [ ":targets" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

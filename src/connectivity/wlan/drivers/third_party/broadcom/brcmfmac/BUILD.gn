@@ -122,6 +122,7 @@ source_set("core") {
     "utils.cc",
     "wlan_interface.cc",
     "wlan_interface.h",
+    "wme_rx_err_backoff.cc",
   ]
   public = [
     "bcdc.h",
@@ -148,6 +149,7 @@ source_set("core") {
     "soc.h",
     "stats.h",
     "wlan_interface.h",
+    "wme_rx_err_backoff.h",
   ]
   deps = [
     "//sdk/lib/async",

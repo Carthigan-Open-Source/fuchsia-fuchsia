@@ -7,6 +7,7 @@ use arbitrary::Arbitrary;
 #[cfg(test)]
 use fidl_fuchsia_wlan_internal as fidl_internal;
 use fidl_fuchsia_wlan_policy as fidl_policy;
+use fidl_fuchsia_wlan_sme as fidl_sme;
 use fuchsia_async as fasync;
 use log::info;
 use std::cmp::Reverse;
@@ -154,6 +155,9 @@ pub struct PastConnectionData {
     pub connection_uptime: zx::MonotonicDuration,
     /// Cause of disconnect or failure to connect
     pub disconnect_reason: client_types::DisconnectReason,
+    /// What SME reported as the source of the disconnect. None if the connection ended without a
+    /// disconnect from SME, as when roaming to another BSS.
+    pub disconnect_source: Option<fidl_sme::DisconnectSource>,
     /// Final signal strength measure before disconnect
     pub signal_at_disconnect: client_types::Signal,
     /// Average phy rate over connection duration
@@ -166,6 +170,7 @@ impl PastConnectionData {
         disconnect_time: fasync::MonotonicInstant,
         connection_uptime: zx::MonotonicDuration,
         disconnect_reason: client_types::DisconnectReason,
+        disconnect_source: Option<fidl_sme::DisconnectSource>,
         signal_at_disconnect: client_types::Signal,
         average_tx_rate: u32,
     ) -> Self {
@@ -174,6 +179,7 @@ impl PastConnectionData {
             disconnect_time,
             connection_uptime,
             disconnect_reason,
+            disconnect_source,
             signal_at_disconnect,
             average_tx_rate,
         }

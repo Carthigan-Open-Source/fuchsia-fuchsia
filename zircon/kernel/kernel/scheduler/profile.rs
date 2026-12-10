@@ -352,7 +352,7 @@ pub struct EffectiveProfile {
     /// arbitrary and reading them is not allowed.
     ///
     /// Negative weight values indicate a deadline profile; see
-    /// `K_MAX_DEADLINE_WEIGHT` and `K_MAX_DIAGNOSTIC_WEIGHT`.
+    /// `K_MAX_DEADLINE_WEIGHT`.
     pub weight: SchedWeight,
     pub capacity_ns: SchedCompactDuration,
     pub deadline_ns: SchedCompactDuration,
@@ -492,6 +492,61 @@ impl EffectiveProfile {
         #[cfg(scheduler_extra_invariant_validation)]
         {
             self.dirty_flags |= Self::DIRTY_FLAG_INHERITED_DIRTY;
+        }
+    }
+
+    /// Sets `flag` in `dirty_flags` through a raw pointer without forming `&mut Self`, for use
+    /// when only the thread's lock is held and another CPU holding the owning scheduler's
+    /// `queue_lock_` may concurrently read the profile parameters.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    unsafe fn mark_dirty_raw(this: *mut Self, flag: u32) {
+        #[cfg(scheduler_extra_invariant_validation)]
+        {
+            // SAFETY: By the caller's contract, no other reader or writer of `dirty_flags` runs
+            // concurrently, and projecting only `dirty_flags` avoids aliasing concurrent
+            // `queue_lock_` raw-pointer reads of the remaining `EffectiveProfile` fields.
+            unsafe {
+                let flags = &raw mut (*this).dirty_flags;
+                flags.write(flags.read() | flag);
+            }
+        }
+        #[cfg(not(scheduler_extra_invariant_validation))]
+        let _ = (this, flag);
+    }
+
+    /// Marks the base profile dirty through a raw pointer without forming `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    pub unsafe fn mark_base_profile_changed_raw(this: *mut Self) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            Self::mark_dirty_raw(this, Self::DIRTY_FLAG_BASE_DIRTY);
+        }
+    }
+
+    /// Marks the inherited profile dirty through a raw pointer without forming `&mut Self`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively. If the thread is blocked in a wait queue, that wait queue's lock must also
+    /// be held, since wait queue ordering hooks form `&EffectiveProfile` under the queue lock.
+    #[inline]
+    pub unsafe fn mark_inherited_profile_changed_raw(this: *mut Self) {
+        // SAFETY: Forwarded from the caller.
+        unsafe {
+            Self::mark_dirty_raw(this, Self::DIRTY_FLAG_INHERITED_DIRTY);
         }
     }
 
@@ -747,17 +802,10 @@ impl SchedulerState {
 /// not be accessed.
 pub const K_MIN_FAIR_WEIGHT: SchedWeight = SchedWeight::from_raw(0);
 
-/// Weight values in the range (-10,001, -1] indicate a deadline profile that
-/// has not been memoized into a packed diagnostic value. The internal values
-/// of the deadline parameters are valid. Directly reading the weight is not
-/// allowed.
+/// Sentinel negative weight value indicating a deadline profile. The internal
+/// values of the deadline parameters are valid. Directly reading the weight is
+/// not allowed.
 pub const K_MAX_DEADLINE_WEIGHT: SchedWeight = SchedWeight::from_raw(-1);
-
-/// Weight values less than or equal to -10,001 indicate a deadline profile
-/// that has been memoized into a packed diagnostic value. The internal
-/// values of the deadline parameters are valid. Directly reading the weight
-/// is not allowed.
-pub const K_MAX_DIAGNOSTIC_WEIGHT: SchedWeight = SchedWeight::from_raw(-10_001);
 
 impl Default for EffectiveProfile {
     #[inline]
@@ -832,35 +880,37 @@ impl EffectiveProfile {
         self.utilization = utilization;
     }
 
-    /// Returns a signed 32-bit diagnostic value representing the effective
-    /// profile state. Returns either the positive weight or the negative packed
-    /// version of the deadline parameters. Memoizes the packed deadline
-    /// parameters in a reserved range of the weight to avoid unnecessary
-    /// overhead during context switches when parameters remain constant.
+    /// Returns a signed 32-bit diagnostic value representing the effective profile state: the
+    /// non-negative fair weight, the FIFO tier, or the negative packed deadline parameters
+    /// computed on demand.
     ///
-    /// The packed deadline parameter format renders in decimal as -CCCCDDDD,
-    /// where CCCC is the capacity and DDDD is the relative deadline (period),
-    /// with a precision of 10us. This is useful for visualization in Perfetto,
-    /// which only supports 32-bit signed priority values.
-    pub fn get_weight_or_packed_deadline_params(&mut self) -> i32 {
-        if self.is_fair() {
-            return self.weight.raw_value() as i32;
+    /// The packed deadline parameter format renders in decimal as `-CCCCDDDD`, where `CCCC` is the
+    /// capacity and `DDDD` is the relative deadline (period), with a precision of 10us. This is
+    /// useful for visualization in Perfetto, which only supports 32-bit signed priority values.
+    ///
+    /// Reads `discipline` (and the corresponding active field) by value through `this` without
+    /// forming a reference to `Self` or mutating `weight`, for use in trace hooks where
+    /// `queue_lock_` may not be held.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid `EffectiveProfile` whose owning thread's lock is held
+    /// exclusively (preventing concurrent writes to `discipline`, `weight`, `fifo_tier`,
+    /// `capacity_ns`, and `deadline_ns`).
+    pub unsafe fn get_weight_or_packed_deadline_params_raw(this: *const Self) -> i32 {
+        // SAFETY: `this` is valid and its fields are stable under the owning thread's lock;
+        // reading fields by value through the raw pointer forms no reference to `Self`.
+        match unsafe { Self::discipline_raw(this) } {
+            SchedDiscipline::Fair => unsafe { (*this).weight }.raw_value() as i32,
+            SchedDiscipline::Fifo => unsafe { (*this).fifo_tier },
+            SchedDiscipline::Deadline => {
+                let (capacity_ns, deadline_ns) =
+                    unsafe { ((*this).capacity_ns, (*this).deadline_ns) };
+                let clamped_scaled_capacity = (capacity_ns.raw_value() / 10_000).clamp(1, 9_999);
+                let clamped_scaled_deadline = (deadline_ns.raw_value() / 10_000).clamp(1, 9_999);
+                -((clamped_scaled_capacity * 10_000) + clamped_scaled_deadline)
+            }
         }
-        if self.is_fifo() {
-            return self.fifo_tier;
-        }
-
-        if self.weight <= K_MAX_DIAGNOSTIC_WEIGHT {
-            return self.weight.raw_value() as i32;
-        }
-
-        let clamped_scaled_capacity = (self.capacity_ns.raw_value() / 10_000).clamp(1, 9_999);
-        let clamped_scaled_deadline = (self.deadline_ns.raw_value() / 10_000).clamp(1, 9_999);
-
-        let diagnostic_value = -((clamped_scaled_capacity * 10_000) + clamped_scaled_deadline);
-        self.weight = SchedWeight::from_raw(diagnostic_value as i64);
-
-        diagnostic_value
     }
 
     /// Recomputes `self` from `bp` and `ipv`.
@@ -919,12 +969,6 @@ impl EffectiveProfile {
 }
 
 impl SchedulerState {
-    /// This value requires the thread's lock to be held, since it may need to
-    /// memoize the packed deadline parameters.
-    pub fn get_weight_or_packed_deadline_params(&mut self) -> i32 {
-        self.effective_profile.get_weight_or_packed_deadline_params()
-    }
-
     /// Converts from kernel priority value in the interval [0, 31] to weight in
     /// the interval (0.0, 1.0]. See the definition of `SchedWeight` for an
     /// explanation of the weight distribution.

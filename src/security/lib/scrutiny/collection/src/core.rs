@@ -9,7 +9,6 @@ use fuchsia_merkle::Hash;
 use fuchsia_url::fuchsia_pkg::AbsolutePackageUrl;
 use fuchsia_url::{PackageName, PackageVariant};
 use serde::{Deserialize, Serialize};
-use std::cmp::{Ord, Ordering, PartialOrd};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -99,33 +98,6 @@ impl Package {
         url.name() == &self.name
             && (url.variant().is_none() || url.variant() == self.variant.as_ref())
             && (url.hash().is_none() || url.hash() == Some(self.merkle))
-    }
-}
-
-// Define a zero-copy type that encapsulates "URL part" of `Package` and use it
-// for ordering `Package` instances.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
-struct PackageUrlPart<'a> {
-    name: &'a PackageName,
-    variant: &'a Option<PackageVariant>,
-    merkle: &'a Hash,
-}
-
-impl<'a> From<&'a Package> for PackageUrlPart<'a> {
-    fn from(package: &'a Package) -> Self {
-        PackageUrlPart { name: &package.name, variant: &package.variant, merkle: &package.merkle }
-    }
-}
-
-impl PartialOrd<Package> for Package {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Package {
-    fn cmp(&self, other: &Self) -> Ordering {
-        PackageUrlPart::from(self).cmp(&PackageUrlPart::from(other))
     }
 }
 

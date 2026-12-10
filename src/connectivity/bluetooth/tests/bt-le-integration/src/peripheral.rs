@@ -8,7 +8,8 @@ use fidl::endpoints::{Proxy, ServerEnd, create_endpoints};
 use fidl_fuchsia_bluetooth::{ConnectionRole, Uuid};
 use fidl_fuchsia_bluetooth_le::{
     AdvertisingData as LEAdvertisingData, AdvertisingHandleMarker, AdvertisingModeHint,
-    AdvertisingParameters, PeripheralStartAdvertisingResult as AdvertisingResult,
+    AdvertisingParameters, ConnectionOptions,
+    PeripheralStartAdvertisingResult as AdvertisingResult,
 };
 use fidl_fuchsia_hardware_bluetooth::{
     AdvertisingData, ConnectionState, EmulatorProxy, LegacyAdvertisingType, PeerParameters,
@@ -67,7 +68,6 @@ fn default_parameters() -> AdvertisingParameters {
         data: None,
         scan_response: None,
         mode_hint: None,
-        connectable: None,
         connection_options: None,
         ..Default::default()
     }
@@ -162,7 +162,7 @@ async fn test_update_advertising(harness: PeripheralHarness) {
 
     // Call `start_advertising` again with new parameters.
     let mut params = default_parameters();
-    params.connectable = Some(true);
+    params.connection_options = Some(ConnectionOptions::default());
     let (_handle2, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");
@@ -188,7 +188,7 @@ async fn test_update_advertising(harness: PeripheralHarness) {
 #[test_harness::run_singlethreaded_test]
 async fn test_advertising_type_adv_nonconn_ind(harness: PeripheralHarness) {
     // Non-connectable
-    let params = AdvertisingParameters { connectable: Some(false), ..default_parameters() };
+    let params = AdvertisingParameters { connection_options: None, ..default_parameters() };
     let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");
@@ -204,7 +204,10 @@ async fn test_advertising_type_adv_nonconn_ind(harness: PeripheralHarness) {
 #[test_harness::run_singlethreaded_test]
 async fn test_advertising_type_adv_ind_connectable(harness: PeripheralHarness) {
     // Connectable
-    let params = AdvertisingParameters { connectable: Some(true), ..default_parameters() };
+    let params = AdvertisingParameters {
+        connection_options: Some(ConnectionOptions::default()),
+        ..default_parameters()
+    };
     let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");
@@ -221,7 +224,7 @@ async fn test_advertising_type_adv_ind_connectable(harness: PeripheralHarness) {
 async fn test_advertising_type_adv_scan_ind(harness: PeripheralHarness) {
     // Scannable
     let params = AdvertisingParameters {
-        connectable: Some(false),
+        connection_options: None,
         scan_response: Some(LEAdvertisingData {
             name: Some("hello".to_string()),
             ..empty_advertising_data()
@@ -244,7 +247,7 @@ async fn test_advertising_type_adv_scan_ind(harness: PeripheralHarness) {
 async fn test_advertising_type_adv_ind_connectable_scannable(harness: PeripheralHarness) {
     // Connectable and scannable
     let params = AdvertisingParameters {
-        connectable: Some(true),
+        connection_options: Some(ConnectionOptions::default()),
         scan_response: Some(LEAdvertisingData {
             name: Some("hello".to_string()),
             ..empty_advertising_data()
@@ -267,7 +270,7 @@ async fn test_advertising_type_adv_ind_connectable_scannable(harness: Peripheral
 async fn test_advertising_modes(harness: PeripheralHarness) {
     // Very fast advertising interval (<= 60 ms), only supported for connectable advertising.
     let params = AdvertisingParameters {
-        connectable: Some(true),
+        connection_options: Some(ConnectionOptions::default()),
         mode_hint: Some(AdvertisingModeHint::VeryFast),
         ..default_parameters()
     };
@@ -434,7 +437,7 @@ async fn test_receive_connection(harness: PeripheralHarness) {
     let (handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
-    params.connectable = Some(true);
+    params.connection_options = Some(ConnectionOptions::default());
 
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");
@@ -511,7 +514,7 @@ async fn test_drop_connection(harness: PeripheralHarness) {
     let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
-    params.connectable = Some(true);
+    params.connection_options = Some(ConnectionOptions::default());
 
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");
@@ -554,7 +557,7 @@ async fn test_connection_handle_closes_on_disconnect(harness: PeripheralHarness)
     let (_handle, handle_remote) = create_endpoints::<AdvertisingHandleMarker>();
 
     let mut params = default_parameters();
-    params.connectable = Some(true);
+    params.connection_options = Some(ConnectionOptions::default());
 
     let result = start_advertising(&harness, params, handle_remote).await.unwrap();
     result.expect("failed to start advertising");

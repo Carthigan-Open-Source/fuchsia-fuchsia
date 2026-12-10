@@ -3,3 +3,8 @@
 # found in the LICENSE file.
 
 package(default_applicable_licenses = ["//:license"])
+
+exports_files(
+    ["lean_env_audit.lean"],
+    visibility = ["//build/vx:__subpackages__"],
+)

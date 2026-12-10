@@ -6,6 +6,11 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["include/lib/magma/magma.h"],
+    visibility = ["//src/graphics/magma/tests/codegen:__pkg__"],
+)
+
 fx_cc_library(
     name = "magma_headers",
     hdrs = [

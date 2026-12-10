@@ -395,7 +395,7 @@ impl RuleKey {
     /// Hashes this [`RuleKey`].
     #[inline(always)]
     fn hash(&self) -> u64 {
-        rapidhash::rapidhash(self.as_bytes())
+        rapidhash::v3::rapidhash_v3(self.as_bytes())
     }
 
     /// Constructs a [`BinaryAccessVectorRuleHeader`] for this [`RuleKey`], [`RuleKind`], and enabled flag.

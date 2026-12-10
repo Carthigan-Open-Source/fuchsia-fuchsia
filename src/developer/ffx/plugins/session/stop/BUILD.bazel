@@ -32,7 +32,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_session_stop_test",
     crate = ":ffx_session_stop",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

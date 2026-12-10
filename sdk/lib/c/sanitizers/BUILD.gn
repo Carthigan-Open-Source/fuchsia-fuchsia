@@ -13,14 +13,9 @@ if (zircon_toolchain != false) {
       "__sanitizer_fast_backtrace.cc",
       "__sanitizer_fill_shadow.cc",
       "__sanitizer_shadow_bounds.cc",
-      "asan-stubs.c",
       "hooks.cc",
-      "hwasan-stubs.cc",
       "safestack.cc",
-      "ubsan-stubs.cc",
     ]
-
-    configs = [ "//build/config:Wno-missing-declarations" ]
 
     libc_deps = [
       ":backtrace",
@@ -35,6 +30,76 @@ if (zircon_toolchain != false) {
       "//zircon/system/ulib/zx",
       "//zircon/third_party/ulib/musl:musl_internal",
     ]
+  }
+
+  # ASan and HWASan instrumentation turns memcpy, memmove, and memset calls
+  # (both explicit calls and those the compiler generates implicitly) into
+  # calls to __asan_* or __hwasan_* functions, which the sanitizer runtime DSO
+  # defines.  As with all the stubs in *-stubs.{c,cc}, every symbol the legacy
+  # libc.so's own instrumented code refers to needs a definition in libc.so
+  # itself.  These definitions just use libc's uninstrumented implementations.
+  #
+  # Once the dynamic linker has loaded the runtime DSO (a DT_NEEDED dependency
+  # of libc.so), it moves libc.so to the end of the symbol search order and
+  # relocates libc.so again.  So the runtime DSO's definitions take precedence
+  # and libc.so's own PLT entries for these symbols get redirected there.
+  #
+  # Symbol assignments in linker scripts always define STB_GLOBAL symbols,
+  # unlike the STB_WEAK definitions of all the other stubs.  That's harmless
+  # here because libc.so is last in the dynamic linker's search order, so the
+  # first STB_GLOBAL definition it finds is the runtime DSO's.  Other modules
+  # never link against these definitions, because they link against the
+  # libc.so link stub generated from libc.ifs, which has no such symbols.
+  musl_mem_aliases = []
+  foreach(sanitizer,
+          [
+            "asan",
+            "hwasan",
+          ]) {
+    if (toolchain_variant.tags + [ sanitizer ] - [ sanitizer ] !=
+        toolchain_variant.tags) {
+      foreach(func,
+              [
+                "memcpy",
+                "memmove",
+                "memset",
+              ]) {
+        musl_mem_aliases += [ "__${sanitizer}_$func = __unsanitized_$func;" ]
+      }
+    }
+  }
+
+  if (musl_mem_aliases != []) {
+    generated_file("musl-mem-aliases.ld") {
+      visibility = [ ":musl-glue" ]
+      outputs = [ "$target_gen_dir/$target_name" ]
+      output_conversion = "list lines"
+      contents = musl_mem_aliases
+    }
+  }
+
+  # This is linked only into the legacy libc.so, which needs it because that
+  # libc.so is also the dynamic linker and so must relocate itself before the
+  # sanitizer runtime DSO has been loaded.  In sanitizer variants, this
+  # provides stub definitions for everything in the sanitizer runtime that
+  # libc's own instrumented code refers to.  The new libc doesn't need any of
+  # this, since the sanitizer runtime DSO is always loaded and relocated before
+  # any of its code runs.  Nor does the static libc.a, since the sanitizer
+  # runtime is always linked in alongside it.  See the *-stubs.* files for
+  # details.
+  source_set("musl-glue") {
+    visibility = [ "..:libc.so" ]
+
+    sources = [
+      "asan-stubs.c",
+      "hwasan-stubs.cc",
+      "ubsan-stubs.cc",
+    ]
+
+    deps = [
+      "//zircon/system/ulib/zircon-internal",
+      "//zircon/third_party/ulib/musl:musl_internal",
+    ]
 
     # There is no '#if __has_feature(coverage)', so this has to be excluded
     # from the build entirely when not in use.  Each variant that includes
@@ -42,7 +107,15 @@ if (zircon_toolchain != false) {
     # "sancov" tag so this code can detect it.
     if (toolchain_variant.tags + [ "sancov" ] - [ "sancov" ] !=
         toolchain_variant.tags) {
-      libc_deps += [ ":sancov-stubs" ]
+      deps += [ ":musl-sancov-stubs" ]
+    }
+
+    # In a source_set(), libs just propagate to the linking target that depends
+    # on it.  This input linker script must not be used in the link of any
+    # other libc (or test) target.
+    if (musl_mem_aliases != []) {
+      deps += [ ":musl-mem-aliases.ld" ]
+      libs = get_target_outputs(":musl-mem-aliases.ld")
     }
   }
 
@@ -63,10 +136,11 @@ if (zircon_toolchain != false) {
 
   # This code is only needed when compiling for sancov, but the file itself
   # must be compiled without instrumentation of any kind.
-  libc_source_set("sancov-stubs") {
+  source_set("musl-sancov-stubs") {
     visibility = [ ":*" ]
     sources = [ "sancov-stubs.cc" ]
-    configs = [ "//build/config/sanitizers:no_sanitizers" ]
+    configs += [ "//build/config/sanitizers:no_sanitizers" ]
+    deps = [ "//zircon/system/ulib/zircon-internal" ]
   }
 }
 

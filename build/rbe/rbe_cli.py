@@ -23,6 +23,7 @@ from build.rbe import (
     rbe_settings,
     reclient_e2e,
 )
+from build.resultstore import rs_profile
 
 _FUCHSIA_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
 _CHECK_RUNT_RELPATH = pathlib.Path(
@@ -30,8 +31,6 @@ _CHECK_RUNT_RELPATH = pathlib.Path(
 )
 _REPROXY_LOGS_RELPATH = pathlib.Path("out/.reproxy_logs")
 _FX_BUILD_DIR_FILE = pathlib.Path(".fx-build-dir")
-
-_DISABLED_RS_VALUES: frozenset[str] = frozenset({"none", "false", "0", "no"})
 
 _BOLD = "\033[1m"
 _GREEN = "\033[92m"
@@ -76,29 +75,41 @@ def _resolve_build_dir(
     return candidate if candidate.is_dir() else None
 
 
-def _build_needs_auth(
+def _rs_needs_auth(
     fuchsia_dir: pathlib.Path,
     env: Mapping[str, str],
-) -> bool:
-    """Returns True if the configured build uses authenticated remote services."""
-    build_dir = _resolve_build_dir(fuchsia_dir, env)
-    if build_dir is None:
-        return False
+) -> tuple[bool, str]:
+    """Returns `(needs_auth, quota_project)` for ResultStore in the build."""
+    if not rs_profile.is_fx_resultstore_enabled(env):
+        return False, ""
+    rs_prof = rs_profile.load(fuchsia_dir, env)
+    if rs_prof.auth_type == "none":
+        return False, ""
+    return True, rs_prof.quota_project
 
-    rs_mode = (
-        env.get("FX_BUILD_RESULTSTORE_OVERRIDE")
-        or env.get("CONFIG_RESULTSTORE_ENABLED")
-        or "none"
-    ).lower()
-    if rs_mode not in _DISABLED_RS_VALUES:
-        return True
 
+def _rbe_settings_needs_auth(build_dir: pathlib.Path) -> bool:
+    """Returns True if `rbe_settings.json` indicates RBE needs authentication."""
     if not rbe_settings.exists(build_dir):
         return False
     try:
         return rbe_settings.load(build_dir).needs_auth
     except (ValueError, KeyError):
         return False
+
+
+def _rbe_needs_auth(
+    fuchsia_dir: pathlib.Path,
+    build_dir: pathlib.Path,
+    env: Mapping[str, str],
+) -> tuple[bool, str]:
+    """Returns `(needs_auth, quota_project)` for RBE in the build."""
+    if not _rbe_settings_needs_auth(build_dir):
+        return False, ""
+    profile = rbe_profile.load(fuchsia_dir, env)
+    if profile.auth_type == "none":
+        return False, ""
+    return True, profile.quota_project
 
 
 def _parse_force_only_args(args: Sequence[str]) -> bool | None:
@@ -121,7 +132,9 @@ def _auth_arg_parser() -> argparse.ArgumentParser:
         exit_on_error=False,
     )
     parser.add_argument("-f", "--force", action="store_true")
-    parser.add_argument("-p", "--profile", dest="override_profile", default="")
+    parser.add_argument(
+        "-p", "--profile", dest="override_profile", default=None
+    )
     parser.add_argument(
         "--no-rs",
         "--no-resultstore",
@@ -145,15 +158,13 @@ def _cmd_auth(
         return 1
 
     gcloud_args: tuple[str, ...] = tuple(unknown_args)
-    active_env: dict[str, str] = dict(env)
-    if parsed.override_profile:
-        active_env = active_env | {
-            "FX_BUILD_RBE_PROFILE": parsed.override_profile,
-            "FX_BUILD_RS_PROFILE": parsed.override_profile,
-        }
-
     try:
-        profile = rbe_profile.load(fuchsia_dir, active_env)
+        active_env = rbe_diagnose.apply_profile_override(
+            fuchsia_dir, env, parsed.override_profile
+        )
+        profile = rbe_profile.load(
+            fuchsia_dir, active_env, name=parsed.override_profile
+        )
     except ValueError as err:
         _print_error(str(err))
         return 1
@@ -169,46 +180,41 @@ def _cmd_auth(
         print(
             _style_stdout(
                 f"The active RBE profile ('{profile.profile_name}') does not "
-                "require authentication (auth_type: none).",
+                "require authentication (auth_type: none); verifying remote "
+                "endpoint and worker pools...",
                 _GREEN,
             )
         )
-        print(
-            _style_stdout(
-                "No authentication setup is required. "
-                "You can now 'fx build' with RBE.",
-                _BOLD_GREEN,
-            )
-        )
-        return 0
+    else:
+        if parsed.force:
+            try:
+                force_auth_type = auth_env.resolve_and_cache_auth_type(
+                    fuchsia_dir, env=active_env
+                )
+                auth_env.ensure_credentials(
+                    force_auth_type,
+                    force=True,
+                    out_dir=fuchsia_dir / "out",
+                    quota_project=profile.quota_project,
+                    gcloud_args=gcloud_args,
+                    env=active_env,
+                )
+            except (RuntimeError, ValueError):
+                print("Failed to authenticate.")
+                return 1
 
-    if parsed.force:
-        try:
-            force_auth_type = auth_env.resolve_and_cache_auth_type(
-                fuchsia_dir, env=active_env
-            )
-            auth_env.ensure_credentials(
-                force_auth_type,
-                force=True,
-                out_dir=fuchsia_dir / "out",
-                quota_project=profile.quota_project,
-                gcloud_args=gcloud_args,
+        # Run check-runt-network command if available for Google corp endpoints (http://b/399096925).
+        check_runt_script = fuchsia_dir / _CHECK_RUNT_RELPATH
+        if profile.auth_type == "google" and os.access(
+            check_runt_script, os.X_OK
+        ):
+            runt_proc = subprocess.run(
+                (str(check_runt_script),),
                 env=active_env,
+                check=False,
             )
-        except (RuntimeError, ValueError):
-            print("Failed to authenticate.")
-            return 1
-
-    # Run check-runt-network command if available (http://b/399096925).
-    check_runt_script = fuchsia_dir / _CHECK_RUNT_RELPATH
-    if os.access(check_runt_script, os.X_OK):
-        runt_proc = subprocess.run(
-            (str(check_runt_script),),
-            env=active_env,
-            check=False,
-        )
-        if runt_proc.returncode != 0:
-            return runt_proc.returncode
+            if runt_proc.returncode != 0:
+                return runt_proc.returncode
 
     try:
         updated_env = bazel_rbe_e2e.run_bazel_rbe_e2e(
@@ -362,16 +368,20 @@ def _cmd_preflight(
     fuchsia_dir: pathlib.Path,
     env: Mapping[str, str],
 ) -> int:
-    if not _build_needs_auth(fuchsia_dir, env):
+    build_dir = _resolve_build_dir(fuchsia_dir, env)
+    if build_dir is None:
         return 0
 
     try:
-        profile = rbe_profile.load(fuchsia_dir, env)
+        rs_needs_auth, rs_quota_project = _rs_needs_auth(fuchsia_dir, env)
+        rbe_needs_auth, rbe_quota_project = _rbe_needs_auth(
+            fuchsia_dir, build_dir, env
+        )
     except ValueError as err:
         _print_error(str(err))
         return 1
 
-    if profile.auth_type == "none":
+    if not rbe_needs_auth and not rs_needs_auth:
         return 0
 
     try:
@@ -381,7 +391,7 @@ def _cmd_preflight(
         auth_env.ensure_credentials(
             resolved_auth,
             out_dir=fuchsia_dir / "out",
-            quota_project=profile.quota_project,
+            quota_project=rbe_quota_project or rs_quota_project,
             env=env,
         )
     except (RuntimeError, ValueError) as err:
@@ -478,7 +488,9 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     if action == "last_logdir":
         return _cmd_last_logdir(fuchsia_dir, env)
     if action == "diagnose":
-        return rbe_diagnose.main(action_args, env)
+        return rbe_diagnose.main(
+            ("--fuchsia-dir", str(fuchsia_dir), *action_args), env
+        )
     if action == "preflight":
         return _cmd_preflight(fuchsia_dir, env)
     if action == "profile":

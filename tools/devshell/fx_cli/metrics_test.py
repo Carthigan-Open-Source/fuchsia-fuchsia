@@ -2448,6 +2448,55 @@ class MetricsTest(unittest.TestCase):
         self.assertTrue(cfg_on.debug_mode)
         self.assertEqual(cfg_on.debug_log_file, str(log_path))
 
+    def test_should_track_test_cli(self) -> None:
+        self._write_fx_metrics_cfg('METRICS_ENABLED=1\nMETRICS_UUID="u-test"\n')
+        internal_env = _base_env(
+            self.home_dir,
+            hostname="dev.c.googlers.com",
+            xdg_data_home=self.xdg_dir,
+        )
+        external_env = _base_env(
+            self.home_dir,
+            hostname="dev.example.com",
+            xdg_data_home=self.xdg_dir,
+        )
+
+        should_track_args = (
+            "should-track-test",
+            "--fuchsia-dir",
+            str(self.fuchsia_dir),
+        )
+
+        # Internal enabled user -> eligible (exit 0)
+        with mock.patch.dict(os.environ, internal_env, clear=True):
+            self.assertEqual(metrics.main(should_track_args), 0)
+
+        # External enabled user -> ineligible (exit 1)
+        with mock.patch.dict(os.environ, external_env, clear=True):
+            self.assertEqual(metrics.main(should_track_args), 1)
+
+        # Internal disabled user -> ineligible (exit 1)
+        self._write_fx_metrics_cfg('METRICS_ENABLED=0\nMETRICS_UUID=""\n')
+        with mock.patch.dict(os.environ, internal_env, clear=True):
+            self.assertEqual(metrics.main(should_track_args), 1)
+
+        # Internal enabled user with metrics.sh.mock_side_effects -> ineligible (exit 1)
+        self._write_fx_metrics_cfg('METRICS_ENABLED=1\nMETRICS_UUID="u-test"\n')
+        mock_marker = (
+            self.fuchsia_dir
+            / "tools"
+            / "devshell"
+            / "lib"
+            / "metrics.sh.mock_side_effects"
+        )
+        mock_marker.parent.mkdir(parents=True, exist_ok=True)
+        mock_marker.write_text("", encoding="utf-8")
+        try:
+            with mock.patch.dict(os.environ, internal_env, clear=True):
+                self.assertEqual(metrics.main(should_track_args), 1)
+        finally:
+            mock_marker.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

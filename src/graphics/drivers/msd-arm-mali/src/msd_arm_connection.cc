@@ -20,6 +20,7 @@
 
 #include "src/graphics/drivers/msd-arm-mali/include/magma_arm_mali_types.h"
 #include "src/graphics/drivers/msd-arm-mali/src/address_space.h"
+#include "src/graphics/drivers/msd-arm-mali/src/config.h"
 #include "src/graphics/drivers/msd-arm-mali/src/gpu_mapping.h"
 #include "src/graphics/drivers/msd-arm-mali/src/msd_arm_buffer.h"
 #include "src/graphics/drivers/msd-arm-mali/src/msd_arm_context.h"
@@ -233,9 +234,9 @@ bool MsdArmConnection::ExecuteAtom(
       MAGMA_LOG(WARNING, "Client %" PRIu64 ": Atom forced to %d slots", client_id_, set_slot_count);
       return false;
     }
-#if defined(ENABLE_PROTECTED_DEBUG_SWAP_MODE)
-    flags ^= kAtomFlagProtected;
-#endif
+    if constexpr (kEnableProtectedDebugSwapMode) {
+      flags ^= kAtomFlagProtected;
+    }
     if ((flags & kAtomFlagProtected) && !owner_->NdtIsProtectedModeSupported()) {
       MAGMA_LOG(WARNING, "Client %" PRIu64 ": Attempting to use protected mode when not supported",
                 client_id_);

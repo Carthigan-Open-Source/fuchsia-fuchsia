@@ -27,6 +27,5 @@ host_py_test(
     name = "dataclasses_json_lite_test",
     srcs = ["dataclasses_json_lite_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":dataclasses_json_lite"],
 )

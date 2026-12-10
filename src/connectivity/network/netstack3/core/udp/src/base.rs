@@ -16,10 +16,12 @@ use derivative::Derivative;
 use either::Either;
 use lock_order::lock::{DelegatedOrderedLockAccess, OrderedLockAccess, OrderedLockRef};
 use log::{debug, trace};
-use net_types::ip::{GenericOverIp, Ip, IpInvariant, IpVersion, IpVersionMarker, Ipv4, Ipv6};
+use net_types::ip::{
+    GenericOverIp, Ip, IpAddress as _, IpInvariant, IpVersion, IpVersionMarker, Ipv4, Ipv6,
+};
 use net_types::{MulticastAddr, SpecifiedAddr, Witness, ZonedAddr};
 use netstack3_base::socket::{
-    AddrEntry, AddrIsMappedError, AddrVec, Bound, ConnAddr, ConnInfoAddr, ConnIpAddr,
+    AddrEntry, AddrIsMappedError, AddrVec, AddrVecIter, Bound, ConnAddr, ConnInfoAddr, ConnIpAddr,
     EitherIpProto, FoundSockets, IncompatibleError, InsertError, Inserter, ListenerAddr,
     ListenerAddrInfo, ListenerIpAddr, MaybeDualStack, NotDualStackCapableError, RemoveResult,
     ReusePortOption, SetDualStackEnabledError, SharingDomain, ShutdownType, SocketAddrType,
@@ -51,15 +53,19 @@ use netstack3_datagram::{
     SocketState as DatagramSocketState, SocketStateInner as DatagramSocketStateInner,
     WrapOtherStackIpOptions, WrapOtherStackIpOptionsMut,
 };
-use netstack3_filter::{SocketIngressFilterResult, SocketOpsFilter, SocketOpsFilterBindingContext};
+use netstack3_filter::{
+    SocketIngressFilterResult, SocketLookup, SocketLookupInfo, SocketOpsFilter,
+    SocketOpsFilterBindingContext,
+};
 use netstack3_ip::icmp::IcmpError;
 use netstack3_ip::socket::{
-    IpSockCreateAndSendError, IpSockCreationError, IpSockSendError, SocketHopLimits,
+    IpSockCreateAndSendError, IpSockCreationError, IpSockSendError, IpSocketCreator,
+    SocketHopLimits,
 };
 use netstack3_ip::{
-    HopLimits, IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo, MarksBindingsContext,
-    MulticastMembershipHandler, PmtuHandler, PmtuSrcAddr, ReceiveIpPacketMeta, SocketMetadata,
-    TransparentLocalDelivery, TransportIpContext, path_mtu,
+    BaseTransportIpContext, HopLimits, IpHeaderInfo, IpTransportContext, LocalDeliveryPacketInfo,
+    MarksBindingsContext, MulticastMembershipHandler, PmtuHandler, PmtuSrcAddr,
+    ReceiveIpPacketMeta, SocketMetadata, TransparentLocalDelivery, TransportIpContext, path_mtu,
 };
 use netstack3_trace::trace_duration;
 use packet::{
@@ -86,6 +92,98 @@ pub type UdpSocketTxMetadata<I, D, BT> = datagram::TxMetadata<I, D, Udp<BT>>;
 #[derivative(Default(bound = ""))]
 pub struct BoundSockets<I: IpExt, D: WeakDeviceIdentifier, BT: UdpBindingsTypes> {
     bound_sockets: UdpBoundSocketMap<I, D, BT>,
+}
+
+impl<I: IpExt, D: WeakDeviceIdentifier, BT: UdpBindingsTypes> BoundSockets<I, D, BT> {
+    /// Looks up a UDP socket matching the given 4-tuple and device for socket
+    /// operations filtering (e.g. eBPF `bpf_sk_lookup_udp`).
+    pub fn lookup_socket_for_filter(
+        &self,
+        src_ip: I::Addr,
+        src_port: Option<NonZeroU16>,
+        dst_ip: I::Addr,
+        dst_port: NonZeroU16,
+        device: &D::Strong,
+    ) -> Option<SocketLookupInfo<D::Strong>> {
+        let src_ip = match SocketIpAddr::new(src_ip) {
+            Some(ip) => Some(ip),
+            None if src_ip == I::UNSPECIFIED_ADDRESS => None,
+            None => return None,
+        };
+        let result = if let Some(dst_ip) = SocketIpAddr::new(dst_ip) {
+            lookup(
+                &self.bound_sockets,
+                (src_ip, src_port),
+                (dst_ip, dst_port),
+                device.downgrade(),
+                None,
+            )
+            .next()?
+        } else if dst_ip == I::UNSPECIFIED_ADDRESS {
+            AddrVecIter::<I, D, UdpAddrSpec>::with_device(
+                ListenerIpAddr { addr: None, identifier: dst_port }.into(),
+                device.downgrade(),
+            )
+            .find_map(|addr| match addr {
+                AddrVec::Listen(l) => self
+                    .bound_sockets
+                    .listeners()
+                    .get_by_addr(&l)
+                    .map(|state| LookupResult::Listener(state.first(), l)),
+                AddrVec::Conn(_) => None,
+            })?
+        } else {
+            return None;
+        };
+        let (id, bound_device, local_ip, local_port, remote) = match result {
+            LookupResult::Conn(id, ConnAddr { ip, device }) => {
+                let ConnIpAddr { local: (local_ip, local_port), remote: (remote_ip, remote_port) } =
+                    ip;
+                let remote_port = match remote_port {
+                    UdpRemotePort::Set(port) => port.get(),
+                    UdpRemotePort::Unset => 0,
+                };
+                (
+                    id,
+                    device.and_then(|d| d.upgrade()),
+                    Some(local_ip.addr().to_ip_addr()),
+                    local_port,
+                    Some((remote_ip.addr().to_ip_addr(), remote_port)),
+                )
+            }
+            LookupResult::Listener(
+                id,
+                ListenerAddr { ip: ListenerIpAddr { addr, identifier }, device },
+            ) => (
+                id,
+                device.and_then(|d| d.upgrade()),
+                addr.map(|a| a.addr().to_ip_addr()),
+                identifier,
+                None,
+            ),
+        };
+        #[derive(GenericOverIp)]
+        #[generic_over_ip(I, Ip)]
+        struct BoundIdRef<'a, I: IpExt, D: WeakDeviceIdentifier, BT: UdpBindingsTypes>(
+            &'a I::DualStackBoundSocketId<D, Udp<BT>>,
+        );
+        let socket_info = I::map_ip_in(
+            BoundIdRef(id),
+            |BoundIdRef(id)| match id {
+                EitherIpSocket::V4(id) => id.socket_info(),
+                EitherIpSocket::V6(id) => id.socket_info(),
+            },
+            |BoundIdRef(id)| id.socket_info(),
+        );
+        Some(SocketLookupInfo {
+            socket_info,
+            bound_device,
+            local_ip,
+            local_port,
+            remote,
+            is_tcp_listener: false,
+        })
+    }
 }
 
 /// A collection of UDP sockets.
@@ -1244,8 +1342,14 @@ impl<
 pub trait BoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>:
     DeviceIdContext<AnyDevice> + UdpStateContext
 {
-    /// The core context passed to the callback provided to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    /// The core context passed to [`Self::with_bound_sockets`] and
+    /// [`Self::with_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + MulticastMembershipHandler<I, BC>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I, Self::WeakDeviceId, BC>, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
@@ -1296,7 +1400,7 @@ pub trait BoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>
     ) -> MaybeDualStack<&mut Self::DualStackContext, &mut Self::NonDualStackContext>;
 
     /// Calls the function without access to the UDP bound socket state.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -1308,6 +1412,8 @@ pub trait StateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>:
 {
     /// The core context passed to the callback.
     type SocketStateCtx<'a>: BoundStateContext<I, BC>
+        + SocketLookup<Ipv4, Self::DeviceId>
+        + SocketLookup<Ipv6, Self::DeviceId>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + UdpStateContext;
 
@@ -1378,11 +1484,20 @@ pub trait UdpStateContext {}
 pub trait DualStackBoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::DeviceId>>:
     DeviceIdContext<AnyDevice>
 {
-    /// The core context passed to the callbacks to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    /// The core context passed to [`Self::with_both_bound_sockets_mut`] and
+    /// [`Self::with_other_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
+        // Allow creating IP sockets for the other IP version.
+        + BaseTransportIpContext<I::OtherVersion, BC>
+        + IpSocketCreator<I::OtherVersion, BC>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I, Self::WeakDeviceId, BC>, BC>
-        // Allow creating IP sockets for the other IP version.
+        // Allow sending IP packets for the other IP version.
         + TransportIpContext<I::OtherVersion, BC>
         + CoreTxMetadataContext<UdpSocketTxMetadata<I::OtherVersion, Self::WeakDeviceId, BC>, BC>;
 
@@ -1413,8 +1528,8 @@ pub trait DualStackBoundStateContext<I: IpExt, BC: UdpBindingsContext<I, Self::D
         cb: F,
     ) -> O;
 
-    /// Calls the provided callback with access to the `IpSocketsCtx`.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    /// Calls the provided callback with access to [`Self::TransportCtx`].
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -1689,6 +1804,7 @@ fn try_deliver<
             &marks,
             packet_type,
             gso_info,
+            core_ctx,
         );
 
         match filter_result {
@@ -3012,6 +3128,7 @@ impl<
 > DatagramSpecBoundStateContext<I, CC, BC> for Udp<BC>
 {
     type IpSocketsCtx<'a> = CC::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = CC::TransportCtx<'a>;
 
     fn with_bound_sockets<O, F>(core_ctx: &mut CC, cb: F) -> O
     where
@@ -3050,7 +3167,7 @@ impl<
 
     fn with_transport_context<O, F>(core_ctx: &mut CC, cb: F) -> O
     where
-        F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O,
+        F: FnOnce(&mut Self::TransportCtx<'_>) -> O,
     {
         core_ctx.with_transport_context(cb)
     }
@@ -3062,6 +3179,7 @@ impl<
 > DualStackDatagramSpecBoundStateContext<Ipv6, CC, BC> for Udp<BC>
 {
     type IpSocketsCtx<'a> = CC::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = CC::TransportCtx<'a>;
     fn dual_stack_enabled(
         _core_ctx: &CC,
         ip_options: &IpOptions<Ipv6, CC::WeakDeviceId, Udp<BC>>,
@@ -3120,7 +3238,7 @@ impl<
         })
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut CC,
         cb: F,
     ) -> O {
@@ -3151,6 +3269,7 @@ pub(crate) mod testutils {
         FakeWeakDeviceId,
     };
     use netstack3_base::{CtxPair, ResourceCounterContext, UninstantiableWrapper};
+    use netstack3_filter::{SocketLookupProtocol, SocketLookupTuple};
     use netstack3_hashmap::HashMap;
     use netstack3_ip::device::IpDeviceStateIpExt;
     use netstack3_ip::socket::testutil::{FakeDeviceConfig, FakeDualStackIpSocketCtx};
@@ -3403,6 +3522,40 @@ pub(crate) mod testutils {
         type WeakDeviceId = FakeWeakDeviceId<D>;
     }
 
+    impl<I: Ip, D: FakeStrongDeviceId> SocketLookup<I, D> for FakeUdpBoundSocketsCtx<D> {
+        fn lookup(
+            &mut self,
+            tuple: SocketLookupTuple<I>,
+            device: &D,
+        ) -> Option<SocketLookupInfo<D>> {
+            let SocketLookupTuple { proto, src_ip, src_port, dst_ip, dst_port } = tuple;
+            match proto {
+                SocketLookupProtocol::Udp => {}
+                SocketLookupProtocol::Tcp => return None,
+            }
+            #[derive(GenericOverIp)]
+            #[generic_over_ip(I, Ip)]
+            struct Inputs<'a, I: Ip, D: StrongDeviceIdentifier> {
+                bound_sockets: &'a FakeBoundSockets<D>,
+                src_ip: I::Addr,
+                dst_ip: I::Addr,
+            }
+            I::map_ip_in(
+                Inputs { bound_sockets: &self.bound_sockets, src_ip, dst_ip },
+                |Inputs { bound_sockets, src_ip, dst_ip }| {
+                    bound_sockets
+                        .v4
+                        .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device)
+                },
+                |Inputs { bound_sockets, src_ip, dst_ip }| {
+                    bound_sockets
+                        .v6
+                        .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device)
+                },
+            )
+        }
+    }
+
     impl<I: TestIpExt, D: FakeStrongDeviceId> StateContext<I, FakeUdpBindingsCtx<D>>
         for FakeUdpCoreCtx<D>
     {
@@ -3484,6 +3637,7 @@ pub(crate) mod testutils {
         for FakeUdpBoundSocketsCtx<D>
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
         type DualStackContext = I::UdpDualStackBoundStateContext<D>;
         type NonDualStackContext = I::UdpNonDualStackBoundStateContext<D>;
 
@@ -3515,7 +3669,7 @@ pub(crate) mod testutils {
             cb(ip_socket_ctx, bound_sockets.bound_sockets_mut())
         }
 
-        fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+        fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
             &mut self,
             cb: F,
         ) -> O {
@@ -3582,6 +3736,7 @@ pub(crate) mod testutils {
         for FakeUdpBoundSocketsCtx<D>
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
 
         fn with_both_bound_sockets_mut<
             O,
@@ -3614,7 +3769,7 @@ pub(crate) mod testutils {
             )
         }
 
-        fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+        fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
             &mut self,
             cb: F,
         ) -> O {
@@ -3830,6 +3985,7 @@ mod tests {
         NetworkSerializationContext, RemoteAddressError, SendFrameErrorReason,
     };
     use netstack3_datagram::MulticastInterfaceSelector;
+    use netstack3_filter::{SocketLookupProtocol, SocketLookupTuple};
     use netstack3_hashmap::{HashMap, HashSet};
     use netstack3_ip::socket::testutil::{FakeDeviceConfig, FakeDualStackIpSocketCtx};
     use netstack3_ip::testutil::{DualStackSendIpPacketMeta, FakeIpHeaderInfo};
@@ -8629,5 +8785,240 @@ mod tests {
     )]
     fn icmp_error_failed_counters_v6(icmp_err: Icmpv6ErrorCode) {
         icmp_error_failed_counters_inner::<Ipv6>(icmp_err);
+    }
+
+    #[ip_test(I)]
+    fn lookup_socket_for_filter<I: TestIpExt>() {
+        set_logger_for_test();
+        let mut ctx = UdpMultipleDevicesCtx::with_core_ctx(
+            UdpMultipleDevicesCoreCtx::new_multiple_devices::<I>(),
+        );
+        let mut api = UdpApi::<I, _>::new(ctx.as_mut());
+
+        let local = local_ip::<I>();
+        let remote = I::get_other_remote_ip_address(1);
+        let expected_proto = I::map_ip(
+            (),
+            |()| EitherIpProto::V4(Ipv4Proto::Proto(IpProto::Udp)),
+            |()| EitherIpProto::V6(Ipv6Proto::Proto(IpProto::Udp)),
+        );
+
+        // Specific-IP listener bound to MultipleDevicesId::A.
+        const SPECIFIC_PORT: NonZeroU16 = NonZeroU16::new(2000).unwrap();
+        let specific_listener = api.create();
+        api.listen(&specific_listener, Some(ZonedAddr::Unzoned(local)), Some(SPECIFIC_PORT))
+            .unwrap();
+        api.set_device(&specific_listener, Some(&MultipleDevicesId::A)).unwrap();
+        let specific_cookie = specific_listener.socket_cookie();
+
+        // Wildcard listener on WILDCARD_PORT (unbound device).
+        const WILDCARD_PORT: NonZeroU16 = NonZeroU16::new(2001).unwrap();
+        let wildcard_listener = api.create();
+        api.listen(&wildcard_listener, None, Some(WILDCARD_PORT)).unwrap();
+        let wildcard_cookie = wildcard_listener.socket_cookie();
+
+        // Connected socket with remote port set, and connected socket with remote port unset.
+        const CONN_PORT: NonZeroU16 = NonZeroU16::new(2002).unwrap();
+        let conn_sock = api.create();
+        api.listen(&conn_sock, Some(ZonedAddr::Unzoned(local)), Some(CONN_PORT)).unwrap();
+        api.connect(&conn_sock, Some(ZonedAddr::Unzoned(remote)), REMOTE_PORT.into()).unwrap();
+        let conn_cookie = conn_sock.socket_cookie();
+
+        const UNSET_REMOTE_PORT_LOCAL: NonZeroU16 = NonZeroU16::new(2003).unwrap();
+        let unset_remote_sock = api.create();
+        api.listen(
+            &unset_remote_sock,
+            Some(ZonedAddr::Unzoned(local)),
+            Some(UNSET_REMOTE_PORT_LOCAL),
+        )
+        .unwrap();
+        api.connect(&unset_remote_sock, Some(ZonedAddr::Unzoned(remote)), UdpRemotePort::Unset)
+            .unwrap();
+
+        // Specific-IP device-bound listener matches on device A, misses on device B.
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: remote.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: specific_cookie.clone(),
+                },
+                bound_device: Some(MultipleDevicesId::A),
+                local_ip: Some(local.get().to_ip_addr()),
+                local_port: SPECIFIC_PORT,
+                remote: None,
+                is_tcp_listener: false,
+            })
+        );
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: remote.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::B,
+            ),
+            None
+        );
+
+        // Wildcard source tuple (src_ip = UNSPECIFIED, src_port = None) matches specific listener.
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: I::UNSPECIFIED_ADDRESS,
+                    src_port: None,
+                    dst_ip: local.get(),
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: specific_cookie,
+                },
+                bound_device: Some(MultipleDevicesId::A),
+                local_ip: Some(local.get().to_ip_addr()),
+                local_port: SPECIFIC_PORT,
+                remote: None,
+                is_tcp_listener: false,
+            })
+        );
+
+        // Unspecified dst_ip matches wildcard listener, but not specific-IP listener.
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: I::UNSPECIFIED_ADDRESS,
+                    src_port: None,
+                    dst_ip: I::UNSPECIFIED_ADDRESS,
+                    dst_port: SPECIFIC_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: I::UNSPECIFIED_ADDRESS,
+                    src_port: None,
+                    dst_ip: I::UNSPECIFIED_ADDRESS,
+                    dst_port: WILDCARD_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: wildcard_cookie,
+                },
+                bound_device: None,
+                local_ip: None,
+                local_port: WILDCARD_PORT,
+                remote: None,
+                is_tcp_listener: false,
+            })
+        );
+
+        // Connected socket with remote port set.
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: remote.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local.get(),
+                    dst_port: CONN_PORT,
+                },
+                &MultipleDevicesId::A,
+            ),
+            Some(SocketLookupInfo {
+                socket_info: netstack3_filter::SocketInfo {
+                    proto: expected_proto,
+                    cookie: conn_cookie,
+                },
+                bound_device: None,
+                local_ip: Some(local.get().to_ip_addr()),
+                local_port: CONN_PORT,
+                remote: Some((remote.get().to_ip_addr(), REMOTE_PORT.get())),
+                is_tcp_listener: false,
+            })
+        );
+
+        // Connected socket with `UdpRemotePort::Unset` does not match incoming
+        // packets (matching `BoundSocketMap` delivery semantics).
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: remote.get(),
+                    src_port: Some(REMOTE_PORT),
+                    dst_ip: local.get(),
+                    dst_port: UNSET_REMOTE_PORT_LOCAL,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+        assert_eq!(
+            ctx.core_ctx.bound_sockets.lookup(
+                SocketLookupTuple::<I> {
+                    proto: SocketLookupProtocol::Udp,
+                    src_ip: remote.get(),
+                    src_port: None,
+                    dst_ip: local.get(),
+                    dst_port: UNSET_REMOTE_PORT_LOCAL,
+                },
+                &MultipleDevicesId::A,
+            ),
+            None
+        );
+
+        // IPv4-mapped IPv6 destination and source addresses are rejected and do
+        // not fall back to the wildcard listener.
+        if I::VERSION == IpVersion::V6 {
+            assert_eq!(
+                ctx.core_ctx.bound_sockets.lookup(
+                    SocketLookupTuple::<Ipv6> {
+                        proto: SocketLookupProtocol::Udp,
+                        src_ip: net_ip_v6!("2001:db8::2"),
+                        src_port: Some(REMOTE_PORT),
+                        dst_ip: net_ip_v6!("::ffff:192.0.2.1"),
+                        dst_port: WILDCARD_PORT,
+                    },
+                    &MultipleDevicesId::A,
+                ),
+                None
+            );
+            assert_eq!(
+                ctx.core_ctx.bound_sockets.lookup(
+                    SocketLookupTuple::<Ipv6> {
+                        proto: SocketLookupProtocol::Udp,
+                        src_ip: net_ip_v6!("::ffff:192.0.2.1"),
+                        src_port: Some(REMOTE_PORT),
+                        dst_ip: net_ip_v6!("2001:db8::1"),
+                        dst_port: WILDCARD_PORT,
+                    },
+                    &MultipleDevicesId::A,
+                ),
+                None
+            );
+        }
     }
 }

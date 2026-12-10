@@ -61,6 +61,12 @@ architectural layer:
   rules, and build `//src/developer/debug/ffx_zxdb`.
 - **`e2e_tests/`** ([README.md](./e2e_tests/README.md)): Host-driven `.script`
   E2E tests and `dap_integration_tests`. Run `fx test --e2e zxdb_e2e_tests`.
+- **`zxdump_collector/`** ([README.md](./zxdump_collector/README.md)):
+  Target-side stub component serving
+  `fuchsia.debugger.internal.ZxdumpCollector` (`CollectError::kInternalError`).
+  Build with `fx bazel build --config=fuchsia_platform
+  //src/developer/debug/zxdump_collector:package` and run `fx test
+  zxdump_collector_integration_tests`.
 
 Enforce this upward dependency rule across `zxdb/`:
 

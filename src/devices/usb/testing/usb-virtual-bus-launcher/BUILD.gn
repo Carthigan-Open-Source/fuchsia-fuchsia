@@ -16,19 +16,22 @@ zx_library("usb-virtual-bus-launcher") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//zircon/system/ulib/ddk-platform-defs",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
   deps = [
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
     "//src/devices/usb/lib/usb",
     "//src/lib/ddk",
-    "//zircon/system/ulib/zx",
+    "//src/zircon/lib/zircon",
   ]
 }
 
@@ -40,19 +43,22 @@ zx_library("usb-virtual-bus-launcher-dfv2-compat-logging") {
   public_deps = [
     "//sdk/fidl/fuchsia.hardware.usb.peripheral:fuchsia.hardware.usb.peripheral_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.virtual.bus:fuchsia.hardware.usb.virtual.bus_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//zircon/system/ulib/ddk-platform-defs",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
   deps = [
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fdio-caller",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/lib/ddk",
-    "//zircon/system/ulib/zx",
+    "//src/zircon/lib/zircon",
   ]
   public_configs = [ ":enable_dfv2_compat_logging" ]
 }

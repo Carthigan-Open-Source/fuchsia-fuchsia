@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <vector>
 
 #include <wlan/common/channel.h>
@@ -141,6 +142,16 @@ class DataFrameTest : public SimTest {
   // Run through the join => auth => assoc flow
   void StartConnect();
 
+  // Starts |num_aps| fake APs in |aps| with consecutive BSSIDs from kApBssid and connects to the
+  // first one. Deauths from the driver are counted, and the client reconnects after each one.
+  void StartDriverDeauthTest(std::deque<simulation::FakeAp>* aps, size_t num_aps = 1);
+
+  // Makes the firmware start or stop reporting a high WME RX error rate.
+  void SetHighWmeRxErrorRate(bool high);
+
+  // Has |from| drop the client, which then connects to |to|.
+  void ReconnectAfterApDisassoc(simulation::FakeAp* from, const simulation::FakeAp& to);
+
   // Send a eapol request
   void TxEapolRequest(MacAddr dstAddr, MacAddr srcAddr, const std::vector<uint8_t>& eapol);
 
@@ -194,6 +205,9 @@ class DataFrameTest : public SimTest {
     // Track the last received deauth reason code.
     fuchsia_wlan_ieee80211::wire::ReasonCode last_deauth_reason_code =
         static_cast<fuchsia_wlan_ieee80211::wire::ReasonCode>(0);
+
+    // BSSIDs to switch to, one per deauth indication.
+    std::deque<MacAddr> next_bssids_on_deauth;
   };
 
   // Context for managing eapol callbacks
@@ -301,6 +315,44 @@ void DataFrameTest::Finish() {
   aps_.clear();
 }
 
+void DataFrameTest::StartDriverDeauthTest(std::deque<simulation::FakeAp>* aps, size_t num_aps) {
+  testing_driver_triggered_deauth_ = true;
+  Init();
+
+  for (size_t i = 0; i < num_aps; i++) {
+    MacAddr bssid = kApBssid;
+    bssid.byte[ETH_ALEN - 1] = static_cast<uint8_t>(bssid.byte[ETH_ALEN - 1] + i);
+    aps->emplace_back(env_.get(), bssid, kDefaultSsid, kDefaultChannel,
+                      fuchsia_wlan_ieee80211::wire::ChannelBandwidth::kCbw20, uint8_t{0});
+    aps_.push_back(&aps->back());
+  }
+
+  assoc_context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+  env_->ScheduleNotification(std::bind(&DataFrameTest::StartConnect, this), zx::msec(1));
+}
+
+void DataFrameTest::SetHighWmeRxErrorRate(bool high) {
+  WithSimDevice([high](brcmfmac::SimDevice* device) {
+    if (high) {
+      device->GetSim()->sim_fw->SetHighWmeRxErrorRate();
+    } else {
+      device->GetSim()->sim_fw->ClearHighWmeRxErrorRate();
+    }
+  });
+}
+
+void DataFrameTest::ReconnectAfterApDisassoc(simulation::FakeAp* from,
+                                             const simulation::FakeAp& to) {
+  env_->ScheduleNotification(
+      [this, from] {
+        from->DisassocSta(ifc_mac_, wlan_ieee80211::ReasonCode::kLeavingNetworkDisassoc);
+      },
+      zx::msec(1));
+  assoc_context_.bssid = to.GetBssid();
+  assoc_context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
+  env_->ScheduleNotification(std::bind(&DataFrameTest::StartConnect, this), zx::msec(200));
+}
+
 void DataFrameTest::OnDeauthInd(const wlan_fullmac_wire::WlanFullmacImplIfcDeauthIndRequest* ind) {
   if (!testing_driver_triggered_deauth_) {
     // This function is only used driver initiated deauth testing.
@@ -310,6 +362,10 @@ void DataFrameTest::OnDeauthInd(const wlan_fullmac_wire::WlanFullmacImplIfcDeaut
   assoc_context_.deauth_ind_count++;
   assoc_context_.last_deauth_reason_code = ind->reason_code();
   assoc_context_.locally_initiated = ind->locally_initiated();
+  if (!assoc_context_.next_bssids_on_deauth.empty()) {
+    assoc_context_.bssid = assoc_context_.next_bssids_on_deauth.front();
+    assoc_context_.next_bssids_on_deauth.pop_front();
+  }
   assoc_context_.expected_results.push_front(wlan_ieee80211::StatusCode::kSuccess);
   // Do a re-association right after deauth.
   env_->ScheduleNotification(std::bind(&DataFrameTest::StartConnect, this), zx::msec(200));
@@ -795,9 +851,9 @@ TEST_F(DataFrameTest, WmeRxErrorHighDeauthTest) {
 
   env_->Run(kWmeRxErrorTestDuration);
 
-  // One deauth should be triggered and a deauth_ind was sent to SME, and there should be only two
-  // deauths triggered in the one hour test. Also this should carry reason code kFwHighWmeRxErrRate.
-  EXPECT_EQ(assoc_context_.deauth_ind_count, (size_t)BRCMF_MAX_DEAUTHS_PER_HOUR);
+  // In the first hour, the first deauth triggers immediately at 1m and the second after the 30m
+  // base backoff at 31m, with reason code kFwHighWmeRxErrRate.
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 2U);
   EXPECT_EQ(assoc_context_.last_deauth_reason_code,
             fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
 
@@ -808,22 +864,158 @@ TEST_F(DataFrameTest, WmeRxErrorHighDeauthTest) {
   EXPECT_EQ(ap.GetNumAssociatedClient(), 1U);
   GetHighWmeRxErrorRateInspectCount(&count);
   // The high error trigger kicks in only after (BRCMF_RX_FREEZE_THRESHOLD /
-  // BRCMF_CONNECT_LOG_DUR)th occurrences of log callback, so we subtract those.
+  // BRCMF_CONNECT_LOG_DUR)th occurrences of log callback, so we subtract those. Each deauth
+  // restarts that count, so the first poll after it is not counted either.
   EXPECT_EQ(count, (kWmeRxErrorTestDuration.get() / BRCMF_CONNECT_LOG_DUR) -
-                       ((BRCMF_RX_FREEZE_THRESHOLD / BRCMF_CONNECT_LOG_DUR) - 1));
+                       ((BRCMF_RX_FREEZE_THRESHOLD / BRCMF_CONNECT_LOG_DUR) - 1) -
+                       assoc_context_.deauth_ind_count);
 
-  // Run the test for another one hour,  verify that additional deauths can be triggered.
+  // Run the test for a second hour; the 1h backoff expires at 91m, triggering a third deauth.
   env_->Run(kWmeRxErrorTestDuration);
 
-  EXPECT_EQ(assoc_context_.deauth_ind_count, (size_t)(2 * BRCMF_MAX_DEAUTHS_PER_HOUR));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 3U);
   // The device got reconnected after deauth.
   EXPECT_EQ(ap.GetNumAssociatedClient(), 1U);
-  // Ensure that inspect counter is non-zero.
+  // Ensure that inspect counter continues incrementing every 30s even while deauth is backed off.
   GetHighWmeRxErrorRateInspectCount(&count);
-  // The high error trigger kicks in only after (BRCMF_RX_FREEZE_THRESHOLD /
-  // BRCMF_CONNECT_LOG_DUR)th occurrences of log callback, so we subtract those.
+  // As above: the polls before the threshold is first reached and the first poll after each deauth
+  // are not counted.
   EXPECT_EQ(count, (2 * (kWmeRxErrorTestDuration.get() / BRCMF_CONNECT_LOG_DUR)) -
-                       ((BRCMF_RX_FREEZE_THRESHOLD / BRCMF_CONNECT_LOG_DUR) - 1));
+                       ((BRCMF_RX_FREEZE_THRESHOLD / BRCMF_CONNECT_LOG_DUR) - 1) -
+                       assoc_context_.deauth_ind_count);
+}
+
+TEST_F(DataFrameTest, WmeRxErrorHighBackoffPerBssidTest) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps, 2);
+  SetHighWmeRxErrorRate(true);
+
+  // The first BSSID deauths at 1m, which starts its backoff. Move to the second BSSID on that
+  // deauth. The second BSSID needs a minute of bad polls of its own, so 45s after the move it has
+  // not deauthed.
+  assoc_context_.next_bssids_on_deauth = {aps[1].GetBssid()};
+  env_->Run(zx::min(1) + zx::sec(45));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+
+  // The second BSSID has no backoff of its own, so it deauths 1m after the move.
+  env_->Run(zx::min(1));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 2U);
+}
+
+TEST_F(DataFrameTest, WmeRxErrorHighNoDeauthWhenApDisconnectsTest) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps);
+  SetHighWmeRxErrorRate(true);
+
+  // One bad poll at 30s, then the AP drops the client at 45s and the client reconnects. The driver
+  // logs the stats one last time when the connection ends and sees a second bad interval, but that
+  // must not turn the disconnect into a WME RX error deauth.
+  env_->Run(zx::sec(45));
+  ReconnectAfterApDisassoc(&aps[0], aps[0]);
+  env_->Run(zx::sec(1));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 0U);
+
+  // It must not start a backoff either. The new connection deauths after 1m as usual.
+  env_->Run(zx::sec(90));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
+}
+
+TEST_F(DataFrameTest, RxFreezeDeauthNotBlockedByWmeRxErrorBackoff) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps);
+  SetHighWmeRxErrorRate(true);
+
+  // Trigger the first WME RX error deauth at 1m; WME RX error deauth is now backed off for 30m.
+  env_->Run(zx::min(2));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
+
+  // Induce an RX freeze while WME RX error deauth is in its 30m cooldown; kFwRxStalled does not
+  // share WME's backoff or hourly budget, so all BRCMF_MAX_DEAUTHS_PER_HOUR rx-freeze deauths
+  // should still trigger.
+  testing_rx_freeze_ = true;
+  env_->Run(zx::min(10));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U + static_cast<size_t>(BRCMF_MAX_DEAUTHS_PER_HOUR));
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwRxStalled);
+}
+
+TEST_F(DataFrameTest, RxFreezeDeauthDoesNotStartWmeRxErrorBackoff) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps);
+  SetHighWmeRxErrorRate(true);
+  testing_rx_freeze_ = true;
+
+  // Both conditions reach their threshold on the poll at 1m. The RX freeze deauth is sent and the
+  // WME RX error deauth is skipped.
+  env_->Run(zx::sec(75));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwRxStalled);
+
+  // The deauth restarts both counts, so the same happens a minute later, at 2m. That uses up the
+  // RX freeze deauths for this hour.
+  ASSERT_EQ(BRCMF_MAX_DEAUTHS_PER_HOUR, 2);
+  env_->Run(zx::min(1));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 2U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwRxStalled);
+
+  // At 3m only the WME RX error deauth is left. The two skipped ones must not have started a
+  // backoff for it.
+  env_->Run(zx::min(1));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 3U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
+}
+
+TEST_F(DataFrameTest, WmeRxErrorDeauthRestartsRxFreezeCount) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps);
+  SetHighWmeRxErrorRate(true);
+
+  // RX freezes from 45s, so the poll at 1m is the first frozen one. It is also the second poll
+  // with high WME RX errors, which deauths.
+  env_->Run(zx::sec(45));
+  testing_rx_freeze_ = true;
+  env_->Run(zx::sec(30));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwHighWmeRxErrRate);
+
+  // That deauth restarts the RX freeze count. The new connection needs two frozen polls of its
+  // own, so it has not deauthed at 1m45s.
+  env_->Run(zx::sec(30));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+
+  // It deauths for the RX freeze at 2m.
+  env_->Run(zx::sec(30));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 2U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwRxStalled);
+}
+
+TEST_F(DataFrameTest, RxFreezeNoDeauthWhenApDisconnects) {
+  std::deque<simulation::FakeAp> aps;
+  StartDriverDeauthTest(&aps);
+  testing_rx_freeze_ = true;
+
+  // One poll with frozen RX at 30s, then the AP drops the client at 45s and the client reconnects.
+  // The driver logs the stats one last time when the connection ends and sees a second frozen
+  // interval, but that must not turn the disconnect into an RX freeze deauth.
+  env_->Run(zx::sec(45));
+  ReconnectAfterApDisassoc(&aps[0], aps[0]);
+  env_->Run(zx::sec(1));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 0U);
+
+  // The new connection deauths after 1m as usual.
+  env_->Run(zx::sec(90));
+  EXPECT_EQ(assoc_context_.deauth_ind_count, 1U);
+  EXPECT_EQ(assoc_context_.last_deauth_reason_code,
+            fuchsia_wlan_ieee80211::wire::ReasonCode::kFwRxStalled);
 }
 
 TEST_F(DataFrameTest, WmeRxErrorHighResetTest) {

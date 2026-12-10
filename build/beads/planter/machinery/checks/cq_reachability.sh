@@ -72,6 +72,7 @@ target_dirs = pcl.with_overlaid_target_dirs(
 
 TEST_RULES = {
     "rustc_test",
+    "fx_bootfs_test",
     "fx_test",
     "cc_test",
     "fx_cc_test_binary",
@@ -201,7 +202,7 @@ def _pre_sentinel_packages_test_bin(
     scan_txt = raw_gn if allow_post_sentinel else (raw_gn[: m_sent.start()] if m_sent else raw_gn)
     pre_clean = gn_code(scan_txt)
     if not re.search(
-        r"\b(?:fuchsia_test_package|fuchsia_unittest_package|"
+        r"\b(?:bootfs_test|fuchsia_test_package|fuchsia_unittest_package|"
         r"fuchsia_test_component|fuchsia_unittest_component)\s*\(",
         pre_clean,
     ):
@@ -239,7 +240,7 @@ def _cross_bazel_packages_test_bin(cross_dir, pkg_dir, bin_name):
     except OSError:
         return False
     if not re.search(
-        r"\b(?:fx_unittest_package|fx_packaged_binary|"
+        r"\b(?:fx_bootfs_test|fx_unittest_package|fx_packaged_binary|"
         r"fx_test_component|fx_unittest_component|fx_component)\s*\(",
         bz_txt,
     ):
@@ -515,8 +516,9 @@ def skips_patterns_when_manual(rule):
 def is_pattern_discoverable_rule(rule):
     """Whether `bazel_test_suite()` patterns can find a target of this rule.
 
-    `fx gen` only discovers `fx_test` and `host_test` rule kinds, which these macros
-    produce. Unknown (macro-generated) targets get the benefit of the doubt.
+    `fx gen` only discovers `fx_test`, `fx_bootfs_test`, and `host_test` rule
+    kinds, which these macros produce. Unknown (macro-generated) targets get
+    the benefit of the doubt.
     """
     return rule is None or rule in DEVICE_TEST_RULES | HOST_TEST_RULES
 
@@ -5863,6 +5865,8 @@ for td in effective_target_dirs:
                     if mapped_pkg:
                         top_gn_test_names.append(mapped_pkg)
                     continue
+                if r_nm == "fx_bootfs_test":
+                    continue
                 if (
                     r_nm in ("rustc_test", "cc_test", "fx_cc_test_binary")
                     or r_nm.startswith("rustc_")
@@ -5876,7 +5880,7 @@ for td in effective_target_dirs:
                     top_gn_test_names.append(pkg_nm)
         else:
             top_gn_test_names = [
-                tn for tn, r_nm, _, _ in test_targets if r_nm != "fx_test"
+                tn for tn, r_nm, _, _ in test_targets if r_nm not in ("fx_test", "fx_bootfs_test")
             ]
         all_tests_wired_in_anc_gn = bool(
             top_gn_test_names
@@ -5925,6 +5929,7 @@ for td in effective_target_dirs:
                         if bn:
                             wrapped_inner_bins.add(bn)
             if has_device_runner and c_rule in (
+                "fx_bootfs_test",
                 "fx_packaged_binary",
                 "fx_unittest_package",
                 "fx_unittest_component",
@@ -6335,6 +6340,7 @@ for td in effective_target_dirs:
         # (so bazel2gn does not generate a GN copy; migration_sanity.sh validates the skip).
         no_gn_equivalents = {
             "driver_bind_bytecode_test",
+            "fx_bootfs_test",
             "fx_test_component",
             "fx_test_component_with_expectations",
             "fx_unittest_component",
@@ -6472,6 +6478,7 @@ for td in effective_target_dirs:
                 })
                 continue
         if (m_sent and rule_name not in no_gn_equivalents) or rule_name in (
+            "fx_bootfs_test",
             "fx_test",
             "fx_package",
             "fx_unittest_package",
@@ -6593,7 +6600,7 @@ for td in effective_target_dirs:
         m_s = SENTINEL_RE.search(gn_src)
         gn_pre_clean = gn_code(gn_src[: m_s.start()]) if m_s else gn_code(gn_src)
         gn_pkg_pat = (
-            r"\b(?:fuchsia_unittest_package|fuchsia_test_package|"
+            r"\b(?:bootfs_test|fuchsia_unittest_package|fuchsia_test_package|"
             r"fuchsia_test_component|fuchsia_unittest_component|"
             r"fuchsia_component)\s*\("
         )

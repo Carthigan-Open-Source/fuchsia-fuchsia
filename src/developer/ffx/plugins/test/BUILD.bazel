@@ -52,6 +52,7 @@ rustc_library(
         "//src/developer/ffx/config:lib",
         "//src/developer/ffx/lib/errors:lib",
         "//src/developer/ffx/lib/fho:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target/holders:lib",
         "//src/developer/ffx/lib/testing:lib",
         "//src/developer/ffx/lib/writer:lib",
@@ -94,7 +95,6 @@ idk_ffx_tool(
 host_rustc_test(
     name = "ffx_test_args_test",
     crate = ":ffx_test_args",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:tempfile",
     ],
@@ -106,7 +106,6 @@ host_rustc_test(
     link_deps = [
         "//third_party/zstd",
     ],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fdomain/local",
         "//src/lib/fuchsia",

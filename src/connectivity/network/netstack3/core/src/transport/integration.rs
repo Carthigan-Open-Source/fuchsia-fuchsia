@@ -11,7 +11,8 @@ use netstack3_base::{
     UninstantiableWrapper, WeakDeviceIdentifier,
 };
 use netstack3_datagram as datagram;
-use netstack3_device::WeakDeviceId;
+use netstack3_device::{DeviceId, WeakDeviceId};
+use netstack3_filter::{SocketLookup, SocketLookupInfo, SocketLookupProtocol, SocketLookupTuple};
 use netstack3_tcp::{
     self as tcp, IsnGenerator, TcpContext, TcpCountersWithSocket, TcpCountersWithoutSocket,
     TcpDemuxContext, TcpDualStackContext, TcpSocketId, TcpSocketSet, TcpSocketState, TcpState,
@@ -38,13 +39,36 @@ where
 }
 
 #[netstack3_macros::instantiate_ip_impl_block(I)]
+impl<I, BC, L> SocketLookup<I, DeviceId<BC>> for CoreCtx<'_, BC, L>
+where
+    I: Ip,
+    BC: BindingsContext,
+    L: LockBefore<crate::lock_ordering::TcpDemux<I>>,
+{
+    fn lookup(
+        &mut self,
+        tuple: SocketLookupTuple<I>,
+        device: &DeviceId<BC>,
+    ) -> Option<SocketLookupInfo<DeviceId<BC>>> {
+        let SocketLookupTuple { proto, src_ip, src_port, dst_ip, dst_port } = tuple;
+        match proto {
+            SocketLookupProtocol::Tcp => self
+                .read_lock::<crate::lock_ordering::TcpDemux<I>>()
+                .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device),
+            SocketLookupProtocol::Udp => self
+                .read_lock::<crate::lock_ordering::UdpBoundMap<I>>()
+                .lookup_socket_for_filter(src_ip, src_port, dst_ip, dst_port, device),
+        }
+    }
+}
+
+#[netstack3_macros::instantiate_ip_impl_block(I)]
 impl<I, L, BC> TcpDemuxContext<I, WeakDeviceId<BC>, BC> for CoreCtx<'_, BC, L>
 where
     I: Ip,
     BC: BindingsContext,
     L: LockBefore<crate::lock_ordering::TcpDemux<I>>,
 {
-    type IpTransportCtx<'a> = CoreCtx<'a, BC, WrapLockLevel<crate::lock_ordering::TcpDemux<I>>>;
     fn with_demux<O, F: FnOnce(&tcp::DemuxState<I, WeakDeviceId<BC>, BC>) -> O>(
         &mut self,
         cb: F,
@@ -245,8 +269,6 @@ where
 impl<L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>, BC: BindingsContext>
     TcpDualStackContext<Ipv6, WeakDeviceId<BC>, BC> for CoreCtx<'_, BC, L>
 {
-    type DualStackIpTransportCtx<'a> =
-        CoreCtx<'a, BC, WrapLockLevel<crate::lock_ordering::TcpDemux<Ipv6>>>;
     fn other_demux_id_converter(&self) -> impl tcp::DualStackDemuxIdConverter<Ipv6> {
         tcp::Ipv6SocketIdToIpv4DemuxIdConverter
     }
@@ -357,10 +379,11 @@ impl<I: Ip, BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpAllSocke
     }
 }
 
-impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>>
+impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>>
     udp::BoundStateContext<Ipv4, BC> for CoreCtx<'_, BC, L>
 {
     type IpSocketsCtx<'a> = CoreCtx<'a, BC, WrapLockLevel<crate::lock_ordering::UdpBoundMap<Ipv4>>>;
+    type TransportCtx<'a> = CoreCtx<'a, BC, L>;
     type DualStackContext = UninstantiableWrapper<Self>;
     type NonDualStackContext = Self;
 
@@ -403,18 +426,19 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>
         MaybeDualStack::NotDualStack(self)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O {
-        cb(&mut self.cast_locked())
+        cb(self)
     }
 }
 
-impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>>
+impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>>
     udp::BoundStateContext<Ipv6, BC> for CoreCtx<'_, BC, L>
 {
     type IpSocketsCtx<'a> = CoreCtx<'a, BC, WrapLockLevel<crate::lock_ordering::UdpBoundMap<Ipv6>>>;
+    type TransportCtx<'a> = CoreCtx<'a, BC, L>;
     type DualStackContext = Self;
     type NonDualStackContext = UninstantiableWrapper<Self>;
 
@@ -457,20 +481,21 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>
         MaybeDualStack::DualStack(self)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O {
-        cb(&mut self.cast_locked::<crate::lock_ordering::UdpBoundMap<Ipv6>>())
+        cb(self)
     }
 }
 
 impl<L, BC: BindingsContext> udp::UdpStateContext for CoreCtx<'_, BC, L> {}
 
-impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>>
+impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>>
     udp::DualStackBoundStateContext<Ipv6, BC> for CoreCtx<'_, BC, L>
 {
     type IpSocketsCtx<'a> = CoreCtx<'a, BC, WrapLockLevel<crate::lock_ordering::UdpBoundMap<Ipv6>>>;
+    type TransportCtx<'a> = CoreCtx<'a, BC, L>;
 
     fn with_both_bound_sockets_mut<
         O,
@@ -505,15 +530,15 @@ impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>
         cb(&mut locked.cast_locked::<crate::lock_ordering::UdpBoundMap<Ipv6>>(), &mut bound_v4)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O {
-        cb(&mut self.cast_locked::<crate::lock_ordering::UdpBoundMap<Ipv6>>())
+        cb(self)
     }
 }
 
-impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::UdpBoundMap<Ipv4>>>
+impl<BC: BindingsContext, L: LockBefore<crate::lock_ordering::TcpDemux<Ipv4>>>
     udp::NonDualStackBoundStateContext<Ipv4, BC> for CoreCtx<'_, BC, L>
 {
 }

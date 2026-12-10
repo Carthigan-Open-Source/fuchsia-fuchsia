@@ -100,11 +100,17 @@ class EndpointClientBase {
   std::pair<size_t, size_t> GetPoolCounts() { return free_reqs_.GetPoolCounts(); }
   // Helper function that deletes a request from the pool. If this function is not called when
   // deleting a request from the pool, it will stay mapped (and registered) until the endpoint is
-  // destructed.
+  // destructed. Mappings of the request's VMOs that are still held through a usb::MappedVmo from
+  // GetMapped() or GetMappedRegion() are unmapped once the last such usb::MappedVmo is released.
   zx_status_t DeleteRequest(usb::FidlRequest&& request) __TA_REQUIRES(mutex_);
 
   std::mutex& mutex() __TA_RETURN_CAPABILITY(mutex_) { return mutex_; }
 
+  // Returns a callback that resolves a registered VMO ID to this client's mapping of that VMO, for
+  // use with the usb::FidlRequest copy and cache helpers. The returned usb::MappedVmo::owner keeps
+  // the mapping alive until it is released, so a concurrent DeleteRequest(), Close(), Init()
+  // rebinding, or destruction of this client cannot unmap memory that a caller is still accessing.
+  // The callback captures |this|, so it must not be invoked after this client has been destroyed.
   constexpr auto GetMapped() {
     return [this](fuchsia_hardware_usb_request::VmoId vmo_id) {
       std::lock_guard<std::mutex> _(mutex_);
@@ -112,24 +118,37 @@ class EndpointClientBase {
     };
   }
 
-  constexpr auto GetMappedLocked() {
-    return [this](fuchsia_hardware_usb_request::VmoId vmo_id)
-               __TA_REQUIRES(mutex_) { return get_mapped(vmo_id); };
-  }
-
-  std::optional<zx_vaddr_t> GetMappedAddr(const fuchsia_hardware_usb_request::Request& request,
-                                          size_t idx) {
-    std::lock_guard<std::mutex> _(mutex_);
-    return GetMappedAddrLocked(request, idx);
-  }
-  std::optional<zx_vaddr_t> GetMappedAddrLocked(
-      const fuchsia_hardware_usb_request::Request& request, size_t idx) __TA_REQUIRES(mutex_) {
-    if (!request.data().has_value() || idx >= request.data()->size() ||
-        !request.data()->at(idx).vmo_id().has_value()) {
+  // Returns this client's mapping of buffer region |idx| of |request|. `addr` is the address of the
+  // region's `offset` within its VMO mapping, and `size` is the number of mapped bytes from `addr`
+  // to the end of the VMO (the region's `size` field is not applied). Returns std::nullopt if the
+  // region has no vmo_id, its VMO is not mapped by this client, or its offset is at or beyond the
+  // end of the VMO. The returned usb::MappedVmo::owner keeps the VMO mapped, so hold the returned
+  // value for as long as `addr` is accessed.
+  [[nodiscard]] std::optional<usb::MappedVmo> GetMappedRegion(
+      const fuchsia_hardware_usb_request::Request& request, size_t idx) __TA_EXCLUDES(mutex_) {
+    if (!request.data().has_value() || idx >= request.data()->size()) {
       return std::nullopt;
     }
-    auto mapped = get_mapped(*request.data()->at(idx).vmo_id());
-    return mapped.is_ok() ? std::make_optional<zx_vaddr_t>(mapped->addr) : std::nullopt;
+    const fuchsia_hardware_usb_request::BufferRegion& region = request.data()->at(idx);
+    if (!region.vmo_id().has_value()) {
+      return std::nullopt;
+    }
+    zx::result<usb::MappedVmo> mapped = zx::error(ZX_ERR_NOT_FOUND);
+    {
+      std::lock_guard<std::mutex> _(mutex_);
+      mapped = get_mapped(*region.vmo_id());
+    }
+    if (mapped.is_error()) {
+      return std::nullopt;
+    }
+    const size_t offset = region.offset().value_or(0);
+    zx_vaddr_t addr;
+    if (offset >= mapped->size || __builtin_add_overflow(mapped->addr, offset, &addr)) {
+      return std::nullopt;
+    }
+    mapped->addr = addr;
+    mapped->size -= offset;
+    return std::move(mapped.value());
   }
 
  protected:
@@ -159,10 +178,15 @@ class EndpointClientBase {
 
   std::mutex mutex_;
 
-  // Unmaps a buffer region.
+  // Owns the VMAR mapping of one registered VMO. Defined in usb-endpoint-client.cc.
+  struct MappedVmoEntry;
+
+  // Removes the mapping of |buffer|'s VMO from |vmo_mapped_addrs_|. The VMO is unmapped once every
+  // usb::MappedVmo previously returned for it by get_mapped() has also been released.
   zx_status_t Unmap(const fuchsia_hardware_usb_request::BufferRegion& buffer) __TA_REQUIRES(mutex_);
 
-  // Gets mapped address
+  // Gets the mapping of |vmo_id|. The returned usb::MappedVmo::owner keeps the VMO mapped while it
+  // is held.
   zx::result<usb::MappedVmo> get_mapped(fuchsia_hardware_usb_request::VmoId vmo_id)
       __TA_REQUIRES(mutex_);
 
@@ -172,8 +196,10 @@ class EndpointClientBase {
   // should be taken as uninitialized and may contain remnants of its previous lifetime.
   usb::FidlRequestPool free_reqs_;
 
-  // vmo_mapped_addrs_: maps buffer_id or VMO handle to mapped virtual address.
-  std::map<uint64_t, usb::MappedVmo> vmo_mapped_addrs_ __TA_GUARDED(mutex_);
+  // vmo_mapped_addrs_: maps vmo_id to the shared mapping of that VMO. Unmap() and destruction drop
+  // the map's reference; the VMO is unmapped when the last reference, including any held by an
+  // in-flight usb::MappedVmo, is released.
+  std::map<uint64_t, std::shared_ptr<MappedVmoEntry>> vmo_mapped_addrs_ __TA_GUARDED(mutex_);
 
   // Ensures CloseBase() invokes client_.AsyncTeardown() at most once.
   bool teardown_initiated_ __TA_GUARDED(mutex_) = false;
@@ -196,6 +222,9 @@ class EndpointClientBase {
 // Thread safety and lifetime:
 //   `~EndpointClient()` and `Close()` stop future callbacks and wait for any in-flight
 //   `OnCompletion` or `on_unbind` callback on another thread to finish before unmapping VMOs.
+//   A VMO mapping obtained through `GetMapped()` or `GetMappedRegion()` additionally stays mapped
+//   until the returned `usb::MappedVmo` is released, even if `DeleteRequest()`, `Close()`,
+//   `Init()` rebinding, or `~EndpointClient()` runs concurrently.
 //   However, when `EndpointClient` is a member of `DeviceType`, `~DeviceType()` and any members
 //   declared after `EndpointClient` are destroyed before `~EndpointClient()` runs. Callers that
 //   bind `EndpointClient` to a separate dispatcher must therefore stop/drain that dispatcher (or

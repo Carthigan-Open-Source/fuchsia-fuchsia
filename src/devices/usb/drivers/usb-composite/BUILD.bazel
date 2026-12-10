@@ -25,6 +25,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia.usb"],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "usb-composite-driver",
     srcs = [
@@ -39,7 +41,9 @@ cc_driver(
     ],
     output_name = "usb-composite",
     deps = [
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
         "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
@@ -83,6 +87,8 @@ fx_package(
     visibility = ["//bundles/assembly:__subpackages__"],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "usb-interface-test-bin",
     srcs = [
@@ -95,7 +101,9 @@ fx_cc_test_binary(
     gn_output_name = "usb-interface-test",
     tags = ["manual"],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp_mock",
         "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
@@ -123,6 +131,8 @@ fx_unittest_package(
     unit_tests = [":usb-interface-test-bin"],
 )
 
+# Internal headers are in srcs.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "usb-composite-test-bin",
     srcs = [
@@ -130,13 +140,16 @@ fx_cc_test_binary(
         "usb-composite.cc",
         "usb-composite.h",
         "usb-composite-test.cc",
+        "usb-composite-test-fixture.h",
         "usb-interface.cc",
         "usb-interface.h",
     ],
     gn_output_name = "usb-composite-test",
     tags = ["manual"],
     deps = [
+        "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb.composite:fuchsia.hardware.usb.composite_banjo_cpp",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp_mock",
         "//sdk/banjo/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_banjo_cpp",
@@ -164,6 +177,7 @@ fx_unittest_package(
     unit_tests = [":usb-composite-test-bin"],
 )
 
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "usb-composite-error-test-bin",
     srcs = [
@@ -171,6 +185,7 @@ fx_cc_test_binary(
         "usb-composite.cc",
         "usb-composite.h",
         "usb-composite-error-test.cc",
+        "usb-composite-test-fixture.h",
         "usb-interface.cc",
         "usb-interface.h",
     ],
@@ -189,6 +204,7 @@ fx_cc_test_binary(
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/outgoing/cpp",
+        "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/driver/testing/cpp:scoped_global_logger",
         "//src/devices/bin/driver_runtime",
         "//src/devices/bind/fuchsia:fuchsia_cpp",

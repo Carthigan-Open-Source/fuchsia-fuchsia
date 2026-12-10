@@ -11,9 +11,14 @@
 #include <lib/zx/pager.h>
 #include <lib/zx/port.h>
 #include <lib/zx/thread.h>
+#include <lib/zx/vmo.h>
 
+#include <atomic>
+#include <cstring>
 #include <limits>
+#include <optional>
 #include <thread>
+#include <vector>
 
 #include <zxtest/zxtest.h>
 
@@ -99,6 +104,17 @@ class UsbEndpointClientTest : public zxtest::Test {
   }
 
  protected:
+  // A request taken from the pool after AddRequests() registered and mapped its VMO.
+  struct RegisteredRequest {
+    usb::FidlRequest req;
+    uint64_t vmo_id = 0;
+    // The fake server's handle to the request's VMO.
+    zx::vmo vmo;
+  };
+
+  // Registers one |vmo_size|-byte VMO through AddRequests() and takes its request from the pool.
+  // |out| is a std::optional because usb::FidlRequest is not move-assignable.
+  void AddRegisteredRequest(size_t vmo_size, std::optional<RegisteredRequest>* out);
   void RequestTest(size_t req_count);
 
   std::unique_ptr<usb::EndpointClient<UsbEndpointClientTest>> client_;
@@ -199,6 +215,341 @@ TEST_F(UsbEndpointClientTest, Copy) {
   EXPECT_TRUE(client_->RequestsFull());
 
   server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
+}
+
+// Returns how many times |vmo| is currently mapped into any VMAR.
+size_t NumMappings(const zx::vmo& vmo) {
+  zx_info_vmo_t info = {};
+  EXPECT_OK(vmo.get_info(ZX_INFO_VMO, &info, sizeof(info), nullptr, nullptr));
+  return info.num_mappings;
+}
+
+// Writes |payload| through |mapped| and verifies that it lands in |vmo|, i.e. that the client's
+// mapping of |vmo| is still live.
+void ExpectWritableThroughMapping(const usb::MappedVmo& mapped, const zx::vmo& vmo,
+                                  const std::vector<uint8_t>& payload) {
+  ASSERT_GE(mapped.size, payload.size());
+  memcpy(reinterpret_cast<void*>(mapped.addr), payload.data(), payload.size());
+  std::vector<uint8_t> readback(payload.size());
+  ASSERT_OK(vmo.read(readback.data(), 0, readback.size()));
+  EXPECT_BYTES_EQ(readback.data(), payload.data(), payload.size());
+}
+
+// Resolves |vmo_id| through |client|.GetMapped(), as the usb::FidlRequest copy helpers do. The
+// returned usb::MappedVmo must keep the VMO mapped until it is released.
+std::optional<usb::MappedVmo> ResolveMapping(usb::internal::EndpointClientBase& client,
+                                             uint64_t vmo_id) {
+  zx::result<usb::MappedVmo> mapped = client.GetMapped()(vmo_id);
+  if (mapped.is_error()) {
+    return std::nullopt;
+  }
+  return std::move(mapped.value());
+}
+
+void UsbEndpointClientTest::AddRegisteredRequest(size_t vmo_size,
+                                                 std::optional<RegisteredRequest>* out) {
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, vmo_size), 1u);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
+  zx::result<zx::vmo> vmo = server_->fake_endpoint(kEpAddr).GetVmo(vmo_id);
+  ASSERT_OK(vmo.status_value());
+
+  out->emplace(RegisteredRequest{
+      .req = std::move(*req),
+      .vmo_id = vmo_id,
+      .vmo = std::move(*vmo),
+  });
+}
+
+// A usb::MappedVmo from GetMapped() keeps its VMO mapped after Close() drops the client's own
+// reference to the mapping, and releasing it unmaps the VMO.
+TEST_F(UsbEndpointClientTest, MappedVmoOwnerOutlivesClose) {
+  constexpr size_t kVmoSize = 32;
+  std::optional<RegisteredRequest> reg;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &reg));
+
+  std::optional<usb::MappedVmo> mapped = ResolveMapping(*client_, reg->vmo_id);
+  ASSERT_TRUE(mapped.has_value());
+  EXPECT_EQ(mapped->size, kVmoSize);
+  EXPECT_EQ(NumMappings(reg->vmo), 1u);
+
+  // Close() unmaps free requests, dropping the client's own reference to the mapping.
+  client_->PutRequest(std::move(reg->req));
+  EXPECT_OK(client_->Close());
+  EXPECT_STATUS(client_->GetMapped()(reg->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+
+  // |mapped| still holds the mapping, so it remains accessible.
+  EXPECT_EQ(NumMappings(reg->vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*mapped, reg->vmo, {0xde, 0xad, 0xbe, 0xef}));
+
+  // Releasing the last reference unmaps the VMO.
+  mapped.reset();
+  EXPECT_EQ(NumMappings(reg->vmo), 0u);
+}
+
+// usb::MappedVmos from GetMapped() keep their VMOs mapped after the EndpointClient that returned
+// them is destroyed, for both pooled and in-flight requests, and releasing them unmaps the VMOs.
+TEST_F(UsbEndpointClientTest, MappedVmoOwnerOutlivesClientDestruction) {
+  constexpr size_t kVmoSize = 32;
+  std::optional<RegisteredRequest> pooled;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &pooled));
+  std::optional<RegisteredRequest> in_flight;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &in_flight));
+
+  std::optional<usb::MappedVmo> pooled_mapped = ResolveMapping(*client_, pooled->vmo_id);
+  std::optional<usb::MappedVmo> in_flight_mapped = ResolveMapping(*client_, in_flight->vmo_id);
+  ASSERT_TRUE(pooled_mapped.has_value());
+  ASSERT_TRUE(in_flight_mapped.has_value());
+
+  // Destroying the client deletes (and unregisters) the pooled request and drops the client's
+  // references to both mappings, including the one still used by the in-flight request.
+  client_->PutRequest(std::move(pooled->req));
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
+  client_.reset();
+
+  EXPECT_EQ(NumMappings(pooled->vmo), 1u);
+  EXPECT_EQ(NumMappings(in_flight->vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*pooled_mapped, pooled->vmo, {0x01, 0x23, 0x45, 0x67}));
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*in_flight_mapped, in_flight->vmo, {0x76, 0x54, 0x32, 0x10}));
+
+  pooled_mapped.reset();
+  in_flight_mapped.reset();
+  EXPECT_EQ(NumMappings(pooled->vmo), 0u);
+  EXPECT_EQ(NumMappings(in_flight->vmo), 0u);
+}
+
+// Re-Init() without Close() drops the client's reference to the prior binding's mappings, but a
+// usb::MappedVmo from GetMapped() keeps its VMO mapped until it is released.
+TEST_F(UsbEndpointClientTest, MappedVmoOwnerOutlivesReinit) {
+  constexpr size_t kVmoSize = 32;
+  std::optional<RegisteredRequest> reg;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &reg));
+
+  std::optional<usb::MappedVmo> mapped = ResolveMapping(*client_, reg->vmo_id);
+  ASSERT_TRUE(mapped.has_value());
+  client_->PutRequest(std::move(reg->req));
+
+  FakeUsbEndpoint second_ep;
+  async::Loop second_server_loop{&kAsyncLoopConfigNeverAttachToThread};
+  ASSERT_OK(second_server_loop.StartThread("usb-endpoint-client-test-second-server"));
+  auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  second_ep.Connect(second_server_loop.dispatcher(), std::move(endpoints.server));
+
+  // Re-Init() unmaps the free requests of the prior binding.
+  ASSERT_OK(client_->Init(std::move(endpoints.client), client_dispatcher()));
+  EXPECT_STATUS(client_->GetMapped()(reg->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+
+  EXPECT_EQ(NumMappings(reg->vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*mapped, reg->vmo, {0x24, 0x68, 0xac, 0xe0}));
+
+  mapped.reset();
+  EXPECT_EQ(NumMappings(reg->vmo), 0u);
+
+  EXPECT_OK(client_->Close());
+  second_server_loop.Shutdown();
+}
+
+// DeleteRequest() defers unmapping a VMO until outstanding usb::MappedVmo owners are released.
+TEST_F(UsbEndpointClientTest, MappedVmoOwnerOutlivesDeleteRequest) {
+  constexpr size_t kVmoSize = 32;
+  std::optional<RegisteredRequest> reg;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &reg));
+
+  std::optional<usb::MappedVmo> mapped = ResolveMapping(*client_, reg->vmo_id);
+  ASSERT_TRUE(mapped.has_value());
+
+  server_->fake_endpoint(kEpAddr).ExpectUnregisterVmos(1);
+  usb::EndpointClient<UsbEndpointClientTest>* ep = client_.get();
+  {
+    std::scoped_lock lock(ep->mutex());
+    EXPECT_OK(ep->DeleteRequest(std::move(reg->req)));
+  }
+  EXPECT_STATUS(ep->GetMapped()(reg->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+
+  EXPECT_EQ(NumMappings(reg->vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectWritableThroughMapping(*mapped, reg->vmo, {0x89, 0xab, 0xcd, 0xef}));
+
+  mapped.reset();
+  EXPECT_EQ(NumMappings(reg->vmo), 0u);
+}
+
+// GetMappedRegion() returns an owning mapping of a request region, shifted by the region's offset,
+// or std::nullopt for regions it cannot resolve. The returned mapping outlives Close() until it is
+// released, while lookups after Close() fail.
+TEST_F(UsbEndpointClientTest, GetMappedRegion) {
+  constexpr size_t kVmoSize = 32;
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, kVmoSize), 1u);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
+  zx::result<zx::vmo> vmo = server_->fake_endpoint(kEpAddr).GetVmo(vmo_id);
+  ASSERT_OK(vmo.status_value());
+
+  // Builds a single-region request for |vmo_id| at |offset|.
+  auto region_at = [vmo_id](uint64_t offset) {
+    fuchsia_hardware_usb_request::Request request;
+    request.data().emplace().emplace_back().vmo_id(vmo_id).offset(offset);
+    return request;
+  };
+
+  // Out-of-range indices, missing data or vmo_id, and unknown VMO IDs are not resolved.
+  EXPECT_FALSE(client_->GetMappedRegion(req->request(), 1).has_value());
+  EXPECT_FALSE(client_->GetMappedRegion(fuchsia_hardware_usb_request::Request{}, 0).has_value());
+  fuchsia_hardware_usb_request::Request no_vmo_id;
+  no_vmo_id.data().emplace().emplace_back();
+  EXPECT_FALSE(client_->GetMappedRegion(no_vmo_id, 0).has_value());
+  fuchsia_hardware_usb_request::Request unknown_vmo;
+  unknown_vmo.data().emplace().emplace_back().vmo_id(vmo_id + 1000);
+  EXPECT_FALSE(client_->GetMappedRegion(unknown_vmo, 0).has_value());
+
+  // Offsets at or beyond the end of the VMO are not resolved.
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(kVmoSize), 0).has_value());
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(UINT64_MAX), 0).has_value());
+
+  std::optional<usb::MappedVmo> mapped = client_->GetMappedRegion(req->request(), 0);
+  ASSERT_TRUE(mapped.has_value());
+  EXPECT_EQ(mapped->size, kVmoSize);
+  ASSERT_TRUE(mapped->owner != nullptr);
+
+  // A non-zero offset shifts the address and shrinks the size by the offset.
+  {
+    constexpr size_t kOffset = 8;
+    std::optional<usb::MappedVmo> region = client_->GetMappedRegion(region_at(kOffset), 0);
+    ASSERT_TRUE(region.has_value());
+    EXPECT_EQ(region->addr, mapped->addr + kOffset);
+    EXPECT_EQ(region->size, kVmoSize - kOffset);
+    EXPECT_TRUE(region->owner != nullptr);
+
+    const std::vector<uint8_t> payload = {0x02, 0x46, 0x8a, 0xce};
+    memcpy(reinterpret_cast<void*>(region->addr), payload.data(), payload.size());
+    std::vector<uint8_t> readback(payload.size());
+    ASSERT_OK(vmo->read(readback.data(), kOffset, readback.size()));
+    EXPECT_BYTES_EQ(readback.data(), payload.data(), payload.size());
+
+    std::optional<usb::MappedVmo> last_byte = client_->GetMappedRegion(region_at(kVmoSize - 1), 0);
+    ASSERT_TRUE(last_byte.has_value());
+    EXPECT_EQ(last_byte->addr, mapped->addr + kVmoSize - 1);
+    EXPECT_EQ(last_byte->size, 1u);
+  }
+
+  client_->PutRequest(std::move(*req));
+  EXPECT_OK(client_->Close());
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(0), 0).has_value());
+  EXPECT_EQ(NumMappings(*vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(ExpectWritableThroughMapping(*mapped, *vmo, {0x13, 0x57, 0x9b, 0xdf}));
+
+  mapped.reset();
+  EXPECT_EQ(NumMappings(*vmo), 0u);
+}
+
+// Races FidlRequest copies against Close() unmapping the same VMO. A wrapper around a copy of a
+// pooled request keeps copying through GetMapped() while Close() drops the pooled request's
+// mapping. Each copy must either complete against a still-mapped VMO or fail cleanly once the
+// mapping is gone; it must never fault on a VMO that was unmapped mid-copy.
+TEST_F(UsbEndpointClientTest, ConcurrentCopyDuringCloseDoesNotFault) {
+  // Large enough that each copy spends a while inside memcpy, widening the race window.
+  constexpr size_t kVmoSize = 256 * 1024;
+  std::optional<RegisteredRequest> reg;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &reg));
+
+  // |shadow| refers to the same VMO as the pooled request, as a completed or stale request
+  // wrapper would.
+  usb::FidlRequest shadow(reg->req.request());
+  client_->PutRequest(std::move(reg->req));
+
+  const usb::FidlRequest::get_mapped_func_t get_mapped = client_->GetMapped();
+  libsync::Completion first_copy_done;
+  std::atomic_bool stop = false;
+  std::atomic_bool data_mismatch = false;
+  std::atomic<size_t> completed_copies = 0;
+  std::thread copier([&] {
+    std::vector<uint8_t> src(kVmoSize, 0x5a);
+    std::vector<uint8_t> dst(kVmoSize);
+    while (!stop.load()) {
+      std::vector<size_t> written = shadow.CopyTo(0, src.data(), src.size(), get_mapped);
+      std::vector<size_t> read = shadow.CopyFrom(0, dst.data(), dst.size(), get_mapped);
+      if (written.size() == 1 && written[0] == kVmoSize && read.size() == 1 &&
+          read[0] == kVmoSize) {
+        if (dst != src) {
+          data_mismatch.store(true);
+        }
+        completed_copies++;
+      }
+      first_copy_done.Signal();
+      if (written.size() != 1 || written[0] == 0) {
+        // Close() removed the mapping.
+        break;
+      }
+    }
+  });
+  auto join_copier = fit::defer([&] {
+    stop.store(true);
+    if (copier.joinable()) {
+      copier.join();
+    }
+  });
+
+  first_copy_done.Wait();
+  EXPECT_OK(client_->Close());
+  stop.store(true);
+  copier.join();
+
+  EXPECT_GT(completed_copies.load(), 0u);
+  EXPECT_FALSE(data_mismatch.load());
+  EXPECT_STATUS(client_->GetMapped()(reg->vmo_id).status_value(), ZX_ERR_NOT_FOUND);
+  // The copier released its last usb::MappedVmo before exiting, so the VMO is now unmapped.
+  EXPECT_EQ(NumMappings(reg->vmo), 0u);
+}
+
+// Makes the race above deterministic: Close() unmaps the pooled request's VMO after
+// FidlRequest::CachedCopyTo() has resolved the mapping through GetMapped() but before it copies
+// into it and flushes the cache. Both the copy and the cache flush must still access a live
+// mapping, which the cached usb::MappedVmo keeps alive until CachedCopyTo() returns.
+TEST_F(UsbEndpointClientTest, CloseBetweenGetMappedAndCopyDoesNotFault) {
+  constexpr size_t kVmoSize = 32;
+  std::optional<RegisteredRequest> reg;
+  ASSERT_NO_FATAL_FAILURE(AddRegisteredRequest(kVmoSize, &reg));
+
+  // |shadow| refers to the same VMO as the pooled request, as a completed or stale request
+  // wrapper would.
+  usb::FidlRequest shadow(reg->req.request());
+  client_->PutRequest(std::move(reg->req));
+
+  const usb::FidlRequest::get_mapped_func_t get_mapped = client_->GetMapped();
+  bool closed = false;
+  const usb::FidlRequest::get_mapped_func_t get_mapped_then_close =
+      [&](fuchsia_hardware_usb_request::VmoId id) {
+        zx::result<usb::MappedVmo> mapped = get_mapped(id);
+        if (!closed) {
+          EXPECT_OK(client_->Close());
+          closed = true;
+        }
+        return mapped;
+      };
+
+  const std::vector<uint8_t> payload = {0xfe, 0xed, 0xfa, 0xce};
+  zx::result<std::vector<size_t>> copied =
+      shadow.CachedCopyTo(0, payload.data(), payload.size(), get_mapped_then_close);
+  EXPECT_TRUE(closed);
+  ASSERT_OK(copied.status_value());
+  ASSERT_EQ(copied->size(), 1u);
+  EXPECT_EQ((*copied)[0], payload.size());
+
+  std::vector<uint8_t> readback(payload.size());
+  ASSERT_OK(reg->vmo.read(readback.data(), 0, readback.size()));
+  EXPECT_BYTES_EQ(readback.data(), payload.data(), payload.size());
+  // CachedCopyTo() released the last reference to the mapping before returning.
+  EXPECT_EQ(NumMappings(reg->vmo), 0u);
 }
 
 TEST_F(UsbEndpointClientTest, RxRequests) {

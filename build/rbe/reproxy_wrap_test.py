@@ -208,6 +208,8 @@ class ParseBootstrapCliFlagsTest(unittest.TestCase):
             eq_flags.present, frozenset({"--service", "--instance"})
         )
         self.assertEqual(eq_flags.effective_service, "unix:///tmp/proxy.sock")
+        self.assertTrue(eq_flags.has_unix_service)
+        self.assertFalse(eq_flags.has_non_unix_service)
 
         sp_flags = reproxy_wrap._parse_bootstrap_cli_flags(
             ["--service", "unix:///tmp/proxy.sock", "--instance", "foo"]
@@ -216,6 +218,8 @@ class ParseBootstrapCliFlagsTest(unittest.TestCase):
             sp_flags.present, frozenset({"--service", "--instance"})
         )
         self.assertEqual(sp_flags.effective_service, "unix:///tmp/proxy.sock")
+        self.assertTrue(sp_flags.has_unix_service)
+        self.assertFalse(sp_flags.has_non_unix_service)
 
     def test_repeated_service_uses_last_value(self) -> None:
         flags = reproxy_wrap._parse_bootstrap_cli_flags(
@@ -226,6 +230,8 @@ class ParseBootstrapCliFlagsTest(unittest.TestCase):
             ]
         )
         self.assertEqual(flags.effective_service, "rbe.example.com:443")
+        self.assertFalse(flags.has_unix_service)
+        self.assertTrue(flags.has_non_unix_service)
 
         flags_reversed = reproxy_wrap._parse_bootstrap_cli_flags(
             [
@@ -237,6 +243,8 @@ class ParseBootstrapCliFlagsTest(unittest.TestCase):
         self.assertEqual(
             flags_reversed.effective_service, "unix:///tmp/proxy.sock"
         )
+        self.assertTrue(flags_reversed.has_unix_service)
+        self.assertFalse(flags_reversed.has_non_unix_service)
 
 
 def _make_bootstrap_env(
@@ -245,6 +253,7 @@ def _make_bootstrap_env(
     casfs_virtualize: bool = False,
     base_env: Mapping[str, str] | None = None,
     profile: rbe_profile.RbeProfile | None = None,
+    fuchsia_dir: pathlib.Path = pathlib.Path("/fake/fuchsia"),
     cli_flags: reproxy_wrap._CliBootstrapFlags | None = None,
 ) -> dict[str, str]:
     return reproxy_wrap._generate_bootstrap_env(
@@ -256,6 +265,7 @@ def _make_bootstrap_env(
         casfs_virtualize=casfs_virtualize,
         base_env={} if base_env is None else base_env,
         profile=profile,
+        fuchsia_dir=fuchsia_dir,
         cli_flags=(
             reproxy_wrap._CliBootstrapFlags()
             if cli_flags is None
@@ -375,6 +385,216 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
         self.assertEqual(
             env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
             "remotebuildexecution.googleapis.com",
+        )
+
+    def test_bootstrap_env_custom_tls_service_and_proxy_sni(self) -> None:
+        custom_tls_profile = rbe_profile.fake(
+            rbe_service="grpcs://my-rbe.example.com:8980",
+            tls_ca_cert="/etc/ssl/certs/my-ca.pem",
+            rbe_instance="main",
+            auth_type="none",
+        )
+        direct_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=custom_tls_profile,
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_SERVICE],
+            "my-rbe.example.com:8980",
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT],
+            "/etc/ssl/certs/my-ca.pem",
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, direct_env)
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_SERVICE_NO_SECURITY, direct_env
+        )
+
+        # Explicit --tls_ca_cert CLI flag suppresses env injection.
+        cli_ca_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=custom_tls_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ["--tls_ca_cert=/override/ca.pem"]
+            ),
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT, cli_ca_env)
+
+        # When RBE_service is already overridden to a unix:// proxy socket,
+        # base_env["RBE_service"] is preserved and TLS SNI uses the profile host.
+        proxied_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            base_env={"RBE_service": "unix:///tmp/rbe_proxy.sock"},
+            profile=custom_tls_profile,
+        )
+        self.assertEqual(
+            proxied_env[reproxy_wrap._ENV_RECLIENT_SERVICE],
+            "unix:///tmp/rbe_proxy.sock",
+        )
+        self.assertEqual(
+            proxied_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "my-rbe.example.com",
+        )
+
+        # Space-separated `--service unix://...` CLI flag also sets TLS SNI
+        # from the profile host and suppresses RBE_service injection.
+        cli_proxied_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=custom_tls_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ["--service", "unix:///tmp/rbe_proxy.sock"]
+            ),
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_SERVICE, cli_proxied_env)
+        self.assertEqual(
+            cli_proxied_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "my-rbe.example.com",
+        )
+
+    def test_bootstrap_env_plaintext_grpc_service(self) -> None:
+        plaintext_profile = rbe_profile.fake(
+            rbe_service="grpc://localhost:50051",
+            rbe_instance="main",
+            auth_type="none",
+        )
+        for cli_opts in ((), ("--service", "unix:///tmp/proxy.sock")):
+            with self.subTest(cli_opts=cli_opts):
+                env = _make_bootstrap_env(
+                    auth_type=auth_env.AuthType.NONE,
+                    base_env={
+                        reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME: "stale.example.com",
+                        reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT: "/stale/ca.pem",
+                    },
+                    profile=plaintext_profile,
+                    cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(cli_opts),
+                )
+                self.assertEqual(
+                    env[reproxy_wrap._ENV_RECLIENT_SERVICE_NO_SECURITY], "true"
+                )
+                self.assertNotIn(
+                    reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, env
+                )
+                self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT, env)
+
+        # When a non-unix CLI `--service` overrides a plaintext profile (even
+        # after an earlier unix socket flag), inherited RBE_service_no_security
+        # is cleared.
+        cleared_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            base_env={"RBE_service_no_security": "true"},
+            profile=plaintext_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                [
+                    "--service=unix:///tmp/proxy.sock",
+                    "--service",
+                    "tls-rbe.example.com:443",
+                ]
+            ),
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_SERVICE_NO_SECURITY, cleared_env
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, cleared_env
+        )
+
+    def test_bootstrap_env_cas_service_sni_and_compression(self) -> None:
+        split_profile = rbe_profile.fake(
+            rbe_service="grpcs://127.0.0.1:8980",
+            cas_service="grpcs://127.0.0.1:8981",
+            tls_server_name="rbe.internal.example.com",
+            compression_threshold=-1,
+            rbe_instance="main",
+            auth_type="none",
+        )
+        direct_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_CAS_SERVICE], "127.0.0.1:8981"
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_COMPRESSION_THRESHOLD], "-1"
+        )
+
+        # When dialed through a unix:// proxy socket (via env or space-separated
+        # CLI flag), even an inherited RBE_cas_service from serialized profile
+        # env is cleared so CAS stays routed through the proxy socket.
+        inherited_env = split_profile.to_env_dict()
+        for base_override, cli_opts in (
+            (
+                inherited_env | {"RBE_service": "unix:///tmp/rbe_proxy.sock"},
+                (),
+            ),
+            (
+                inherited_env,
+                ("--service", "unix:///tmp/rbe_proxy.sock"),
+            ),
+        ):
+            with self.subTest(cli_opts=cli_opts):
+                proxied_env = _make_bootstrap_env(
+                    auth_type=auth_env.AuthType.NONE,
+                    base_env=base_override,
+                    profile=split_profile,
+                    cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(cli_opts),
+                )
+                self.assertNotIn(
+                    reproxy_wrap._ENV_RECLIENT_CAS_SERVICE, proxied_env
+                )
+                self.assertEqual(
+                    proxied_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+                    "rbe.internal.example.com",
+                )
+
+        # Non-unix `--service` override suppresses profile CAS and SNI injection.
+        override_service_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ("--service", "other-rbe.example.com:443")
+            ),
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_CAS_SERVICE, override_service_env
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, override_service_env
+        )
+
+        # Caller-supplied RBE_tls_server_name in env is preserved over profile SNI.
+        caller_sni_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            base_env={
+                reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME: "caller.sni.example.com",
+            },
+            profile=split_profile,
+        )
+        self.assertEqual(
+            caller_sni_env[reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME],
+            "caller.sni.example.com",
+        )
+
+        # Explicit `--tls_server_name` CLI flag suppresses env injection even with
+        # a `unix://` proxy socket.
+        cli_sni_proxied_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=split_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                (
+                    "--service",
+                    "unix:///tmp/rbe_proxy.sock",
+                    "--tls_server_name=cli.sni.example.com",
+                )
+            ),
+        )
+        self.assertNotIn(
+            reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, cli_sni_proxied_env
         )
 
 

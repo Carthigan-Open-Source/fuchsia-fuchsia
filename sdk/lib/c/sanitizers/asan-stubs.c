@@ -131,4 +131,7 @@ TRAP_STUB(void __asan_unregister_globals(uintptr_t globals, size_t n))
 TRAP_STUB(void __asan_register_elf_globals(uintptr_t flag, uintptr_t start, uintptr_t stop))
 TRAP_STUB(void __asan_unregister_elf_globals(uintptr_t flag, uintptr_t start, uintptr_t stop))
 
+TRAP_STUB(void __asan_before_dynamic_init(const char* module_name))
+TRAP_STUB(void __asan_after_dynamic_init(void))
+
 #endif  // __has_feature(address_sanitizer)

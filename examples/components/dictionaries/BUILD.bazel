@@ -103,5 +103,4 @@ fx_package(
 fx_test(
     name = "dictionary-examples_test",
     package = ":dictionary-examples",
-    visibility = ["//examples:__pkg__"],
 )

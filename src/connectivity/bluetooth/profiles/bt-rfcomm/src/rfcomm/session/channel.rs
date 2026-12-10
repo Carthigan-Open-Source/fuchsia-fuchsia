@@ -4,20 +4,19 @@
 
 use bt_rfcomm::frame::{Frame, UserData};
 use bt_rfcomm::{DLCI, Role};
-use fuchsia_bluetooth::types::Channel;
-use fuchsia_inspect as inspect;
-use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Fuse};
 use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt, select};
 use log::{info, trace, warn};
 use std::collections::VecDeque;
+use std::fmt::Debug;
 use std::pin::pin;
-use zx;
 
 use super::{Runner, RunnerHandle};
 
-use crate::rfcomm::inspect::{FLOW_CONTROLLER, FlowControllerInspect, SessionChannelInspect};
+use crate::rfcomm::diagnostics::Diagnostics;
+use crate::rfcomm::inspect::{FlowControllerInspect, SessionChannelInspect};
+use crate::rfcomm::transport::BrEdrChannel;
 use crate::rfcomm::types::Error;
 
 /// Upper bound for the number of credits we allow a remote device to have.
@@ -35,10 +34,10 @@ const LOW_CREDIT_WATERMARK: usize = 4;
 
 /// Reads data received from the remote peer and forwards to the flow controller to be sent
 /// to the RFCOMM application.
-async fn rx_task(
+async fn rx_task<E: Debug>(
     dlci: DLCI,
     mut data_from_flow_controller: mpsc::Receiver<UserData>,
-    mut application_writer: impl Sink<Vec<u8>, Error = zx::Status> + Send + Unpin + 'static,
+    mut application_writer: impl Sink<Vec<u8>, Error = E> + Send + Unpin + 'static,
 ) {
     trace!(dlci:%; "RFCOMM RX task started");
 
@@ -56,10 +55,10 @@ async fn rx_task(
 
 /// Reads data from the RFCOMM application and forwards to the flow controller to be sent
 /// to the remote peer.
-async fn tx_task(
+async fn tx_task<E: Debug>(
     dlci: DLCI,
     max_packet_size: usize,
-    mut client_reader: impl Stream<Item = Result<Vec<u8>, zx::Status>> + Send + Unpin + 'static,
+    mut client_reader: impl Stream<Item = Result<Vec<u8>, E>> + Send + Unpin + 'static,
     mut tx_to_flow_controller_sender: mpsc::Sender<UserData>,
 ) {
     trace!(dlci:%; "RFCOMM TX task started");
@@ -152,26 +151,25 @@ impl Credits {
 
 /// A flow controller that indiscriminantly relays frames between a remote peer and an RFCOMM
 /// requesting client. There is no flow control.
-struct SimpleController {
+struct SimpleController<D: Diagnostics> {
     role: Role,
     dlci: DLCI,
     /// The inspect node for this controller.
-    inspect: FlowControllerInspect,
+    inspect: FlowControllerInspect<D>,
 }
 
-impl Inspect for &mut SimpleController {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.attach_simple(parent, name)
-    }
-}
-
-impl SimpleController {
+impl<D: Diagnostics> SimpleController<D> {
     pub fn new(role: Role, dlci: DLCI) -> Self {
         Self { role, dlci, inspect: FlowControllerInspect::default() }
     }
+
+    /// Records the state of this controller in `inspect`.
+    pub fn attach_inspect(&mut self, inspect: FlowControllerInspect<D>) {
+        self.inspect = inspect;
+    }
 }
 
-impl FlowController for SimpleController {
+impl<D: Diagnostics> FlowController for SimpleController<D> {
     fn run(
         self: Box<Self>,
         mut tx_to_flow_controller_receiver: mpsc::Receiver<UserData>,
@@ -222,7 +220,7 @@ impl FlowController for SimpleController {
 /// This flow controller implements backpressure by withholding remote credits if the RFCOMM
 /// application is slow to process data.
 // TODO(https://fxbug.dev/371346522): Consider adding inspect for the RX & TX queues.
-struct CreditFlowController {
+struct CreditFlowController<D: Diagnostics> {
     role: Role,
     dlci: DLCI,
     /// The current credit count for this controller.
@@ -234,16 +232,10 @@ struct CreditFlowController {
     /// For backpressure on the TX datapath.
     tx_queue: VecDeque<UserData>,
     /// The inspect node for this controller.
-    inspect: FlowControllerInspect,
+    inspect: FlowControllerInspect<D>,
 }
 
-impl Inspect for &mut CreditFlowController {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.attach_credit_based(parent, name, self.credits)
-    }
-}
-
-impl CreditFlowController {
+impl<D: Diagnostics> CreditFlowController<D> {
     pub fn new(role: Role, dlci: DLCI, initial_credits: Credits) -> Self {
         trace!(dlci:%, initial_credits:?; "Creating credit flow controller");
         Self {
@@ -254,6 +246,11 @@ impl CreditFlowController {
             credits: initial_credits,
             inspect: FlowControllerInspect::default(),
         }
+    }
+
+    /// Records the state of this controller in `inspect`.
+    pub fn attach_inspect(&mut self, inspect: FlowControllerInspect<D>) {
+        self.inspect = inspect;
     }
 
     /// Returns true if there are sufficient credits to send at least one queued packet.
@@ -363,7 +360,7 @@ impl CreditFlowController {
     }
 }
 
-impl FlowController for CreditFlowController {
+impl<D: Diagnostics> FlowController for CreditFlowController<D> {
     fn run(
         mut self: Box<Self>,
         mut tx_to_flow_controller_receiver: mpsc::Receiver<UserData>,
@@ -448,7 +445,7 @@ impl FlowController for CreditFlowController {
     }
 }
 
-impl Drop for CreditFlowController {
+impl<D: Diagnostics> Drop for CreditFlowController<D> {
     fn drop(&mut self) {
         info!(dlci:% = self.dlci; "CreditFlowController closed. Dropping {} RX frames and {} TX fames", self.rx_queue.len(), self.tx_queue.len());
     }
@@ -512,15 +509,15 @@ impl ChannelHandle {
     ///
     /// - `application_channel`: The local client channel used to relay RX/TX user data.
     /// - `frame_sender`: Sends outgoing RFCOMM frames (user data and `DISC`) to the remote peer.
-    fn create(
+    fn create<C: BrEdrChannel>(
         role: Role,
         dlci: DLCI,
         flow_controller: Box<dyn FlowController>,
-        application_channel: Channel,
+        application_channel: C,
         mut frame_sender: mpsc::Sender<Frame>,
     ) -> (Self, ChannelRunner) {
         let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
-        let max_packet_size = application_channel.max_tx_size();
+        let max_packet_size = application_channel.max_tx_packet_size();
         let (client_writer, client_reader) = application_channel.split();
         // TX Processing Task -> Flow Controller Task: Used to send TX data to the peer via the
         // flow controller.
@@ -586,7 +583,7 @@ struct SessionChannelParameters {
 ///
 ///   session_channel.receive_user_data(FlowControlledData { user_data_buf1, credits1 }).await;
 ///   session_channel.receive_user_data(FlowControlledData { user_data_buf2, credits2 }).await;
-pub struct SessionChannel {
+pub struct SessionChannel<D: Diagnostics> {
     /// The DLCI associated with this channel.
     dlci: DLCI,
     /// The role assigned to the local RFCOMM session.
@@ -596,18 +593,10 @@ pub struct SessionChannel {
     /// The handle supporting the RX & TX datapaths for the established channel.
     handle: Option<ChannelHandle>,
     /// The inspect node for this channel.
-    inspect: SessionChannelInspect,
+    inspect: SessionChannelInspect<D>,
 }
 
-impl Inspect for &mut SessionChannel {
-    fn iattach(self, parent: &inspect::Node, name: impl AsRef<str>) -> Result<(), AttachError> {
-        self.inspect.iattach(parent, name.as_ref())?;
-        self.inspect.set_dlci(self.dlci);
-        Ok(())
-    }
-}
-
-impl SessionChannel {
+impl<D: Diagnostics> SessionChannel<D> {
     pub fn new(dlci: DLCI, role: Role) -> Self {
         Self {
             dlci,
@@ -616,6 +605,12 @@ impl SessionChannel {
             handle: None,
             inspect: SessionChannelInspect::default(),
         }
+    }
+
+    /// Records the state of this channel in `inspect`. An active flow controller has already
+    /// moved into its [`ChannelRunner`] and keeps its existing inspect node.
+    pub fn attach_inspect(&mut self, inspect: SessionChannelInspect<D>) {
+        self.inspect = inspect;
     }
 
     /// Returns true if this SessionChannel has been established and its [`ChannelRunner`] is
@@ -657,23 +652,25 @@ impl SessionChannel {
     /// [`ChannelRunner`] will be canceled and a new runner will be returned for `channel`.
     ///
     /// Returns an error if the channel parameters have not been negotiated.
-    pub fn establish(
+    pub fn establish<C: BrEdrChannel>(
         &mut self,
-        channel: Channel,
+        channel: C,
         data_to_peer_sender: mpsc::Sender<Frame>,
     ) -> Result<ChannelRunner, Error> {
         let channel_parameters =
             self.parameters.as_ref().ok_or(Error::ChannelParametersNotNegotiated(self.dlci))?;
-        let flow_controller: Box<dyn FlowController> = match &channel_parameters.flow_control {
+        let flow_control = channel_parameters.flow_control;
+        let inspect = self.inspect.create_flow_controller_inspect(flow_control);
+        let flow_controller: Box<dyn FlowController> = match flow_control {
             FlowControlMode::None => {
                 let mut simple_controller = SimpleController::new(self.role, self.dlci);
-                let _ = simple_controller.iattach(self.inspect.node(), FLOW_CONTROLLER);
+                simple_controller.attach_inspect(inspect);
                 Box::new(simple_controller)
             }
             FlowControlMode::CreditBased(credits) => {
                 let mut credit_flow_controller =
-                    CreditFlowController::new(self.role, self.dlci, *credits);
-                let _ = credit_flow_controller.iattach(self.inspect.node(), FLOW_CONTROLLER);
+                    CreditFlowController::new(self.role, self.dlci, credits);
+                credit_flow_controller.attach_inspect(inspect);
                 Box::new(credit_flow_controller)
             }
         };
@@ -715,7 +712,7 @@ mod tests {
     use diagnostics_assertions::assert_data_tree;
     use fuchsia_async as fasync;
     use fuchsia_async::DurationExt;
-    use fuchsia_inspect_derive::WithInspect;
+    use fuchsia_bluetooth::types::Channel;
     use fuchsia_sync::Mutex;
     use futures::future::FusedFuture;
     use std::pin::Pin;
@@ -723,12 +720,13 @@ mod tests {
     use std::task::{Context, Poll, Waker};
     use test_case::test_case;
 
+    use crate::rfcomm::inspect::FLOW_CONTROLLER;
     use crate::rfcomm::test_util::{
-        assert_user_data_frame, expect_frame, expect_user_data_frame, poll_stream,
+        assert_user_data_frame, expect_frame, expect_user_data_frame, inspect, poll_stream,
     };
 
-    fn establish_channel(
-        session_channel: &mut SessionChannel,
+    fn establish_channel<D: Diagnostics>(
+        session_channel: &mut SessionChannel<D>,
         transport: Transport,
     ) -> (Channel, mpsc::Receiver<Frame>, ChannelRunner) {
         let (frame_sender, frame_receiver) = mpsc::channel(0);
@@ -747,10 +745,20 @@ mod tests {
         dlci: DLCI,
         flow_control: FlowControlMode,
         transport: Transport,
-    ) -> (inspect::Inspector, SessionChannel, Channel, mpsc::Receiver<Frame>, ChannelRunner) {
+    ) -> (
+        inspect::Inspector,
+        SessionChannel<inspect::Node>,
+        Channel,
+        mpsc::Receiver<Frame>,
+        ChannelRunner,
+    ) {
         let inspect = inspect::Inspector::default();
-        let mut session_channel =
-            SessionChannel::new(dlci, role).with_inspect(inspect.root(), "channel_").unwrap();
+        let mut session_channel = SessionChannel::new(dlci, role);
+        session_channel.attach_inspect(SessionChannelInspect::new(
+            inspect.root(),
+            "channel_",
+            dlci,
+        ));
         assert!(!session_channel.is_established());
         // Arbitrary max packet size since tests don't do any size specific things.
         assert!(session_channel.set_parameters(1000, flow_control).is_ok());
@@ -767,7 +775,7 @@ mod tests {
     fn establish_fails_if_parameters_not_set(transport: Transport) {
         let _exec = fasync::TestExecutor::new();
         let dlci = DLCI::try_from(8).unwrap();
-        let mut session_channel = SessionChannel::new(dlci, Role::Responder);
+        let mut session_channel = SessionChannel::<()>::new(dlci, Role::Responder);
         let (local, _remote) = create_test_channels(transport);
         let (frame_sender, _frame_receiver) = mpsc::channel(0);
 
@@ -785,9 +793,12 @@ mod tests {
         let mut exec = fasync::TestExecutor::new();
         let inspect = inspect::Inspector::default();
         let dlci = DLCI::try_from(8).unwrap();
-        let mut session_channel = SessionChannel::new(dlci, Role::Responder)
-            .with_inspect(inspect.root(), "channel_")
-            .unwrap();
+        let mut session_channel = SessionChannel::new(dlci, Role::Responder);
+        session_channel.attach_inspect(SessionChannelInspect::new(
+            inspect.root(),
+            "channel_",
+            dlci,
+        ));
         let (local, remote) = create_test_channels(transport);
         let (frame_sender, mut frame_receiver) = mpsc::channel(0);
 
@@ -831,7 +842,7 @@ mod tests {
     fn establish_succeeds_with_parameters(transport: Transport) {
         let _exec = fasync::TestExecutor::new();
         let dlci = DLCI::try_from(8).unwrap();
-        let mut session_channel = SessionChannel::new(dlci, Role::Responder);
+        let mut session_channel = SessionChannel::<()>::new(dlci, Role::Responder);
         let (local, _remote) = create_test_channels(transport);
         let (frame_sender, _frame_receiver) = mpsc::channel(0);
 
@@ -1065,7 +1076,7 @@ mod tests {
         let _exec = fasync::TestExecutor::new();
         let credits = Credits::new(2, 4);
         let dlci = DLCI::try_from(11).unwrap();
-        let mut flow_controller = CreditFlowController::new(Role::Initiator, dlci, credits);
+        let mut flow_controller = CreditFlowController::<()>::new(Role::Initiator, dlci, credits);
 
         // Receive data from the peer with no credits (RX).
         let data1 = vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee];
@@ -1130,7 +1141,7 @@ mod tests {
         // No local credits.
         let credits = Credits::new(0, 7);
         let dlci = DLCI::try_from(11).unwrap();
-        let mut flow_controller = CreditFlowController::new(Role::Initiator, dlci, credits);
+        let mut flow_controller = CreditFlowController::<()>::new(Role::Initiator, dlci, credits);
         assert!(!flow_controller.is_tx_congested());
         assert!(!flow_controller.is_rx_congested());
 
@@ -1211,7 +1222,7 @@ mod tests {
         let dlci = DLCI::try_from(5).unwrap();
         let role = Role::Initiator;
         let credits = Credits::new(0, HIGH_CREDIT_WATERMARK);
-        let controller = Box::new(CreditFlowController::new(role, dlci, credits));
+        let controller = Box::new(CreditFlowController::<()>::new(role, dlci, credits));
 
         let (_tx_to_flow_controller_sender, tx_to_flow_controller_receiver) = mpsc::channel(0);
         let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
@@ -1267,7 +1278,7 @@ mod tests {
         let role = Role::Initiator;
         // No local credits initially, so any outgoing packets will be queued.
         let credits = Credits::new(0, 0);
-        let controller = Box::new(CreditFlowController::new(role, dlci, credits));
+        let controller = Box::new(CreditFlowController::<()>::new(role, dlci, credits));
 
         let (mut tx_to_flow_controller_sender, tx_to_flow_controller_receiver) = mpsc::channel(0);
         let (data_from_peer_sender, data_from_peer_receiver) = mpsc::unbounded();
@@ -1430,7 +1441,7 @@ mod tests {
     async fn simple_controller_send_and_receive(transport: Transport) {
         let dlci = DLCI::try_from(15).unwrap();
         let role = Role::Initiator;
-        let controller = Box::new(SimpleController::new(role, dlci));
+        let controller = Box::new(SimpleController::<()>::new(role, dlci));
 
         let (local, mut application) = create_test_channels(transport);
         let (data_to_peer_sender, mut data_to_peer_receiver) = mpsc::channel(0);
@@ -1783,9 +1794,12 @@ mod tests {
     async fn set_parameters_updates_inspect() {
         let inspect = inspect::Inspector::default();
         let dlci = DLCI::try_from(8).unwrap();
-        let mut session_channel = SessionChannel::new(dlci, Role::Responder)
-            .with_inspect(inspect.root(), "channel_")
-            .unwrap();
+        let mut session_channel = SessionChannel::new(dlci, Role::Responder);
+        session_channel.attach_inspect(SessionChannelInspect::new(
+            inspect.root(),
+            "channel_",
+            dlci,
+        ));
 
         // Initial state - no parameters.
         assert_data_tree!(inspect, root: {
@@ -1818,9 +1832,8 @@ mod tests {
 
         // Set up a channel with inspect.
         let dlci = DLCI::try_from(8).unwrap();
-        let mut channel = SessionChannel::new(dlci, Role::Initiator)
-            .with_inspect(inspect.root(), "channel_")
-            .unwrap();
+        let mut channel = SessionChannel::new(dlci, Role::Initiator);
+        channel.attach_inspect(SessionChannelInspect::new(inspect.root(), "channel_", dlci));
         // Default tree.
         assert_data_tree!( inspect, root: {
             channel_: {
@@ -1915,13 +1928,17 @@ mod tests {
 
         let initial_credits = Credits::new(50, 70);
         let inspect = inspect::Inspector::default();
+        let flow_controller_inspect = FlowControllerInspect::new(
+            inspect.root(),
+            FLOW_CONTROLLER,
+            FlowControlMode::CreditBased(initial_credits),
+        );
         let mut flow_controller = CreditFlowController::new(
             Role::Initiator,             // Random fixed Role.
             DLCI::try_from(19).unwrap(), // Random fixed user DLCI.
             initial_credits,
-        )
-        .with_inspect(inspect.root(), FLOW_CONTROLLER)
-        .unwrap();
+        );
+        flow_controller.attach_inspect(flow_controller_inspect);
 
         // Initial inspect topology
         assert_data_tree!(@executor exec, inspect, root: {

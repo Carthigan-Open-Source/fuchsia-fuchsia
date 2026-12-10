@@ -139,10 +139,6 @@ class Page : public PageRefCounted<Page>,
 
   // Check that |this| Page exists in FileCache.
   bool InTreeContainer() const { return fbl::WAVLTreeContainable<Page *>::InContainer(); }
-  // Check that |this| Page exists in any PageList.
-  bool InListContainer() const {
-    return fbl::DoublyLinkedListable<fbl::RefPtr<Page>>::InContainer();
-  }
 
   zx_status_t Read(void *data, uint64_t offset = 0, size_t len = Size());
   zx_status_t Write(const void *data, uint64_t offset = 0, size_t len = Size());

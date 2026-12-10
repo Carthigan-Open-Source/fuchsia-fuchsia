@@ -41,15 +41,12 @@ go_library(
     name = "repo",
     srcs = [
         "repo/config.go",
-        "repo/repo.go",
     ],
     importpath = "go.fuchsia.dev/fuchsia/tools/botanist/repo",
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//:__subpackages__"],
     deps = [
         "//src/sys/pkg/lib/repo",
-        "//third_party/golibs:github.com/theupdateframework/go-tuf",
-        "//third_party/golibs:github.com/theupdateframework/go-tuf/data",
     ],
 )
 
@@ -160,7 +157,6 @@ host_go_test(
     srcs = ["cmd/run_test.go"],
     embed = [":main"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
@@ -172,18 +168,15 @@ host_go_test(
     ],
     embed = [":botanist_lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
     name = "botanist_repo_tests",
     srcs = [
         "repo/config_test.go",
-        "repo/repo_test.go",
     ],
     embed = [":repo"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 host_go_test(
@@ -200,6 +193,5 @@ host_go_test(
     ],
     embed = [":targets"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

@@ -5,6 +5,7 @@
 
 import fuchsia_base_test
 from honeydew import errors
+from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
 from mobly import asserts, test_runner
 
 
@@ -37,6 +38,21 @@ class UsbAffordanceTests(fuchsia_base_test.FuchsiaBaseTest):
         finally:
             self.dut.usb.connect()
         asserts.assert_equal(events, ["before_disconnect", "after_connect"])
+
+    def test_set_role(self) -> None:
+        """Test case for USB.set_role()."""
+        try:
+            self.dut.usb.set_role(usb_power_hub.UsbRole.DEBUG)
+        except errors.NotSupportedError as err:
+            asserts.skip(str(err))
+
+        self.dut.usb.before_disconnect()
+        try:
+            self.dut.usb.set_role(usb_power_hub.UsbRole.OPEN)
+            self.dut.wait_for_offline()
+        finally:
+            self.dut.usb.set_role(usb_power_hub.UsbRole.DEBUG)
+            self.dut.usb.after_connect()
 
 
 if __name__ == "__main__":

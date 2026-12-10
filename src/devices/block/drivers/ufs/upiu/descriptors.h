@@ -7,6 +7,8 @@
 
 #include <endian.h>
 
+#include <utility>
+
 #include "query_request.h"
 #include "safemath/safe_conversions.h"
 
@@ -82,7 +84,7 @@ static_assert(sizeof(DeviceDescriptor) == 89, "DeviceDescriptor struct must be 8
 // Accessing the bits inside DeviceDescriptor::dExtendedUfsFeaturesSupport causes an unaligned
 // access error, so we need to copy it to a separate struct and access it.
 struct ExtendedUfsFeaturesSupport {
-  uint32_t value;
+  uint32_t value = 0;
 
   DEF_SUBBIT(value, 0, field_firmware_update_support);
   DEF_SUBBIT(value, 1, production_state_awareness_support);
@@ -333,16 +335,20 @@ inline size_t GetDescriptorSize(DescriptorType type) {
 
 class ReadDescriptorUpiu : public QueryReadRequestUpiu {
  public:
-  explicit ReadDescriptorUpiu(DescriptorType type, uint8_t index = 0, uint16_t length = 0)
-      : QueryReadRequestUpiu(QueryOpcode::kReadDescriptor, static_cast<uint8_t>(type), index) {
+  explicit ReadDescriptorUpiu(DescriptorType type, uint8_t index = 0, uint16_t length = 0,
+                              uint8_t selector = 0)
+      : QueryReadRequestUpiu(QueryOpcode::kReadDescriptor, std::to_underlying(type), index,
+                             selector) {
     GetData<QueryRequestUpiuData>()->length = htobe16(length ? length : GetDescriptorSize(type));
   }
 };
 
 class WriteDescriptorUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit WriteDescriptorUpiu(DescriptorType type, void* descriptor_data, uint8_t index = 0)
-      : QueryWriteRequestUpiu(QueryOpcode::kWriteDescriptor, static_cast<uint8_t>(type), index) {
+  explicit WriteDescriptorUpiu(DescriptorType type, void* descriptor_data, uint8_t index = 0,
+                               uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kWriteDescriptor, std::to_underlying(type), index,
+                              selector) {
     uint16_t length = safemath::checked_cast<uint16_t>(GetDescriptorSize(type));
     GetData<QueryRequestUpiuData>()->length = htobe16(length);
 

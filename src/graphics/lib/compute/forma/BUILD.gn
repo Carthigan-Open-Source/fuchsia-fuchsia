@@ -110,9 +110,4 @@ fuchsia_unittest_package("forma-tests") {
   package_name = "forma-tests-gn"
   component_name = "forma-tests"
   deps = [ ":forma_test" ]
-  visibility = [
-    ":*",
-    "//src/graphics:*",
-    "//src/graphics/lib/compute:*",
-  ]
 }

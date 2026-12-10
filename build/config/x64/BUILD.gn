@@ -4,7 +4,7 @@
 
 import("//build/config/compiler_config.gni")
 
-# LINT.IfChange(x64_configs)
+# LINT.IfChange(x64_baseline)
 
 # Platform baseline.
 # This tracks the minimum hardware requirements for Fuchsia on x86-64.
@@ -42,6 +42,13 @@ config("mitigate_skylake_jcc") {
   # TODO(https://fxbug.dev/507570739): Need equivalent rustflags.
 }
 
+# LINT.ThenChange(
+#     BUILD.bazel:x64_baseline |
+#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:x64_baseline
+# )
+
+# LINT.IfChange(x64_configs)
+
 # Mitigate Straight Line Speculation (CVE-2021-26341, fxrev.dev/661362) by
 # inserting INT3/fences after certain control transfer instructions. The INT3s
 # are never executed; they just confine speculative execution to valid paths in
@@ -60,7 +67,4 @@ config("haswell") {
   cflags = [ "-mcpu=haswell" ]
   rustflags = [ "-Ctarget-cpu=haswell" ]
 }
-# LINT.ThenChange(
-#     BUILD.bazel:x64_configs,
-#     //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:cpu_baseline,
-# )
+# LINT.ThenChange(BUILD.bazel:x64_configs)

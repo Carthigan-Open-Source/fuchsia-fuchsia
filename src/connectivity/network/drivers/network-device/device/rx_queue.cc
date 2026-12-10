@@ -6,6 +6,8 @@
 
 #include <lib/async/cpp/task.h>
 #include <lib/fdf/cpp/env.h>
+#include <lib/fit/defer.h>
+#include <lib/sync/cpp/completion.h>
 #include <zircon/assert.h>
 
 #include "log.h"
@@ -63,6 +65,7 @@ zx::result<std::unique_ptr<RxQueue>> RxQueue::Create(DeviceInterface* parent) {
   // Make sure the driver framework allows for the creation of the necessary threads. Keep track of
   // the number of RX queue instances globally.
   uint32_t instances = ++num_instances_;
+  auto undo_instance = fit::defer([] { --num_instances_; });
   if (zx_status_t status =
           fdf_env_set_thread_limit(kRxSchedulerRole, strlen(kRxSchedulerRole), instances);
       status != ZX_OK && status != ZX_ERR_OUT_OF_RANGE) {
@@ -85,10 +88,16 @@ zx::result<std::unique_ptr<RxQueue>> RxQueue::Create(DeviceInterface* parent) {
                                                 strlen(kRxSchedulerRole));
   auto dispatcher = fdf_env::DispatcherBuilder::CreateSynchronizedWithOwner(
       queue.get(), fdf::SynchronizedDispatcher::Options::kAllowSyncCalls, "netdevice:rx_watch",
-      [queue = queue.get()](fdf_dispatcher_t*) { queue->dispatcher_shutdown_.Signal(); },
-      kRxSchedulerRole);
+      [](fdf_dispatcher_t*) {}, kRxSchedulerRole);
   if (dispatcher.is_error()) {
     LOGF_ERROR("rx queue failed to create dispatcher: %s", dispatcher.status_string());
+    // Notify the runtime to clear per-driver state registered for this synthetic queue owner.
+    libsync::Completion driver_shutdown;
+    fdf_env::DriverShutdown shutdown;
+    if (shutdown.Begin(queue.get(),
+                       [&driver_shutdown](const void*) { driver_shutdown.Signal(); }) == ZX_OK) {
+      driver_shutdown.Wait();
+    }
     return dispatcher.take_error();
   }
   queue->dispatcher_ = std::move(dispatcher.value());
@@ -99,6 +108,7 @@ zx::result<std::unique_ptr<RxQueue>> RxQueue::Create(DeviceInterface* parent) {
                   });
 
   queue->running_ = true;
+  undo_instance.cancel();
   return zx::ok(std::move(queue));
 }
 
@@ -142,8 +152,14 @@ void RxQueue::JoinThread() {
     }
     // Mark the queue as not running anymore.
     running_ = false;
-    dispatcher_.ShutdownAsync();
-    dispatcher_shutdown_.Wait();
+    // Shut down at the driver level so the runtime clears per-driver state (such as allowed
+    // scheduler roles) registered for this synthetic queue owner.
+    libsync::Completion driver_shutdown;
+    fdf_env::DriverShutdown shutdown;
+    status = shutdown.Begin(this, [&driver_shutdown](const void*) { driver_shutdown.Signal(); });
+    ZX_ASSERT_MSG(status == ZX_OK, "RxQueue::JoinThread failed to shut down driver: %s",
+                  zx_status_get_string(status));
+    driver_shutdown.Wait();
     dispatcher_.reset();
     --num_instances_;
   }

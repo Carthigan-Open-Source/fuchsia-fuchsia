@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "host_rustc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_rustc_test(
+    name = "ffx_help_json",
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/testing/fixture"],
+    test_data = [
+        "//src/developer/ffx:suite_test_data",
+
+        # This test depends on self-test subtool to be present.
+        # Since sub-test is an actual test, it is not included by
+        # default in the FFxSuite of external tools, so explicitly
+        # depend on it here.
+        "//src/developer/ffx/plugins/self-test:ffx_selftest_tool_test_data",
+    ],
+    deps = [
+        "//src/developer/ffx/command:lib",
+        "//src/developer/ffx/config:lib",
+        "//src/developer/ffx/lib/isolate:lib",
+        "//src/lib/fuchsia",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)

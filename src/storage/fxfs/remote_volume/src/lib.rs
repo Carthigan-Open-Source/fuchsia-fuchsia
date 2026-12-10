@@ -96,6 +96,19 @@ fn get_inline_selinux_context(
     }
 }
 
+fn close_on_error(remote_volume: &ffxfs::RemoteVolumeSynchronousProxy) {
+    match remote_volume.close(zx::MonotonicInstant::INFINITE) {
+        Ok(Ok(())) => {}
+        Ok(Err(status)) => {
+            let status = zx::Status::err_from_raw(status);
+            log::warn!("RemoteVolume.Close failed during Volume::new cleanup: {status}");
+        }
+        Err(error) => {
+            log::warn!("RemoteVolume.Close failed during Volume::new cleanup: {error:?}");
+        }
+    }
+}
+
 /// An Fxfs volume mounted in-process, exposing nodes via `SyncIo`.
 pub struct Volume {
     store: Arc<RemoteObjectStore>,
@@ -109,22 +122,34 @@ impl Volume {
     ///
     /// Returns an error if `info.block_size` is invalid, if any of the layer VMOs in
     /// `initial_layers` cannot be mapped and opened, or if the root directory cannot be opened.
+    ///
+    /// On error, any layer VMO handles and mappings are dropped and `RemoteVolume.Close` is called
+    /// synchronously before returning so the volume is unmounted in Fxfs.
     pub fn new(
         info: ffxfs::VolumeInfo,
         initial_layers: ffxfs::LayerSet,
         remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
     ) -> Result<Self, Error> {
-        let block_size = BlockSize::new(info.block_size)
-            .ok_or_else(|| anyhow!("invalid block size: {}", info.block_size))?;
-        let filesystem = RemoteFilesystem::new(block_size);
-        let store = RemoteObjectStore::new(
-            filesystem,
-            info.store_object_id,
-            initial_layers,
-            remote_volume,
-        )?;
-        let root_directory = RemoteDirectory::open(&store, info.root_directory_object_id)?;
-        Ok(Self { store, root_directory })
+        let remote_volume = Arc::new(remote_volume.into_sync_proxy());
+        let close_guard = scopeguard::guard(Arc::clone(&remote_volume), |remote_volume| {
+            close_on_error(&remote_volume);
+        });
+        let volume = (|| -> Result<Self, Error> {
+            let block_size = BlockSize::new(info.block_size)
+                .ok_or_else(|| anyhow!("invalid block size: {}", info.block_size))?;
+            let layers = RemoteObjectStore::open_layers(block_size, initial_layers)?;
+            let filesystem = RemoteFilesystem::new(block_size);
+            let store = RemoteObjectStore::new(
+                filesystem,
+                info.store_object_id,
+                layers,
+                Arc::clone(&remote_volume),
+            );
+            let root_directory = RemoteDirectory::open(&store, info.root_directory_object_id)?;
+            Ok(Self { store, root_directory })
+        })()?;
+        scopeguard::ScopeGuard::into_inner(close_guard);
+        Ok(volume)
     }
 
     /// Returns a `SyncIo` handle to the root directory.
@@ -277,17 +302,14 @@ struct RemoteObjectStore {
     closed: AtomicBool,
     // File VMOs are fetched through this connection. It also keeps the server-side mount alive for
     // as long as the store or any node handle exists.
-    remote_volume: ffxfs::RemoteVolumeSynchronousProxy,
+    remote_volume: Arc<ffxfs::RemoteVolumeSynchronousProxy>,
 }
 
 impl RemoteObjectStore {
-    fn new(
-        filesystem: Arc<RemoteFilesystem>,
-        store_object_id: u64,
+    fn open_layers(
+        block_size: BlockSize,
         initial_layers: ffxfs::LayerSet,
-        remote_volume: ClientEnd<ffxfs::RemoteVolumeMarker>,
-    ) -> Result<Arc<Self>, Error> {
-        let block_size = filesystem.block_size();
+    ) -> Result<Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>>, Error> {
         let mut layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>> =
             Vec::with_capacity(initial_layers.layers.len());
         for layer_file in initial_layers.layers {
@@ -299,15 +321,24 @@ impl RemoteObjectStore {
             let layer = SyncPersistentLayer::<ObjectKey, ObjectValue>::open(vmo_object)?;
             layers.push(layer);
         }
+        Ok(layers)
+    }
+
+    fn new(
+        filesystem: Arc<RemoteFilesystem>,
+        store_object_id: u64,
+        layers: Vec<Arc<dyn Layer<ObjectKey, ObjectValue>>>,
+        remote_volume: Arc<ffxfs::RemoteVolumeSynchronousProxy>,
+    ) -> Arc<Self> {
         let tree = LSMTree::new(fxfs::object_store::merge::merge, None);
         tree.set_layers(layers);
-        Ok(Arc::new(Self {
+        Arc::new(Self {
             filesystem,
             store_object_id,
             tree,
             closed: AtomicBool::new(false),
-            remote_volume: remote_volume.into_sync_proxy(),
-        }))
+            remote_volume,
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -3500,10 +3531,9 @@ mod tests {
         let store = super::RemoteObjectStore::new(
             filesystem,
             1,
-            ffxfs::LayerSet { layers: vec![] },
-            client_end,
-        )
-        .expect("RemoteObjectStore::new failed");
+            vec![],
+            Arc::new(client_end.into_sync_proxy()),
+        );
         LocalFxIo { kind: super::NodeKind::Symlink(super::RemoteSymlink::new(store, 3)) }
     }
 
@@ -3631,12 +3661,162 @@ mod tests {
         let store = super::RemoteObjectStore::new(
             filesystem,
             test_volume.volume().store.store_object_id(),
-            ffxfs::LayerSet { layers: vec![] },
-            client_end,
-        )
-        .expect("RemoteObjectStore::new failed");
+            vec![],
+            Arc::new(client_end.into_sync_proxy()),
+        );
         let volume = Volume { store, root_directory: test_volume.volume().root_directory.clone() };
         assert_eq!(volume.close(), Err(zx::Status::BAD_STATE));
         server_thread.join().unwrap();
+    }
+
+    struct VecWriter<'a> {
+        block_size: storage_units::BlockSize,
+        buf: &'a mut Vec<u8>,
+    }
+
+    impl fxfs::object_handle::WriteBytes for VecWriter<'_> {
+        fn block_size(&self) -> storage_units::BlockSize {
+            self.block_size
+        }
+
+        async fn write_bytes(&mut self, buf: &[u8]) -> Result<(), anyhow::Error> {
+            self.buf.extend_from_slice(buf);
+            Ok(())
+        }
+
+        async fn complete(self) -> Result<u64, anyhow::Error> {
+            Ok(self.buf.len() as u64)
+        }
+
+        async fn skip(&mut self, amount: u64) -> Result<(), anyhow::Error> {
+            self.buf.resize(self.buf.len() + usize::try_from(amount).unwrap(), 0);
+            Ok(())
+        }
+    }
+
+    /// Creates a valid empty persistent layer in a parent VMO and returns `(parent, slice_child)`.
+    /// `parent` asserts `VMO_ZERO_CHILDREN` once all handles and VMAR mappings of `slice_child`
+    /// have been dropped.
+    fn make_valid_layer_vmo(block_size: storage_units::BlockSize) -> (zx::Vmo, zx::Vmo) {
+        let mut bytes = Vec::new();
+        block_on(async {
+            let writer = fxfs::lsm_tree::persistent_layer::PersistentLayerWriter::<
+                _,
+                ObjectKey,
+                ObjectValue,
+            >::new(
+                VecWriter { block_size, buf: &mut bytes }, None, block_size
+            )
+            .await
+            .expect("PersistentLayerWriter::new failed");
+            fxfs::lsm_tree::types::LayerWriter::complete(writer)
+                .await
+                .expect("PersistentLayerWriter::complete failed");
+        });
+        assert!(!bytes.is_empty());
+        let len = bytes.len() as u64;
+        let parent = zx::Vmo::create(len).expect("create parent VMO");
+        parent.write(&bytes, 0).expect("write layer bytes");
+        let child =
+            parent.create_child(zx::VmoChildOptions::SLICE, 0, len).expect("create slice child");
+        child.set_content_size(&len).expect("set child content size");
+        (parent, child)
+    }
+
+    /// Runs `Volume::new` expecting an error, and verifies that all layer VMOs tracked by
+    /// `layer_parents` are dropped and unmapped before `RemoteVolume.Close` is received and that
+    /// `Close` completes synchronously before `Volume::new` returns.
+    fn assert_volume_new_closes_synchronously_on_error(
+        info: ffxfs::VolumeInfo,
+        initial_layers: ffxfs::LayerSet,
+        layer_parents: Vec<zx::Vmo>,
+    ) {
+        let (client_end, server_end) =
+            fidl::endpoints::create_endpoints::<ffxfs::RemoteVolumeMarker>();
+        let close_received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let close_received_server = Arc::clone(&close_received);
+        let server_thread = std::thread::spawn(move || {
+            fasync::LocalExecutor::default().run_singlethreaded(async move {
+                let mut stream = server_end.into_stream();
+                match stream.next().await {
+                    Some(Ok(ffxfs::RemoteVolumeRequest::Close { responder })) => {
+                        for parent in &layer_parents {
+                            assert!(
+                                parent
+                                    .wait_one(
+                                        zx::Signals::VMO_ZERO_CHILDREN,
+                                        zx::MonotonicInstant::INFINITE_PAST,
+                                    )
+                                    .to_result()
+                                    .is_ok(),
+                                "layer VMO handles and mappings must be dropped before Close"
+                            );
+                        }
+                        close_received_server.store(true, std::sync::atomic::Ordering::Release);
+                        responder.send(Ok(())).unwrap();
+                    }
+                    other => panic!("expected RemoteVolume.Close, got {other:?}"),
+                }
+            });
+        });
+
+        let err = Volume::new(info, initial_layers, client_end)
+            .expect_err("Volume::new should have failed");
+        assert!(
+            close_received.load(std::sync::atomic::Ordering::Acquire),
+            "Volume::new must wait for RemoteVolume.Close before returning Err({err:#})"
+        );
+        server_thread.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    fn volume_new_closes_synchronously_on_invalid_block_size() {
+        let (parent, child) = make_valid_layer_vmo(storage_units::BlockSize::SIZE_4KIB);
+        assert_volume_new_closes_synchronously_on_error(
+            ffxfs::VolumeInfo { store_object_id: 1, root_directory_object_id: 2, block_size: 0 },
+            ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
+            vec![parent],
+        );
+    }
+
+    #[fuchsia::test]
+    fn volume_new_closes_synchronously_on_layer_open_failure() {
+        let block_size = storage_units::BlockSize::SIZE_4KIB;
+        let (valid_parent, valid_child) = make_valid_layer_vmo(block_size);
+        let invalid_parent = zx::Vmo::create(block_size.get()).expect("create invalid parent VMO");
+        let invalid_child = invalid_parent
+            .create_child(zx::VmoChildOptions::SLICE, 0, block_size.get())
+            .expect("create invalid slice child");
+        invalid_child.set_content_size(&block_size.get()).expect("set invalid content size");
+
+        assert_volume_new_closes_synchronously_on_error(
+            ffxfs::VolumeInfo {
+                store_object_id: 1,
+                root_directory_object_id: 2,
+                block_size: block_size.get(),
+            },
+            ffxfs::LayerSet {
+                layers: vec![
+                    ffxfs::LayerFile { object_id: 10, vmo: valid_child },
+                    ffxfs::LayerFile { object_id: 11, vmo: invalid_child },
+                ],
+            },
+            vec![valid_parent, invalid_parent],
+        );
+    }
+
+    #[fuchsia::test]
+    fn volume_new_closes_synchronously_on_invalid_root_directory() {
+        let block_size = storage_units::BlockSize::SIZE_4KIB;
+        let (parent, child) = make_valid_layer_vmo(block_size);
+        assert_volume_new_closes_synchronously_on_error(
+            ffxfs::VolumeInfo {
+                store_object_id: 1,
+                root_directory_object_id: u64::MAX,
+                block_size: block_size.get(),
+            },
+            ffxfs::LayerSet { layers: vec![ffxfs::LayerFile { object_id: 10, vmo: child }] },
+            vec![parent],
+        );
     }
 }

@@ -1,4 +1,4 @@
-<!--* freshness: { reviewed: '2026-10-12' } *-->
+<!--* freshness: { reviewed: '2026-12-08' } *-->
 
 # Debug (`//src/developer/debug`)
 
@@ -43,6 +43,8 @@ This directory partitions the debugger into these subsystems:
 - [e2e_tests](./e2e_tests/README.md): Host-driven `.script` end-to-end tests
   (`zxdb_e2e_tests`) and Debug Adapter Protocol (DAP) integration suites
   (`dap_integration_tests`).
+- [zxdump_collector](./zxdump_collector/README.md): Stub component serving
+  `fuchsia.debugger.internal.ZxdumpCollector` (`CollectError::kInternalError`).
 - [skills/fuchsia-debugger](./skills/fuchsia-debugger/SKILL.md): Agent skill
   instructions for debugging Fuchsia test failures with `fx debug cli`.
 - [.agents/skills/editing_zxdb](./.agents/skills/editing_zxdb/SKILL.md): Agent
@@ -90,6 +92,8 @@ Running the debugger produces these target and host side effects:
 
 Run these commands to build and test all debugger components:
 
-- Build: `fx build //src/developer/debug //src/developer/debug/zxdb`
+- Build: `fx build //src/developer/debug //src/developer/debug/zxdb` and
+  `fx bazel build --config=fuchsia_platform //src/developer/debug/zxdump_collector:package`
 - Test: `fx test zxdb_tests debug_agent_unit_tests
-  debug_agent_launcher_unit_tests debug_agent_integration_tests`
+  debug_agent_launcher_unit_tests debug_agent_integration_tests
+  zxdump_collector_integration_tests`

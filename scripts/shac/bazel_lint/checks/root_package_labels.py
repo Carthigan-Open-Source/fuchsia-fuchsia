@@ -52,7 +52,6 @@ _EXTERNAL_REPO_LABEL_PREFIXES: dict[str, tuple[str, ...]] = {
     ),
     # Fuchsia SDK repository (@fuchsia_sdk) templates.
     "build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/sdk_templates/fuchsia_sdk.BUILD.bazel": (
-        "//:arch/",
         "//:meta/",
     ),
 }
@@ -108,7 +107,7 @@ class RootPackageLabelsCheck(BazelCheck):
         if not label.startswith("//:"):
             return
         stripped = label[3:].rstrip(":")
-        if "/" not in stripped or _is_label_permitted(label, fc.path):
+        if "/" not in stripped or _is_label_permitted(label, fc.workspace_path):
             return
 
         suggested_label, target_dir = _get_correct_label(label)

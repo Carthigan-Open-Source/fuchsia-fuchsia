@@ -42,5 +42,4 @@ fx_unittest_package(
     name = "vmo-manager-test",
     package_name = "radar-vmo-manager-test",
     unit_tests = [":vmo-manager-test-bin"],
-    visibility = ["//src/devices:__pkg__"],
 )

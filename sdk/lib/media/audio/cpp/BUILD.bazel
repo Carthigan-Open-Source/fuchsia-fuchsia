@@ -51,5 +51,4 @@ fx_cc_binary(
 fx_unittest_package(
     name = "media_audio_cpp_unittests",
     unit_tests = [":unittest_bin"],
-    visibility = ["//src/media:__pkg__"],
 )

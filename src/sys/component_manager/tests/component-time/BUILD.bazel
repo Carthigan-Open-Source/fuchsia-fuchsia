@@ -31,7 +31,6 @@ rustc_test(
 fx_unittest_package(
     name = "component-v1-time-unittests",
     unit_tests = [":component-time-test"],
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )
 
 fx_packaged_binary(
@@ -73,5 +72,4 @@ fx_package(
 fx_test(
     name = "component-v2-time-unittests",
     package = ":component-v2-time-unittests_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

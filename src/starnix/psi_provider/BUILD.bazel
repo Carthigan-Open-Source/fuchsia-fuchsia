@@ -73,5 +73,4 @@ fx_component(
 fx_unittest_package(
     name = "psi_provider-tests",
     unit_tests = [":psi_provider-bin_test"],
-    visibility = ["//src/starnix:__pkg__"],
 )

@@ -5,6 +5,10 @@
 #include "server.h"
 
 #include <lib/driver/logging/cpp/logger.h>
+#include <zircon/rights.h>
+#include <zircon/syscalls/object.h>
+
+#include <utility>
 
 #include "src/devices/block/drivers/ufs/registers.h"
 #include "src/devices/block/drivers/ufs/uic/uic_commands.h"
@@ -40,16 +44,17 @@ template fit::result<QueryErrorCode, AttributeResponseUpiu>
 UfsServer::HandleQueryRequestUpiu<AttributeResponseUpiu>(QueryRequestUpiu& request);
 
 namespace {
+template <typename InternalType>
+struct QueryIdentifier {
+  InternalType type;
+  uint8_t index = 0;
+  uint8_t selector = 0;
+};
+
 // Extracts the 'type' from the FIDL request object, converts it to an internal type,
-// and then extracts the index from the 'identifier' to return it.
-// Return value:
-//  - On success: Returns a std::pair containing the internal type and the index.
-//  - On failure: Returns an appropriate QueryErrorCode error.
-// Parameters:
-//  - request: The FIDL request object.
-//  - max_count: The valid range for the internal type.
+// and extracts the optional index and selector from 'identifier'.
 template <typename RequestView, typename InternalType>
-fit::result<QueryErrorCode, std::pair<InternalType, uint8_t>> GetInternalTypeAndIndex(
+fit::result<QueryErrorCode, QueryIdentifier<InternalType>> GetInternalQueryIdentifier(
     const RequestView& request, InternalType max_count) {
   if (!request.has_type()) {
     fdf::error("Invalid FIDL request: missing request type");
@@ -66,26 +71,71 @@ fit::result<QueryErrorCode, std::pair<InternalType, uint8_t>> GetInternalTypeAnd
     return fit::error(QueryErrorCode::kGeneralFailure);
   }
   uint8_t index = 0;
-  if (request.has_identifier() && request.identifier().has_index()) {
-    index = request.identifier().index();
+  uint8_t selector = 0;
+  if (request.has_identifier()) {
+    if (request.identifier().has_index()) {
+      index = request.identifier().index();
+    }
+    if (request.identifier().has_selector()) {
+      selector = request.identifier().selector();
+    }
   }
 
-  return fit::ok(std::make_pair(static_cast<InternalType>(value), index));
+  return fit::ok(QueryIdentifier<InternalType>{
+      .type = static_cast<InternalType>(value),
+      .index = index,
+      .selector = selector,
+  });
+}
+
+// Validates SCSI READ BUFFER / WRITE BUFFER parameters before allocating a bounce buffer.
+// Matches the Rust UFS driver contract: valid LUN, 24-bit CDB fields, controller transfer limit,
+// VMO handle rights and size, and non-zero 4-byte PRDT dword alignment.
+zx_status_t ValidateBufferTransfer(uint16_t lun, const zx::vmo& data, uint32_t buffer_offset,
+                                   uint32_t length, uint32_t max_transfer_bytes, bool is_write) {
+  if (zx::result lun_id = Ufs::TranslateScsiLunToUfsLun(lun); lun_id.is_error()) {
+    return lun_id.status_value();
+  }
+  if (buffer_offset > fuchsia_hardware_scsi::wire::kU24Max ||
+      length > fuchsia_hardware_scsi::wire::kU24Max || length > max_transfer_bytes) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  zx_info_handle_basic_t info = {};
+  if (zx_status_t status =
+          data.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+      status != ZX_OK) {
+    return status;
+  }
+  const zx_rights_t required_right = is_write ? ZX_RIGHT_READ : ZX_RIGHT_WRITE;
+  if ((info.rights & required_right) == 0) {
+    return ZX_ERR_ACCESS_DENIED;
+  }
+  uint64_t size = 0;
+  if (zx_status_t status = data.get_size(&size); status != ZX_OK) {
+    return status;
+  }
+  if (size < length) {
+    return ZX_ERR_OUT_OF_RANGE;
+  }
+  if (length == 0 || length % 4 != 0) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  return ZX_OK;
 }
 
 }  // namespace
 
 void UfsServer::ReadDescriptor(ReadDescriptorRequestView request,
                                ReadDescriptorCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
       request->descriptor, DescriptorType::kDescriptorCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, index] = result.value();
-  ReadDescriptorUpiu read_desc_upiu(type, index);
+  auto [type, index, selector] = result.value();
+  ReadDescriptorUpiu read_desc_upiu(type, index, /*length=*/0, selector);
   auto response = HandleQueryRequestUpiu<DescriptorResponseUpiu>(read_desc_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -102,19 +152,19 @@ void UfsServer::ReadDescriptor(ReadDescriptorRequestView request,
 
 void UfsServer::WriteDescriptor(WriteDescriptorRequestView request,
                                 WriteDescriptorCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Descriptor, DescriptorType>(
       request->descriptor, DescriptorType::kDescriptorCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, index] = result.value();
+  auto [type, index, selector] = result.value();
   // Configuration Descriptor controls per-LU bBootLunID (pre-vbmeta boot
   // selection) and LU layout. Not needed by any current FIDL client.
   if (type == DescriptorType::kConfiguration) {
     fdf::error("WriteDescriptor: refusing provisioning descriptor IDN 0x{:x}",
-               static_cast<uint8_t>(type));
+               std::to_underlying(type));
     completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
     return;
   }
@@ -125,7 +175,7 @@ void UfsServer::WriteDescriptor(WriteDescriptorRequestView request,
     completer.Reply(fit::error(QueryErrorCode::kGeneralFailure));
     return;
   }
-  WriteDescriptorUpiu write_desc_upiu(type, request->data.data(), index);
+  WriteDescriptorUpiu write_desc_upiu(type, request->data.data(), index, selector);
   auto response = HandleQueryRequestUpiu<DescriptorResponseUpiu>(write_desc_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -136,15 +186,15 @@ void UfsServer::WriteDescriptor(WriteDescriptorRequestView request,
 }
 
 void UfsServer::ReadFlag(ReadFlagRequestView request, ReadFlagCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Flag, Flags>(request->flag,
-                                                                                 Flags::kFlagCount);
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, _] = result.value();
-  ReadFlagUpiu read_flag_upiu(type);
+  auto [type, index, selector] = result.value();
+  ReadFlagUpiu read_flag_upiu(type, index, selector);
   auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(read_flag_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -155,20 +205,20 @@ void UfsServer::ReadFlag(ReadFlagRequestView request, ReadFlagCompleter::Sync& c
 }
 
 void UfsServer::SetFlag(SetFlagRequestView request, SetFlagCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Flag, Flags>(request->flag,
-                                                                                 Flags::kFlagCount);
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, _] = result.value();
-  if (IsWriteOnce(type)) {
-    fdf::error("SetFlag: refusing write-once flag IDN 0x{:x}", static_cast<uint8_t>(type));
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("SetFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
     completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
     return;
   }
-  SetFlagUpiu set_flag_upiu(type);
+  SetFlagUpiu set_flag_upiu(type, index, selector);
   auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(set_flag_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -179,20 +229,20 @@ void UfsServer::SetFlag(SetFlagRequestView request, SetFlagCompleter::Sync& comp
 }
 
 void UfsServer::ClearFlag(ClearFlagRequestView request, ClearFlagCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Flag, Flags>(request->flag,
-                                                                                 Flags::kFlagCount);
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, _] = result.value();
-  if (IsWriteOnce(type)) {
-    fdf::error("ClearFlag: refusing write-once flag IDN 0x{:x}", static_cast<uint8_t>(type));
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("ClearFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
     completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
     return;
   }
-  ClearFlagUpiu clear_flag_upiu(type);
+  ClearFlagUpiu clear_flag_upiu(type, index, selector);
   auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(clear_flag_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -203,20 +253,20 @@ void UfsServer::ClearFlag(ClearFlagRequestView request, ClearFlagCompleter::Sync
 }
 
 void UfsServer::ToggleFlag(ToggleFlagRequestView request, ToggleFlagCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Flag, Flags>(request->flag,
-                                                                                 Flags::kFlagCount);
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Flag, Flags>(
+      request->flag, Flags::kFlagCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, _] = result.value();
-  if (IsWriteOnce(type)) {
-    fdf::error("ToggleFlag: refusing write-once flag IDN 0x{:x}", static_cast<uint8_t>(type));
+  auto [type, index, selector] = result.value();
+  if (IsClientWriteDenied(type)) {
+    fdf::error("ToggleFlag: refusing protected flag IDN 0x{:x}", std::to_underlying(type));
     completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
     return;
   }
-  ToggleFlagUpiu toggle_flag_upiu(type);
+  ToggleFlagUpiu toggle_flag_upiu(type, index, selector);
   auto response = HandleQueryRequestUpiu<FlagResponseUpiu>(toggle_flag_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -228,15 +278,15 @@ void UfsServer::ToggleFlag(ToggleFlagRequestView request, ToggleFlagCompleter::S
 
 void UfsServer::ReadAttribute(ReadAttributeRequestView request,
                               ReadAttributeCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
       request->attr, Attributes::kAttributeCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, index] = result.value();
-  ReadAttributeUpiu read_attr_upiu(type, index);
+  auto [type, index, selector] = result.value();
+  ReadAttributeUpiu read_attr_upiu(type, index, selector);
   auto response = HandleQueryRequestUpiu<AttributeResponseUpiu>(read_attr_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -247,24 +297,24 @@ void UfsServer::ReadAttribute(ReadAttributeRequestView request,
 
 void UfsServer::WriteAttribute(WriteAttributeRequestView request,
                                WriteAttributeCompleter::Sync& completer) {
-  auto result = GetInternalTypeAndIndex<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
+  auto result = GetInternalQueryIdentifier<fuchsia_hardware_ufs::wire::Attribute, Attributes>(
       request->attr, Attributes::kAttributeCount);
   if (result.is_error()) {
     completer.Reply(result.take_error());
     return;
   }
 
-  auto [type, index] = result.value();
+  auto [type, index, selector] = result.value();
   switch (type) {
     case Attributes::bBootLunEn:
       break;
     default:
       fdf::error("WriteAttribute: refusing unapproved attribute IDN 0x{:x}",
-                 static_cast<uint8_t>(type));
+                 std::to_underlying(type));
       completer.Reply(fit::error(QueryErrorCode::kParameterNotWriteable));
       return;
   }
-  WriteAttributeUpiu write_attr_upiu(type, request->value, index);
+  WriteAttributeUpiu write_attr_upiu(type, request->value, index, selector);
   auto response = HandleQueryRequestUpiu<AttributeResponseUpiu>(write_attr_upiu);
   if (response.is_error()) {
     completer.Reply(response.take_error());
@@ -366,9 +416,11 @@ zx::result<std::optional<uint32_t>> UfsServer::DispatchUicCommand(
 }
 
 void UfsServer::ReadBuffer(ReadBufferRequestView request, ReadBufferCompleter::Sync& completer) {
-  uint64_t size;
-  if (request->data.get_size(&size); size < request->length) {
-    completer.ReplyError(ZX_ERR_OUT_OF_RANGE);
+  if (zx_status_t status = ValidateBufferTransfer(
+          request->lun, request->data, request->buffer_offset, request->length,
+          controller_->max_transfer_bytes(), /*is_write=*/false);
+      status != ZX_OK) {
+    completer.ReplyError(status);
     return;
   }
 
@@ -401,6 +453,14 @@ void UfsServer::WriteBuffer(WriteBufferRequestView request, WriteBufferCompleter
                  static_cast<uint8_t>(request->mode));
       completer.ReplyError(ZX_ERR_ACCESS_DENIED);
       return;
+  }
+
+  if (zx_status_t status = ValidateBufferTransfer(
+          request->lun, request->data, request->buffer_offset, request->length,
+          controller_->max_transfer_bytes(), /*is_write=*/true);
+      status != ZX_OK) {
+    completer.ReplyError(status);
+    return;
   }
 
   std::vector<uint8_t> buf(request->length);

@@ -5,14 +5,19 @@
 use std::cmp;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
+use std::pin::pin;
 use std::sync::atomic::{self, AtomicI64, AtomicUsize};
 use std::sync::{Arc, Weak};
 
 use async_utils::futures::YieldToExecutorOnce;
+use fidl_fuchsia_power_system as fpower_system;
+use fidl_fuchsia_time_alarms as falarms;
 use fuchsia_async as fasync;
+use futures::channel::{mpsc, oneshot};
+use futures::future::{FusedFuture as _, OptionFuture};
 use futures::{FutureExt, StreamExt as _};
 use log::{trace, warn};
-use netstack3_core::TimerType;
+use netstack3_core::{TimerType, WakeTimer};
 use static_assertions::const_assert_eq;
 
 use crate::bindings::BindingsCtx;
@@ -28,6 +33,10 @@ const UNSCHEDULED_SENTINEL_NANOS: i64 = i64::MAX;
 
 const_assert_eq!(fasync::MonotonicInstant::INFINITE.into_nanos(), UNSCHEDULED_SENTINEL_NANOS);
 const_assert_eq!(fasync::BootInstant::INFINITE.into_nanos(), UNSCHEDULED_SENTINEL_NANOS);
+
+/// The alarm ID used with `fuchsia.time.alarms.WakeAlarms` for Netstack3's
+/// wake timer dispatcher.
+const WAKE_ALARM_ID: &str = "netstack3-wake-timer";
 
 /// The maximum number of timers that will fire without yielding to the
 /// executor.
@@ -121,9 +130,9 @@ impl<T, TT: TimerType> Default for TimerDispatcher<T, TT> {
 
 impl<T, TT> TimerDispatcher<T, TT>
 where
-    TT::Instant<BindingsCtx>: TimerInstant,
     T: Clone + Send + Sync + Debug + 'static,
     TT: TimerType + 'static,
+    TT::Instant<BindingsCtx>: TimerInstant,
 {
     /// Spawns a local-timer worker for this `TimerDispatcher`.
     ///
@@ -168,8 +177,8 @@ where
 
     /// Stops this timer dispatcher.
     ///
-    /// This causes a task previously returned by [`TimerDispatcher::spawn`] to
-    /// complete.
+    /// This causes a task previously returned by [`TimerDispatcher::spawn`] or
+    /// [`TimerDispatcher::spawn_wake`] to complete.
     ///
     /// # Panics
     ///
@@ -189,7 +198,9 @@ where
         loop {
             let mut watcher_next = watcher.next().fuse();
             futures::select! {
-                () = timer => (),
+                () = timer => {
+                    timer_scheduled_instant = None;
+                }
                 w = watcher_next => {
                     match w {
                         Some(()) => (),
@@ -236,25 +247,35 @@ where
                 }
             }
 
-            // Our target heap size is the number of timers we have alive,
-            // capped to a minimum size to avoid too much GC thrash.
-            //
-            // We'll run a GC on the heap whenever we hit twice the target size,
-            // at which point we expect the GC to bring the number of entries
-            // down to around the target size.
-            let target_heap_len =
-                inner.timer_count.load(atomic::Ordering::SeqCst).max(MIN_TARGET_HEAP_SIZE);
-            if heap_len > target_heap_len * 2 {
-                gc_generation += 1;
-                let after = Self::gc_timer_heap(&inner.state, gc_generation);
-                trace!(
-                    "timer gc gen({}) triggered with heap_len={}, target={}, after={}",
-                    gc_generation, heap_len, target_heap_len, after
-                );
-            }
+            Self::maybe_gc_timer_heap(&inner, heap_len, &mut gc_generation);
         }
         // Cleanup everything on the heap before returning.
         inner.state.lock().heap.clear();
+    }
+
+    /// Triggers a heap GC sweep if `heap_len` exceeds twice the target heap
+    /// size.
+    fn maybe_gc_timer_heap(
+        inner: &TimerDispatcherInner<T, TT>,
+        heap_len: usize,
+        gc_generation: &mut usize,
+    ) {
+        // Our target heap size is the number of timers we have alive, capped
+        // to a minimum size to avoid too much GC thrash.
+        //
+        // We'll run a GC on the heap whenever we hit twice the target size, at
+        // which point we expect the GC to bring the number of entries down to
+        // around the target size.
+        let target_heap_len =
+            inner.timer_count.load(atomic::Ordering::SeqCst).max(MIN_TARGET_HEAP_SIZE);
+        if heap_len > target_heap_len * 2 {
+            *gc_generation += 1;
+            let after = Self::gc_timer_heap(&inner.state, *gc_generation);
+            trace!(
+                "timer gc gen({}) triggered with heap_len={}, target={}, after={}",
+                *gc_generation, heap_len, target_heap_len, after
+            );
+        }
     }
 
     /// Walks the timer heap, removing any stale entries that might have
@@ -288,6 +309,12 @@ where
 
     /// Checks the timer heap, firing any elapsed timers.
     ///
+    /// When `TT::WAKES_SYSTEM` is `true`, stale or rescheduled-later entries at
+    /// the front of the heap are discarded or re-heaped immediately so the
+    /// returned next wakeup always reflects a currently scheduled timer and we
+    /// avoid spurious system wakes. For non-wake timers, stale entries are left
+    /// in place to avoid extra timer reschedules.
+    ///
     /// Returns the next wakeup time for the worker task and the total number of
     /// entries in the internal heap.
     async fn check_timer_heap<H: FnMut(T, UniqueTimerId<T>)>(
@@ -300,11 +327,31 @@ where
                 let mut guard = inner.lock();
                 let TimerDispatcherState { heap, notifier: _, watcher: _ } = &mut *guard;
                 let heap_len = heap.len();
-                let Some(front) = heap.peek_mut() else {
+                let Some(mut front) = heap.peek_mut() else {
                     // Nothing to wait for.
                     return (None, heap_len);
                 };
                 if !front.should_fire_at(TT::Instant::<BindingsCtx>::now()) {
+                    if TT::WAKES_SYSTEM {
+                        let current = TT::Instant::<BindingsCtx>::from_nanos(
+                            front.value.scheduled.load(atomic::Ordering::SeqCst),
+                        );
+                        match ScheduledEntryValidity::new(current, front.time) {
+                            ScheduledEntryValidity::Valid => {
+                                return (ScheduledInstant::new(front.time), heap_len);
+                            }
+                            ScheduledEntryValidity::Invalid => {
+                                let _: TimerScheduledEntry<T, TT::Instant<BindingsCtx>> =
+                                    std::collections::binary_heap::PeekMut::pop(front);
+                                continue;
+                            }
+                            ScheduledEntryValidity::ValidForLaterTime => {
+                                front.time = current;
+                                drop(front);
+                                continue;
+                            }
+                        }
+                    }
                     // Wait until the time at the front of the heap to fire.
                     return (ScheduledInstant::new(front.time), heap_len);
                 }
@@ -327,6 +374,223 @@ where
                 YieldToExecutorOnce::new().await;
             }
         }
+    }
+}
+
+/// A handle used to wait until any pending `WakeAlarms` setup has been
+/// confirmed by the server before suspending the system.
+pub(crate) struct WakeTimerSuspendHandle {
+    sender: mpsc::UnboundedSender<oneshot::Sender<()>>,
+}
+
+impl WakeTimerSuspendHandle {
+    #[cfg(test)]
+    pub(crate) fn new_closed_for_test() -> Self {
+        let (sender, _receiver) = mpsc::unbounded();
+        Self { sender }
+    }
+
+    /// Flushes any pending wake timer updates and waits until the latest
+    /// `WakeAlarms::SetAndWait` call's `NotifySetupDone` event has been
+    /// signaled (or no wake alarm setup is in flight).
+    pub(crate) fn suspend(&self) -> impl futures::Future<Output = ()> + use<> {
+        let (done_tx, done_rx) = oneshot::channel();
+        let rx = match self.sender.unbounded_send(done_tx) {
+            Ok(()) => Some(done_rx),
+            Err(mpsc::TrySendError { .. }) => None,
+        };
+        async move {
+            if let Some(done_rx) = rx {
+                let _: Result<(), oneshot::Canceled> = done_rx.await;
+            }
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + Debug + 'static> TimerDispatcher<T, WakeTimer> {
+    /// Spawns a wake-alarm worker for this `TimerDispatcher`.
+    ///
+    /// When `wake_alarms` is `Some`, uses `fuchsia.time.alarms.WakeAlarms` so
+    /// the system wakes from suspension when a timer expires. If `wake_alarms`
+    /// is `None` or the protocol fails (for example, because the optional
+    /// capability is not routed), falls back to local boot-timeline
+    /// `fuchsia_async::Timer`s.
+    ///
+    /// Returns the worker's [`fasync::JoinHandle`] and a
+    /// [`WakeTimerSuspendHandle`] that can be awaited during `BeforeSuspend`
+    /// to ensure any pending wake alarm setup completes before suspension.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this `TimerDispatcher` has already been spawned. Panics if
+    /// `scope` is already cancelled when `spawn_wake` is called.
+    pub(crate) fn spawn_wake<H: FnMut(T, UniqueTimerId<T>) + Send + Sync + 'static>(
+        &self,
+        scope: &fasync::ScopeHandle,
+        wake_alarms: Option<falarms::WakeAlarmsProxy>,
+        handler: H,
+    ) -> (fasync::JoinHandle<()>, WakeTimerSuspendHandle) {
+        let guard = scope.active_guard().expect("scope cancelled");
+        let watcher =
+            self.inner.state.lock().watcher.take().expect("timer dispatcher already spawned");
+        let (suspend_tx, suspend_rx) = mpsc::unbounded();
+        let handle = scope.spawn_guarded_assert_cancelled(
+            guard,
+            Self::wake_worker(handler, watcher, Arc::clone(&self.inner), wake_alarms, suspend_rx),
+        );
+        (handle, WakeTimerSuspendHandle { sender: suspend_tx })
+    }
+
+    async fn wake_worker<H: FnMut(T, UniqueTimerId<T>)>(
+        mut handler: H,
+        mut watcher: NeedsDataWatcher,
+        inner: Arc<TimerDispatcherInner<T, WakeTimer>>,
+        mut wake_alarms: Option<falarms::WakeAlarmsProxy>,
+        suspend_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    ) {
+        let mut timer_scheduled_instant: Option<ScheduledInstant<BootStackTime>> = None;
+        let mut local_timer = pin!(OptionFuture::default());
+        let mut wake_alarm_fut = pin!(OptionFuture::default());
+        // Resolves when the `WakeAlarms` server signals the `NotifySetupDone`
+        // event for the most recently sent `SetAndWait` request, confirming
+        // that the wake alarm has been programmed. Holds any `keep_alive` lease
+        // from a previously fired alarm until setup completes, and is cleared
+        // once signaled, superseded, cancelled, or when `wake_alarm_fut`
+        // completes.
+        let mut alarm_scheduled_fut = pin!(OptionFuture::default());
+        let mut suspend_rx = suspend_rx.fuse();
+        // Active `BeforeSuspend` barriers waiting for all pending wake-timer
+        // updates to be processed and confirmed via `alarm_scheduled_fut`
+        // before the system is allowed to suspend.
+        let mut pending_suspend_waiters: Vec<oneshot::Sender<()>> = Vec::new();
+        let mut gc_generation = 0;
+        loop {
+            let mut watcher_next = watcher.next().fuse();
+            let mut keep_alive: Option<fpower_system::LeaseToken> = None;
+            futures::select! {
+                res = local_timer => {
+                    let () = res.expect("OptionFuture never yields None in select!");
+                    timer_scheduled_instant = None;
+                    local_timer.set(None.into());
+                }
+                res = wake_alarm_fut => {
+                    let res = res.expect("OptionFuture never yields None in select!");
+                    timer_scheduled_instant = None;
+                    wake_alarm_fut.set(None.into());
+                    alarm_scheduled_fut.set(None.into());
+                    match res {
+                        Ok(Ok(lease)) => {
+                            keep_alive = Some(lease);
+                        }
+                        Ok(Err(falarms::WakeAlarmsError::Dropped)) => {
+                            trace!("wake alarm dropped");
+                        }
+                        Ok(Err(err)) => {
+                            warn!(
+                                "WakeAlarms::SetAndWait returned error {err:?}; \
+                                falling back to non-wake boot timers"
+                            );
+                            wake_alarms = None;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "WakeAlarms::SetAndWait FIDL error {err}; \
+                                falling back to non-wake boot timers"
+                            );
+                            wake_alarms = None;
+                        }
+                    }
+                }
+                signal_res = alarm_scheduled_fut => {
+                    let signal_res =
+                        signal_res.expect("OptionFuture never yields None in select!");
+                    alarm_scheduled_fut.set(None.into());
+                    if let Err(err) = signal_res {
+                        warn!("error waiting for WakeAlarms NotifySetupDone signal: {err}");
+                    }
+                }
+                waiter = suspend_rx.select_next_some() => {
+                    pending_suspend_waiters.push(waiter);
+                }
+                w = watcher_next => {
+                    match w {
+                        Some(()) => (),
+                        // Dispatcher is closed, break the loop.
+                        None => break,
+                    }
+                }
+            }
+
+            let (next_wakeup, heap_len) = Self::check_timer_heap(&mut handler, &inner.state).await;
+            trace!("wake timer next wakeup = {:?}, heap_len = {heap_len}", next_wakeup);
+            if std::mem::replace(&mut timer_scheduled_instant, next_wakeup) != next_wakeup {
+                match next_wakeup {
+                    Some(next_wakeup) => {
+                        let deadline = next_wakeup.into_inner().into_fuchsia_time();
+                        if let Some(proxy) = wake_alarms.as_ref() {
+                            let event = zx::Event::create();
+                            let server_event = event
+                                .duplicate_handle(zx::Rights::SAME_RIGHTS)
+                                .expect("failed to duplicate NotifySetupDone event");
+                            let setup_keep_alive = keep_alive.take();
+                            let on_signal_fut = async move {
+                                let res =
+                                    fasync::OnSignals::new(event, zx::Signals::EVENT_SIGNALED)
+                                        .await;
+                                drop(setup_keep_alive);
+                                res
+                            };
+                            alarm_scheduled_fut.set(Some(on_signal_fut.fuse()).into());
+                            let mode = falarms::SetMode::NotifySetupDone(server_event);
+                            let set_and_wait_fut =
+                                proxy.set_and_wait(deadline.into_zx(), mode, WAKE_ALARM_ID).fuse();
+                            wake_alarm_fut.set(Some(set_and_wait_fut).into());
+                        } else {
+                            local_timer.set(Some(fasync::Timer::new(deadline).fuse()).into());
+                        }
+                    }
+                    None => {
+                        alarm_scheduled_fut.set(None.into());
+                        if let Some(proxy) = wake_alarms.as_ref() {
+                            if let Err(err) = proxy.cancel(WAKE_ALARM_ID) {
+                                warn!(
+                                    "WakeAlarms::Cancel FIDL error {err}; \
+                                    falling back to non-wake boot timers"
+                                );
+                                wake_alarms = None;
+                                wake_alarm_fut.set(None.into());
+                            }
+                            // Keep polling `wake_alarm_fut` when `cancel` succeeds so we
+                            // drain the `Dropped` error or immediately drop any keep-alive
+                            // lease if the alarm fired concurrently with cancellation.
+                        }
+                        local_timer.set(None.into());
+                    }
+                }
+            }
+
+            // Drop any remaining keep_alive lease after expired timers have
+            // been handled and the next wake alarm has been armed or cancelled.
+            drop(keep_alive);
+
+            // Unblock any pending `BeforeSuspend` waiters only after the heap
+            // has been reconciled above and no `NotifySetupDone` signal is
+            // still pending. This single check handles idle suspends, newly
+            // armed alarms that raced with `BeforeSuspend`, cancellations, and
+            // `SetAndWait` completions/errors.
+            if alarm_scheduled_fut.is_terminated() {
+                for waiter in pending_suspend_waiters.drain(..) {
+                    let _: Result<(), ()> = waiter.send(());
+                }
+            }
+
+            Self::maybe_gc_timer_heap(&inner, heap_len, &mut gc_generation);
+        }
+        if let Some(proxy) = wake_alarms.as_ref() {
+            let _: Result<(), fidl::Error> = proxy.cancel(WAKE_ALARM_ID);
+        }
+        // Cleanup everything on the heap before returning.
+        inner.state.lock().heap.clear();
     }
 }
 
@@ -522,7 +786,20 @@ impl<T, TT: TimerType> Timer<T, TT> {
     /// This is separated from [`Timer::cancel`] so [`Drop::drop`] can cancel
     /// the timer without requiring a [`TimerInstant`] bound.
     fn cancel_raw(&mut self) -> i64 {
-        self.state.scheduled.swap(UNSCHEDULED_SENTINEL_NANOS, atomic::Ordering::SeqCst)
+        let prev = self.state.scheduled.swap(UNSCHEDULED_SENTINEL_NANOS, atomic::Ordering::SeqCst);
+        if TT::WAKES_SYSTEM && prev != UNSCHEDULED_SENTINEL_NANOS {
+            // For wake timers, notify the worker if we cancelled the timer at
+            // the front of the heap so the underlying WakeAlarm can be
+            // cancelled or rescheduled instead of waking the system spuriously.
+            let guard = self.heap.state.lock();
+            let TimerDispatcherState { heap, notifier, watcher: _ } = &*guard;
+            if let Some(notifier) = notifier.as_ref()
+                && heap.peek().is_some_and(|c| Arc::ptr_eq(&c.value, &self.state))
+            {
+                notifier.schedule();
+            }
+        }
+        prev
     }
 
     pub(crate) fn unique_id(&self) -> UniqueTimerId<T> {
@@ -585,11 +862,17 @@ where
             if let Some(notifier) = wake_notifier {
                 notifier.schedule();
             }
-        } else {
-            // Updating the atomic is sufficient to reschedule a timer for a
-            // later instant. When the entry is popped from the heap, the
-            // updated value from `TimerState` informs the heap of the
-            // reschedule.
+        } else if TT::WAKES_SYSTEM && prev < when {
+            // For wake timers, notify the worker if we postponed the timer at
+            // the front of the heap so the underlying WakeAlarm can be
+            // rescheduled instead of waking the system spuriously.
+            let guard = self.heap.state.lock();
+            let TimerDispatcherState { heap, notifier, watcher: _ } = &*guard;
+            if let Some(notifier) = notifier.as_ref()
+                && heap.peek().is_some_and(|c| Arc::ptr_eq(&c.value, &self.state))
+            {
+                notifier.schedule();
+            }
         }
         ScheduledInstant::new(prev)
     }
@@ -662,6 +945,7 @@ mod tests {
 
     use crate::bindings::integration_tests::set_logger_for_test;
 
+    use assert_matches::assert_matches;
     use futures::Future;
     use futures::channel::mpsc;
     use netstack3_core::{BootTimer, Instant as _, MonotonicTimer};
@@ -936,6 +1220,7 @@ mod tests {
 
     const B1: BootStackTime = BootStackTime::new(fasync::BootInstant::from_nanos(1));
     const B2: BootStackTime = BootStackTime::new(fasync::BootInstant::from_nanos(2));
+    const B3: BootStackTime = BootStackTime::new(fasync::BootInstant::from_nanos(3));
 
     #[test]
     fn boot_timer_advances_during_suspend() {
@@ -973,6 +1258,436 @@ mod tests {
         let scope = scope.cancel();
         dispatcher.stop();
         run_in_executor(&mut executor, scope);
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
+    }
+
+    #[test]
+    fn wake_timer_uses_wake_alarms() {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let (alarms_proxy, mut alarms_stream) =
+            fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+        let dispatcher = TimerDispatcher::<TimerId, WakeTimer>::default();
+        let (sender, mut fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("wake_timer_test");
+        let (_handle, _suspend_handle) = dispatcher.spawn_wake(
+            scope.as_handle(),
+            Some(alarms_proxy),
+            move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            },
+        );
+
+        let mut timer_a = dispatcher.new_timer(TimerId::A);
+        let mut timer_b = dispatcher.new_timer(TimerId::B);
+
+        // Scheduling timer A arms a wake alarm for B2.
+        assert_eq!(timer_a.schedule(B2), None);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (deadline, mode, alarm_id, responder_a) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { deadline, mode, alarm_id, responder } => {
+                (deadline, mode, alarm_id, responder)
+            }
+        );
+        assert_eq!(deadline, B2.into_fuchsia_time().into_zx());
+        assert_eq!(alarm_id, WAKE_ALARM_ID);
+        assert_matches!(mode, falarms::SetMode::NotifySetupDone(_));
+
+        // Scheduling earlier timer B reschedules the wake alarm to B1.
+        assert_eq!(timer_b.schedule(B1), None);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (deadline, mode, alarm_id, responder_b) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { deadline, mode, alarm_id, responder } => {
+                (deadline, mode, alarm_id, responder)
+            }
+        );
+        assert_eq!(deadline, B1.into_fuchsia_time().into_zx());
+        assert_eq!(alarm_id, WAKE_ALARM_ID);
+        assert_matches!(mode, falarms::SetMode::NotifySetupDone(_));
+        // The earlier SetAndWait was superseded by the new alarm with the same
+        // ID, so the server responds with Dropped (without closing the channel).
+        responder_a.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        // Advance boot time to B1 and fire the wake alarm with a keep_alive
+        // lease.
+        executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_nanos(1));
+        let (lease_client, lease_server) = zx::EventPair::create();
+        responder_b.send(Ok(lease_client)).unwrap();
+
+        // Timer B should fire, and the wake alarm should be re-armed for B2
+        // with NotifySetupDone while holding the keep_alive lease until the
+        // server signals setup done.
+        assert_eq!(run_in_executor(&mut executor, &mut fired.next()), Some(TimerId::B));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (deadline, mode, alarm_id, responder_a2) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { deadline, mode, alarm_id, responder } => {
+                (deadline, mode, alarm_id, responder)
+            }
+        );
+        assert_eq!(deadline, B2.into_fuchsia_time().into_zx());
+        assert_eq!(alarm_id, WAKE_ALARM_ID);
+        let setup_event_a2 = assert_matches!(mode, falarms::SetMode::NotifySetupDone(e) => e);
+        // The keep_alive lease must remain held until setup_event_a2 is signaled.
+        assert_matches!(
+            lease_server
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST,),
+            zx::WaitResult::TimedOut(_)
+        );
+        setup_event_a2.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
+        assert_eq!(executor.run_until_stalled(&mut fired.next()), Poll::Pending);
+        assert_matches!(
+            lease_server
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST,),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+
+        // Postponing the front wake timer re-arms the WakeAlarm for the later
+        // deadline (B3).
+        assert_eq!(timer_a.schedule(B3).map(Into::into), Some(B2));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (deadline, mode, alarm_id, responder_a3) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { deadline, mode, alarm_id, responder } => {
+                (deadline, mode, alarm_id, responder)
+            }
+        );
+        assert_eq!(deadline, B3.into_fuchsia_time().into_zx());
+        assert_eq!(alarm_id, WAKE_ALARM_ID);
+        assert_matches!(mode, falarms::SetMode::NotifySetupDone(_));
+        responder_a2.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        // Cancelling the last remaining wake timer cancels the WakeAlarm.
+        assert_eq!(timer_a.cancel().map(Into::into), Some(B3));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let alarm_id = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } => alarm_id
+        );
+        assert_eq!(alarm_id, WAKE_ALARM_ID);
+        responder_a3.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        assert_matches!(run_in_executor(&mut executor, alarms_stream.next()), None);
+        assert_eq!(
+            run_in_executor(&mut executor, fired.collect::<Vec<_>>()),
+            vec![],
+            "unacknowledged fired timers"
+        );
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
+    }
+
+    enum WakeAlarmsFallbackMode {
+        NoProxy,
+        ChannelClosed,
+        SetAndWaitError,
+    }
+
+    #[test_case(WakeAlarmsFallbackMode::NoProxy; "no_proxy")]
+    #[test_case(WakeAlarmsFallbackMode::ChannelClosed; "channel_closed")]
+    #[test_case(WakeAlarmsFallbackMode::SetAndWaitError; "set_and_wait_error")]
+    fn wake_timer_fallback_to_boot_timer(mode: WakeAlarmsFallbackMode) {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let (alarms_proxy, mut alarms_stream) = match mode {
+            WakeAlarmsFallbackMode::NoProxy => (None, None),
+            WakeAlarmsFallbackMode::ChannelClosed => {
+                let (proxy, stream) =
+                    fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+                // Drop the server end to simulate an unavailable optional capability.
+                drop(stream);
+                (Some(proxy), None)
+            }
+            WakeAlarmsFallbackMode::SetAndWaitError => {
+                let (proxy, stream) =
+                    fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+                (Some(proxy), Some(stream))
+            }
+        };
+
+        let dispatcher = TimerDispatcher::<TimerId, WakeTimer>::default();
+        let (sender, mut fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("wake_timer_fallback_test");
+        let (_handle, _suspend_handle) =
+            dispatcher.spawn_wake(scope.as_handle(), alarms_proxy, move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            });
+
+        let mut timer = dispatcher.new_timer(TimerId::A);
+        assert_eq!(timer.schedule(B2), None);
+
+        if let Some(alarms_stream) = alarms_stream.as_mut() {
+            let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+            let (deadline, set_mode, alarm_id, responder) = assert_matches!(
+                req,
+                falarms::WakeAlarmsRequest::SetAndWait { deadline, mode, alarm_id, responder } => {
+                    (deadline, mode, alarm_id, responder)
+                }
+            );
+            assert_eq!(deadline, B2.into_fuchsia_time().into_zx());
+            assert_matches!(set_mode, falarms::SetMode::NotifySetupDone(_));
+            assert_eq!(alarm_id, WAKE_ALARM_ID);
+            responder.send(Err(falarms::WakeAlarmsError::Internal)).unwrap();
+        }
+
+        // Should fall back to a local boot timer without firing prematurely.
+        assert_eq!(executor.run_until_stalled(&mut fired.next()), Poll::Pending);
+
+        // Advancing boot time fires the timer via the fallback boot timer.
+        executor.set_fake_boot_to_mono_offset(zx::BootDuration::from_nanos(2));
+        assert_eq!(run_in_executor(&mut executor, &mut fired.next()), Some(TimerId::A));
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        if let Some(alarms_stream) = alarms_stream.as_mut() {
+            assert_matches!(run_in_executor(&mut executor, alarms_stream.next()), None);
+        }
+        assert_eq!(
+            run_in_executor(&mut executor, fired.collect::<Vec<_>>()),
+            vec![],
+            "unacknowledged fired timers"
+        );
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
+    }
+
+    #[test]
+    fn wake_timer_cancel_race_drops_keep_alive_lease() {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let (alarms_proxy, mut alarms_stream) =
+            fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+        let dispatcher = TimerDispatcher::<TimerId, WakeTimer>::default();
+        let (sender, mut fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("wake_timer_cancel_race_test");
+        let (_handle, _suspend_handle) = dispatcher.spawn_wake(
+            scope.as_handle(),
+            Some(alarms_proxy),
+            move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            },
+        );
+
+        let mut timer = dispatcher.new_timer(TimerId::A);
+        assert_eq!(timer.schedule(B2), None);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let responder = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { responder, .. } => responder
+        );
+
+        // Cancel the last wake timer; the worker sends Cancel but keeps
+        // polling the in-flight SetAndWait future.
+        assert_eq!(timer.cancel().map(Into::into), Some(B2));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+
+        // Simulate the alarm firing concurrently with Cancel and returning a
+        // keep_alive lease. The worker must drain the response and immediately
+        // drop the lease rather than stranding it in the FIDL channel.
+        let (lease_client, lease_server) = zx::EventPair::create();
+        responder.send(Ok(lease_client)).unwrap();
+        assert_eq!(executor.run_until_stalled(&mut fired.next()), Poll::Pending);
+        let observed = lease_server
+            .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST)
+            .unwrap();
+        assert!(observed.contains(zx::Signals::EVENTPAIR_PEER_CLOSED));
+        // No additional Cancel or SetAndWait requests should be sent.
+        assert_matches!(executor.run_until_stalled(&mut alarms_stream.next()), Poll::Pending);
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        assert_matches!(run_in_executor(&mut executor, alarms_stream.next()), None);
+        assert_eq!(
+            run_in_executor(&mut executor, fired.collect::<Vec<_>>()),
+            vec![],
+            "unacknowledged fired timers"
+        );
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
+    }
+
+    #[test]
+    fn wake_timer_cancel_non_front_does_not_wake_worker() {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let (alarms_proxy, mut alarms_stream) =
+            fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+        let dispatcher = TimerDispatcher::<TimerId, WakeTimer>::default();
+        let (sender, fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("wake_timer_cancel_non_front_test");
+        let (_handle, _suspend_handle) = dispatcher.spawn_wake(
+            scope.as_handle(),
+            Some(alarms_proxy),
+            move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            },
+        );
+
+        let mut timer_a = dispatcher.new_timer(TimerId::A);
+        let mut timer_b = dispatcher.new_timer(TimerId::B);
+        assert_eq!(timer_a.schedule(B1), None);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (deadline, responder_a) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait { deadline, responder, .. } => {
+                (deadline, responder)
+            }
+        );
+        assert_eq!(deadline, B1.into_fuchsia_time().into_zx());
+
+        assert_eq!(timer_b.schedule(B2), None);
+        assert_matches!(executor.run_until_stalled(&mut alarms_stream.next()), Poll::Pending);
+
+        // Cancelling timer B (not at the front of the heap) does not change
+        // the earliest deadline and should not send any WakeAlarms request.
+        assert_eq!(timer_b.cancel().map(Into::into), Some(B2));
+        assert_matches!(executor.run_until_stalled(&mut alarms_stream.next()), Poll::Pending);
+
+        // Cancelling timer A (at the front of the heap) pops both A and the
+        // stale B entry and cancels the WakeAlarm.
+        assert_eq!(timer_a.cancel().map(Into::into), Some(B1));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        responder_a.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        assert_matches!(run_in_executor(&mut executor, alarms_stream.next()), None);
+        assert_eq!(
+            run_in_executor(&mut executor, fired.collect::<Vec<_>>()),
+            vec![],
+            "unacknowledged fired timers"
+        );
+        assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
+    }
+
+    #[test]
+    fn wake_timer_suspend_waits_for_notify_setup_done() {
+        set_logger_for_test();
+        let mut executor = new_test_executor();
+        let (alarms_proxy, mut alarms_stream) =
+            fidl::endpoints::create_proxy_and_stream::<falarms::WakeAlarmsMarker>();
+        let dispatcher = TimerDispatcher::<TimerId, WakeTimer>::default();
+        let (sender, fired) = mpsc::unbounded();
+        let scope = fasync::Scope::new_with_name("wake_timer_suspend_test");
+        let (_handle, suspend_handle) = dispatcher.spawn_wake(
+            scope.as_handle(),
+            Some(alarms_proxy),
+            move |dispatch, _timer_id| {
+                sender.unbounded_send(dispatch).expect("failed to send fired timer")
+            },
+        );
+
+        let mut timer_a = dispatcher.new_timer(TimerId::A);
+        let mut timer_b = dispatcher.new_timer(TimerId::B);
+
+        // Schedule timer A and immediately start suspending before the worker
+        // has processed the notification.
+        assert_eq!(timer_a.schedule(B2), None);
+        let mut suspend_fut = pin!(suspend_handle.suspend());
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Pending);
+
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (setup_event_a, responder_a) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait {
+                mode: falarms::SetMode::NotifySetupDone(event),
+                responder,
+                ..
+            } => (event, responder)
+        );
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Pending);
+
+        // Rescheduling an earlier timer supersedes the pending setup event.
+        assert_eq!(timer_b.schedule(B1), None);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let (setup_event_b, responder_b) = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait {
+                mode: falarms::SetMode::NotifySetupDone(event),
+                responder,
+                ..
+            } => (event, responder)
+        );
+        responder_a.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        // Signaling the superseded event must not unblock suspend.
+        setup_event_a.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Pending);
+
+        // Signaling the current alarm's NotifySetupDone event unblocks suspend.
+        setup_event_b.signal(zx::Signals::NONE, zx::Signals::EVENT_SIGNALED).unwrap();
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Ready(()));
+
+        // Subsequent suspend with no new setup in flight completes immediately.
+        assert_eq!(run_in_executor(&mut executor, suspend_handle.suspend()), ());
+
+        // Cancelling all timers while a new setup is pending also unblocks
+        // suspend without waiting for NotifySetupDone.
+        assert_eq!(timer_b.cancel().map(Into::into), Some(B1));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        let responder_a2 = assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::SetAndWait {
+                mode: falarms::SetMode::NotifySetupDone(_),
+                responder,
+                ..
+            } => responder
+        );
+        responder_b.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        let mut suspend_fut = pin!(suspend_handle.suspend());
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Pending);
+        assert_eq!(timer_a.cancel().map(Into::into), Some(B2));
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        assert_eq!(executor.run_until_stalled(&mut suspend_fut), Poll::Ready(()));
+        responder_a2.send(Err(falarms::WakeAlarmsError::Dropped)).unwrap();
+
+        let scope = scope.cancel();
+        dispatcher.stop();
+        run_in_executor(&mut executor, scope);
+        let req = run_in_executor(&mut executor, alarms_stream.next()).unwrap().unwrap();
+        assert_matches!(
+            req,
+            falarms::WakeAlarmsRequest::Cancel { alarm_id, .. } if alarm_id == WAKE_ALARM_ID
+        );
+        assert_matches!(run_in_executor(&mut executor, alarms_stream.next()), None);
+        assert_eq!(
+            run_in_executor(&mut executor, fired.collect::<Vec<_>>()),
+            vec![],
+            "unacknowledged fired timers"
+        );
         assert_eq!(executor.wake_next_boot_timer(), None, "boot timer leak");
     }
 }

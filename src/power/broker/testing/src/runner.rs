@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use fidl::endpoints::{ClientEnd, create_request_stream};
+use fidl::endpoints::{ClientEnd, create_proxy_and_stream, create_request_stream};
 use fidl_fuchsia_power_broker as fpb;
 use fuchsia_async as fasync;
 use fuchsia_async::condition::Condition;
@@ -14,7 +14,14 @@ use std::task::Poll;
 #[derive(Default)]
 struct RunnerState {
     level_history: Vec<fpb::PowerLevel>,
-    channel_closed: bool,
+    active_streams: usize,
+    ever_served: bool,
+}
+
+impl RunnerState {
+    fn channel_closed(&self) -> bool {
+        self.ever_served && self.active_streams == 0
+    }
 }
 
 struct RunnerStreamGuard {
@@ -27,12 +34,20 @@ impl Drop for RunnerStreamGuard {
         // Drop the request stream before waking `wait_for_level` waiters so the client channel
         // observes `PEER_CLOSED` even when the server task is aborted at an `.await` point.
         drop(self.stream.take());
-        if let Some(inner) = self.weak.upgrade() {
-            let mut state = inner.state.lock();
-            state.channel_closed = true;
-            for waker in state.drain_wakers() {
-                waker.wake();
+        let wakers = match self.weak.upgrade() {
+            Some(inner) => {
+                let mut state = inner.state.lock();
+                state.active_streams = state.active_streams.saturating_sub(1);
+                if state.channel_closed() {
+                    state.drain_wakers().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                }
             }
+            None => Vec::new(),
+        };
+        for waker in wakers {
+            waker.wake();
         }
     }
 }
@@ -53,18 +68,41 @@ pub struct BasicElementRunner {
     inner: Arc<RunnerInner>,
 }
 
+impl Default for BasicElementRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl fmt::Debug for BasicElementRunner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let state = self.inner.state.lock();
         f.debug_struct("BasicElementRunner")
             .field("current_level", &state.level_history.last().copied())
             .field("level_history", &state.level_history)
-            .field("channel_closed", &state.channel_closed)
+            .field("channel_closed", &state.channel_closed())
             .finish()
     }
 }
 
 impl BasicElementRunner {
+    /// Creates a new `BasicElementRunner` with no active streams yet.
+    ///
+    /// Server tasks run on a child of [`fuchsia_async::Scope::current`] captured at construction
+    /// time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(RunnerInner {
+                scope: fasync::Scope::new(),
+                state: Condition::default(),
+            }),
+        }
+    }
+
     /// Spawns a new `BasicElementRunner` and returns `(Self, ClientEnd<ElementRunnerMarker>)`.
     ///
     /// The server task runs on a child of [`fuchsia_async::Scope::current`]; dropping all clones of
@@ -75,26 +113,43 @@ impl BasicElementRunner {
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn spawn() -> (Self, ClientEnd<fpb::ElementRunnerMarker>) {
-        let (client_end, stream) = create_request_stream::<fpb::ElementRunnerMarker>();
-        (Self::serve_stream(stream), client_end)
+        let runner = Self::new();
+        let client_end = runner.create_client_end();
+        (runner, client_end)
     }
 
-    /// Serves an existing `ElementRunnerRequestStream` on a child of
-    /// [`fuchsia_async::Scope::current`].
-    ///
-    /// Dropping all clones of the returned `BasicElementRunner` or cancelling that enclosing scope
-    /// aborts the server task and closes the `ElementRunner` channel.
+    /// Creates a new `ElementRunnerProxy` connected to this server.
     ///
     /// # Panics
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
-    pub fn serve_stream(stream: fpb::ElementRunnerRequestStream) -> Self {
-        let inner =
-            Arc::new(RunnerInner { scope: fasync::Scope::new(), state: Condition::default() });
-        let runner = Self { inner };
+    pub fn create_proxy(&self) -> fpb::ElementRunnerProxy {
+        let (proxy, stream) = create_proxy_and_stream::<fpb::ElementRunnerMarker>();
+        self.serve_stream(stream);
+        proxy
+    }
+
+    /// Creates a new `ClientEnd<ElementRunnerMarker>` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn create_client_end(&self) -> ClientEnd<fpb::ElementRunnerMarker> {
+        let (client_end, stream) = create_request_stream::<fpb::ElementRunnerMarker>();
+        self.serve_stream(stream);
+        client_end
+    }
+
+    /// Serves an `ElementRunnerRequestStream` on this server's internal `Scope`.
+    pub fn serve_stream(&self, stream: fpb::ElementRunnerRequestStream) {
+        {
+            let mut state = self.inner.state.lock();
+            state.active_streams += 1;
+            state.ever_served = true;
+        }
         let mut guard =
-            RunnerStreamGuard { stream: Some(stream), weak: Arc::downgrade(&runner.inner) };
-        runner.inner.scope.spawn(async move {
+            RunnerStreamGuard { stream: Some(stream), weak: Arc::downgrade(&self.inner) };
+        self.inner.scope.spawn(async move {
             while let Some(Ok(request)) =
                 guard.stream.as_mut().expect("stream stays Some until guard drops").next().await
             {
@@ -116,7 +171,6 @@ impl BasicElementRunner {
                 }
             }
         });
-        runner
     }
 
     /// Returns the most recent power level set via `ElementRunner::SetLevel`.
@@ -135,7 +189,9 @@ impl BasicElementRunner {
     ///
     /// # Panics
     ///
-    /// Panics if the `ElementRunner` channel closes before `expected` is observed.
+    /// Panics if all served `ElementRunner` channels close before `expected` is observed.
+    /// If no stream has been served yet, this remains pending until `expected` is observed or
+    /// all subsequently served streams close.
     pub async fn wait_for_level(&self, expected: fpb::PowerLevel) {
         let mut start_index = None;
         self.inner
@@ -147,7 +203,7 @@ impl BasicElementRunner {
                     return Poll::Ready(());
                 }
                 assert!(
-                    !state.channel_closed,
+                    !state.channel_closed(),
                     "ElementRunner channel closed before reaching power level {expected} (level_history: {:?})",
                     state.level_history,
                 );
@@ -162,7 +218,10 @@ mod tests {
     use super::*;
     use assert_matches::assert_matches;
     use fidl::endpoints::create_proxy_and_stream;
+    use std::future::Future;
     use std::pin::pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Wake, Waker};
 
     // Verify levels are correctly updated, tracked, and closed on drop in BasicElementRunner::spawn.
     #[fuchsia::test(allow_stalls = false)]
@@ -208,8 +267,9 @@ mod tests {
     async fn basic_element_runner_serve_stream_concurrent_waiters_and_drop() {
         // Verify serve_stream serves an external request stream and non-matching wait_for_level
         // futures re-park when state.drain_wakers() wakes all waiters.
+        let runner = BasicElementRunner::new();
         let (proxy, stream) = create_proxy_and_stream::<fpb::ElementRunnerMarker>();
-        let runner = BasicElementRunner::serve_stream(stream);
+        runner.serve_stream(stream);
 
         {
             let mut wait_for_2 = pin!(runner.wait_for_level(2));
@@ -309,6 +369,104 @@ mod tests {
         let mut wait_for_5 = pin!(runner.wait_for_level(5));
         assert_matches!(futures::poll!(&mut wait_for_5), Poll::Pending);
         child_scope.cancel().await;
+        wait_for_5.await;
+    }
+
+    // Verify BasicElementRunner::new, create_proxy, create_client_end, and serve_stream share
+    // state and keep waiters alive while at least one served stream remains open.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn basic_element_runner_new_and_client_constructors() {
+        let runner = BasicElementRunner::new();
+        let mut wait_idle = pin!(runner.wait_for_level(1));
+        assert_matches!(futures::poll!(&mut wait_idle), Poll::Pending);
+
+        let proxy = runner.create_proxy();
+        let client_end_proxy = runner.create_client_end().into_proxy();
+        let (extra_proxy, extra_stream) = create_proxy_and_stream::<fpb::ElementRunnerMarker>();
+        runner.serve_stream(extra_stream);
+
+        extra_proxy.set_level(0).await.unwrap();
+        drop(extra_proxy);
+        let _: Poll<()> =
+            fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert_matches!(futures::poll!(&mut wait_idle), Poll::Pending);
+
+        proxy.set_level(1).await.unwrap();
+        wait_idle.await;
+        client_end_proxy.set_level(2).await.unwrap();
+        assert_eq!(runner.level_history(), vec![0, 1, 2]);
+    }
+
+    // Verify serving on an already-cancelled Scope decrements active_streams cleanly and wakes
+    // parked waiters.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(expected = "ElementRunner channel closed before reaching power level 5")]
+    async fn basic_element_runner_cancelled_scope_create_proxy_panics_waiter() {
+        let child_scope = fasync::Scope::new();
+        let runner = child_scope.compute(async { BasicElementRunner::new() }).await;
+        child_scope.cancel().await;
+
+        {
+            let mut wait_before_serve = pin!(runner.wait_for_level(4));
+            assert_matches!(futures::poll!(&mut wait_before_serve), Poll::Pending);
+        }
+        struct WakeFlag(AtomicBool);
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let mut wait_for_5 = pin!(runner.wait_for_level(5));
+        assert_matches!(wait_for_5.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!woken.0.load(Ordering::SeqCst));
+        let _proxy = runner.create_proxy();
+        assert!(woken.0.load(Ordering::SeqCst));
+        wait_for_5.await;
+    }
+
+    // Verify reopening a new proxy after all streams close restores wait_for_level.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn basic_element_runner_reopen_after_all_streams_close() {
+        let runner = BasicElementRunner::new();
+        let proxy1 = runner.create_proxy();
+        proxy1.set_level(1).await.unwrap();
+        drop(proxy1);
+        let _: Poll<()> =
+            fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+
+        let proxy2 = runner.create_proxy();
+        let mut wait_for_2 = pin!(runner.wait_for_level(2));
+        assert_matches!(futures::poll!(&mut wait_for_2), Poll::Pending);
+        proxy2.set_level(2).await.unwrap();
+        wait_for_2.await;
+        assert_eq!(runner.level_history(), vec![1, 2]);
+    }
+
+    // Verify wait_for_level panics only after all served ElementRunner streams close.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(expected = "ElementRunner channel closed before reaching power level 5")]
+    async fn basic_element_runner_wait_for_level_panics_after_all_streams_close() {
+        let runner = BasicElementRunner::new();
+        let proxy1 = runner.create_proxy();
+        let proxy2 = runner.create_proxy();
+        {
+            let mut wait_before_last_close = pin!(runner.wait_for_level(4));
+            assert_matches!(futures::poll!(&mut wait_before_last_close), Poll::Pending);
+            drop(proxy1);
+            assert!(
+                fasync::TestExecutor::poll_until_stalled(&mut wait_before_last_close)
+                    .await
+                    .is_pending()
+            );
+            assert_matches!(futures::poll!(&mut wait_before_last_close), Poll::Pending);
+        }
+
+        let mut wait_for_5 = pin!(runner.wait_for_level(5));
+        assert_matches!(futures::poll!(&mut wait_for_5), Poll::Pending);
+        drop(proxy2);
         wait_for_5.await;
     }
 }

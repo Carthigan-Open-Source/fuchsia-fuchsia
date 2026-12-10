@@ -44,5 +44,6 @@ source_set("log") {
     "//sdk/lib/fdio",
     "//sdk/lib/fit",
     "//sdk/lib/syslog/structured_backend",
+    "//zircon/system/ulib/zx",
   ]
 }

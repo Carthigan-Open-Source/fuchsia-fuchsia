@@ -54,6 +54,17 @@ pub struct Indexer {
     delay_fallback_until_base_drivers_indexed: bool,
 }
 
+fn parse_package_hash(package_hash: Option<&str>, operation: &str) -> Option<BlobId> {
+    package_hash.and_then(|hash| match fuchsia_hash::Hash::from_str(hash) {
+        Ok(parsed_hash) => Some(BlobId::from(parsed_hash)),
+        Err(error) => {
+            log::warn!("Failed to parse package_hash in {}: {:?}.", operation, error);
+            log::warn!("Skipping hash comparisons.");
+            None
+        }
+    })
+}
+
 impl Indexer {
     pub fn new(
         boot_repo: Vec<ResolvedDriver>,
@@ -94,7 +105,7 @@ impl Indexer {
     fn change_disabled_state_to(
         &self,
         driver_url: &str,
-        package_hash: Option<String>,
+        requested_hash: Option<BlobId>,
         disabled_value: bool,
     ) -> u32 {
         let op = match disabled_value {
@@ -102,17 +113,6 @@ impl Indexer {
             false => "Enable".to_string(),
         };
         let mut count = 0;
-        let requested_hash = package_hash.and_then(|hash| {
-            let parsed_hash = fuchsia_hash::Hash::from_str(hash.as_str());
-            match parsed_hash {
-                Ok(h) => Some(BlobId::from(h)),
-                Err(e) => {
-                    log::warn!("Failed to parse package_hash in disable_driver: {:?}.", e);
-                    log::warn!("Skipping hash comparisons.");
-                    None
-                }
-            }
-        });
 
         for driver in self.boot_repo.borrow_mut().iter_mut() {
             if driver.component_url.as_str() == driver_url {
@@ -705,7 +705,8 @@ impl Indexer {
         driver_url: String,
         package_hash: Option<String>,
     ) -> Result<(), i32> {
-        let count = self.change_disabled_state_to(driver_url.as_str(), package_hash, true);
+        let requested_hash = parse_package_hash(package_hash.as_deref(), "disable_driver");
+        let count = self.change_disabled_state_to(driver_url.as_str(), requested_hash, true);
 
         if count == 0 {
             return Err(Status::NOT_FOUND.into_raw());
@@ -721,13 +722,26 @@ impl Indexer {
         driver_url: String,
         package_hash: Option<String>,
     ) -> Result<(), i32> {
-        let count = self.change_disabled_state_to(driver_url.as_str(), package_hash, false);
+        let requested_hash = parse_package_hash(package_hash.as_deref(), "enable_driver");
+        let count = self.change_disabled_state_to(driver_url.as_str(), requested_hash, false);
 
         if count == 0 {
             return Err(Status::NOT_FOUND.into_raw());
         }
 
         log::info!("Enabled {} driver(s).", count);
+
+        // Offer newly enabled composite drivers to unmatched composite node specs, respecting
+        // driver priority and fallback delay rules via `with_drivers`.
+        self.with_drivers(|driver_list| {
+            let mut composite_node_spec_manager = self.composite_node_spec_manager.borrow_mut();
+            for driver in driver_list.filter(|driver| {
+                driver.component_url.as_str() == driver_url.as_str()
+                    && (requested_hash.is_none() || driver.package_hash == requested_hash)
+            }) {
+                composite_node_spec_manager.new_driver_available(driver);
+            }
+        });
 
         Ok(())
     }

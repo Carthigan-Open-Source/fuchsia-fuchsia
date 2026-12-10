@@ -116,6 +116,8 @@ tables_generator_tests_*.txt
 /third_party/android/platform/system/libufdt/src
 !/third_party/android/platform/system/tools/mkbootimg
 /third_party/android/platform/system/tools/mkbootimg/src
+!/third_party/bluetooth/
+/third_party/bluetooth/src
 !/third_party/boringssl/
 /third_party/boringssl/src
 !/third_party/colorama/
@@ -124,6 +126,8 @@ tables_generator_tests_*.txt
 /third_party/curl/src
 !/third_party/double-conversion/
 /third_party/double-conversion/src
+!/third_party/freetype2/
+/third_party/freetype2/src
 !/third_party/libpng/
 /third_party/libpng/src
 !/third_party/linux-syscall-support/
@@ -185,6 +189,8 @@ tables_generator_tests_*.txt
 /third_party/crashpad/src
 !/third_party/gflags
 /third_party/gflags/src
+!/third_party/glfw
+/third_party/glfw/src
 !/third_party/glog
 /third_party/glog/src
 !/third_party/grpc

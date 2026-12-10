@@ -33,6 +33,5 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_add_test",
     crate = ":ffx_target_add",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = ["//src/lib/fuchsia"],
 )

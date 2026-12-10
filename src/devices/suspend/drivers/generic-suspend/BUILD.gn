@@ -9,8 +9,6 @@ group("tests") {
   public_deps = [
     ":generic-suspend-bind",
     ":generic-suspend-bind-with-fake-syscall",
-    "tests:generic-suspend-test-bin",
-    "tests:generic-suspend-test-package",
   ]
 }
 
@@ -133,10 +131,10 @@ driver_bind_rules("generic-suspend-bind-with-fake-syscall") {
 fuchsia_cc_driver("generic-suspend-driver-with-fake-syscall") {
   testonly = true
   sources = [
+    "//src/devices/suspend/drivers/generic-suspend/tests/generic-suspend-for-tests.cc",
+    "//src/devices/suspend/drivers/generic-suspend/tests/generic-suspend-for-tests.h",
     "generic-suspend.cc",
     "generic-suspend.h",
-    "tests/generic-suspend-for-tests.cc",
-    "tests/generic-suspend-for-tests.h",
   ]
   output_name = "generic-suspend-with-fake-syscall"
   deps = [

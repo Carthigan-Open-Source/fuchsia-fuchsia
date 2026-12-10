@@ -69,11 +69,9 @@ fx_cc_binary(
 fx_unittest_package(
     name = "fidl_cpp_conformance_tests",
     unit_tests = [":fidl_cpp_conformance_tests_device_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 host_cc_test(
     name = "fidl_cpp_conformance_tests_bin",
-    visibility = ["//sdk/lib:__pkg__"],
     deps = ["//src/tests/fidl/conformance_suite:conformance_fidl_cpp"] + _GIDL_DEPS,
 )

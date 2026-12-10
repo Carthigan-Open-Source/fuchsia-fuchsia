@@ -41,7 +41,12 @@ class LanguagesTest(unittest.TestCase):
         matches = _scan(
             "src/foo/BUILD.gn",
             (
+                'cipd_prebuilt_license("license") {\n'
+                '  public_package_name = "jq"\n'
+                '  paths = [ "//prebuilt/third_party/jq/${host_platform}/LICENSE" ]\n'
+                "}\n"
                 'cipd_prebuilt("jq") {\n'
+                '  applicable_licenses = [ ":license" ]\n'
                 '  paths = [ "//prebuilt/third_party/jq/${host_platform}/bin/jq" ]\n'
                 "}\n"
                 'action("use_jq") {\n'

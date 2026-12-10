@@ -14,6 +14,7 @@
 
 #include <charconv>
 #include <deque>
+#include <optional>
 #include <random>
 
 #include "lib/async/cpp/task.h"
@@ -212,15 +213,24 @@ fuchsia_component_decl::Child DebugAgentLauncher::CreateChildDecl(
 std::vector<fuchsia_component_decl::Offer> DebugAgentLauncher::CreateDynamicOffers(
     const fuchsia_debugger::LaunchOptions& options) {
   std::vector<fuchsia_component_decl::Offer> offers;
-  if (options.monitor_root_job().has_value()) {
+  auto add_bool_offer = [&](const std::optional<bool>& value, const char* true_source,
+                            const char* false_source, const char* target_name) {
+    if (!value.has_value()) {
+      return;
+    }
     fuchsia_component_decl::OfferConfiguration config_offer;
     config_offer.source(fuchsia_component_decl::Ref::WithSelf({}))
-        .source_name(*options.monitor_root_job() ? "fuchsia.debugger.MonitorRootJobTrue"
-                                                 : "fuchsia.debugger.MonitorRootJobFalse")
-        .target_name("fuchsia.debugger.MonitorRootJob")
+        .source_name(*value ? true_source : false_source)
+        .target_name(target_name)
         .availability(fuchsia_component_decl::Availability::kRequired);
     offers.push_back(fuchsia_component_decl::Offer::WithConfig(std::move(config_offer)));
-  }
+  };
+
+  add_bool_offer(options.monitor_root_job(), "fuchsia.debugger.MonitorRootJobTrue",
+                 "fuchsia.debugger.MonitorRootJobFalse", "fuchsia.debugger.MonitorRootJob");
+  add_bool_offer(options.catch_root_job_exceptions(), "fuchsia.debugger.CatchRootJobExceptionsTrue",
+                 "fuchsia.debugger.CatchRootJobExceptionsFalse",
+                 "fuchsia.debugger.CatchRootJobExceptions");
   return offers;
 }
 

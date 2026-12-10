@@ -170,10 +170,6 @@ class Dir : public VnodeF2fs, public fbl::Recyclable<Dir> {
       __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
   void SetLinkSafe(const DentryInfo &info, fbl::RefPtr<Page> &page, VnodeF2fs *vnode)
       __TA_EXCLUDES(mutex_) __TA_REQUIRES_SHARED(f2fs::GetGlobalLock());
-#if 0  // porting needed
-//   int F2fsSymlink(dentry *dentry, const char *symname);
-//   int F2fsMknod(dentry *dentry, umode_t mode, dev_t rdev);
-#endif
 };
 
 }  // namespace f2fs

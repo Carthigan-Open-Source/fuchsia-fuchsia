@@ -38,6 +38,7 @@ rustc_library(
         "src/tcp.rs",
         "src/testdata.rs",
         "src/testutil.rs",
+        "src/transport.rs",
         "src/udp.rs",
         "src/utils.rs",
     ],

@@ -102,9 +102,5 @@ if (is_host) {
              "//third_party/rust_crates:termion",
              "//third_party/rust_crates:textwrap",
            ] + [ "//src/lib/fuchsia" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

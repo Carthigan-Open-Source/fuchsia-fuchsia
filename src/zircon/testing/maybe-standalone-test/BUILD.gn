@@ -7,7 +7,10 @@ import("//build/cpp/library_headers.gni")
 library_headers("headers") {
   testonly = true
   headers = [ "lib/maybe-standalone-test/maybe-standalone.h" ]
-  public_deps = [ "//zircon/system/ulib/zx" ]
+  public_deps = [
+    "//src/zircon/testing/standalone-test:headers",
+    "//zircon/system/ulib/zx",
+  ]
 }
 
 static_library("maybe-standalone-test") {
@@ -17,5 +20,4 @@ static_library("maybe-standalone-test") {
     "resource.cc",
   ]
   public_deps = [ ":headers" ]
-  deps = [ "//src/zircon/testing/standalone-test:headers" ]
 }

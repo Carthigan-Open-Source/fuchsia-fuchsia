@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/python/python_host_test.gni")
 import("//build/python/python_mobly_test.gni")
 import("//build/testing/environments.gni")
 
@@ -92,12 +93,12 @@ if (is_host) {
           disconnect_method = invoker.disconnect_method
         }
 
-        # Assert link speed, mDNS, IRQ/dispatcher health, and bulk data traffic
-        # across virtual disconnect / reset cycles.
+        # Assert link speed, mDNS, and bulk data traffic across virtual
+        # disconnect / reset cycles (IRQ/dispatcher health is verified by
+        # default).
         expected_usb_link_speed = "high"
         verify_mdns = true
         mdns_timeout_sec = 12
-        verify_no_irq_storm = true
         verify_traffic = true
         traffic_functions = [
           "cdc",
@@ -244,10 +245,6 @@ if (is_host) {
       verify_mdns = true
       mdns_timeout_sec = 12
 
-      # Soaked on Iris in usb_disconnect_irq_storm_test; a DWC3 or PMIC IRQ
-      # spin-loop is most likely to show up over 100 replugs.
-      verify_no_irq_storm = true
-
       # Vary both off-time (dwell) and connected-time (settle) across stratified
       # buckets so 100 iterations sample short, medium, and long regimes evenly
       # without locking into one phase of the DUT's periodic work. The seed and
@@ -270,6 +267,8 @@ if (is_host) {
       "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
       "//src/tests/end_to_end/usb/lib:usb_lib",
     ]
+    test_data_deps =
+        [ "//src/developer/ffx/plugins/inspect:ffx_inspect_tool_test_data" ]
     params = {
       num_iterations = 10
       disconnect_duration_sec = 2
@@ -289,9 +288,9 @@ if (is_host) {
   }
 
   # Verifies that no unhandled IRQ storm or driver dispatcher spin-loop occurs
-  # across repeated physical cable replugs. A separate target so that the other
-  # test_usb_disconnect.py targets are unaffected (verify_no_irq_storm defaults
-  # to false).
+  # across repeated physical cable replugs. Kept temporarily until buildbot
+  # bundles stop referencing this target (verify_no_irq_storm now defaults to
+  # true in test_usb_disconnect.py).
   python_mobly_test("usb_disconnect_irq_storm_test") {
     main_source = "test_usb_disconnect.py"
     libraries = [
@@ -505,8 +504,9 @@ if (is_host) {
 
       # Only overrides parameters that differ from UsbSoakTest defaults;
       # unlisted parameters (circuit_breaker_threshold,
-      # reconnect_between_epochs, reconnect_timeout_sec, require_adb,
-      # verify_no_irq_storm) use class defaults.
+      # enable_process_leak_gate, reconnect_between_epochs,
+      # reconnect_timeout_sec, require_adb, verify_no_irq_storm) use class
+      # defaults.
       params = {
         num_epochs = invoker.num_epochs
         epoch_duration_sec = invoker.epoch_duration_sec
@@ -517,6 +517,9 @@ if (is_host) {
         }
         if (defined(invoker.reconnect_between_epochs)) {
           reconnect_between_epochs = invoker.reconnect_between_epochs
+        }
+        if (defined(invoker.enable_process_leak_gate)) {
+          enable_process_leak_gate = invoker.enable_process_leak_gate
         }
         expected_usb_link_speed = "high"
       }
@@ -537,6 +540,7 @@ if (is_host) {
     num_epochs = 6
     epoch_duration_sec = 300
     timeout_secs = 3000
+    enable_process_leak_gate = true
   }
 
   _usb_soak_test("usb_soak_test_1h") {
@@ -555,6 +559,19 @@ if (is_host) {
     num_epochs = 288
     epoch_duration_sec = 300
     timeout_secs = 115200
+  }
+
+  python_host_test("test_usb_soak_unit_test") {
+    main_source = "test_usb_soak_unit_test.py"
+    sources = [ "test_usb_soak.py" ]
+    libraries = [
+      "//src/testing/end_to_end/honeydew",
+      "//src/testing/end_to_end/mobly_base_tests/fuchsia_base_test",
+      "//src/tests/end_to_end/usb/lib:usb_lib",
+      "//third_party/mobly",
+    ]
+    main_callable = "unittest.main"
+    extra_args = [ "-v" ]
   }
 }
 
@@ -582,6 +599,7 @@ group("tests") {
     ":adb_server_restart_stress_test($host_toolchain)",
     ":adbd_restart_stress_test($host_toolchain)",
     ":cdc_stress_test($host_toolchain)",
+    ":test_usb_soak_unit_test($host_toolchain)",
     ":usb_disconnect_irq_storm_test($host_toolchain)",
     ":usb_disconnect_stress_test($host_toolchain)",
     ":usb_disconnect_test($host_toolchain)",

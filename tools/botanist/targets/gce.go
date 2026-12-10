@@ -239,6 +239,10 @@ type GCE struct {
 	// serialConnectBackoff overrides the default backoff used when retrying
 	// serial connection, GCE instance creation, and IPv4 resolution.
 	serialConnectBackoff retry.Backoff
+	// imageNotReadyBackoff overrides the default short backoff used when
+	// retrying GCE instance creation after image-not-ready errors. When nil,
+	// serialConnectBackoff is used if set.
+	imageNotReadyBackoff retry.Backoff
 	serialBootTimeout    time.Duration
 	serialReadTimeout    time.Duration
 	serialRetryDelay     time.Duration
@@ -289,6 +293,54 @@ func defaultExponentialBackoff() retry.Backoff {
 	return retry.NewExponentialBackoff(15*time.Second, 30*time.Second, 2)
 }
 
+func defaultSerialConnectBackoff() retry.Backoff {
+	return retry.NewExponentialBackoff(time.Second, 5*time.Second, 2)
+}
+
+func defaultImageNotReadyBackoff() retry.Backoff {
+	return retry.NewExponentialBackoff(2*time.Second, 5*time.Second, 1.5)
+}
+
+// createInstanceBackoff selects between imageNotReady and defaultBackoff based
+// on the most recent createInstance error. Both backoffs keep independent state
+// so image-not-ready polls do not advance exponential backoff for subsequent
+// stockouts or other transient errors.
+type createInstanceBackoff struct {
+	defaultBackoff   retry.Backoff
+	imageNotReady    retry.Backoff
+	useImageNotReady bool
+}
+
+func (b *createInstanceBackoff) Reset() {
+	b.useImageNotReady = false
+	b.defaultBackoff.Reset()
+	if b.imageNotReady != nil {
+		b.imageNotReady.Reset()
+	}
+}
+
+func (b *createInstanceBackoff) Next() time.Duration {
+	if b.useImageNotReady && b.imageNotReady != nil {
+		return b.imageNotReady.Next()
+	}
+	return b.defaultBackoff.Next()
+}
+
+func (g *GCE) newCreateInstanceBackoff() *createInstanceBackoff {
+	defaultBackoff := g.serialConnectBackoff
+	if defaultBackoff == nil {
+		defaultBackoff = defaultExponentialBackoff()
+	}
+	imageNotReady := g.imageNotReadyBackoff
+	if imageNotReady == nil && g.serialConnectBackoff == nil {
+		imageNotReady = defaultImageNotReadyBackoff()
+	}
+	return &createInstanceBackoff{
+		defaultBackoff: defaultBackoff,
+		imageNotReady:  imageNotReady,
+	}
+}
+
 func (g *GCE) initTarget(ctx context.Context) error {
 	connectFn := g.connectToSerialFn
 	if connectFn == nil {
@@ -315,16 +367,8 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		resolveIPTimeout = defaultResolveIPTimeout
 	}
 	// retry.WithMaxDuration only checks elapsed time between attempts rather than
-	// interrupting an in-flight call or backoff sleep, so callers pair newBackoff
-	// with context.WithTimeout.
-	newBackoff := func(timeout time.Duration) retry.Backoff {
-		baseBackoff := g.serialConnectBackoff
-		if baseBackoff == nil {
-			baseBackoff = defaultExponentialBackoff()
-		}
-		return retry.WithMaxDuration(baseBackoff, timeout)
-	}
-
+	// interrupting an in-flight call or backoff sleep, so each phase below pairs
+	// it with context.WithTimeout.
 	connectSerial := func(serialCtx context.Context) error {
 		if err := serialCtx.Err(); err != nil {
 			return err
@@ -335,7 +379,11 @@ func (g *GCE) initTarget(ctx context.Context) error {
 		connectSerialErrs := make(chan error)
 		defer close(connectSerialErrs)
 		go logErrors(ctx, "connectToSerial()", connectSerialErrs)
-		if err := retry.Retry(connectCtx, newBackoff(connectTimeout), connectFn, connectSerialErrs); err != nil {
+		baseBackoff := g.serialConnectBackoff
+		if baseBackoff == nil {
+			baseBackoff = defaultSerialConnectBackoff()
+		}
+		if err := retry.Retry(connectCtx, retry.WithMaxDuration(baseBackoff, connectTimeout), connectFn, connectSerialErrs); err != nil {
 			return wrapContextErr(serialCtx, wrapContextErr(connectCtx, err))
 		}
 		logger.Infof(ctx, "successfully connected to serial")
@@ -403,7 +451,12 @@ func (g *GCE) initTarget(ctx context.Context) error {
 			createErrs := make(chan error)
 			defer close(createErrs)
 			go logErrors(ctx, "createInstance()", createErrs)
-			return wrapContextErr(createCtx, retry.Retry(createCtx, newBackoff(createInstanceTimeout), createFn, createErrs))
+			createBackoff := g.newCreateInstanceBackoff()
+			return wrapContextErr(createCtx, retry.Retry(createCtx, retry.WithMaxDuration(createBackoff, createInstanceTimeout), func() error {
+				err := createFn()
+				createBackoff.useImageNotReady = isImageNotReadyCreateInstanceError(err)
+				return err
+			}, createErrs))
 		}()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -696,6 +749,25 @@ func isPermanentCreateInstanceError(stderr string) bool {
 		"-machine-shape cannot be empty",
 	} {
 		if strings.Contains(stderr, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// isImageNotReadyCreateInstanceError reports whether err from createInstance
+// indicates the source GCE image is still being created and should be polled
+// with a shorter backoff than stockouts or other transient errors.
+func isImageNotReadyCreateInstanceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, substr := range []string{
+		"is not ready yet (status: PENDING)",
+		"NOT_FOUND (Creating in Datastore)",
+	} {
+		if strings.Contains(msg, substr) {
 			return true
 		}
 	}

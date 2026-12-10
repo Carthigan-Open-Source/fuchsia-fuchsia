@@ -53,8 +53,4 @@ fuchsia_unittest_package("starnix_task_command_tests") {
   package_name = "starnix_task_command_tests-gn"
   component_name = "starnix_task_command_tests"
   deps = [ ":starnix_task_command_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

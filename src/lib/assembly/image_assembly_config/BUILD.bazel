@@ -37,7 +37,6 @@ host_rustc_test(
     name = "image_assembly_config_test",
     crate = ":image_assembly_config",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/util",
         "//third_party/rust_crates/vendor:anyhow",

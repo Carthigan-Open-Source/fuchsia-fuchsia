@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use bt_rfcomm::frame::mux_commands::RlsError;
 use bt_rfcomm::{DLCI, RfcommError};
-use fidl_fuchsia_bluetooth_rfcomm_test::Status;
 use thiserror::Error;
 
 /// Errors that occur during the usage of the RFCOMM component.
@@ -20,6 +18,12 @@ pub enum Error {
     MultiplexerAlreadyStarted,
     #[error("Multiplexer has not started")]
     MultiplexerNotStarted,
+    #[error("No active RFCOMM session")]
+    NoActiveSession,
+    #[error("RFCOMM channel request canceled")]
+    Canceled,
+    #[error("RFCOMM channel request failed")]
+    Failed,
     #[error("Rfcomm library error: {:?}", .0)]
     Rfcomm(RfcommError),
     #[error(transparent)]
@@ -32,12 +36,62 @@ impl From<RfcommError> for Error {
     }
 }
 
-/// Converts the `RfcommTest.Status` to the appropriate RlsError or None if there is no error.
-pub fn status_to_rls_error(status: Status) -> Option<RlsError> {
-    match status {
-        Status::Ok => None,
-        Status::OverrunError => Some(RlsError::Overrun),
-        Status::ParityError => Some(RlsError::Parity),
-        Status::FramingError => Some(RlsError::Framing),
+/// Security requirements for an RFCOMM session or server channel.
+// TODO(https://fxbug.dev/593081565): Move to `bt-common` when the API is ready.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecurityRequirements {
+    /// Authentication (MITM protection) is required.
+    pub authentication_required: bool,
+    /// Secure Connections is required.
+    pub secure_connections_required: bool,
+}
+
+impl SecurityRequirements {
+    /// Returns true if `self` satisfies all requirements specified by `required`.
+    pub fn satisfies(&self, required: &SecurityRequirements) -> bool {
+        (!required.authentication_required || self.authentication_required)
+            && (!required.secure_connections_required || self.secure_connections_required)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn security_requirements_satisfies() {
+        let none = SecurityRequirements::default();
+        let auth = SecurityRequirements {
+            authentication_required: true,
+            secure_connections_required: false,
+        };
+        let sc = SecurityRequirements {
+            authentication_required: false,
+            secure_connections_required: true,
+        };
+        let both = SecurityRequirements {
+            authentication_required: true,
+            secure_connections_required: true,
+        };
+
+        assert!(none.satisfies(&none));
+        assert!(!none.satisfies(&auth));
+        assert!(!none.satisfies(&sc));
+        assert!(!none.satisfies(&both));
+
+        assert!(auth.satisfies(&none));
+        assert!(auth.satisfies(&auth));
+        assert!(!auth.satisfies(&sc));
+        assert!(!auth.satisfies(&both));
+
+        assert!(sc.satisfies(&none));
+        assert!(!sc.satisfies(&auth));
+        assert!(sc.satisfies(&sc));
+        assert!(!sc.satisfies(&both));
+
+        assert!(both.satisfies(&none));
+        assert!(both.satisfies(&auth));
+        assert!(both.satisfies(&sc));
+        assert!(both.satisfies(&both));
     }
 }

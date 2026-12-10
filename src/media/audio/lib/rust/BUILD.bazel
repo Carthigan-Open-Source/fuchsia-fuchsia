@@ -144,13 +144,11 @@ rustc_test(
 fx_unittest_package(
     name = "fuchsia_audio_tests",
     unit_tests = [":fuchsia_audio_test"],
-    visibility = ["//src/media:__pkg__"],
 )
 
 fx_unittest_package(
     name = "fuchsia_audio_fdomain_tests",
     unit_tests = [":fuchsia_audio_fdomain_test"],
-    visibility = ["//src/media:__pkg__"],
 )
 
 alias(

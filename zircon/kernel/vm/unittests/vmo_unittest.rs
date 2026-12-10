@@ -36,8 +36,8 @@ mod vmo_rs {
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type, VmAspace, vmm_flag};
     use crate::vm::vm_cow_pages::{
-        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowRange,
-        VmCowReclaimFailure,
+        DeferredOps, EvictionAction, RangeChangeOp, ReplaceTarget, VmCowPages, VmCowPagesOptions,
+        VmCowRange, VmCowReclaimFailure,
     };
     use crate::vm::vm_object::{
         EvictionHint, Resizability, SnapshotType, SupplyOptions, VmObject, VmObjectInterface,
@@ -3203,7 +3203,7 @@ mod vmo_rs {
             drop(vmo);
         }
         // Cancelling (and then dropping) page_request releases the last PageSource reference and
-        // runs ~PhysicalPageProvider after ~VmCowPages.
+        // drops PhysicalPageProvider after `VmCowPages::recycle`.
         page_request.as_ref().cancel_requests();
     }
 
@@ -5370,7 +5370,7 @@ mod vmo_rs {
         expect_eq!(PmmOptDelayReuse::Yes, c_cow.should_delay_reuse_on_free());
     }
 
-    /// Tests that TakePages and SupplyPages handle a spurious parent content marker.
+    /// Tests that `take_pages` and `supply_pages` handle a spurious parent content marker.
     #[test]
     fn vmo_take_pages_spurious_parent_content_test() {
         let _scanner_disable = AutoVmScannerDisable::new();
@@ -6992,7 +6992,8 @@ mod vmo_rs {
                 ksync::lock!(let guard = hidden_parent.lock());
                 let range_update =
                     VmCowRange::new(range.page_start * PAGE_SIZE, range.num_pages * PAGE_SIZE);
-                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
                 unsafe {
                     hidden_parent.range_change_update_locked(
                         guard.token(),
@@ -7097,7 +7098,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7182,7 +7184,8 @@ mod vmo_rs {
             stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
             {
                 ksync::lock!(let guard = hidden_parent.lock());
-                // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                // constructed for `hidden_parent`.
                 unsafe {
                     hidden_parent.range_change_update_locked(
                         guard.token(),
@@ -7242,7 +7245,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7257,8 +7261,8 @@ mod vmo_rs {
 
                 // Writing `vmo` migrates the sole-owned page from `hidden_parent` into `vmo` while
                 // `deferred` has not yet run. The migration must unmap `vmo` immediately, because
-                // once `vmo` owns the page `RangeChangeUpdateCowChildren` on `hidden_parent` will
-                // skip it.
+                // once `vmo` owns the page `range_change_update_cow_children` on `hidden_parent`
+                // will skip it.
                 expect_ok!(vmo.write(0, &NEW_DATA.to_ne_bytes()));
                 expect_err!(
                     user_memory.aspace().arch_aspace().query(user_memory.base()),
@@ -7303,7 +7307,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -7357,7 +7362,8 @@ mod vmo_rs {
                 stack_pin_init!(let deferred = DeferredOps::new(&hidden_parent));
                 {
                     ksync::lock!(let guard = hidden_parent.lock());
-                    // SAFETY: `guard` holds `hidden_parent`'s own lock.
+                    // SAFETY: `guard` holds `hidden_parent`'s own lock, and `deferred` was
+                    // constructed for `hidden_parent`.
                     unsafe {
                         hidden_parent.range_change_update_locked(
                             guard.token(),
@@ -8413,6 +8419,64 @@ mod vmo_rs {
         }
     }
 
+    /// Tests that `zero_range` rejects non-cached VMOs and slices across all paths.
+    #[test]
+    fn vmo_zero_range_uncached_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let _loaning_enabled = ScopedLoaningEnabled::new(true);
+
+        // Uncached contiguous VMO and slice whose target page is loaned/absent.
+        let contig = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
+        // SAFETY: `contig` is backed by regular RAM and neither `contig` nor `slice` is ever
+        // mapped, so no future mappings can introduce conflicting memory attributes.
+        assert_ok!(unsafe { contig.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+        let slice = unwrap_ok!(contig.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
+
+        // Loan parent page 1 (the slice's own translated page) while parent page 0 stays present.
+        assert_ok!(contig.decommit_range(PAGE_SIZE, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(PAGE_SIZE).is_none());
+        expect_err!(slice.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(slice.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range_untracked(0, 0), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(PAGE_SIZE, PAGE_SIZE), Status::BAD_STATE);
+
+        // Loan parent page 0 as well so both pages are absent.
+        assert_ok!(contig.decommit_range(0, PAGE_SIZE));
+        expect_true!(contig.debug_get_page(0).is_none());
+        expect_err!(slice.zero_range(0, 16), Status::BAD_STATE);
+        expect_err!(contig.zero_range(0, 16), Status::BAD_STATE);
+
+        // Uncached non-contiguous anonymous VMOs (uncommitted and committed).
+        for policy in
+            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+        {
+            let uncommitted = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            // SAFETY: `uncommitted` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { uncommitted.set_mapping_cache_policy(policy) });
+            expect_err!(uncommitted.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(uncommitted.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(uncommitted.get_attributed_memory().uncompressed_bytes, 0);
+
+            let committed = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+            assert_ok!(committed.commit_range(0, 2 * PAGE_SIZE));
+            // SAFETY: `committed` is never mapped, so it has no future mappings.
+            assert_ok!(unsafe { committed.set_mapping_cache_policy(policy) });
+            expect_err!(committed.zero_range(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range_untracked(0, 0), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, 16), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE), Status::BAD_STATE);
+            expect_err!(committed.zero_range(0, PAGE_SIZE + 16), Status::BAD_STATE);
+            expect_eq!(committed.get_attributed_memory().uncompressed_bytes, 2 * PAGE_SIZE_USIZE);
+        }
+    }
+
     /// Tests `get_attributed_memory_range_in_reference_owner` on references, slices, and clones.
     #[test]
     fn vmo_attributed_memory_range_in_reference_owner_test() {
@@ -8554,5 +8618,99 @@ mod vmo_rs {
             slice_paged.get_attributed_memory_range_in_reference_owner(0, VmObject::MAX_SIZE)
                 == make_private_attribution_counts(3 * PAGE_SIZE, 0)
         );
+    }
+
+    /// Tests that clone creation rolls back share counts on `NOT_SUPPORTED`.
+    #[test]
+    fn vmo_clone_share_count_rollback_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        // Create a pager-backed root VMO with one committed page, a unidirectional clone `uni`
+        // that forks its own page, and a child of `uni`. Attempting `SnapshotType::Modified` on
+        // `uni` requires a bidirectional clone, increments share counts first, then fails
+        // `can_bidirectional_clone_locked` (`children_list_len != 0`) with `NOT_SUPPORTED` and
+        // rolls back the share count.
+        let (root_vmo, [root_page]) = unwrap_ok!(make_committed_pager_vmo::<1>(false, false));
+        let uni = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let uni = unwrap_some!(uni.as_paged());
+        let val: u32 = 0x55;
+        assert_ok!(uni.write(0, &val.to_le_bytes()));
+        let _grandchild = unwrap_ok!(uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+
+        let uni_page = unwrap_some!(uni.debug_get_page(0));
+        // SAFETY: `root_page` and `uni_page` are attached to `root_vmo` and `uni`, and no other
+        // thread is mutating these test VMOs.
+        let before_root_sc = unsafe { root_page.get_share_count() };
+        // SAFETY: As above.
+        let before_uni_sc = unsafe { uni_page.get_share_count() };
+
+        let res = uni.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE,
+            false,
+        );
+        expect_eq!(Status::result_into_raw(res.map(|_| ())), Status::NOT_SUPPORTED.into_raw());
+
+        // SAFETY: As above.
+        expect_eq!(unsafe { root_page.get_share_count() }, before_root_sc);
+        // SAFETY: As above.
+        expect_eq!(unsafe { uni_page.get_share_count() }, before_uni_sc);
+    }
+
+    /// Tests `VmCowPages::create_external` holds and releases a `PageSource` reference.
+    #[test]
+    fn vmo_create_external_test() {
+        let provider = unwrap_ok!(StubPageProvider::new(false, false));
+        // A `PageSource` must be closed before it is dropped, on every way out of the test.
+        let src = DropGuard::new(unwrap_ok!(PageSource::create(provider)), |src| src.close());
+        expect_eq!(1, src.ref_count().ref_count_debug());
+
+        // Valid creation holds a reference to `src` and releases it when dropped.
+        let cow = unwrap_ok!(VmCowPages::create_external(
+            src.clone(),
+            VmCowPagesOptions::PAGE_SOURCE_ROOT | VmCowPagesOptions::USER_PAGER_BACKED_ROOT,
+            PAGE_SIZE,
+        ));
+        expect_eq!(2, src.ref_count().ref_count_debug());
+        drop(cow);
+        expect_eq!(1, src.ref_count().ref_count_debug());
+    }
+
+    /// Smoke-tests `VmCowPages::debug_dump_tree` and verbose `dump_locked` on a hierarchy.
+    #[test]
+    fn vmo_dump_tree_test() {
+        let root_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        unwrap_ok!(root_vmo.commit_range(0, PAGE_SIZE));
+        let _child_vmo = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            PAGE_SIZE,
+            false,
+        ));
+        let mut root_cow = unwrap_some!(root_vmo.debug_get_cow_pages());
+        while let Some(parent) = root_cow.debug_get_parent() {
+            root_cow = parent;
+        }
+        root_cow.debug_dump_tree();
+        {
+            ksync::lock!(let guard = root_cow.lock());
+            // SAFETY: `guard` holds `root_cow`'s lock.
+            unsafe { root_cow.dump_locked(guard.token(), 0, true) };
+        }
     }
 }

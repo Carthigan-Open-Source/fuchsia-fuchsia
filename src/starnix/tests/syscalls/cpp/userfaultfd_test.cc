@@ -18,6 +18,7 @@
 #include <syscall.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstddef>
@@ -1097,3 +1098,134 @@ TEST(UffdTest, PopulatedMremapDontUnmapResetsSource) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 #endif
+
+struct SigbusCopyState {
+  std::atomic<int> uffd_fd{-1};
+  std::atomic<uintptr_t> payload{0};
+  std::atomic<size_t> page_size{0};
+  std::atomic<int> count{0};
+  std::atomic<uintptr_t> last_addr{0};
+};
+
+static_assert(std::atomic<int>::is_always_lock_free);
+static_assert(std::atomic<uintptr_t>::is_always_lock_free);
+static_assert(std::atomic<size_t>::is_always_lock_free);
+
+SigbusCopyState g_sigbus_copy_state;
+
+void ResetSigbusCopyState(int uffd_fd, uintptr_t payload) {
+  g_sigbus_copy_state.uffd_fd.store(uffd_fd, std::memory_order_relaxed);
+  g_sigbus_copy_state.payload.store(payload, std::memory_order_relaxed);
+  g_sigbus_copy_state.count.store(0, std::memory_order_relaxed);
+  g_sigbus_copy_state.last_addr.store(0, std::memory_order_relaxed);
+  std::atomic_signal_fence(std::memory_order_release);
+}
+
+void HandleSigbusCopy(int /*sig*/, siginfo_t *info, void * /*context*/) {
+  std::atomic_signal_fence(std::memory_order_acquire);
+  const int uffd_fd = g_sigbus_copy_state.uffd_fd.load(std::memory_order_relaxed);
+  const size_t ps = g_sigbus_copy_state.page_size.load(std::memory_order_relaxed);
+  const uintptr_t payload = g_sigbus_copy_state.payload.load(std::memory_order_relaxed);
+  if (uffd_fd < 0 || ps == 0 || payload == 0 || info == nullptr) {
+    _exit(1);
+  }
+  uintptr_t fault_page = reinterpret_cast<uintptr_t>(info->si_addr) & ~(ps - 1);
+  g_sigbus_copy_state.last_addr.store(fault_page, std::memory_order_relaxed);
+  g_sigbus_copy_state.count.store(g_sigbus_copy_state.count.load(std::memory_order_relaxed) + 1,
+                                  std::memory_order_relaxed);
+  uffdio_copy copy{
+      .dst = fault_page,
+      .src = payload,
+      .len = ps,
+      .mode = 0,
+      .copy = 0,
+  };
+  if (ioctl(uffd_fd, UFFDIO_COPY, &copy) != 0) {
+    _exit(1);
+  }
+  std::atomic_signal_fence(std::memory_order_release);
+}
+
+void InstallSigbusCopyHandler(size_t page_size) {
+  g_sigbus_copy_state.page_size.store(page_size, std::memory_order_relaxed);
+  ResetSigbusCopyState(-1, 0);
+
+  struct sigaction act = {};
+  act.sa_flags = SA_SIGINFO | SA_RESTART;
+  act.sa_sigaction = HandleSigbusCopy;
+  SAFE_SYSCALL(sigaction(SIGBUS, &act, nullptr));
+}
+
+TEST(UffdTest, MremapGrowInPlacePreservesUffdRegistration) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.RunInForkedProcess([] {
+    const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+
+    auto payload_a = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    auto payload_b = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE));
+    memset(payload_a.mapping(), 'A', page_size);
+    memset(payload_b.mapping(), 'B', page_size);
+
+    UffdWrapper uffd_a;
+    UffdWrapper uffd_b;
+    uffd_a.api(UFFD_FEATURE_SIGBUS);
+    uffd_b.api(UFFD_FEATURE_SIGBUS);
+
+    ASSERT_NO_FATAL_FAILURE(InstallSigbusCopyHandler(page_size));
+
+    // Single-UFFD in-place growth: grown page must remain UFFD-registered and trap until populated.
+    void *base =
+        mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(base, MAP_FAILED) << strerror(errno);
+    auto cleanup_single = fit::defer([&] { munmap(base, 2 * page_size); });
+    ASSERT_THAT(munmap(static_cast<char *>(base) + page_size, page_size), SyscallSucceeds());
+
+    uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    ASSERT_NO_FATAL_FAILURE(uffd_a.register_range(start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.copy_one_page(reinterpret_cast<uintptr_t>(payload_a.mapping()), start));
+
+    void *grown = mremap(base, page_size, 2 * page_size, /*flags=*/0);
+    ASSERT_EQ(grown, base) << strerror(errno);
+    EXPECT_EQ(reinterpret_cast<volatile char *>(base)[0], 'A');
+    EXPECT_THAT(uffd_a.zero_one_page(start), SyscallFailsWithErrno(EEXIST));
+
+    ResetSigbusCopyState(uffd_a.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
+    EXPECT_EQ(reinterpret_cast<volatile char *>(base)[page_size], 'B');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_copy_state.count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_sigbus_copy_state.last_addr.load(std::memory_order_relaxed), start + page_size);
+
+    // Coalesced multi-UFFD range: growing across both UFFDs fails with `EFAULT`, whereas growing
+    // only the trailing `uffd_b` page succeeds in place and registers the new page with `uffd_b`.
+    void *multi =
+        mmap(nullptr, 3 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(multi, MAP_FAILED) << strerror(errno);
+    auto cleanup_multi = fit::defer([&] { munmap(multi, 3 * page_size); });
+    ASSERT_THAT(munmap(static_cast<char *>(multi) + 2 * page_size, page_size), SyscallSucceeds());
+
+    uintptr_t multi_start = reinterpret_cast<uintptr_t>(multi);
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_a.register_range(multi_start, page_size, UFFDIO_REGISTER_MODE_MISSING));
+    ASSERT_NO_FATAL_FAILURE(
+        uffd_b.register_range(multi_start + page_size, page_size, UFFDIO_REGISTER_MODE_MISSING));
+
+    EXPECT_THAT(
+        reinterpret_cast<intptr_t>(mremap(multi, 2 * page_size, 3 * page_size, /*flags=*/0)),
+        SyscallFailsWithErrno(EFAULT));
+
+    void *page1 = static_cast<char *>(multi) + page_size;
+    ASSERT_EQ(mremap(page1, page_size, 2 * page_size, /*flags=*/0), page1) << strerror(errno);
+
+    ResetSigbusCopyState(uffd_b.fd(), reinterpret_cast<uintptr_t>(payload_b.mapping()));
+    EXPECT_EQ(reinterpret_cast<volatile char *>(multi)[2 * page_size], 'B');
+    std::atomic_signal_fence(std::memory_order_acquire);
+    EXPECT_EQ(g_sigbus_copy_state.count.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(g_sigbus_copy_state.last_addr.load(std::memory_order_relaxed),
+              multi_start + 2 * page_size);
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+}

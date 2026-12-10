@@ -7,16 +7,9 @@
 #include <fuchsia/hardware/usb/bus/cpp/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <fuchsia/hardware/usb/hub/cpp/banjo.h>
-#include <lib/async-loop/cpp/loop.h>
-#include <lib/async-loop/loop.h>
-#include <lib/async/cpp/executor.h>
 #include <lib/async/cpp/task.h>
-#include <lib/ddk/debug.h>
-#include <lib/ddk/driver.h>
-#include <lib/fpromise/bridge.h>
-#include <lib/fpromise/promise.h>
-#include <lib/fpromise/result.h>
-#include <lib/inspect/cpp/inspector.h>
+#include <lib/driver/component/cpp/driver_base2.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/sync/completion.h>
 #include <lib/zx/result.h>
 #include <zircon/compiler.h>
@@ -25,14 +18,17 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <vector>
 
-#include <ddktl/device.h>
 #include <fbl/array.h>
 #include <fbl/auto_lock.h>
 #include <fbl/hard_int.h>
 #include <fbl/intrusive_double_list.h>
+#include <fbl/mutex.h>
 #include <fbl/null_lock.h>
+#include <fbl/ref_counted.h>
+#include <fbl/ref_ptr.h>
 #include <usb/descriptors.h>
 #include <usb/request-cpp.h>
 #include <usb/usb-request.h>
@@ -58,36 +54,25 @@ struct PortStatus : public fbl::DoublyLinkedListable<PortStatus*> {
   usb_port_status_t status{};
   bool connected = false;
   bool reset_pending = false;
-  bool enumeration_pending = false;
   bool link_active = false;
   usb_speed_t GetSpeed(usb_speed_t hub_speed) const;
   void Reset();
 };
 
-class UsbHubDevice;
-using UsbHub = ddk::Device<UsbHubDevice, ddk::Unbindable, ddk::Initializable, ddk::GetProtocolable>;
 using Request = usb::Request<void>;
-using CallbackRequest = usb::CallbackRequest<sizeof(std::max_align_t) * 4>;
-class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDevice> {
+class UsbHubDevice : public fdf::DriverBase2, public ddk::UsbHubInterfaceProtocol<UsbHubDevice> {
  public:
-  explicit UsbHubDevice(zx_device_t* parent)
-      : UsbHub(parent), loop_(&kAsyncLoopConfigNeverAttachToThread) {}
+  static constexpr std::string_view kDriverName = "usb-hub";
 
-  UsbHubDevice(zx_device_t* parent, std::unique_ptr<fpromise::executor> executor)
-      : UsbHub(parent),
-        loop_(&kAsyncLoopConfigNeverAttachToThread),
-        executor_(std::move(executor)) {}
+  UsbHubDevice() : fdf::DriverBase2(kDriverName) {}
 
-  ~UsbHubDevice() { loop_.Shutdown(); }
+  explicit UsbHubDevice(ddk::UsbProtocolClient usb) : fdf::DriverBase2(kDriverName), usb_(usb) {}
 
-  zx_status_t DdkGetProtocol(uint32_t proto_id, void* out) {
-    switch (proto_id) {
-      case ZX_PROTOCOL_USB:
-        usb_.GetProto(static_cast<usb_protocol_t*>(out));
-        return ZX_OK;
-    }
-    return ZX_ERR_PROTOCOL_NOT_SUPPORTED;
-  }
+  ~UsbHubDevice() override;
+
+  // fdf::DriverBase2 implementation.
+  zx::result<> Start(fdf::DriverContext context) override;
+  void Stop(fdf::StopCompleter completer) override;
 
   // Synchronously resets a port
   zx_status_t UsbHubInterfaceResetPort(uint32_t port);
@@ -99,18 +84,20 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
 
   zx_status_t ClearFeature(uint8_t request_type, uint16_t feature, uint16_t index);
 
-  void DdkInit(ddk::InitTxn txn);
-
-  static zx_status_t Bind(void* ctx, zx_device_t* parent);
-
-  static zx_status_t Bind(std::unique_ptr<fpromise::executor> executor, zx_device_t* parent);
-
-  void DdkUnbind(ddk::UnbindTxn txn);
-  // Public for testing
+  // Public for testing. Stops further interrupt queuing, cancels the
+  // interrupt endpoint, and schedules port teardown; may return while a
+  // request is still with the parent or port teardown is still running.
+  // Subsequent sequential calls return ZX_OK immediately; callers must not
+  // race Shutdown() against Stop() or destruction.
   zx_status_t Shutdown();
 
-  void DdkRelease() { delete this; }
-
+  // Public for testing. async_execution_context_ is a NullLock, so callers
+  // must synchronize with the driver dispatcher after its final mutation of
+  // pending_enumeration_list_.
+  bool HasPendingEnumerationsForTesting() {
+    fbl::AutoLock l(&async_execution_context_);
+    return !pending_enumeration_list_.is_empty();
+  }
   zx::result<usb_hub_descriptor_t> GetUsbHubDescriptor(uint16_t type) {
     size_t length = sizeof(usb_hub_descriptor_t);
     auto result =
@@ -122,7 +109,7 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
     size_t request_size = result.value().size();
     constexpr size_t kHubHeaderSize = 7;
     if (request_size < kHubHeaderSize) {
-      zxlogf(ERROR, "Size of hub descriptor less than minimum header size");
+      fdf::error("Size of hub descriptor less than minimum header size");
       return zx::error(ZX_ERR_IO_REFUSED);
     }
     usb_hub_descriptor_t hub_descriptor{};
@@ -130,13 +117,13 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
     const auto* usb_descriptor =
         reinterpret_cast<const usb_descriptor_header_t*>(result.value().data());
     if (request_size > sizeof(hub_descriptor) || usb_descriptor->b_length != copy_size) {
-      zxlogf(ERROR, "Buffer too small or mismatched descriptor length");
+      fdf::error("Buffer too small or mismatched descriptor length");
       return zx::error(ZX_ERR_BUFFER_TOO_SMALL);
     }
     const auto* desc_header = reinterpret_cast<const usb_hub_descriptor_t*>(result.value().data());
     size_t bitmap_bytes = 2 * ((desc_header->b_nbr_ports / 8) + 1);
     if (request_size < kHubHeaderSize + bitmap_bytes) {
-      zxlogf(ERROR, "Size of hub descriptor less than minimum struct size");
+      fdf::error("Size of hub descriptor less than minimum struct size");
       return zx::error(ZX_ERR_IO_REFUSED);
     }
     memcpy(&hub_descriptor, result.value().data(), copy_size);
@@ -144,12 +131,12 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
   }
 
  private:
-  zx_status_t Init();
-
   // Powers on all ports on the hub
   zx_status_t PowerOnPorts();
 
-  void InterruptCallback();
+  void HandleInterrupt(Request request);
+
+  void QueueInterruptRequest(Request request);
 
   // Updates the status of all ports on the hub
   zx_status_t GetPortStatus();
@@ -158,6 +145,9 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
 
   // Starts the interrupt loop
   zx_status_t StartInterruptLoop();
+
+  // Disconnects any connected ports during error handling or shutdown
+  void DisconnectAllPorts();
 
   // Resets a port
   zx_status_t ResetPort(PortNumber port);
@@ -204,27 +194,36 @@ class UsbHubDevice : public UsbHub, public ddk::UsbHubInterfaceProtocol<UsbHubDe
 
   std::optional<Request> AllocRequest();
 
-  fpromise::promise<Request, void> RequestQueue(Request request);
+  // State shared by UsbHubDevice and any queued interrupt request.
+  // Reference-counted so a completion arriving after Shutdown() gave up on the
+  // request does not touch UsbHubDevice after destruction.
+  struct InterruptState : public fbl::RefCounted<InterruptState> {
+    InterruptState(UsbHubDevice* device, async_dispatcher_t* dispatcher, size_t parent_req_size)
+        : parent_req_size(parent_req_size), device(device), dispatcher(dispatcher) {}
+
+    const size_t parent_req_size;
+    fbl::Mutex lock;
+    UsbHubDevice* device __TA_GUARDED(lock);
+    async_dispatcher_t* dispatcher __TA_GUARDED(lock);
+  };
 
   std::atomic<bool> shutting_down_ = false;
   std::atomic<bool> interrupt_endpoint_enabled_ = false;
+  // Serializes queuing the interrupt request against Shutdown()'s
+  // CancelAll(). Ordered before InterruptState::lock; the completion
+  // callback must never acquire this lock.
+  fbl::Mutex interrupt_queue_lock_;
+  fbl::RefPtr<InterruptState> interrupt_state_ __TA_GUARDED(interrupt_queue_lock_);
   fbl::Array<PortStatus> port_status_ __TA_GUARDED(async_execution_context_);
   fbl::DoublyLinkedList<PortStatus*> pending_enumeration_list_
       __TA_GUARDED(async_execution_context_);
   usb_hub_descriptor_t hub_descriptor_{};
   usb::RequestPool<void> request_pool_;
-  inspect::Inspector inspector_;
   usb_speed_t speed_ = 0;
   usb_endpoint_descriptor_t interrupt_endpoint_{};
   ddk::UsbProtocolClient usb_;
   ddk::UsbBusProtocolClient bus_;
-  async::Loop loop_;
-  std::unique_ptr<fpromise::executor> executor_;
-  sync_completion_t thread_start_;  // Completion signaled when thread starts running.
-  std::optional<thrd_t> callback_thread_;
-  sync_completion_t xfer_done_;
 
-  std::optional<ddk::InitTxn> txn_;
   fbl::NullLock async_execution_context_;
 };
 

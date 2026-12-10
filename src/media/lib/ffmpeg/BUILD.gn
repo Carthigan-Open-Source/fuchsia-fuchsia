@@ -7,6 +7,7 @@ import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/prebuilt/third_party/ffmpeg/ffmpeg_args.gni")
 import("//build/testing/golden_files.gni")
 
+# LINT.IfChange(ffmpeg)
 group("ffmpeg") {
   visibility = [
     "//src/media/codec/codecs/sw/ffmpeg:codec_runner_sw_ffmpeg",
@@ -55,7 +56,7 @@ if (use_prebuilt_ffmpeg) {
           candidate = "$prebuilt_dir/prebuilt_variants.json"
         },
       ]
-      message = "ffmpeg's prebuilt_variants.golden.json is out of sync with the staged CIPD package. This checked-in copy avoids reading //prebuilt/ at gn gen time for on-demand fetching. When adding/removing a variant (or if the ffmpeg prebuilt roller failed here), update prebuilt_variants.golden.json together with //manifests/prebuilts in the same CL; no .gn/.gni edits are needed, and keep the raw unformatted bytes."
+      message = "ffmpeg's prebuilt_variants.golden.json is out of sync with the staged CIPD package. This checked-in copy avoids reading //prebuilt/ at gn gen time for on-demand fetching. When adding/removing a variant (or if the ffmpeg prebuilt roller failed here), update prebuilt_variants.golden.json together with //manifests/prebuilts in the same CL; no .gn/.gni edits are needed (but update the per-variant targets in //build/prebuilt/third_party/ffmpeg/BUILD.bazel), and keep the raw unformatted bytes."
     }
   }
 
@@ -97,3 +98,6 @@ if (use_prebuilt_ffmpeg) {
     outputs = [ "lib/${toolchain_variant.libprefix}{{source_file_part}}" ]
   }
 }
+# LINT.ThenChange(//build/prebuilt/third_party/ffmpeg/BUILD.bazel,
+# //build/prebuilt/third_party/ffmpeg/prebuilt_ffmpeg.bzl,
+# //src/media/lib/ffmpeg/BUILD.bazel:ffmpeg)

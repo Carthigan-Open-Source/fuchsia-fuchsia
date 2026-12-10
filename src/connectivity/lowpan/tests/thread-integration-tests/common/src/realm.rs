@@ -120,42 +120,47 @@ pub(crate) async fn wait_for_interface_id(
 
 /// Waits until the netstack of `realm` has an IPv6 address `matches` accepts on the interface named
 /// `interface_name`, and returns it.
+///
+/// Panics if the netstack's interface watcher fails.
 pub(crate) async fn wait_for_ipv6_address(
     realm: &netemul::TestRealm<'_>,
     interface_name: &str,
     matches: impl Fn(&Ipv6Addr) -> bool,
-) -> Result<Ipv6Addr, anyhow::Error> {
+) -> Ipv6Addr {
     let mut interfaces = HashMap::<
         u64,
         fnet_interfaces_ext::PropertiesAndState<(), fnet_interfaces_ext::DefaultInterest>,
     >::new();
-    fnet_interfaces_ext::wait_interface(
-        realm.get_interface_event_stream()?,
-        &mut interfaces,
-        |interfaces| {
-            interfaces
-                .values()
-                .filter(|interface| interface.properties.name == interface_name)
-                .flat_map(|interface| interface.properties.addresses.iter())
-                .find_map(|address| match address.addr.addr {
-                    fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => {
-                        Some(Ipv6Addr::from(addr)).filter(|addr| matches(addr))
-                    }
-                    fnet::IpAddress::Ipv4(_) => None,
-                })
-        },
-    )
+    let stream = realm.get_interface_event_stream().unwrap_or_else(|e| {
+        panic!("opening interface watcher on {:?} ({interface_name:?}): {e:?}", realm.name())
+    });
+    fnet_interfaces_ext::wait_interface(stream, &mut interfaces, |interfaces| {
+        interfaces
+            .values()
+            .filter(|interface| interface.properties.name == interface_name)
+            .flat_map(|interface| interface.properties.addresses.iter())
+            .find_map(|address| match address.addr.addr {
+                fnet::IpAddress::Ipv6(fnet::Ipv6Address { addr }) => {
+                    Some(Ipv6Addr::from(addr)).filter(|addr| matches(addr))
+                }
+                fnet::IpAddress::Ipv4(_) => None,
+            })
+    })
     .await
-    .context("watching interfaces")
+    .unwrap_or_else(|e| {
+        panic!("waiting for IPv6 address on {:?} ({interface_name:?}): {e:?}", realm.name())
+    })
 }
 
 /// Waits until the netstack of `realm` has an IPv6 address beyond link-local on the interface named
 /// `interface_name`, and returns it: one it formed from a prefix a router advertised, such as the
 /// on-link prefix a Thread Border Router advertises on the WLAN when no other router does.
+///
+/// Panics if the netstack's interface watcher fails.
 pub(crate) async fn wait_for_routable_address(
     realm: &netemul::TestRealm<'_>,
     interface_name: &str,
-) -> Result<Ipv6Addr, anyhow::Error> {
+) -> Ipv6Addr {
     wait_for_ipv6_address(realm, interface_name, |addr| {
         !addr.is_multicast() && !addr.is_unicast_link_local()
     })

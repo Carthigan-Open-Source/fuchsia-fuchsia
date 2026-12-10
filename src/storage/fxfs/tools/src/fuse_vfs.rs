@@ -143,8 +143,18 @@ impl FuseFs {
         };
         match object_descriptor {
             ObjectDescriptor::Directory => {
-                replace_child(&mut transaction, None, (&dir, name.osstr_to_str()?)).await?;
+                let replaced_child =
+                    replace_child(&mut transaction, None, (&dir, name.osstr_to_str()?)).await?;
                 transaction.commit().await?;
+                if let ReplacedChild::Object(object_id) = replaced_child {
+                    self.fs
+                        .tombstone_object(
+                            dir.store().store_object_id(),
+                            object_id,
+                            replace_context.truncate_guard.as_ref(),
+                        )
+                        .await?;
+                }
                 Ok(())
             }
             _ => Err(FxfsError::NotDir.into()),
@@ -187,8 +197,8 @@ impl FuseFs {
 
             transaction.commit().await?;
 
-            // If the object is a file without remaining links,
-            // immediately tombstones it in the graveyard.
+            // If the object was moved to the graveyard (a file/symlink with no remaining links
+            // or a replaced directory), immediately tombstone it.
             if let ReplacedChild::Object(object_id) = replaced_child {
                 self.fs
                     .tombstone_object(
@@ -1149,7 +1159,7 @@ mod tests {
     use fuse3::{Errno, FileType, Result, SetAttr, Timestamp};
     use futures::stream::StreamExt;
     use fxfs::errors::FxfsError;
-    use fxfs::object_store::ObjectDescriptor;
+    use fxfs::object_store::{ObjectDescriptor, ObjectKey};
     use std::ffi::OsStr;
 
     const DEFAULT_FILE_MODE: u32 = 0o755;
@@ -1263,6 +1273,8 @@ mod tests {
             .expect("rmdir failed");
         let result = dir.lookup(OsStr::new("foo").osstr_to_str().unwrap()).await.unwrap();
         assert_eq!(result, None);
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(child_id)).await.unwrap());
         fs.fs.close().await.expect("failed to close filesystem");
     }
 
@@ -1787,6 +1799,43 @@ mod tests {
             .await
             .expect("lookup failed");
         assert_eq!(foo_lookup_res, None);
+
+        fs.fs.close().await.expect("failed to close filesystem");
+    }
+
+    #[fuchsia::test]
+    async fn test_rename_replace_directory_tombstones_replaced_dir() {
+        let fs = FuseFs::new_in_memory(String::new()).await;
+        let dir = fs.root_dir().await.expect("root_dir failed");
+
+        let src_reply = fs
+            .mkdir(new_fake_request(), dir.object_id(), OsStr::new("src"), DEFAULT_FILE_MODE, 0)
+            .await
+            .expect("mkdir src failed");
+        let dst_reply = fs
+            .mkdir(new_fake_request(), dir.object_id(), OsStr::new("dst"), DEFAULT_FILE_MODE, 0)
+            .await
+            .expect("mkdir dst failed");
+        let src_id = src_reply.attr.ino;
+        let dst_id = dst_reply.attr.ino;
+
+        fs.rename(
+            new_fake_request(),
+            dir.object_id(),
+            OsStr::new("src"),
+            dir.object_id(),
+            OsStr::new("dst"),
+        )
+        .await
+        .expect("rename failed");
+
+        assert_eq!(dir.lookup("src").await.expect("lookup failed"), None);
+        assert_eq!(
+            dir.lookup("dst").await.expect("lookup failed").map(|(id, desc, _)| (id, desc)),
+            Some((src_id, ObjectDescriptor::Directory))
+        );
+        assert_eq!(dir.store().graveyard_count(), 0);
+        assert!(!dir.store().tree().exists(&ObjectKey::object(dst_id)).await.unwrap());
 
         fs.fs.close().await.expect("failed to close filesystem");
     }

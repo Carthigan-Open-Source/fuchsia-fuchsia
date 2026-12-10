@@ -77,7 +77,6 @@ host_rustc_test(
     crate_root = "src/main.rs",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
     deps = common_deps + [
         "//third_party/rust_crates/vendor:tempfile",
     ],

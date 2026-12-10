@@ -2,4 +2,4 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-from .termout import *
+from .termout import *  # noqa: F403  # Re-exports the module's public API.

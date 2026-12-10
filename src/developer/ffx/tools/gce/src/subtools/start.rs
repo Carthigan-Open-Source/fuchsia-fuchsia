@@ -6,11 +6,14 @@ use crate::args::StartCommand;
 use discovery::gce_watcher;
 use ffx_config::EnvironmentContext;
 use ffx_gce::{
-    AttachedDisk, AttachedDiskInitializeParams, DEFAULT_GCE_DISK_SIZE, GceContext, GceTunnel,
-    GceTunnelConfig, GceVmShape, GuestOsFeature, Image, Instance, Metadata, MetadataItem,
-    NetworkInterface, RawDisk, StartResult, VbmetaKeys, compute_bundle_hash, gce_vm_shape,
-    generate_instance_name, prepare_gce_disk_archive, product_bundle_architecture,
-    read_gce_ssh_pubkey, resolve_config_string,
+    AttachedDisk, AttachedDiskInitializeParams, DEFAULT_GCE_DISK_SIZE, GCE_VBMETA_KEY_CONFIG,
+    GCE_VBMETA_METADATA_CONFIG, GceClient, GceContext, GceTunnel, GceTunnelConfig, GuestOsFeature,
+    Image, Instance, Metadata, MetadataItem, NetworkInterface, RawDisk, StartResult, VbmetaKeys,
+    compute_bundle_hash, gce_vm_shape, generate_instance_name, normalize_network,
+    prepare_gce_disk_archive, product_bundle_architecture, read_gce_ssh_pubkey,
+    resolve_instance_labels, resolve_instance_scheduling, resolve_machine_type, resolve_network,
+    resolve_skip_firewall_check, resolve_ssh_ingress_source_ranges, resolve_ssh_tunnel_mode,
+    resolve_subnetwork,
 };
 use ffx_writer::{MachineWriter, ToolIO as _};
 use fho::{FfxMain, FfxTool, Result, return_user_error, user_error};
@@ -193,6 +196,24 @@ impl StartTool {
         instance: &gce_watcher::Instance,
         writer: &mut MachineWriter<StartResult>,
     ) -> Result<(Instance, Option<String>)> {
+        // Resolve and validate local configuration before synthesizing/uploading any disk image so
+        // misconfigurations fail immediately.
+        let tunnel_mode = resolve_ssh_tunnel_mode(&self.context).map_err(|e| user_error!("{e}"))?;
+        let skip_firewall_check =
+            resolve_skip_firewall_check(&self.context, self.cmd.skip_firewall_check)
+                .map_err(|e| user_error!("{e}"))?;
+        let (network, network_is_explicit) =
+            resolve_network(&self.context, self.cmd.network.as_deref());
+        let subnetwork =
+            resolve_subnetwork(&self.context, self.cmd.subnetwork.as_deref(), &instance.zone);
+        let ssh_ingress_source_ranges =
+            resolve_ssh_ingress_source_ranges(&self.context, tunnel_mode);
+        let labels = resolve_instance_labels(&self.context, &self.cmd.label)
+            .map_err(|e| user_error!("{e}"))?;
+        let scheduling =
+            resolve_instance_scheduling(&self.context, self.cmd.max_run_duration_seconds)
+                .map_err(|e| user_error!("{e}"))?;
+
         let pb_path =
             resolve_product_bundle(&self.context, self.cmd.product_bundle.as_deref()).await?;
         let vbmeta_keys = resolve_vbmeta_keys(
@@ -288,10 +309,28 @@ impl StartTool {
             ),
         };
 
-        gce.client
-            .ensure_ssh_firewall_rule(&instance.project, "default", writer.stderr())
-            .await
-            .map_err(|e| user_error!("Failed to configure SSH firewall rule: {e}"))?;
+        match decide_firewall_check(skip_firewall_check, network_is_explicit, subnetwork.as_deref())
+        {
+            FirewallCheckDecision::Check => {
+                gce.client
+                    .ensure_ssh_firewall_rule_with_ranges(
+                        &instance.project,
+                        &network,
+                        &ssh_ingress_source_ranges,
+                        writer.stderr(),
+                    )
+                    .await
+                    .map_err(|e| user_error!("Failed to configure SSH firewall rule: {e}"))?;
+            }
+            FirewallCheckDecision::SkippedByConfig => {}
+            FirewallCheckDecision::SkippedSubnetworkOnly => {
+                writeln!(
+                    writer.stderr(),
+                    "Skipping SSH firewall check because a subnetwork was specified without an \
+                     explicit network; pass `--network` to verify firewall rules on that VPC."
+                )?;
+            }
+        }
 
         let mut metadata_items = vec![
             MetadataItem { key: "serial-port-enable".to_string(), value: "true".to_string() },
@@ -317,13 +356,15 @@ impl StartTool {
                 }),
                 interface: None,
             }],
-            network_interfaces: vec![NetworkInterface {
-                network: Some("global/networks/default".to_string()),
-                network_ip: None,
-                access_configs: Vec::new(),
-                nic_type: Some(shape.nic_type.to_string()),
-            }],
+            network_interfaces: vec![build_network_interface(
+                &network,
+                network_is_explicit,
+                subnetwork,
+                shape.nic_type,
+            )],
             metadata: Some(Metadata { items: metadata_items }),
+            labels,
+            scheduling,
             ..Default::default()
         };
 
@@ -391,7 +432,7 @@ impl StartTool {
         let serial = prepare_gce_disk_archive(&self.context, pb_path, vbmeta_keys, &tar_gz_path)
             .map_err(|e| user_error!("Failed to prepare GCE disk archive: {e}"))?;
 
-        let object_name = format!("{image_name}.tar.gz");
+        let object_name = gcs_image_object_name(image_name, &instance.name, &serial);
         writeln!(writer.stderr(), "Uploading disk archive to gs://{bucket}/{object_name}...")?;
         gce.client.ensure_bucket(&instance.project, bucket).await.map_err(|e| {
             user_error!(
@@ -443,26 +484,107 @@ impl StartTool {
             ],
             ..Default::default()
         };
-        let op = gce
-            .client
-            .insert_image(&instance.project, &image)
-            .await
-            .map_err(|e| user_error!("Failed to register GCE image '{image_name}': {e}"))?;
-        gce.client.wait_for_global_operation(&instance.project, &op).await.map_err(|e| {
-            user_error!("Failed waiting for GCE image '{image_name}' registration: {e}")
-        })?;
+        let register_result = async {
+            let op = gce
+                .client
+                .insert_image(&instance.project, &image)
+                .await
+                .map_err(|e| user_error!("Failed to register GCE image '{image_name}': {e}"))?;
+            gce.client.wait_for_global_operation(&instance.project, &op).await.map_err(|e| {
+                user_error!("Failed waiting for GCE image '{image_name}' registration: {e}")
+            })
+        }
+        .await;
 
+        cleanup_gcs_image_archive(&gce.client, active_bucket, &object_name, writer.stderr()).await;
+
+        register_result?;
         Ok(serial)
     }
 }
 
-fn resolve_machine_type(
-    context: &EnvironmentContext,
-    flag: Option<&str>,
-    shape: GceVmShape,
-) -> String {
-    resolve_config_string(context, flag, "gce.machine_type")
-        .unwrap_or_else(|| shape.default_machine_type.to_string())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirewallCheckDecision {
+    /// Inspect and ensure an SSH ingress firewall rule exists on the resolved VPC network.
+    Check,
+    /// Explicitly skipped via `--skip-firewall-check` or `gce.skip_firewall_check`.
+    SkippedByConfig,
+    /// Skipped because a subnetwork was provided without an explicit network override, so Compute
+    /// Engine infers the VPC network from the subnetwork instead of using `default`.
+    SkippedSubnetworkOnly,
+}
+
+fn decide_firewall_check(
+    skip_firewall_check: bool,
+    network_is_explicit: bool,
+    subnetwork: Option<&str>,
+) -> FirewallCheckDecision {
+    if skip_firewall_check {
+        FirewallCheckDecision::SkippedByConfig
+    } else if !network_is_explicit && subnetwork.is_some() {
+        FirewallCheckDecision::SkippedSubnetworkOnly
+    } else {
+        FirewallCheckDecision::Check
+    }
+}
+
+/// Builds a unique GCS archive object name for an image upload while keeping `image_name`
+/// deterministic.
+///
+/// Including `instance_name` and a per-upload random token prevents concurrent `ffx gce start`
+/// runs importing the same product bundle from overwriting or deleting each other's source
+/// tarball during [`cleanup_gcs_image_archive`].
+fn gcs_image_object_name(image_name: &str, instance_name: &str, upload_token: &str) -> String {
+    let token = upload_token.trim().to_ascii_lowercase();
+    format!("{image_name}-{instance_name}-{token}.tar.gz")
+}
+
+fn build_network_interface(
+    network: &str,
+    network_is_explicit: bool,
+    subnetwork: Option<String>,
+    nic_type: &str,
+) -> NetworkInterface {
+    // When a subnetwork is specified without an explicit network override, omit `network` so
+    // Compute Engine infers the VPC network from the subnetwork (supporting custom and Shared
+    // VPCs without colliding with `global/networks/default`).
+    let nic_network = if network_is_explicit || subnetwork.is_none() {
+        Some(normalize_network(network))
+    } else {
+        None
+    };
+    NetworkInterface {
+        network: nic_network,
+        subnetwork,
+        network_ip: None,
+        access_configs: Vec::new(),
+        nic_type: Some(nic_type.to_string()),
+    }
+}
+
+async fn cleanup_gcs_image_archive(
+    client: &GceClient,
+    bucket: &str,
+    object_name: &str,
+    warn: &mut dyn Write,
+) {
+    let delete_result = client.delete_gcs_file(bucket, object_name).await;
+    report_gcs_cleanup_result(bucket, object_name, delete_result, warn);
+}
+
+fn report_gcs_cleanup_result(
+    bucket: &str,
+    object_name: &str,
+    delete_result: ffx_gce::Result<()>,
+    warn: &mut dyn Write,
+) {
+    if let Err(e) = delete_result {
+        log::warn!("Failed to delete temporary GCS archive gs://{bucket}/{object_name}: {e:?}");
+        let _ = writeln!(
+            warn,
+            "Warning: Failed to delete temporary GCS archive gs://{bucket}/{object_name}: {e}"
+        );
+    }
 }
 
 async fn resolve_product_bundle(
@@ -489,11 +611,11 @@ fn resolve_vbmeta_keys(
 
     let key = vbmeta_key_flag
         .and_then(non_empty)
-        .or_else(|| context.get::<PathBuf, _>("gce.vbmeta.key").ok().and_then(non_empty));
+        .or_else(|| context.get::<PathBuf, _>(GCE_VBMETA_KEY_CONFIG).ok().and_then(non_empty));
 
     let metadata = vbmeta_metadata_flag
         .and_then(non_empty)
-        .or_else(|| context.get::<PathBuf, _>("gce.vbmeta.metadata").ok().and_then(non_empty));
+        .or_else(|| context.get::<PathBuf, _>(GCE_VBMETA_METADATA_CONFIG).ok().and_then(non_empty));
 
     match (key, metadata) {
         (Some(key), Some(metadata)) => {
@@ -659,5 +781,116 @@ mod tests {
         assert!(stdout.contains("Local SSH Tunnel:  127.0.0.1:41234"));
         assert!(stdout.contains("Internal IP:       10.128.0.5"));
         assert!(stdout.contains("External IP:       35.1.2.3"));
+    }
+
+    #[fuchsia::test]
+    fn test_build_network_interface() {
+        let default_nic = build_network_interface("default", false, None, "GVNIC");
+        assert_eq!(default_nic.network.as_deref(), Some("global/networks/default"));
+        assert_eq!(default_nic.subnetwork, None);
+        assert_eq!(default_nic.nic_type.as_deref(), Some("GVNIC"));
+
+        let custom_nic = build_network_interface(
+            "custom-vpc",
+            true,
+            Some("regions/us-central1/subnetworks/custom-subnet".to_string()),
+            "GVNIC",
+        );
+        assert_eq!(custom_nic.network.as_deref(), Some("global/networks/custom-vpc"));
+        assert_eq!(
+            custom_nic.subnetwork.as_deref(),
+            Some("regions/us-central1/subnetworks/custom-subnet")
+        );
+
+        // When only a subnetwork is specified (network not explicitly overridden), omit `network`
+        // so Compute Engine infers the VPC network from the subnetwork.
+        let shared_vpc_nic = build_network_interface(
+            "default",
+            false,
+            Some("projects/host-proj/regions/us-central1/subnetworks/shared-sub".to_string()),
+            "GVNIC",
+        );
+        assert_eq!(shared_vpc_nic.network, None);
+        assert_eq!(
+            shared_vpc_nic.subnetwork.as_deref(),
+            Some("projects/host-proj/regions/us-central1/subnetworks/shared-sub")
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_report_gcs_cleanup_result() {
+        let mut warn = Vec::new();
+        report_gcs_cleanup_result("my-bucket", "fuchsia-image-abc.tar.gz", Ok(()), &mut warn);
+        assert!(warn.is_empty());
+
+        let err = Err(ffx_gce::GceError::Io {
+            context: "delete failed".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        report_gcs_cleanup_result("my-bucket", "fuchsia-image-abc.tar.gz", err, &mut warn);
+        let msg = String::from_utf8(warn).unwrap();
+        assert!(msg.contains("Warning:"), "{msg}");
+        assert!(msg.contains("gs://my-bucket/fuchsia-image-abc.tar.gz"), "{msg}");
+        assert!(msg.contains("delete failed"), "{msg}");
+    }
+
+    #[fuchsia::test]
+    fn test_decide_firewall_check() {
+        // Default VPC without a subnetwork checks the firewall rule.
+        assert_eq!(decide_firewall_check(false, false, None), FirewallCheckDecision::Check);
+
+        // Explicit network checks the firewall rule whether or not a subnetwork is also given.
+        assert_eq!(decide_firewall_check(false, true, None), FirewallCheckDecision::Check);
+        assert_eq!(
+            decide_firewall_check(false, true, Some("regions/us-central1/subnetworks/custom")),
+            FirewallCheckDecision::Check
+        );
+
+        // Subnetwork-only launch skips the firewall check instead of targeting `default`.
+        assert_eq!(
+            decide_firewall_check(
+                false,
+                false,
+                Some("projects/host-proj/regions/us-central1/subnetworks/shared-sub")
+            ),
+            FirewallCheckDecision::SkippedSubnetworkOnly
+        );
+
+        // Explicit skip flag/config always wins.
+        assert_eq!(decide_firewall_check(true, true, None), FirewallCheckDecision::SkippedByConfig);
+        assert_eq!(
+            decide_firewall_check(true, false, Some("regions/us-central1/subnetworks/custom")),
+            FirewallCheckDecision::SkippedByConfig
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_gcs_image_object_name_isolates_concurrent_uploads() {
+        let image_name = "fuchsia-abcdef012345";
+        let obj_a = gcs_image_object_name(image_name, "vm-a", "GC-1111");
+        let obj_b = gcs_image_object_name(image_name, "vm-b", "GC-2222");
+        assert_ne!(obj_a, obj_b);
+        assert_eq!(obj_a, "fuchsia-abcdef012345-vm-a-gc-1111.tar.gz");
+        assert_eq!(obj_b, "fuchsia-abcdef012345-vm-b-gc-2222.tar.gz");
+
+        // Even concurrent uploads with the same image and instance name get distinct object names
+        // via per-upload random serial tokens, isolating post-import cleanup.
+        let tok1 = ffx_gce::generate_serial_number();
+        let tok2 = ffx_gce::generate_serial_number();
+        let concurrent_1 = gcs_image_object_name(image_name, "shared-vm", &tok1);
+        let concurrent_2 = gcs_image_object_name(image_name, "shared-vm", &tok2);
+        assert_ne!(concurrent_1, concurrent_2);
+        assert!(concurrent_1.starts_with("fuchsia-abcdef012345-shared-vm-gc-"), "{concurrent_1}");
+        assert!(concurrent_1.ends_with(".tar.gz"), "{concurrent_1}");
+
+        let mut warn = Vec::new();
+        let err = Err(ffx_gce::GceError::Io {
+            context: "delete denied".to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        });
+        report_gcs_cleanup_result("my-bucket", &concurrent_1, err, &mut warn);
+        let msg = String::from_utf8(warn).unwrap();
+        assert!(msg.contains(&concurrent_1), "{msg}");
+        assert!(!msg.contains(&concurrent_2), "{msg}");
     }
 }

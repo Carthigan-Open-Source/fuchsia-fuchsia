@@ -44,7 +44,7 @@ class JobHandle {
 
   struct AttachConfig {
     AttachConfig() = default;
-    JobExceptionChannelType exception_channel_type = JobExceptionChannelType::kException;
+    JobExceptionChannelType exception_channel_type = JobExceptionChannelType::kDebugger;
     // Applies when |exception_channel_type| is JobExceptionChannelType::kDebugger. When true,
     // architectural and policy exceptions arriving on the job debugger channel are forwarded to
     // JobExceptionObserver::OnUnhandledException; when false, they are left at default

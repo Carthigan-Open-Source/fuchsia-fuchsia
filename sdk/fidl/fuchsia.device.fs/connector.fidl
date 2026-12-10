@@ -37,9 +37,16 @@ type DevfsAddArgs = resource table {
     /// Optional: If this is not provided then an empty node will appear in devfs.
     1: connector client_end:Connector;
 
-    /// This is the class name for installing this node in devfs.
-    /// The node will be placed within /dev/class/{class_name}.
-    /// If `class_name` does not exist under /dev/class/ it will be created.
+    /// Deprecated: Prefer exposing FIDL service capabilities instead of publishing to devfs.
+    ///
+    /// Mirrors `fuchsia.driver.framework/DevfsAddArgs.class_name`. The owning driver component
+    /// must be permitted to use `class_name` via `program.devfs_class_names` (or
+    /// `capabilities[].devfs_class` in `.dml`; omitting it currently falls back to a transition
+    /// allowlist for unmigrated drivers), or adding the node fails with
+    /// `fuchsia.driver.framework/NodeError.UNSUPPORTED_ARGS`. When permitted and recognized in
+    /// `src/devices/bin/driver_manager/devfs/class_names.h`, the node is placed within
+    /// `/dev/class/{class_name}`; if permitted (for example via the transition allowlist or raw
+    /// `.cml`) but not recognized, only the topological path is added.
     /// Optional: If this is not provided then the node will only be added via topological path.
     2: class_name string:fuchsia.io.MAX_NAME_LENGTH;
 

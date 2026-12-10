@@ -238,5 +238,4 @@ fx_package(
 fx_test(
     name = "fuzzctl-tests",
     package = ":tests",
-    visibility = ["//src/sys:__pkg__"],
 )

@@ -249,21 +249,27 @@ void DriverDevelopmentService::GetDriverInfo(GetDriverInfoRequestView request,
 
 void DriverDevelopmentService::GetCompositeNodeSpecs(
     GetCompositeNodeSpecsRequestView request, GetCompositeNodeSpecsCompleter::Sync& completer) {
-  auto driver_index_client = component::Connect<fuchsia_driver_index::DevelopmentManager>();
-  if (driver_index_client.is_error()) {
-    fdf_log::error("Failed to connect to service '{}': {}",
-                   fidl::DiscoverableProtocolName<fuchsia_driver_index::DevelopmentManager>,
-                   driver_index_client.status_string());
-    request->iterator.Close(driver_index_client.status_value());
+  auto arena = std::make_unique<fidl::Arena<512>>();
+  std::optional<std::string_view> name_filter =
+      (request->name_filter.is_null() || request->name_filter.empty())
+          ? std::nullopt
+          : std::make_optional(request->name_filter.get());
+  std::vector<fuchsia_driver_framework::wire::CompositeInfo> list =
+      driver_runner_.GetCompositeSpecsInfo(*arena, name_filter);
+  if (list.empty()) {
+    request->iterator.Close(ZX_ERR_NOT_FOUND);
     return;
   }
 
-  fidl::WireSyncClient driver_index{std::move(*driver_index_client)};
-  auto info_result =
-      driver_index->GetCompositeNodeSpecs(request->name_filter, std::move(request->iterator));
-  if (!info_result.ok()) {
-    fdf_log::error("Failed to call DriverIndex::GetCompositeNodeSpecs: {}", info_result.error());
-  }
+  auto iterator = std::make_unique<driver_development::CompositeNodeSpecIterator>(std::move(arena),
+                                                                                  std::move(list));
+  fidl::BindServer(this->dispatcher_, std::move(request->iterator), std::move(iterator),
+                   [](auto* server, fidl::UnbindInfo info, auto channel) {
+                     if (!info.is_peer_closed()) {
+                       fdf_log::warn("Closed CompositeNodeSpecIterator: {}",
+                                     info.lossy_description());
+                     }
+                   });
 }
 
 void DriverDevelopmentService::GetDriverHostInfo(GetDriverHostInfoRequestView request,
@@ -580,30 +586,6 @@ void DriverDevelopmentService::RestartWithDictionaryAndPowerDependencies(
 void DriverDevelopmentService::RebindCompositesWithDriver(
     RebindCompositesWithDriverRequestView request,
     RebindCompositesWithDriverCompleter::Sync& completer) {
-  auto driver_index_client = component::Connect<fuchsia_driver_index::DevelopmentManager>();
-  if (driver_index_client.is_error()) {
-    fdf_log::error("Failed to connect to service '{}': {}",
-                   fidl::DiscoverableProtocolName<fuchsia_driver_index::DevelopmentManager>,
-                   driver_index_client.status_string());
-    completer.Close(driver_index_client.status_value());
-    return;
-  }
-
-  fidl::WireSyncClient driver_index{std::move(*driver_index_client)};
-  auto index_rebind_result = driver_index->RebindCompositesWithDriver(request->driver_url);
-  if (!index_rebind_result.ok()) {
-    fdf_log::error("Failed to call DriverIndex::RebindCompositesWithDriver: {}",
-                   index_rebind_result.error());
-    completer.ReplyError(index_rebind_result.error().status());
-    return;
-  }
-  if (index_rebind_result.value().is_error()) {
-    fdf_log::error("DriverIndex::RebindCompositesWithDriver failed: {}",
-                   zx_status_get_string(index_rebind_result.value().error_value()));
-    completer.ReplyError(index_rebind_result.value().error_value());
-    return;
-  }
-
   driver_runner_.RebindCompositesWithDriver(
       std::string(request->driver_url.get()),
       [completer = completer.ToAsync()](size_t count) mutable {

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"go.fuchsia.dev/fuchsia/tools/check-licenses/metrics"
 )
 
 func TestCrawler_Run(t *testing.T) {
@@ -123,5 +125,37 @@ func TestCrawler_Symlinks(t *testing.T) {
 	}
 	if _, ok := found[brokenSymlink]; ok {
 		t.Errorf("Expected broken symlink %q to be skipped, but it was emitted", brokenSymlink)
+	}
+}
+
+func TestCrawler_IncrementsFilesProcessedMetric(t *testing.T) {
+	tempDir := t.TempDir()
+	absTempDir, err := filepath.Abs(tempDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(absTempDir, "sample.metricext"), []byte("hi"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := metrics.FilesProcessed.GetCount(".metricext", "discovered")
+	if err != nil {
+		t.Fatalf("FilesProcessed.GetCount returned unexpected error: %v", err)
+	}
+
+	crawler := NewCrawler(absTempDir, Config{})
+	pathChan, err := crawler.Run(context.Background(), []string{absTempDir})
+	if err != nil {
+		t.Fatalf("crawler.Run failed: %v", err)
+	}
+	for range pathChan {
+	}
+
+	after, err := metrics.FilesProcessed.GetCount(".metricext", "discovered")
+	if err != nil {
+		t.Fatalf("FilesProcessed.GetCount returned unexpected error: %v", err)
+	}
+	if after != before+1 {
+		t.Errorf("FilesProcessed(.metricext, discovered) = %d, want %d", after, before+1)
 	}
 }

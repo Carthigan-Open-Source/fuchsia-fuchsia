@@ -260,10 +260,10 @@ zx_status_t TransferRing::HandleShortPacket(TRB* short_trb, size_t short_length,
   return ZX_ERR_IO;
 }
 
-zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext> context,
+zx_status_t TransferRing::AssignContext(TRB* trb, std::unique_ptr<TRBContext>& context,
                                         TRB* first_trb, TRB* setup_trb) {
   fbl::AutoLock l(&mutex_);
-  if (context->token != token_) {
+  if (!context || context->token != token_) {
     return ZX_ERR_INVALID_ARGS;
   }
   zx_status_t status = AllocInternal(Control::FromTRB(trbs_));

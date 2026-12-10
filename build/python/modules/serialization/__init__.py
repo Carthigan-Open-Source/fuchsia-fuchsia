@@ -3,4 +3,4 @@
 # found in the LICENSE file.
 
 # The following modules use __all__ to control what gets imported here.
-from .serialization import *
+from .serialization import *  # noqa: F403  # Re-exports the module's public API.

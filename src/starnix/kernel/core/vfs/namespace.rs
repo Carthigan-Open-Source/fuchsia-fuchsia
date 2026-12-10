@@ -7,7 +7,6 @@ use crate::task::{
     CurrentTask, EventHandler, Kernel, MountsWriteToken, TaskContainer, WaitCanceler, Waiter,
     confirm_fs_syscall_trace_if, register_delayed_call,
 };
-use crate::time::utc;
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::fs_registry::FsRegistry;
 use crate::vfs::pseudo::dynamic_file::{DynamicFile, DynamicFileBuf, DynamicFileSource};
@@ -20,10 +19,12 @@ use crate::vfs::{
     UnlinkKind, fileops_impl_dataless, fileops_impl_delegate_read_write_and_seek,
     fileops_impl_nonseekable, fileops_impl_noop_sync,
 };
+use fidl_fuchsia_storage_cache as fstorage_cache;
+use fuchsia_component::client::connect_to_protocol_sync;
 use fuchsia_rcu::{RcuArc, RcuBox, RcuDroppable, RcuReadScope, RcuWeak};
 use fuchsia_rcu_collections::rcu_raw_hash_map::RcuRawHashMap;
 use smallvec::SmallVec;
-use starnix_logging::log_warn;
+use starnix_logging::{log_debug, log_warn};
 use starnix_sync::{LockDepMutex, LockGuarded, MountSubmountsLock, MountsLock, NamespaceFlagsLock};
 use starnix_uapi::arc_key::{ArcKey, PtrKey, WeakKey};
 use starnix_uapi::auth::Credentials;
@@ -2225,11 +2226,7 @@ impl NamespaceNode {
     pub fn update_atime(&self) {
         // Do not update the atime of this node if it is mounted with the NOATIME or RDONLY flag.
         if !self.mount.flags().intersects(MountFlags::NOATIME | MountFlags::RDONLY) {
-            self.entry.node.update_info(|info| {
-                let now = utc::utc_now();
-                info.time_access = now;
-                info.pending_time_access_update = true;
-            });
+            self.entry.node.ops().update_atime(&self.entry.node);
         }
     }
 
@@ -2274,7 +2271,7 @@ impl NamespaceNode {
     /// Truncates the node to 0 bytes after `open(2)` and `security::file_open()` have succeeded.
     ///
     /// Unlike path-based [`Self::truncate`], skips node-level access and `setattr` checks because
-    /// the open path already enforced write access and `check_truncate_access()` (unless
+    /// the open path already enforced write access and `check_setattr_access()` (unless
     /// [`OpenAccessCheck::skip`] was used) and `security::file_open()` already enforced
     /// `file { open }`. Acquires a [`FileWriteGuardMode::WriteFile`] reservation for the duration
     /// of the truncation so actively executing files fail with `ETXTBSY`.
@@ -2354,21 +2351,51 @@ impl Hash for ActiveNamespaceNode {
 }
 
 /// Mapping of a file into memory, holding a reference to the [`FileHandle`] and an optional
-/// write guard on the underlying node.
-#[derive(Debug, Clone)]
+/// write guard on the underlying node (and any backing passthrough nodes).
+#[derive(Debug)]
 #[must_use]
 pub struct FileMapping {
     file: FileHandle,
     mode: Option<FileWriteGuardMode>,
+    backing_guarded_nodes: SmallVec<[FsNodeHandle; 1]>,
 }
 
 impl FileMapping {
-    /// Creates a new [`FileMapping`], acquiring the specified write guard mode on the node if any.
+    /// Creates a new [`FileMapping`], acquiring the specified write guard mode on the node (and
+    /// any backing passthrough nodes) if any.
     pub fn new(file: FileHandle, mode: Option<FileWriteGuardMode>) -> Result<Arc<Self>, Errno> {
-        if let Some(mode) = mode {
-            file.name.entry.node.write_guard_state.lock().acquire(mode)?;
+        let backing_files = if mode.is_some() { file.backing_files() } else { SmallVec::new() };
+        Self::new_with_backing_files(file, &backing_files, mode)
+    }
+
+    /// Creates a new [`FileMapping`] using a pre-resolved slice of backing files so weak backing
+    /// references stay alive between permission/seal validation and guard acquisition.
+    pub(crate) fn new_with_backing_files(
+        file: FileHandle,
+        backing_files: &[FileHandle],
+        mode: Option<FileWriteGuardMode>,
+    ) -> Result<Arc<Self>, Errno> {
+        let Some(mode) = mode else {
+            return Ok(Arc::new(Self { file, mode: None, backing_guarded_nodes: SmallVec::new() }));
+        };
+        if mode == FileWriteGuardMode::WriteMapping
+            && (!file.can_write() || backing_files.iter().any(|b| !b.can_write()))
+        {
+            return error!(EACCES);
         }
-        Ok(Arc::new(Self { file, mode }))
+        file.name.entry.node.write_guard_state.lock().acquire(mode)?;
+        let mut mapping = Self { file, mode: Some(mode), backing_guarded_nodes: SmallVec::new() };
+        for backing in backing_files {
+            let node = backing.node();
+            if Arc::ptr_eq(node, mapping.file.node())
+                || mapping.backing_guarded_nodes.iter().any(|n| Arc::ptr_eq(n, node))
+            {
+                continue;
+            }
+            node.write_guard_state.lock().acquire(mode)?;
+            mapping.backing_guarded_nodes.push(node.clone());
+        }
+        Ok(Arc::new(mapping))
     }
 
     /// File backing this mapping.
@@ -2389,7 +2416,14 @@ impl FileMapping {
 
 impl PartialEq for FileMapping {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.file, &other.file) && self.mode == other.mode
+        Arc::ptr_eq(&self.file, &other.file)
+            && self.mode == other.mode
+            && self.backing_guarded_nodes.len() == other.backing_guarded_nodes.len()
+            && self
+                .backing_guarded_nodes
+                .iter()
+                .zip(other.backing_guarded_nodes.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -2398,6 +2432,9 @@ impl Eq for FileMapping {}
 impl Drop for FileMapping {
     fn drop(&mut self) {
         if let Some(mode) = self.mode {
+            for node in self.backing_guarded_nodes.iter().rev() {
+                node.write_guard_state.lock().release(mode);
+            }
             self.file.name.entry.node.write_guard_state.lock().release(mode);
         }
     }
@@ -2508,11 +2545,17 @@ impl Mounts {
         Ok(())
     }
 
-    /// Drops cached directory entries and backend caches across all mounted filesystems.
+    /// Drops cached directory entries, backend caches across all mounted filesystems, and
+    /// unreferenced blobs in the system-wide blob pager cache.
     ///
-    /// Callers must not hold VFS directory, cache, or mount locks, as triggering delayed releases
-    /// can execute deferred cleanups that acquire subsystem locks.
+    /// Callers must not hold VFS locks (such as `FileObjectOffset`, `FsNodeAppend`, directory,
+    /// cache, or mount locks), as purging dcaches and triggering delayed releases can execute
+    /// cleanups that acquire filesystem and subsystem locks.
     pub fn drop_caches(&self, current_task: &CurrentTask) {
+        self.drop_caches_with(current_task, drop_blob_pager_caches);
+    }
+
+    fn drop_caches_with(&self, current_task: &CurrentTask, clear_blob_pager_caches: impl FnOnce()) {
         let filesystems = self.unique_filesystems();
         // First purge all directory entry caches so that stacked filesystems (like OverlayFs)
         // drop references to underlying DirEntries/FsNodes before backend caches are cleared.
@@ -2522,8 +2565,43 @@ impl Mounts {
             // caches are cleared without accumulating a large queue across all filesystems.
             current_task.trigger_delayed_releaser();
         }
+        // Clear blob pager caches after Starnix has dropped its own dcache/delayed-release VMO
+        // references, and before dropping backend filesystem caches so that closing blob mapping
+        // sessions releases their `OpenedNode<FxBlob>` handles before Fxfs clears its caches.
+        clear_blob_pager_caches();
         for fs in &filesystems {
             fs.drop_backend_caches();
+        }
+    }
+}
+
+fn drop_blob_pager_caches() {
+    drop_blob_pager_caches_with(|| {
+        connect_to_protocol_sync::<fstorage_cache::CacheControlMarker>()
+    });
+}
+
+fn drop_blob_pager_caches_with(
+    connect: impl FnOnce() -> Result<fstorage_cache::CacheControlSynchronousProxy, anyhow::Error>,
+) {
+    let proxy = match connect() {
+        Ok(proxy) => proxy,
+        Err(e) => {
+            log_debug!(e:%; "failed to connect to fuchsia.storage.cache.CacheControl");
+            return;
+        }
+    };
+    match proxy.clear_caches(zx::MonotonicInstant::INFINITE) {
+        Ok(Ok(())) => {}
+        Ok(Err(raw)) => {
+            let status = zx::Status::err_from_raw(raw);
+            log_warn!(status:?; "fuchsia.storage.cache.CacheControl.ClearCaches returned error");
+        }
+        Err(e) if e.is_closed() => {
+            log_debug!(e:%; "fuchsia.storage.cache.CacheControl unavailable");
+        }
+        Err(e) => {
+            log_warn!(e:%; "fuchsia.storage.cache.CacheControl.ClearCaches failed");
         }
     }
 }
@@ -2579,26 +2657,34 @@ impl Drop for Submount {
 
 #[cfg(test)]
 mod test {
+    use super::fstorage_cache;
     use crate::fs::tmpfs::TmpFs;
+    use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
     use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::namespace::DeviceId;
     use crate::vfs::{
-        CacheConfig, CacheMode, CallbackSymlinkNode, DirEntry, DirectoryMode, FileOps, FileSystem,
-        FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
-        LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags,
-        SymlinkMode, SymlinkTarget, UnlinkKind, WhatToMount, fs_node_impl_dir_readonly,
+        CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
+        FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
+        FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, LookupContext,
+        MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags, SymlinkMode,
+        SymlinkTarget, UnlinkKind, WeakFileHandle, WhatToMount, fileops_impl_noop_sync,
+        fs_node_impl_dir_readonly, new_memfd,
     };
+    use futures::TryStreamExt as _;
+    use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::errors::Errno;
-    use starnix_uapi::mount_flags::{MountFlags, MountpointFlags};
+    use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::{errno, error, mode, statfs};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
 
     #[::fuchsia::test]
     async fn test_namespace() {
@@ -3066,6 +3152,7 @@ mod test {
     struct DropCachesTestFs {
         live_nodes: Arc<AtomicUsize>,
         live_at_drop_caches: Arc<AtomicUsize>,
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
     impl FileSystemOps for DropCachesTestFs {
@@ -3080,6 +3167,7 @@ mod test {
         fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
             self.live_at_drop_caches
                 .store(self.live_nodes.load(Ordering::SeqCst), Ordering::SeqCst);
+            self.events.lock().unwrap().push("drop_backend_caches");
             Ok(())
         }
     }
@@ -3119,6 +3207,7 @@ mod test {
         ) -> Result<(), Errno> {
             if info.mode.is_reg() {
                 assert!(self.live_nodes.fetch_sub(1, Ordering::SeqCst) > 0);
+                self.events.lock().unwrap().push("forget");
             }
             Ok(())
         }
@@ -3135,6 +3224,7 @@ mod test {
             let ops = DropCachesTestFs {
                 live_nodes: Arc::new(AtomicUsize::new(0)),
                 live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+                ..Default::default()
             };
             let test_fs = FileSystem::new(
                 &kernel,
@@ -3186,6 +3276,92 @@ mod test {
             current_task.trigger_delayed_releaser();
             assert_eq!(weak_fs.strong_count(), 0);
             assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_drop_caches_sends_blob_pager_cache_control_request() {
+        spawn_kernel_and_run(async |current_task| {
+            let kernel = current_task.kernel();
+            let root_fs = TmpFs::new_fs(&kernel);
+            let _mnt_node = root_fs.root().create_dir(&current_task, "mnt".into()).unwrap();
+            let ns = Namespace::new(root_fs);
+
+            let ops = DropCachesTestFs {
+                live_nodes: Arc::new(AtomicUsize::new(0)),
+                live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+                ..Default::default()
+            };
+            let test_fs = FileSystem::new(
+                &kernel,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                ops.clone(),
+                FileSystemOptions::default(),
+            )
+            .unwrap();
+            let root_ino = test_fs.allocate_ino();
+            test_fs.create_root(root_ino, ops.clone());
+
+            let mnt_dir = ns
+                .root()
+                .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                .unwrap();
+            mnt_dir.mount(WhatToMount::Fs(test_fs), MountpointFlags::empty()).unwrap();
+            drop(mnt_dir);
+
+            {
+                let mounted_mnt = ns
+                    .root()
+                    .lookup_child(&current_task, &mut LookupContext::default(), "mnt".into())
+                    .unwrap();
+                let _cached_child = mounted_mnt
+                    .lookup_child(
+                        &current_task,
+                        &mut LookupContext::default(),
+                        "cached_file".into(),
+                    )
+                    .unwrap();
+            }
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 1);
+
+            let (client_end, server_end) =
+                fidl::endpoints::create_endpoints::<fstorage_cache::CacheControlMarker>();
+            let sync_proxy = client_end.into_sync_proxy();
+            let server_events = ops.events.clone();
+
+            let server_thread = std::thread::spawn(move || {
+                fuchsia_async::LocalExecutor::default().run_singlethreaded(async move {
+                    let mut stream = server_end.into_stream();
+                    while let Some(request) = stream.try_next().await.unwrap() {
+                        match request {
+                            fstorage_cache::CacheControlRequest::ClearCaches { responder } => {
+                                server_events.lock().unwrap().push("clear_blob_pager_caches");
+                                responder.send(Ok(())).unwrap();
+                            }
+                            fstorage_cache::CacheControlRequest::_UnknownMethod { .. } => {}
+                        }
+                    }
+                });
+            });
+
+            kernel.mounts.drop_caches_with(&current_task, || {
+                super::drop_blob_pager_caches_with(|| Ok(sync_proxy));
+            });
+            assert_eq!(
+                *ops.events.lock().unwrap(),
+                vec!["forget", "clear_blob_pager_caches", "drop_backend_caches"]
+            );
+
+            // Verify that a closed channel is handled cleanly without panicking.
+            let (closed_client, closed_server) =
+                fidl::endpoints::create_endpoints::<fstorage_cache::CacheControlMarker>();
+            drop(closed_server);
+            kernel.mounts.drop_caches_with(&current_task, || {
+                super::drop_blob_pager_caches_with(|| Ok(closed_client.into_sync_proxy()));
+            });
+
+            server_thread.join().unwrap();
         })
         .await;
     }
@@ -3345,6 +3521,532 @@ mod test {
 
             drop(ns_downstream3);
             current_task.trigger_delayed_releaser();
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_update_atime_hook_respects_mount_flags() {
+        spawn_kernel_and_run(async |current_task| {
+            struct CountingAtimeFs;
+            impl FileSystemOps for CountingAtimeFs {
+                fn statfs(
+                    &self,
+                    _fs: &FileSystem,
+                    _current_task: &CurrentTask,
+                ) -> Result<statfs, Errno> {
+                    Ok(default_statfs(0))
+                }
+
+                fn name(&self) -> &'static FsStr {
+                    "counting_atime".into()
+                }
+            }
+
+            struct CountingAtimeDir {
+                calls: Arc<AtomicUsize>,
+            }
+            impl FsNodeOps for CountingAtimeDir {
+                fs_node_impl_dir_readonly!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(MemoryDirectoryFile::new()))
+                }
+
+                fn update_atime(&self, _node: &FsNode) {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            let kernel = current_task.kernel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                CountingAtimeFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create counting fs");
+            fs.create_root(fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });
+
+            let rw_ns = Namespace::new(fs.clone());
+            rw_ns.root().update_atime();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(!rw_ns.root().entry.node.info().pending_time_access_update);
+
+            for skip_flags in [MountpointFlags::NOATIME, MountpointFlags::RDONLY] {
+                let ns = Namespace::new_with_flags(fs.clone(), skip_flags);
+                ns.root().update_atime();
+                assert_eq!(
+                    calls.load(Ordering::SeqCst),
+                    1,
+                    "update_atime hook must be skipped for {skip_flags:?}"
+                );
+            }
+
+            // Detached/anonymous nodes map to `MountFlags::NOATIME`, skipping the hook.
+            NamespaceNode::new_anonymous(fs.root().clone()).update_atime();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "update_atime hook must be skipped for anonymous nodes"
+            );
+
+            // A read-only superblock (`FileSystemFlags::RDONLY` with empty `MountpointFlags`)
+            // also skips the hook.
+            let ro_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                CountingAtimeFs,
+                FileSystemOptions { flags: FileSystemFlags::RDONLY.into(), ..Default::default() },
+            )
+            .expect("create readonly counting fs");
+            ro_fs.create_root(ro_fs.allocate_ino(), CountingAtimeDir { calls: calls.clone() });
+            Namespace::new(ro_fs).root().update_atime();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "update_atime hook must be skipped for RDONLY superblock"
+            );
+
+            // Default `FsNodeOps::update_atime` sets `pending_time_access_update` and updates
+            // `time_access` on a writable mount.
+            let tmp_fs = TmpFs::new_fs(kernel);
+            let tmp_rw = Namespace::new(tmp_fs);
+            let old_atime = fuchsia_runtime::UtcInstant::from_nanos(1);
+            tmp_rw.root().entry.node.update_info(|info| {
+                info.time_access = old_atime;
+                info.pending_time_access_update = false;
+            });
+            tmp_rw.root().update_atime();
+            assert!(tmp_rw.root().entry.node.info().time_access > old_atime);
+            assert!(tmp_rw.root().entry.node.info().pending_time_access_update);
+        })
+        .await;
+    }
+
+    struct BackingFileOps(WeakFileHandle);
+    impl CloseFreeSafe for BackingFileOps {}
+    impl FileOps for BackingFileOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.0.upgrade()
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.0.strong_count() > 0
+        }
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            self.0.strong_count() > 0
+        }
+    }
+
+    struct SwappableBackingOps(Arc<Mutex<WeakFileHandle>>);
+    impl CloseFreeSafe for SwappableBackingOps {}
+    impl FileOps for SwappableBackingOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.0.lock().upgrade()
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.0.lock().strong_count() > 0
+        }
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            self.0.lock().strong_count() > 0
+        }
+    }
+
+    fn new_rdonly_memfd(current_task: &CurrentTask, name: &str) -> FileHandle {
+        let ro = {
+            let rw =
+                new_memfd(current_task, name.into(), SealFlags::empty(), OpenFlags::RDWR).unwrap();
+            rw.ftruncate(current_task, *PAGE_SIZE).unwrap();
+            rw.name.open(current_task, OpenFlags::RDONLY).unwrap()
+        };
+        current_task.trigger_delayed_releaser();
+        ro
+    }
+
+    fn wrap_backing_ops(
+        current_task: &CurrentTask,
+        ops: Box<dyn FileOps>,
+        flags: OpenFlags,
+        name: &'static str,
+    ) -> FileHandle {
+        MemoryRegularFile::new_private_file_with_ops(
+            current_task,
+            ops,
+            *PAGE_SIZE as usize,
+            flags,
+            name,
+        )
+    }
+
+    fn wrap_backing(
+        current_task: &CurrentTask,
+        backing: &FileHandle,
+        flags: OpenFlags,
+        name: &'static str,
+    ) -> FileHandle {
+        wrap_backing_ops(
+            current_task,
+            Box::new(BackingFileOps(Arc::downgrade(backing))),
+            flags,
+            name,
+        )
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_write_mapping_rejects_unwritable_file_or_backing() {
+        spawn_kernel_and_run(async |current_task| {
+            let ro_backing = new_rdonly_memfd(current_task, "fm_ro_back");
+            let rw_over_ro = wrap_backing(current_task, &ro_backing, OpenFlags::RDWR, "fm_rw_ro");
+            assert_eq!(
+                FileMapping::new(rw_over_ro.clone(), Some(FileWriteGuardMode::WriteMapping))
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                rw_over_ro.to_mapping(Some(FileWriteGuardMode::WriteMapping)).unwrap_err(),
+                errno!(EACCES)
+            );
+
+            let rw_backing =
+                new_memfd(current_task, "fm_rw_back".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            let ro_over_rw = wrap_backing(current_task, &rw_backing, OpenFlags::RDONLY, "fm_ro_rw");
+            assert_eq!(
+                FileMapping::new(ro_over_rw, Some(FileWriteGuardMode::WriteMapping)).unwrap_err(),
+                errno!(EACCES)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_multihop_exec_mapping_rollback_and_eq() {
+        spawn_kernel_and_run(async |current_task| {
+            // `FileMapping::new(..., Some(ExecMapping))` acquires `ExecMapping` across multi-hop
+            // backing chains (`outer -> mid -> backing`), rolling back both outer and intermediate
+            // node guards when a deeper node returns `ETXTBSY`, and blocking writers on every node
+            // in the chain until the mapping drops.
+            let exec_backing_rw = new_memfd(
+                current_task,
+                "pt_exec_guard".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            let exec_backing_ro =
+                exec_backing_rw.name.open(current_task, OpenFlags::RDONLY).expect("open RDONLY");
+            let exec_mid =
+                wrap_backing(current_task, &exec_backing_ro, OpenFlags::RDONLY, "pt_exec_mid");
+            let exec_outer =
+                wrap_backing(current_task, &exec_mid, OpenFlags::RDONLY, "pt_exec_outer");
+            assert_eq!(exec_outer.backing_files().len(), 2);
+            assert!(exec_outer.can_map_executable());
+            assert!(!exec_outer.supports_shared_mmap_write_upgrade());
+
+            assert_eq!(
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            // Both outer and intermediate guards must have been rolled back on deeper failure.
+            drop(
+                exec_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("outer WriteFile after failed 2-hop ExecMapping"),
+            );
+            drop(
+                exec_mid
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("intermediate WriteFile after failed 2-hop ExecMapping"),
+            );
+
+            // Closing the writer allows `ExecMapping`, which then blocks writers on all 3 nodes
+            // even after the backing `FileHandle` is dropped.
+            drop(exec_backing_rw);
+            current_task.trigger_delayed_releaser();
+            let exec_backing_node = exec_backing_ro.node().clone();
+            let exec_mapping =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("2-hop ExecMapping succeeds once backing writer is closed");
+            let exec_mapping_same =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("second 2-hop ExecMapping");
+            let exec_mapping_none = FileMapping::new(exec_outer.clone(), None).expect("None mode");
+            assert_eq!(exec_mapping, exec_mapping_same);
+            assert_ne!(exec_mapping, exec_mapping_none);
+            drop((exec_mapping_same, exec_mapping_none));
+
+            // Drop the backing `FileHandle` while `exec_mapping` is still held.
+            drop(exec_backing_ro);
+            current_task.trigger_delayed_releaser();
+            // A newly created `ExecMapping` now only guards `[mid]`, so `PartialEq` distinguishes
+            // it from `exec_mapping` which still guards `[mid, backing]`.
+            let exec_mapping_shorter =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("1-hop ExecMapping after deepest backing expired");
+            assert_ne!(exec_mapping, exec_mapping_shorter);
+            drop(exec_mapping_shorter);
+
+            let chain_nodes = [
+                ("outer", exec_outer.node()),
+                ("mid", exec_mid.node()),
+                ("backing", &exec_backing_node),
+            ];
+            for (label, node) in chain_nodes {
+                assert_eq!(
+                    node.create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                    errno!(ETXTBSY),
+                    "{label} node must reject WriteFile while 2-hop ExecMapping is held"
+                );
+            }
+            drop(exec_mapping);
+            for (label, node) in chain_nodes {
+                let _after_drop =
+                    node.create_write_guard(FileWriteGuardMode::WriteFile).unwrap_or_else(|e| {
+                        panic!("{label} WriteFile should succeed after drop: {e:?}")
+                    });
+            }
+
+            // `FileMapping::eq` also compares backing guarded nodes element-wise when lengths
+            // match.
+            let backing_a = new_rdonly_memfd(current_task, "pt_eq_a");
+            let backing_b = new_rdonly_memfd(current_task, "pt_eq_b");
+            let swappable_slot = Arc::new(Mutex::new(Arc::downgrade(&backing_a)));
+            let swappable = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&swappable_slot))),
+                OpenFlags::RDONLY,
+                "pt_swappable",
+            );
+            let map_a1 = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("ExecMapping on backing_a");
+            let map_a2 = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("second ExecMapping on backing_a");
+            assert_eq!(map_a1, map_a2);
+            *swappable_slot.lock() = Arc::downgrade(&backing_b);
+            let map_b = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("ExecMapping on backing_b");
+            assert_ne!(map_a1, map_b);
+            drop((map_a1, map_a2, map_b));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_cyclic_backing_chains() {
+        spawn_kernel_and_run(async |current_task| {
+            // Cyclic backing chains (`a -> b -> a`, `entry -> a -> b -> a`, and
+            // `self_loop -> self_loop`) terminate cleanly in `backing_files()`, capability
+            // helpers, and `FileMapping` guard acquisition/release without infinite recursion or
+            // double-locking.
+            let slot_a = Arc::new(Mutex::new(Weak::new()));
+            let slot_b = Arc::new(Mutex::new(Weak::new()));
+            let cycle_a = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_a))),
+                OpenFlags::RDONLY,
+                "pt_cycle_a",
+            );
+            let cycle_b = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_b))),
+                OpenFlags::RDONLY,
+                "pt_cycle_b",
+            );
+            *slot_a.lock() = Arc::downgrade(&cycle_b);
+            *slot_b.lock() = Arc::downgrade(&cycle_a);
+
+            let cycle_chain = cycle_a.backing_files();
+            assert_eq!(cycle_chain.len(), 1);
+            assert!(Arc::ptr_eq(&cycle_chain[0], &cycle_b));
+            assert!(cycle_a.can_map_executable());
+            assert!(!cycle_a.supports_shared_mmap_write_upgrade());
+
+            // A lasso (`entry -> cycle_a -> cycle_b -> cycle_a`) loops back to an interior entry
+            // rather than `self`, exercising `backing_files.iter().any(...)` cycle detection.
+            let lasso_entry =
+                wrap_backing(current_task, &cycle_a, OpenFlags::RDONLY, "pt_cycle_entry");
+            let lasso_chain = lasso_entry.backing_files();
+            assert_eq!(lasso_chain.len(), 2);
+            assert!(Arc::ptr_eq(&lasso_chain[0], &cycle_a));
+            assert!(Arc::ptr_eq(&lasso_chain[1], &cycle_b));
+            assert!(lasso_entry.can_map_executable());
+            assert!(!lasso_entry.supports_shared_mmap_write_upgrade());
+
+            let cycle_mapping =
+                FileMapping::new(cycle_a.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("cyclic ExecMapping terminates");
+            assert_eq!(
+                cycle_a.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert_eq!(
+                cycle_b.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(cycle_mapping);
+            drop(
+                cycle_a
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("cycle_a guard released"),
+            );
+            drop(
+                cycle_b
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("cycle_b guard released"),
+            );
+
+            let slot_self = Arc::new(Mutex::new(Weak::new()));
+            let self_loop = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_self))),
+                OpenFlags::RDONLY,
+                "pt_cycle_self",
+            );
+            *slot_self.lock() = Arc::downgrade(&self_loop);
+            assert!(self_loop.backing_files().is_empty());
+            assert!(self_loop.can_map_executable());
+            let self_mapping =
+                FileMapping::new(self_loop.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("self-cyclic ExecMapping terminates");
+            drop(self_mapping);
+            drop(
+                self_loop
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("self_loop guard released"),
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_deduplicates_shared_nodes() {
+        spawn_kernel_and_run(async |current_task| {
+            // Two distinct `FileHandle`s sharing the same `FsNode`
+            // (`same_node_wrap -> backing_ro`), wrapped by a distinct-node outer wrapper
+            // (`distinct_outer -> same_node_wrap -> backing_ro`).
+            let backing_ro = new_rdonly_memfd(current_task, "pt_dedup_exec");
+            let same_node_wrap = FileObject::new(
+                current_task,
+                Box::new(BackingFileOps(Arc::downgrade(&backing_ro))),
+                backing_ro.name.to_passive(),
+                OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new on shared FsNode");
+            assert!(!Arc::ptr_eq(&same_node_wrap, &backing_ro));
+            assert!(Arc::ptr_eq(same_node_wrap.node(), backing_ro.node()));
+            assert_eq!(same_node_wrap.backing_files().len(), 1);
+
+            // Exercises `Arc::ptr_eq(node, mapping.file.node())` deduplication.
+            let same_node_exec =
+                FileMapping::new(same_node_wrap.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("ExecMapping deduplicates backing node equal to outer node");
+            assert!(same_node_exec.backing_guarded_nodes.is_empty());
+            assert_eq!(
+                backing_ro.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(same_node_exec);
+            drop(
+                backing_ro
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("shared node guard released after same_node_exec drop"),
+            );
+
+            // Exercises `backing_guarded_nodes.iter().any(|n| Arc::ptr_eq(n, node))` deduplication
+            // across two distinct backing `FileHandle`s that share the same `FsNode`.
+            let distinct_outer =
+                wrap_backing(current_task, &same_node_wrap, OpenFlags::RDONLY, "pt_dedup_out");
+            assert!(!Arc::ptr_eq(distinct_outer.node(), backing_ro.node()));
+            assert_eq!(distinct_outer.backing_files().len(), 2);
+            let distinct_exec =
+                FileMapping::new(distinct_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("ExecMapping deduplicates repeated backing FsNode");
+            assert_eq!(distinct_exec.backing_guarded_nodes.len(), 1);
+            assert!(Arc::ptr_eq(&distinct_exec.backing_guarded_nodes[0], backing_ro.node()));
+            assert_eq!(
+                distinct_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert_eq!(
+                backing_ro.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(distinct_exec);
+            drop(
+                distinct_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("outer node guard released"),
+            );
+            drop(
+                backing_ro
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("shared backing node guard released"),
+            );
+
+            // Also verify `WriteMapping` deduplication across distinct writable `FileHandle`s
+            // sharing the same `FsNode`.
+            let backing_rw = new_memfd(
+                current_task,
+                "pt_dedup_write".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            backing_rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            let same_node_rw = FileObject::new(
+                current_task,
+                Box::new(BackingFileOps(Arc::downgrade(&backing_rw))),
+                backing_rw.name.to_passive(),
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new RDWR on shared FsNode");
+            let distinct_outer_rw =
+                wrap_backing(current_task, &same_node_rw, OpenFlags::RDWR, "pt_dedup_out_rw");
+            assert_eq!(distinct_outer_rw.backing_files().len(), 2);
+            let distinct_write =
+                FileMapping::new(distinct_outer_rw.clone(), Some(FileWriteGuardMode::WriteMapping))
+                    .expect("WriteMapping deduplicates repeated backing FsNode");
+            assert_eq!(distinct_write.backing_guarded_nodes.len(), 1);
+            assert!(Arc::ptr_eq(&distinct_write.backing_guarded_nodes[0], backing_rw.node()));
+            assert_eq!(
+                backing_rw.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            drop(distinct_write);
+            assert_eq!(
+                backing_rw.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
         })
         .await;
     }

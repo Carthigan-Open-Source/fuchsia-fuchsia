@@ -49,6 +49,7 @@ class RequestSlot {
     response_upiu_offset = 0;
     result = ZX_OK;
     deadline = ZX_TIME_INFINITE;
+    stalled = false;
     state = new_state;
   }
 
@@ -67,6 +68,7 @@ class RequestSlot {
   zx_status_t result = ZX_OK;
   // Abort deadline for the admin slot, or next stall-log deadline for I/O slots.
   zx_time_t deadline = 0;
+  bool stalled = false;
 
   RequestSlot() = default;
   RequestSlot(RequestSlot &&) noexcept = default;

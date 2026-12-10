@@ -2,17 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-group("testing") {
-  testonly = true
-
-  public_deps = [
-    ":formatting",
-    ":input",
-    ":input_v2",
-    ":view_ref_helper",
-  ]
-}
-
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -37,6 +26,21 @@ group("testing") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("testing") {
+  testonly = true
+  visibility = [
+    ":*",
+    "//src/ui/a11y/lib/focus_chain/tests:*",
+    "//src/ui/a11y/lib/screen_reader/focus/tests:*",
+  ]
+  public_deps = [
+    ":formatting",
+    ":input",
+    ":input_v2",
+    ":view_ref_helper",
+  ]
+}
 
 source_set("formatting") {
   testonly = true

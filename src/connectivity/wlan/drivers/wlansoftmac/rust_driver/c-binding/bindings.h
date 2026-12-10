@@ -78,20 +78,25 @@ typedef struct {
  *   - This function cannot guarantee `run_shutdown_completer` is thread-safe.
  *   - This function cannot guarantee `shutdown_completer` points to a valid object when
  *     `run_shutdown_completer` is called.
+ *   - This function cannot guarantee `ethernet_rx` and `wlan_tx` contain valid, thread-safe
+ *     contexts and callbacks that remain valid at least until `run_shutdown_completer` is called.
  *   - This function cannot guarantee `wlan_softmac_bridge_client_handle` is a valid handle.
  *   - This function cannot guarantee `activity_governor_client_handle` is a valid handle or
  *     `ZX_HANDLE_INVALID`.
  *
  * By calling this function, the caller promises the following:
  *
- *   - The `run_start_completer` function is thread-safe.
- *   - The `start_completer` pointer will point to a valid object at least until
- *     `run_start_completer` is called.
- *   - The `run_shutdown_completer` function is thread-safe.
- *   - The `shutdown_completer` pointer will point to a valid object at least until
- *     `run_shutdown_completer` is called.
- *   - The `wlan_softmac_bridge_client_handle` is a valid handle.
- *   - The `activity_governor_client_handle` is a valid handle or `ZX_HANDLE_INVALID`.
+ *   - `run_start_completer` is a non-null, valid, non-unwinding, thread-safe function pointer.
+ *   - `start_completer` points to a valid object safe to send to and access/destroy from any
+ *     thread at least until `run_start_completer` is called (once).
+ *   - `run_shutdown_completer` is a non-null, valid, non-unwinding, thread-safe function pointer.
+ *   - `shutdown_completer` points to a valid object safe to send to and access/destroy from any
+ *     thread at least until `run_shutdown_completer` is called (once).
+ *   - `ethernet_rx` and `wlan_tx` contain non-null, valid, non-unwinding `transfer` callbacks and
+ *     thread-safe `ctx` pointers valid at least until `run_shutdown_completer` is called.
+ *   - The `wlan_softmac_bridge_client_handle` is a valid owned channel handle.
+ *   - The `activity_governor_client_handle` is a valid owned channel handle or
+ *     `ZX_HANDLE_INVALID`.
  */
 extern "C" zx_status_t start_bridged_wlansoftmac(
     void *start_completer, void (*run_start_completer)(void *start_completer, zx_status_t status),

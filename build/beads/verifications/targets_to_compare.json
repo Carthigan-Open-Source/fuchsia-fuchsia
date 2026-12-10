@@ -42,6 +42,12 @@
         "type": "cpp_link"
     },
     {
+        "gn": "//build/beads/verifications/cc:beads_cc_example_shlib(//build/toolchain:host_x64)",
+        "bazel": "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "bazel_config": "host",
+        "type": "cpp_link"
+    },
+    {
         "gn": "//build/beads/verifications/rust:beads_rust_example_bin.actual",
         "bazel": "//build/beads/verifications/rust:beads_rust_example_bin",
         "bazel_config": "fuchsia_platform",

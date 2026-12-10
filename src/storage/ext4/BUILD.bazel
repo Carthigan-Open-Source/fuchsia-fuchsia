@@ -2,10 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "fuchsia_package_resource_group",
-)
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -80,11 +77,7 @@ rustc_test(
     ],
 )
 
-# bazel2gn can't translate resource groups or packages with resources, so the
-# GN copy of this test is packaged by hand in BUILD.gn.
-# LINT.IfChange
-# @bazel2gn:skip
-fuchsia_package_resource_group(
+resource(
     name = "test-images",
     testonly = True,
     srcs = [
@@ -95,14 +88,11 @@ fuchsia_package_resource_group(
         "test_files/nest64.img",
         "test_files/xattr.img",
     ],
-    basename_only = True,
-    dest = "data",
+    outputs = ["data/{{source_file_part}}"],
 )
 
-# @bazel2gn:skip
 fx_unittest_package(
     name = "ext4-lib-tests",
     resources = [":test-images"],
     unit_tests = [":ext4-lib_test"],
 )
-# LINT.ThenChange(BUILD.gn)

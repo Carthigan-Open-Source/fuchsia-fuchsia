@@ -12,6 +12,7 @@
 #include <zircon/errors.h>
 #include <zircon/status.h>
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <optional>
@@ -42,6 +43,26 @@ namespace {
 bool IsPortPollable(const PortState& port_state) {
   return !port_state.is_connected && !port_state.link_active &&
          !port_state.wait_for_port_status_change_;
+}
+
+std::optional<size_t> GetControlTransferMaxLength(const usb::RequestVariant& req_var) {
+  if (std::holds_alternative<Request>(req_var)) {
+    if (const usb_request_t* req = std::get<Request>(req_var).request()) {
+      return req->setup.w_length;
+    }
+    return std::nullopt;
+  }
+  const auto& info = std::get<usb::FidlRequest>(req_var)->information();
+  if (info.has_value()) {
+    const auto& control = info->control();
+    if (control.has_value()) {
+      const auto& setup = control->setup();
+      if (setup.has_value()) {
+        return setup->w_length();
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace
@@ -538,7 +559,7 @@ void EventRing::SchedulePortStatusChange(uint8_t port_id, bool preempt) {
 zx_status_t EventRing::Ring0Bringup() {
   hci_->WaitForBringup();
   if (!hci_->Running()) {
-    fdf::error("Cannot bring up ring 0: xHCI controller is not running");
+    fdf::info("Cannot bring up ring 0: xHCI controller is not running");
     return ZX_ERR_BAD_STATE;
   }
   fbl::DoublyLinkedList<std::unique_ptr<TRBContext>> stale_tasks;
@@ -1369,25 +1390,42 @@ void EventRing::HandleTransferInterrupt() {
   }
   auto& req_var = *context->request;
 
-  size_t length;
+  // Control Data stage TRBs clamp to setup.w_length (xHCI Section 4.11.2.2), so clamp both the
+  // reported completion length and cache flush window to w_length on EP0.
+  const std::optional<size_t> control_w_length =
+      (endpoint_id == 0) ? GetControlTransferMaxLength(req_var) : std::nullopt;
+  size_t length = 0;
   if (context->short_transfer_len.has_value()) {
     length = context->short_transfer_len.value();
+  } else if (std::holds_alternative<Request>(req_var)) {
+    if (const usb_request_t* req = std::get<Request>(req_var).request()) {
+      length = req->header.length;
+    }
   } else {
-    length = std::holds_alternative<Request>(req_var)
-                 ? std::get<Request>(req_var).request()->header.length
-                 : std::get<usb::FidlRequest>(req_var).length();
+    length = std::get<usb::FidlRequest>(req_var).length();
+  }
+  if (control_w_length.has_value()) {
+    length = std::min(length, *control_w_length);
   }
 
-  if (!hci_->HasCoherentCache()) {
+  if (!hci_->HasCoherentCache() && length > 0) {
     if (std::holds_alternative<Request>(req_var)) {
-      usb_request_t* req = std::get<Request>(req_var).request();
-      usb_request_cache_flush_invalidate(req, 0, req->header.length);
-    } else if (length > 0) {
-      zx_status_t status = std::get<usb::FidlRequest>(req_var).CacheFlushInvalidate(
-          [ep](const auto& vmo_id) { return ep->GetMapped(vmo_id); });
-      if (status != ZX_OK) {
-        fdf::warn("HandleTransferInterrupt CacheFlushInvalidate failed: {}",
-                  zx_status_get_string(status));
+      if (usb_request_t* req = std::get<Request>(req_var).request()) {
+        const size_t flush_length = std::min<size_t>(length, req->header.length);
+        if (flush_length > 0) {
+          usb_request_cache_flush_invalidate(req, 0, flush_length);
+        }
+      }
+    } else {
+      auto& fidl_req = std::get<usb::FidlRequest>(req_var);
+      const size_t flush_length = std::min(length, fidl_req.length());
+      if (flush_length > 0) {
+        zx_status_t status = fidl_req.CacheFlushInvalidate(
+            [ep](const auto& vmo_id) { return ep->GetMapped(vmo_id); }, 0, flush_length);
+        if (status != ZX_OK) {
+          fdf::warn("HandleTransferInterrupt CacheFlushInvalidate failed: {}",
+                    zx_status_get_string(status));
+        }
       }
     }
   }

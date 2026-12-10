@@ -83,7 +83,6 @@ rustc_test(
 fx_unittest_package(
     name = "wlan-telemetry-tests",
     unit_tests = [":wlan-telemetry_test"],
-    visibility = ["//src/connectivity/wlan:__pkg__"],
 )
 
 # Note: due to b/319249805, this may not be named "wlan_metrics_registry"

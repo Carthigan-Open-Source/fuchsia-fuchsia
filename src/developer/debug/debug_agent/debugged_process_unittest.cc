@@ -623,8 +623,8 @@ class DebuggedProcessZirconTest : public debug::TestWithLoop {
     ASSERT_TRUE(process_handle);
 
     zx::process child_process;
-    const zx_status_t dup_status = process_handle->GetNativeHandle().duplicate(
-        ZX_RIGHT_SAME_RIGHTS, &child_process);  // NOLINT(bugprone-signed-bitwise)
+    const zx_status_t dup_status =
+        process_handle->GetNativeHandle().duplicate(ZX_RIGHT_SAME_RIGHTS, &child_process);
     ASSERT_ZX_EQ(dup_status, ZX_OK);
     auto kill_child = fit::defer([&child_process] {
       if (child_process.is_valid()) {

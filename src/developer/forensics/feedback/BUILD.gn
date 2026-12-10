@@ -172,20 +172,6 @@ source_set("namespace_init") {
   ]
 }
 
-# TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/utils/redact:redact migrate
-source_set("redactor_factory") {
-  sources = [
-    "redactor_factory.cc",
-    "redactor_factory.h",
-  ]
-
-  public_deps = [
-    ":config",
-    ":constants",
-    "//src/developer/forensics/utils/redact",
-  ]
-}
-
 # TODO(https://fxbug.dev/568365291): partial migration: kept in GN until //src/developer/forensics/feedback/reboot_log:reboot_log migrate
 source_set("stop_signals") {
   sources = [
@@ -280,6 +266,21 @@ if (is_fuchsia) {
       "//sdk/lib/fit",
       "//sdk/lib/sys/cpp",
       "//src/lib/backoff",
+    ]
+  }
+}
+if (is_fuchsia) {
+  source_set("redactor_factory") {
+    sources = [ "redactor_factory.cc" ]
+    public = [ "redactor_factory.h" ]
+    visibility = [
+      ":*",
+      "//src/developer/forensics/*",
+    ]
+    public_deps = [
+      ":config",
+      ":constants",
+      "//src/developer/forensics/utils/redact",
     ]
   }
 }

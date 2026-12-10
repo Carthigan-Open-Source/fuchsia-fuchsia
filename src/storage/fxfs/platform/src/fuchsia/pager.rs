@@ -17,7 +17,7 @@ use fxfs::range::RangeExt;
 use fxfs::round::{round_down, round_up};
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
+use std::mem::{self, MaybeUninit};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -50,15 +50,7 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
     /// `Pager::watch_for_zero_children` was called. This should only be used when forcibly dropping
     /// the file object. Calls `on_zero_children` if the strong reference was held.
     pub fn stop_watching_for_zero_children(&self) {
-        let mut file = self.file.lock();
-        if let FileHolder::Strong(strong) = &*file {
-            let weak = FileHolder::Weak(Arc::downgrade(&strong));
-            let FileHolder::Strong(strong) = std::mem::replace(&mut *file, weak) else {
-                unreachable!();
-            };
-            STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
-            strong.on_zero_children();
-        }
+        self.file.lock().downgrade_and_notify();
     }
 
     fn receive_pager_packet(&self, contents: PagerPacket) {
@@ -161,12 +153,7 @@ impl<T: PagerBacked> PagerPacketReceiver<T> {
             match strong.vmo().info() {
                 Ok(info) => {
                     if info.num_children == 0 {
-                        let weak = FileHolder::Weak(Arc::downgrade(&strong));
-                        let FileHolder::Strong(strong) = std::mem::replace(&mut *file, weak) else {
-                            unreachable!();
-                        };
-                        STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
-                        strong.on_zero_children();
+                        file.downgrade_and_notify();
                     } else {
                         // There's not much we can do here if this fails, so we panic.
                         watch_for_zero_children(strong.as_ref()).unwrap();
@@ -206,6 +193,20 @@ pub struct Pager {
 enum FileHolder<T> {
     Strong(Arc<T>),
     Weak(Weak<T>),
+}
+
+impl<T: PagerBacked> FileHolder<T> {
+    /// Downgrades `Strong` to `Weak`, updates `STRONG_FILE_REFS`, and calls `on_zero_children`.
+    fn downgrade_and_notify(&mut self) {
+        if let FileHolder::Strong(strong) = &*self {
+            let weak = FileHolder::Weak(Arc::downgrade(strong));
+            let FileHolder::Strong(strong) = mem::replace(self, weak) else {
+                unreachable!();
+            };
+            STRONG_FILE_REFS.fetch_sub(1, Ordering::Relaxed);
+            strong.on_zero_children();
+        }
+    }
 }
 
 /// Pager handles page requests. It is a per-volume object.
@@ -256,9 +257,7 @@ impl Pager {
         initial_size: u64,
         vmo_options: zx::VmoOptions,
     ) -> Result<(zx::Vmo, PagerPacketReceiverRegistration<T>), Error> {
-        let registration = self
-            .executor
-            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) });
+        let registration = self.register_external_vmo(file);
         Ok((
             self.pager.create_vmo(
                 vmo_options,
@@ -268,6 +267,17 @@ impl Pager {
             )?,
             registration,
         ))
+    }
+
+    /// Registers an externally-paged VMO (such as a driver-paged fsverity VMO) with the pager's
+    /// executor port so [`Pager::watch_for_zero_children`] can track child VMO lifetimes via
+    /// `VMO_ZERO_CHILDREN`.
+    pub fn register_external_vmo<T: PagerBacked>(
+        &self,
+        file: Weak<T>,
+    ) -> PagerPacketReceiverRegistration<T> {
+        self.executor
+            .register_receiver(PagerPacketReceiver { file: Mutex::new(FileHolder::Weak(file)) })
     }
 
     /// Starts watching for the `VMO_ZERO_CHILDREN` signal on `file`'s vmo. Returns false if the
@@ -435,11 +445,13 @@ pub trait PagerBacked: FxNode + Sync + Send + Sized + 'static {
     /// The pager backing this VMO.
     fn pager(&self) -> &Pager;
 
-    /// The receiver registration returned from [`Pager::create_vmo`].
+    /// The receiver registration returned from [`Pager::create_vmo`] or
+    /// [`Pager::register_external_vmo`].
     fn pager_packet_receiver_registration(&self) -> &PagerPacketReceiverRegistration<Self>;
 
-    /// The pager backed VMO that this object is handling packets for. The VMO must be created with
-    /// [`Pager::create_vmo`].
+    /// The pager-backed VMO exposed by this object. Created with [`Pager::create_vmo`], or
+    /// registered via [`Pager::register_external_vmo`] for driver-paged [`FxFsVerityFile`]s
+    /// (for which [`Pager`] only watches `VMO_ZERO_CHILDREN`).
     fn vmo(&self) -> &zx::Vmo;
 
     /// Called by the pager when a `ZX_PAGER_VMO_READ` packet is received for the VMO. The
@@ -468,6 +480,12 @@ pub trait PagerBacked: FxNode + Sync + Send + Sized + 'static {
         &self,
         aligned_byte_range: std::ops::Range<u64>,
     ) -> impl Future<Output = Result<buffer::Buffer<'_>, Error>> + Send;
+
+    /// Called by `default_page_in` after `aligned_read` succeeds and immediately before
+    /// `supply_pages`. `read_range` is the readahead-expanded chunk read from storage;
+    /// `fault_range` is the subset within `read_range` originally requested by the kernel
+    /// `ZX_PAGER_VMO_READ` packet.
+    fn on_page_in(&self, _read_range: Range<u64>, _fault_range: Range<u64>) {}
 }
 
 /// A generic page_in implementation that supplies pages using block-aligned reads.
@@ -553,6 +571,7 @@ async fn page_in_chunk<P: PagerBacked>(this: Arc<P>, read_range: PageInRange<P>)
         read_range.len(),
         buffer.len()
     );
+    this.on_page_in(read_range.range(), read_range.fault_range());
     read_range.supply_pages(buffer.allocator().buffer_source().vmo(), buffer.range().start as u64);
 }
 
@@ -682,11 +701,18 @@ impl<T: PagerBacked> PageInRange<T> {
     /// Constructs a new `PageInRange<T>`. `range` must be page aligned.
     pub fn new(range: Range<u64>, file: OpenedNode<T>, epoch_guard: EpochGuard<'static>) -> Self {
         debug_assert!(page_size().is_aligned(&range), "{range:?} is not page aligned",);
+        let fault_range = range.clone();
         Self {
             range,
+            fault_range,
             inner: Some(PagerRangeInner { file, _epoch_guard: Some(epoch_guard) }),
             _request_type: PhantomData,
         }
+    }
+
+    #[inline]
+    pub fn fault_range(&self) -> Range<u64> {
+        self.fault_range.clone()
     }
 
     /// Supplies pages to the kernel for this range. See `zx_pager_supply_pages` for more
@@ -720,8 +746,10 @@ impl<T: PagerBacked> MarkDirtyRange<T> {
     /// Constructs a new `MarkDirtyRange<T>`. `range` must be page aligned.
     pub fn new(range: Range<u64>, file: OpenedNode<T>) -> Self {
         debug_assert!(page_size().is_aligned(&range), "{range:?} is not page aligned");
+        let fault_range = range.clone();
         Self {
             range,
+            fault_range,
             inner: Some(PagerRangeInner { file, _epoch_guard: None }),
             _request_type: PhantomData,
         }
@@ -749,10 +777,27 @@ impl<T: PagerBacked> Clone for PagerRangeInner<T> {
     }
 }
 
+fn intersect_fault_range(fault_range: &Range<u64>, sub_range: &Range<u64>) -> Range<u64> {
+    let start = fault_range.start.clamp(sub_range.start, sub_range.end);
+    let end = fault_range.end.clamp(start, sub_range.end);
+    start..end
+}
+
 /// The requested range from a pager packet. This object ensures that all pager requests receive a
 /// response.
 pub struct PagerRange<T: PagerBacked, U: PagerRequestType> {
+    /// The page-aligned byte range that this request will respond to (via `supply_pages`,
+    /// `dirty_pages`, or `report_failure`). For `PageInRange`, this starts as the kernel's
+    /// requested range and may be split (`split`, `chunks`) or expanded (`expand`) for readahead.
     range: Range<u64>,
+
+    /// The intersection of `range` with the original pre-expansion byte range requested by the
+    /// kernel pager packet. `expand` leaves `fault_range` unchanged while `split` and `chunks`
+    /// intersect it with each sub-range (producing an empty `start..start` range for readahead
+    /// chunks disjoint from the original fault), allowing `on_page_in` to distinguish explicitly
+    /// faulted pages from speculatively read pages. Unused by `MarkDirtyRange`, where `expand` is
+    /// not called and `fault_range` stays equal to `range`.
+    fault_range: Range<u64>,
 
     /// Contains the file and the ref guard. If this is None, then the request is complete.
     inner: Option<PagerRangeInner<T>>,
@@ -771,12 +816,14 @@ impl<T: PagerBacked, U: PagerRequestType> PagerRange<T, U> {
     pub fn split(mut self, split_point: u64) -> (Option<Self>, Option<Self>) {
         let inner = self.inner.take().unwrap();
         let (left, right) = self.range.clone().split(split_point);
-        let right = right.map(|range| Self {
-            range,
-            inner: Some(inner.clone()),
-            _request_type: PhantomData,
+        let right = right.map(|range| {
+            let fault_range = intersect_fault_range(&self.fault_range, &range);
+            Self { range, fault_range, inner: Some(inner.clone()), _request_type: PhantomData }
         });
-        let left = left.map(|range| Self { range, inner: Some(inner), _request_type: PhantomData });
+        let left = left.map(|range| {
+            let fault_range = intersect_fault_range(&self.fault_range, &range);
+            Self { range, fault_range, inner: Some(inner), _request_type: PhantomData }
+        });
         (left, right)
     }
 
@@ -806,6 +853,7 @@ impl<T: PagerBacked, U: PagerRequestType> PagerRange<T, U> {
         PagerRangeChunksIter {
             start: self.range.start,
             end: self.range.end,
+            fault_range: self.fault_range.clone(),
             chunk_size: chunk_size,
             inner: self.inner.take(),
             _request_type: PhantomData,
@@ -878,6 +926,7 @@ impl<T: PagerBacked, U: PagerRequestType> Drop for PagerRange<T, U> {
 pub struct PagerRangeChunksIter<T: PagerBacked, U: PagerRequestType> {
     start: u64,
     end: u64,
+    fault_range: Range<u64>,
     chunk_size: u64,
     /// The file and locks/references that need to survive the request.
     inner: Option<PagerRangeInner<T>>,
@@ -890,8 +939,11 @@ impl<T: PagerBacked, U: PagerRequestType> Iterator for PagerRangeChunksIter<T, U
         if self.start == self.end {
             None
         } else if self.start + self.chunk_size >= self.end {
+            let range = self.start..self.end;
+            let fault_range = intersect_fault_range(&self.fault_range, &range);
             let next = Self::Item {
-                range: self.start..self.end,
+                range,
+                fault_range,
                 inner: self.inner.take(),
                 _request_type: PhantomData,
             };
@@ -899,8 +951,11 @@ impl<T: PagerBacked, U: PagerRequestType> Iterator for PagerRangeChunksIter<T, U
             Some(next)
         } else {
             let next_end = self.start + self.chunk_size;
+            let range = self.start..next_end;
+            let fault_range = intersect_fault_range(&self.fault_range, &range);
             let next = Self::Item {
-                range: self.start..next_end,
+                range,
+                fault_range,
                 inner: self.inner.clone(),
                 _request_type: PhantomData,
             };
@@ -1977,6 +2032,56 @@ mod tests {
                 VmoDirtyRange { offset: page_size(), length: page_size() * 2, options: 1 },
             ]
         );
+
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_page_in_range_split_and_chunks_fault_range() {
+        let scope = ExecutionScope::new();
+        let pager = Arc::new(Pager::new(scope.clone()).unwrap());
+        let page = page_size();
+        let file = MockFile::new_with_size_and_type(pager, page * 8, zx::VmoOptions::empty());
+
+        // Expand around a middle fault range (pages 2..4 -> pages 0..8) and verify both disjoint
+        // prefix/suffix splits and overlapping splits keep `fault_range` clamped inside `range`.
+        let expanded = PageInRange::new(
+            page * 2..page * 4,
+            OpenedNode::new(file.clone()),
+            Epoch::global().guard(),
+        )
+        .expand(0..page * 8);
+        let (left_disjoint, rest) = expanded.split(page);
+        let left_disjoint = left_disjoint.unwrap();
+        assert_eq!(left_disjoint.range(), 0..page);
+        assert!(left_disjoint.fault_range().is_empty());
+        assert!(left_disjoint.fault_range().start >= left_disjoint.start());
+        assert!(left_disjoint.fault_range().end <= left_disjoint.end());
+        left_disjoint.consume();
+
+        let (middle, right_disjoint) = rest.unwrap().split(page * 6);
+        let right_disjoint = right_disjoint.unwrap();
+        assert_eq!(right_disjoint.range(), page * 6..page * 8);
+        assert!(right_disjoint.fault_range().is_empty());
+        assert!(right_disjoint.fault_range().start >= right_disjoint.start());
+        assert!(right_disjoint.fault_range().end <= right_disjoint.end());
+        right_disjoint.consume();
+
+        // Chunk the middle sub-range (pages 1..6) in 2-page steps:
+        // [1..3] overlaps 2..3, [3..5] overlaps 3..4, [5..6] is disjoint after fault_range.
+        let chunks: Vec<_> = middle.unwrap().chunks(page * 2).collect();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].range(), page..page * 3);
+        assert_eq!(chunks[0].fault_range(), page * 2..page * 3);
+        assert_eq!(chunks[1].range(), page * 3..page * 5);
+        assert_eq!(chunks[1].fault_range(), page * 3..page * 4);
+        assert_eq!(chunks[2].range(), page * 5..page * 6);
+        assert!(chunks[2].fault_range().is_empty());
+        assert!(chunks[2].fault_range().start >= chunks[2].start());
+        assert!(chunks[2].fault_range().end <= chunks[2].end());
+        for chunk in chunks {
+            chunk.consume();
+        }
 
         scope.wait().await;
     }

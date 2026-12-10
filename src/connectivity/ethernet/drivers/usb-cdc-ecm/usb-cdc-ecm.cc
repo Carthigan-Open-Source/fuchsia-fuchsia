@@ -15,10 +15,16 @@
 #include <lib/fit/defer.h>
 #include <lib/operation/ethernet.h>
 #include <sys/types.h>
+#include <zircon/assert.h>
 #include <zircon/errors.h>
 #include <zircon/status.h>
+#include <zircon/syscalls.h>
+#include <zircon/time.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <optional>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -38,15 +44,37 @@ namespace {
 // The maximum amount of memory we are willing to allocate to transaction buffers
 constexpr size_t kMaxTxBufferSize = 32768;
 constexpr size_t kMaxRxBufferSize = (1500 * 2048);
+static_assert(kMaxTxBufferSize <= kMaxRxBufferSize);
+// Cap per-endpoint USB request counts so small non-zero MTUs cannot exhaust
+// system VMO handles or VMAR space.
+constexpr size_t kMaxTxRequests = 64;
+constexpr size_t kMaxRxRequests = 2048;
 constexpr uint64_t kEthernetMaxTransmitDelay = 100;
 constexpr uint64_t kEthernetMaxRecvDelay = 100;
 constexpr uint64_t kEthernetTransmitDelay = 10;
 constexpr uint64_t kEthernetRecvDelay = 10;
+static_assert(kEthernetTransmitDelay > 0);
+static_assert(kEthernetRecvDelay > 0);
 constexpr uint64_t kEthernetInitialTransmitDelay = 0;
 constexpr uint64_t kEthernetInitialRecvDelay = 0;
 constexpr uint16_t kEthernetInitialPacketFilter =
     (fdescriptor::kCdcPacketTypeDirected | fdescriptor::kCdcPacketTypeBroadcast |
      fdescriptor::kCdcPacketTypeMulticast);
+
+// Steps |delay_us| up by |step|, saturating at |max|. Returns the new delay if
+// it increased, or std::nullopt if |delay_us| was already at |max|.
+std::optional<uint64_t> IncrementDelayCapped(std::atomic<uint64_t>& delay_us, uint64_t step,
+                                             uint64_t max) {
+  ZX_DEBUG_ASSERT(step > 0);
+  uint64_t delay = delay_us.load(std::memory_order_relaxed);
+  while (delay < max) {
+    const uint64_t next = delay + std::min(step, max - delay);
+    if (delay_us.compare_exchange_weak(delay, next, std::memory_order_relaxed)) {
+      return next;
+    }
+  }
+  return std::nullopt;
+}
 
 }  // namespace
 
@@ -129,10 +157,9 @@ void UsbCdcEcm::UpdateOnlineStatus(bool is_online) {
   }
 
   usb_request_complete_callback_t callback = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
-          },
+      .callback = [](void* ctx, usb_request_t* request) {
+        static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
+      },
       .ctx = this,
   };
 
@@ -418,13 +445,23 @@ zx_status_t UsbCdcEcm::Init() {
     return parser.error_value();
   }
 
+  mtu_ = parser->GetMtu();
+  if (mtu_ == 0) {
+    fdf::error("Invalid MTU of 0");
+    return ZX_ERR_NOT_SUPPORTED;
+  }
+  if (mtu_ > kMaxTxBufferSize) {
+    fdf::error("MTU {} exceeds max TX buffer size {}", mtu_, kMaxTxBufferSize);
+    return ZX_ERR_NO_MEMORY;
+  }
+
   comm_intf_num_ = parser->GetCommInterface().number;
 
   // Initialize context
-  zx_status_t status = usb_.ControlOut(
-      kClassInterfaceOut, fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter),
-      kEthernetInitialPacketFilter, comm_intf_num_, ZX_TIME_INFINITE, nullptr, 0);
-  if (status != ZX_OK) {
+  if (zx_status_t status = usb_.ControlOut(
+          kClassInterfaceOut, fidl::ToUnderlying(fdescriptor::CdcRequest::kSetEthernetPacketFilter),
+          kEthernetInitialPacketFilter, comm_intf_num_, ZX_TIME_INFINITE, nullptr, 0);
+      status != ZX_OK) {
     fdf::error("Failed to set initial packet filter: {}", zx_status_get_string(status));
     return status;
   }
@@ -438,11 +475,10 @@ zx_status_t UsbCdcEcm::Init() {
   EcmInterface default_ifc = parser->GetDefaultInterface();
   EcmInterface data_ifc = parser->GetDataInterface();
 
-  mtu_ = parser->GetMtu();
   mac_addr_ = parser->GetMacAddress();
 
-  rx_endpoint_delay_ = kEthernetInitialRecvDelay;
-  tx_endpoint_delay_ = kEthernetInitialTransmitDelay;
+  rx_endpoint_delay_.store(kEthernetInitialRecvDelay, std::memory_order_relaxed);
+  tx_endpoint_delay_.store(kEthernetInitialTransmitDelay, std::memory_order_relaxed);
 
   // Reset by selecting default interface followed by data interface. We can't start
   // queueing transactions until this is complete.
@@ -451,56 +487,45 @@ zx_status_t UsbCdcEcm::Init() {
 
   // Allocate interrupt transaction buffer
   parent_req_size_ = usb_.GetRequestSize();
-  status = usb::Request<void>::Alloc(&interrupt_request_, int_endpoint_->max_packet_size,
-                                     int_endpoint_->addr, parent_req_size_);
-  if (status != ZX_OK) {
+  if (zx_status_t status =
+          usb::Request<void>::Alloc(&interrupt_request_, int_endpoint_->max_packet_size,
+                                    int_endpoint_->addr, parent_req_size_);
+      status != ZX_OK) {
     return status;
   }
 
-  // Allocate tx transaction buffers
-  uint16_t tx_buf_sz = mtu_;
-  if (tx_buf_sz > kMaxTxBufferSize) {
-    fdf::error("Insufficient space for even a single tx buffer");
-    return status;
-  }
-
+  // Allocate tx and rx transaction buffers.
   fbl::AutoLock lock(&mutex_);
 
-  size_t tx_buf_remain = kMaxTxBufferSize;
-  while (tx_buf_remain >= tx_buf_sz) {
-    std::optional<usb::Request<void>> request;
-    status = usb::Request<void>::Alloc(&request, tx_buf_sz, tx_endpoint_->addr, parent_req_size_);
-    if (status != ZX_OK) {
-      return status;
+  auto allocate_pool = [this](usb::RequestPool<void>& pool, uint8_t ep_addr, size_t max_buffer_size,
+                              size_t max_requests, bool send_zlp) -> zx_status_t {
+    const size_t count = std::min(max_requests, max_buffer_size / mtu_);
+    for (size_t i = 0; i < count; ++i) {
+      std::optional<usb::Request<void>> request;
+      if (zx_status_t status = usb::Request<void>::Alloc(&request, mtu_, ep_addr, parent_req_size_);
+          status != ZX_OK) {
+        return status;
+      }
+      request->request()->direct = true;
+      if (send_zlp) {
+        // As per the CDC-ECM spec, we need to send a zero-length packet to signify the end of
+        // transmission when the endpoint max packet size is a factor of the total transmission size
+        request->request()->header.send_zlp = true;
+      }
+      pool.Add(*std::move(request));
     }
-    request->request()->direct = true;
+    return ZX_OK;
+  };
 
-    // As per the CDC-ECM spec, we need to send a zero-length packet to signify the end of
-    // transmission when the endpoint max packet size is a factor of the total transmission size
-    request->request()->header.send_zlp = true;
-    tx_request_pool_.Add(*std::move(request));
-
-    tx_buf_remain -= tx_buf_sz;
+  if (zx_status_t status = allocate_pool(tx_request_pool_, tx_endpoint_->addr, kMaxTxBufferSize,
+                                         kMaxTxRequests, /*send_zlp=*/true);
+      status != ZX_OK) {
+    return status;
   }
-
-  // Allocate rx transaction buffers
-  uint32_t rx_buf_sz = mtu_;
-  if (rx_buf_sz > kMaxRxBufferSize) {
-    fdf::error("Insufficient space for even a single rx buffer");
-    return ZX_ERR_NO_MEMORY;
-  }
-
-  size_t rx_buf_remain = kMaxRxBufferSize;
-  while (rx_buf_remain >= rx_buf_sz) {
-    std::optional<usb::Request<void>> request;
-    status = usb::Request<void>::Alloc(&request, rx_buf_sz, rx_endpoint_->addr, parent_req_size_);
-    if (status != ZX_OK) {
-      return status;
-    }
-
-    request->request()->direct = true;
-    rx_request_pool_.Add(*std::move(request));
-    rx_buf_remain -= rx_buf_sz;
+  if (zx_status_t status = allocate_pool(rx_request_pool_, rx_endpoint_->addr, kMaxRxBufferSize,
+                                         kMaxRxRequests, /*send_zlp=*/false);
+      status != ZX_OK) {
+    return status;
   }
 
   return ZX_OK;
@@ -594,7 +619,10 @@ zx_status_t UsbCdcEcm::SendLocked(const eth::BorrowedOperation<void>& op) {
     return ZX_ERR_SHOULD_WAIT;
   }
 
-  zx_nanosleep(zx_deadline_after(ZX_USEC(tx_endpoint_delay_)));
+  if (const uint64_t tx_delay_us = tx_endpoint_delay_.load(std::memory_order_relaxed);
+      tx_delay_us > 0) {
+    zx_nanosleep(zx_deadline_after(ZX_USEC(tx_delay_us)));
+  }
 
   request->request()->header.length = op.operation()->data_size;
   ssize_t bytes_copied = request->CopyTo(op.operation()->data_buffer, op.operation()->data_size, 0);
@@ -605,10 +633,9 @@ zx_status_t UsbCdcEcm::SendLocked(const eth::BorrowedOperation<void>& op) {
   }
 
   usb_request_complete_callback_t complete = {
-      .callback =
-          [](void* ctx, usb_request_t* request) {
-            static_cast<UsbCdcEcm*>(ctx)->UsbWriteComplete(request);
-          },
+      .callback = [](void* ctx, usb_request_t* request) {
+        static_cast<UsbCdcEcm*>(ctx)->UsbWriteComplete(request);
+      },
       .ctx = this,
   };
   in_flight_requests_++;
@@ -642,11 +669,14 @@ void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
       }
     }
     if (requeue) {
+      if (const uint64_t rx_delay_us = rx_endpoint_delay_.load(std::memory_order_relaxed);
+          rx_delay_us > 0) {
+        zx_nanosleep(zx_deadline_after(ZX_USEC(rx_delay_us)));
+      }
       usb_request_complete_callback_t complete = {
-          .callback =
-              [](void* ctx, usb_request_t* request) {
-                static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
-              },
+          .callback = [](void* ctx, usb_request_t* request) {
+            static_cast<UsbCdcEcm*>(ctx)->UsbReadComplete(request);
+          },
           .ctx = this,
       };
       // Queued without mutex_ held: the HCI may complete the request inline, re-entering here.
@@ -669,20 +699,22 @@ void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
     return;
   }
 
-  if (request.request()->response.status == ZX_ERR_IO_REFUSED) {
+  if (response_status == ZX_ERR_IO_REFUSED) {
     fdf::debug("Resetting receive endpoint");
     usb_.ResetEndpoint(rx_endpoint_->addr);
     return;
-  } else if (request.request()->response.status == ZX_ERR_IO_INVALID) {
-    if (rx_endpoint_delay_ < kEthernetMaxRecvDelay) {
-      rx_endpoint_delay_ += kEthernetMaxRecvDelay;
+  }
+  if (response_status == ZX_ERR_IO_INVALID) {
+    if (std::optional<uint64_t> new_delay =
+            IncrementDelayCapped(rx_endpoint_delay_, kEthernetRecvDelay, kEthernetMaxRecvDelay)) {
+      fdf::debug("Slowing down RX requests to {} usec", *new_delay);
     }
-    fdf::debug("Slowing down the requests by {} usec. Resetting the recv endpoint",
-               kEthernetRecvDelay);
+    fdf::debug("Resetting receive endpoint");
     usb_.ResetEndpoint(rx_endpoint_->addr);
     return;
-  } else if (request.request()->response.status != ZX_OK) {
-    fdf::warn("USB request status: {}", zx_status_get_string(request.request()->response.status));
+  }
+  if (response_status != ZX_OK) {
+    fdf::warn("USB request status: {}", zx_status_get_string(response_status));
     return;
   }
 
@@ -700,11 +732,6 @@ void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
       ethernet_ifc_recv(&ethernet_ifc_, static_cast<uint8_t*>(read_data), len, 0);
     }
   }
-
-  // Delay before requeueing the request.
-  if (rx_endpoint_delay_) {
-    zx_nanosleep(zx_deadline_after(ZX_USEC(rx_endpoint_delay_)));
-  }
 }
 
 void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
@@ -715,11 +742,11 @@ void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
     usb_.ResetEndpoint(tx_endpoint_->addr);
 
   } else if (request.request()->response.status == ZX_ERR_IO_INVALID) {
-    fdf::debug("Slowing down the requests by {} usec. Resetting the transmit endpoint",
-               kEthernetTransmitDelay);
-    if (tx_endpoint_delay_ < kEthernetMaxTransmitDelay) {
-      tx_endpoint_delay_ += kEthernetTransmitDelay;
+    if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
+            tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
+      fdf::debug("Slowing down TX requests to {} usec", *new_delay);
     }
+    fdf::debug("Resetting transmit endpoint");
     usb_.ResetEndpoint(tx_endpoint_->addr);
   }
 

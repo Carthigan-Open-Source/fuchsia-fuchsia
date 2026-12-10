@@ -7,6 +7,7 @@ import enum
 import logging
 import os
 import platform
+import typing
 
 from honeydew import errors
 from honeydew.auxiliary_devices.usb_power_hub import usb_power_hub
@@ -15,6 +16,37 @@ from honeydew.utils import host_shell
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 DMC_PATH_KEY: str = "DMC_PATH"
+
+_UNSUPPORTED_USB_ROLE_ERROR_MARKERS = (
+    "usb role control is not supported",
+    "unsupported usb role",
+    "code = unimplemented",
+    "unknown command `set-usb-role`",
+)
+
+
+def _dmc_role_arg(role: usb_power_hub.UsbRole) -> str:
+    # Temporary translation to the current `dmc set-usb-role` CLI flags until
+    # dmc adopts the hardware-agnostic role names.
+    match role:
+        case usb_power_hub.UsbRole.OPEN:
+            return "open"
+        case usb_power_hub.UsbRole.DEBUG:
+            return "debug1"
+        case usb_power_hub.UsbRole.HOST:
+            return "host-rd"
+        case usb_power_hub.UsbRole.SINK:
+            return "sink-rp3a"
+        case usb_power_hub.UsbRole.VBUSLESS_SINK:
+            return "vbusless-rp"
+    typing.assert_never(role)
+
+
+def _is_unsupported_usb_role_error(err: errors.HostCmdError) -> bool:
+    err_lower = str(err).lower()
+    return any(
+        marker in err_lower for marker in _UNSUPPORTED_USB_ROLE_ERROR_MARKERS
+    )
 
 
 class UsbPowerState(enum.StrEnum):
@@ -80,6 +112,44 @@ class UsbPowerHubUsingDmc(usb_power_hub.UsbPowerHub):
             )
         )
         _LOGGER.info("Successfully powered on usb for %s...", self._name)
+
+    def set_usb_role(self, role: usb_power_hub.UsbRole) -> None:
+        """Sets the USB role for the Fuchsia device via DMC.
+
+        Args:
+            role: Target USB port role.
+
+        Raises:
+            errors.NotSupportedError: If DMC or the target hub does not support
+                USB role switching or the requested role.
+            UsbPowerHubError: In case of failure.
+        """
+        _LOGGER.info("Setting usb role to %s for %s...", role, self._name)
+        try:
+            host_shell.run(cmd=self._generate_dmc_usb_role_cmd(role=role))
+        except errors.HostCmdError as err:
+            if _is_unsupported_usb_role_error(err):
+                raise errors.NotSupportedError(
+                    f"USB role '{role}' is not supported for "
+                    f"'{self._name}': {err}"
+                ) from err
+            raise usb_power_hub.UsbPowerHubError(err) from err
+        _LOGGER.info(
+            "Successfully set usb role to %s for %s...", role, self._name
+        )
+
+    def _generate_dmc_usb_role_cmd(
+        self, role: usb_power_hub.UsbRole
+    ) -> list[str]:
+        """Generates the DMC `set-usb-role` command for `host_shell.run()`."""
+        return [
+            self._dmc_path,
+            "set-usb-role",
+            "-nodename",
+            self._name,
+            "-role",
+            _dmc_role_arg(role),
+        ]
 
     def _generate_dmc_usb_power_state_cmd(
         self, power_state: UsbPowerState

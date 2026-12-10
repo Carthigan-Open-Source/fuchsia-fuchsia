@@ -90,9 +90,5 @@ if (is_host) {
              "//third_party/rust_crates:camino",
              "//third_party/rust_crates:futures",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

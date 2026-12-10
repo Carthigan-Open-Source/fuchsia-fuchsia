@@ -14,8 +14,9 @@ tests are available and how to rebuild them.
 """
 
 import json
-import typing
+import os
 from dataclasses import dataclass
+from typing import Self
 
 from dataparse import dataparse
 
@@ -123,9 +124,7 @@ class TestEntry:
     needs_package_server: bool | None = None
 
     @classmethod
-    def from_file(
-        cls: typing.Type[typing.Self], file: str
-    ) -> list[typing.Self]:
+    def from_file(cls, file: str | os.PathLike[str]) -> list[Self]:
         """Parse the file at the given path into a list of TestEntry.
 
         This returns a list of entries because the ordering of the
@@ -133,32 +132,36 @@ class TestEntry:
         executed.
 
         Args:
-            file (os.PathLike): Path to the file to parse.
+            file: Path to the file to parse.
 
         Raises:
-            IOError: If reading the file fails.
-            JSONDecodeError: If the file is not valid JSON.
+            OSError: If reading the file fails.
+            json.JSONDecodeError: If the file is not valid JSON.
+            DataParseError: If an entry does not match the expected schema.
             TestFileError: If the tests.json file was found to be invalid.
 
         Returns:
-            list[TestEntry]: List of test entries contained in the file.
+            list[Self]: List of test entries contained in the file.
         """
-        with open(file, "r") as f:
+        with open(file) as f:
             vals = json.load(f)
-            if not isinstance(vals, list):
-                raise TestFileError(
-                    "Expected a list at top-level of tests.json, found "
-                    + str(type(vals))
-                )
-            ret: list[typing.Self] = list(
-                map(TestEntry.from_dict, vals)  # type:ignore
+        if not isinstance(vals, list):
+            raise TestFileError(
+                "Expected a list at top-level of tests.json, found "
+                + str(type(vals))
             )
-            name_path_pairs: typing.Set[typing.Tuple[str, str | None]] = set()
-            for v in ret:
-                if (v.test.name, v.test.path) in name_path_pairs:
-                    raise TestFileError(
-                        f"Expected all names/path pairs to be unique in tests.json, but found {v.test.name} twice for the same path."
-                    )
-                name_path_pairs.add((v.test.name, v.test.path))
+        entries: list[Self] = [
+            # pyrefly: ignore[missing-attribute]
+            cls.from_dict(v)  # type: ignore[attr-defined]
+            for v in vals
+        ]
+        seen_name_paths: set[tuple[str, str | None]] = set()
+        for entry in entries:
+            key = (entry.test.name, entry.test.path)
+            if key in seen_name_paths:
+                raise TestFileError(
+                    f"Expected all names/path pairs to be unique in tests.json, but found {entry.test.name} twice for the same path."
+                )
+            seen_name_paths.add(key)
 
-            return ret
+        return entries

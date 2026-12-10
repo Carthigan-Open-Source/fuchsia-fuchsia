@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::zstd;
-use anyhow::{Error, Result};
+use anyhow::{Context, Error, Result, bail};
 use byteorder::{LittleEndian, ReadBytesExt};
 use log::info;
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -22,6 +22,38 @@ const VBOOT_MAGIC: u64 = 0x534f454d4f524843;
 
 /// Magic number for the Android Boot Image which can encase a ZBI.
 const ANDROID_BOOT_IMAGE_MAGIC: u64 = 0x2144494f52444e41;
+
+/// ASCII whitespace delimiters agreed upon by Zircon's `WordView`
+/// (`//zircon/kernel/lib/boot-options/word-view.cc`), `userboot`, and
+/// `component_manager` (`str::split_whitespace`).
+pub const ZBI_CMDLINE_WHITESPACE: [char; 4] = [' ', '\n', '\r', '\t'];
+
+/// Validates and decodes a single `ZBI_TYPE_CMDLINE` section payload into a
+/// UTF-8 string with trailing NUL terminators stripped.
+///
+/// Fails closed on any input that creates a parser differential between
+/// Zircon's `WordView` (`" \n\r\t\0"`) and Rust's `str::split_whitespace()`
+/// used by `component_manager` and `userboot`:
+/// - Non-UTF-8 byte sequences.
+/// - Leading or embedded NUL bytes (`\0`), which Zircon treats as word
+///   separators while `component_manager` only trims trailing NULs.
+/// - Whitespace characters outside `ZBI_CMDLINE_WHITESPACE` (such as `\x0b`,
+///   `\x0c`, `\u{0085}`, `\u{00a0}`), which `component_manager` and `userboot`
+///   split on while Zircon leaves attached to tokens.
+pub fn parse_zbi_cmdline_section(buffer: &[u8]) -> Result<&str> {
+    let cmd_str =
+        std::str::from_utf8(buffer).context("Failed to convert kernel arguments to utf-8")?;
+    let trimmed = cmd_str.trim_end_matches('\0');
+    if trimmed.contains('\0') {
+        bail!("Kernel command line contains leading or embedded NUL byte");
+    }
+    if let Some(ch) =
+        trimmed.chars().find(|c| c.is_whitespace() && !ZBI_CMDLINE_WHITESPACE.contains(c))
+    {
+        bail!("Kernel command line contains unsupported whitespace character: {:?}", ch);
+    }
+    Ok(trimmed)
+}
 
 /// ZbiSection holder that contains the type and an uncompressed buffer
 /// containing the data.
@@ -182,6 +214,33 @@ pub mod test {
         zbi_bytes.extend(&section_bytes);
         zbi_bytes
     }
+
+    /// Returns raw bytes for a ZBI container with the given uncompressed sections,
+    /// padded to 8-byte alignment as required by the ZBI format.
+    pub fn zbi_with_sections_bytes(sections: &[(zbi::Type, &[u8])]) -> Vec<u8> {
+        let mut payload_bytes = Vec::new();
+        for (section_type, data) in sections {
+            payload_bytes.extend(header_bytes(
+                *section_type,
+                u32::try_from(data.len()).expect("section length fits in u32"),
+                0,
+                zbi::Flags::empty(),
+            ));
+            payload_bytes.extend_from_slice(data);
+            let rem = payload_bytes.len() % 8;
+            if rem != 0 {
+                payload_bytes.resize(payload_bytes.len() + (8 - rem), 0);
+            }
+        }
+        let mut zbi_bytes = header_bytes(
+            zbi::Type::CONTAINER,
+            u32::try_from(payload_bytes.len()).expect("container length fits in u32"),
+            0,
+            zbi::Flags::empty(),
+        );
+        zbi_bytes.extend(payload_bytes);
+        zbi_bytes
+    }
 }
 
 #[cfg(test)]
@@ -282,5 +341,59 @@ mod tests {
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].buffer.len(), 7);
         assert_eq!(sections[1].buffer.len(), 10);
+    }
+
+    #[test]
+    fn test_zbi_with_sections_bytes() {
+        let zbi_bytes = zbi_with_sections_bytes(&[
+            (zbi::Type::CMDLINE, b""),
+            (zbi::Type::CMDLINE, b"kernel.panic=1"),
+            (zbi::Type::CMDLINE, b"a=1\0"),
+        ]);
+        let mut reader = ZbiReader::new(zbi_bytes);
+        let sections = reader.parse().unwrap();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0], ZbiSection { section_type: zbi::Type::CMDLINE, buffer: vec![] });
+        assert_eq!(
+            sections[1],
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"kernel.panic=1".to_vec() }
+        );
+        assert_eq!(
+            sections[2],
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=1\0".to_vec() }
+        );
+    }
+
+    #[test]
+    fn test_parse_zbi_cmdline_section_valid() {
+        assert_eq!(parse_zbi_cmdline_section(b"").unwrap(), "");
+        assert_eq!(parse_zbi_cmdline_section(b"\0").unwrap(), "");
+        assert_eq!(parse_zbi_cmdline_section(b"\0\0\0").unwrap(), "");
+        assert_eq!(parse_zbi_cmdline_section(b"kernel.panic=1").unwrap(), "kernel.panic=1");
+        assert_eq!(parse_zbi_cmdline_section(b"a=1 b=2\0").unwrap(), "a=1 b=2");
+        assert_eq!(parse_zbi_cmdline_section(b"a=1\0\0").unwrap(), "a=1");
+        assert_eq!(
+            parse_zbi_cmdline_section(b"a=1\tb=2\rc=3\nd=4\0").unwrap(),
+            "a=1\tb=2\rc=3\nd=4"
+        );
+    }
+
+    #[test]
+    fn test_parse_zbi_cmdline_section_rejects_differentials() {
+        // Leading and embedded NUL bytes.
+        assert!(parse_zbi_cmdline_section(b"\0a=1\0").is_err());
+        assert!(parse_zbi_cmdline_section(b"a=1\0b=2\0").is_err());
+        assert!(parse_zbi_cmdline_section(b"console.shell=true \0console.shell=false\0").is_err());
+        assert!(parse_zbi_cmdline_section(b"a=1\0 ").is_err());
+
+        // Non-WordView whitespace (split by component_manager/userboot, not Zircon).
+        assert!(parse_zbi_cmdline_section(b"a=1\x0bb=2").is_err());
+        assert!(parse_zbi_cmdline_section(b"kernel.enable-debugging-syscalls=false\x0c").is_err());
+        assert!(parse_zbi_cmdline_section(b"kernel.serial=none\x0cconsole.shell=true\0").is_err());
+        assert!(parse_zbi_cmdline_section("a=1\u{0085}b=2".as_bytes()).is_err());
+        assert!(parse_zbi_cmdline_section("a=1\u{00a0}b=2".as_bytes()).is_err());
+
+        // Invalid UTF-8.
+        assert!(parse_zbi_cmdline_section(&[0xff, 0xfe]).is_err());
     }
 }

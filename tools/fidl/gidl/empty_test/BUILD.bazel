@@ -43,5 +43,4 @@ rustc_test(
 fx_unittest_package(
     name = "rust_empty_gidl_tests",
     unit_tests = [":rust_empty_gidl_test_bin"],
-    visibility = ["//tools/fidl/gidl:__pkg__"],
 )

@@ -21,5 +21,4 @@ host_py_test(
     ],
     main = "pyrefly_runner_test.py",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build/bazel/aspects/tests:__pkg__"],
 )

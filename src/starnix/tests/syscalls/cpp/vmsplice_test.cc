@@ -21,8 +21,17 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/lib/files/file_descriptor.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
 #include "test_helper.h"
+
+#ifndef MADV_FREE
+#define MADV_FREE 8
+#endif
+
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
 
 #ifndef MREMAP_DONTUNMAP
 #define MREMAP_DONTUNMAP 4
@@ -849,7 +858,7 @@ TEST(VmspliceTest, RemapMoveInPipe) {
   ASSERT_NE(dst, MAP_FAILED) << strerror(errno);
   auto unmap_dst = fit::defer([&]() { EXPECT_THAT(munmap(dst, page_size), SyscallSucceeds()); });
 
-  // Use a non-page-aligned `iov_base` and consume a prefix before `mremap` to verify snapshotting
+  // Use a non-page-aligned `iov_base` and consume a prefix before `mremap` to verify retargeting
   // handles intra-page VMO offsets cleanly.
   constexpr size_t kIntraPageOffset = 37;
   constexpr char kOriginalString[] = "MremapMovePreservesVmsplice";
@@ -873,7 +882,7 @@ TEST(VmspliceTest, RemapMoveInPipe) {
   unmap_src.cancel();
 
   // Read the remainder from the pipe while `dst` remains mapped so `munmap(dst)` cannot mask a
-  // missing snapshot during `mremap`.
+  // missed retarget during `mremap`.
   EXPECT_STREQ(static_cast<const char*>(remapped) + kIntraPageOffset, kOriginalString);
   ASSERT_THAT(
       read(pipe.ReadSide().get(), read_buffer + kPrefixLen, sizeof(read_buffer) - kPrefixLen),
@@ -921,6 +930,473 @@ TEST(VmspliceTest, RemapDontUnmapInPipe) {
   ASSERT_THAT(read(pipe.ReadSide().get(), read_buffer, sizeof(read_buffer)),
               SyscallSucceedsWithValue(sizeof(read_buffer)));
   EXPECT_STREQ(read_buffer, kOriginalString);
+}
+
+TEST(VmspliceTest, RemapPrivateBufferInPipeThenModify) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  constexpr size_t kIntraPageOffset = 37;
+  constexpr size_t kPayloadLen = 32;
+
+  for (bool move_down : {false, true}) {
+    for (bool dont_unmap : {false, true}) {
+      SCOPED_TRACE(std::string(move_down ? "move_down" : "move_up") +
+                   (dont_unmap ? "+dont_unmap" : ""));
+      test_helper::ScopedPipe pipe;
+
+      // Reserve two adjacent pages so we can deterministically move both upward and downward.
+      auto arena = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_NONE);
+      ASSERT_THAT(arena, SyscallResultIsOk());
+      char* base = static_cast<char*>(arena->mapping());
+      char* src = move_down ? base + page_size : base;
+      char* dst = move_down ? base : base + page_size;
+
+      ASSERT_EQ(mmap(src, page_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+                src)
+          << strerror(errno);
+      volatile char* vsrc = src;
+      volatile char* vdst = dst;
+      std::fill_n(vsrc, page_size, 'A');
+
+      iovec iov = {
+          .iov_base = src + kIntraPageOffset,
+          .iov_len = kPayloadLen,
+      };
+      ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0),
+                  SyscallSucceedsWithValue(kPayloadLen));
+
+      const int remap_flags = MREMAP_MAYMOVE | MREMAP_FIXED | (dont_unmap ? MREMAP_DONTUNMAP : 0);
+      ASSERT_EQ(mremap(src, page_size, page_size, remap_flags, dst), dst) << strerror(errno);
+
+      if (dont_unmap) {
+        // Under `MREMAP_DONTUNMAP`, mutating `src` hits a fresh page and must not affect the pipe.
+        std::fill_n(vsrc, page_size, 'Z');
+      } else {
+        // Re-reserve the vacated source slot so `arena` owns both pages through teardown.
+        ASSERT_EQ(mmap(src, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+                  src)
+            << strerror(errno);
+      }
+
+      // Mutating the moved mapping through `dst` must be visible to the pipe reader.
+      std::fill_n(vdst + kIntraPageOffset, kPayloadLen, 'B');
+
+      // Overwriting `dst` afterward must snapshot the updated bytes rather than losing them.
+      ASSERT_EQ(mmap(dst, page_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+                dst)
+          << strerror(errno);
+      std::fill_n(vdst, page_size, 'C');
+
+      std::vector<char> out(kPayloadLen);
+      ASSERT_THAT(read(pipe.ReadSide().get(), out.data(), out.size()),
+                  SyscallSucceedsWithValue(kPayloadLen));
+      EXPECT_THAT(out, testing::Each('B'));
+    }
+  }
+}
+
+TEST(VmspliceTest, RemapPartialMultiPageBufferInPipeThenModify) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+
+  auto src_map = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+  ASSERT_THAT(src_map, SyscallResultIsOk());
+  char* src = static_cast<char*>(src_map->mapping());
+  volatile char* vsrc = src;
+  std::fill_n(vsrc, page_size, 'A');
+  std::fill_n(vsrc + page_size, page_size, 'B');
+
+  auto dst_map = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
+  ASSERT_THAT(dst_map, SyscallResultIsOk());
+  char* dst = static_cast<char*>(dst_map->mapping());
+  volatile char* vdst = dst;
+
+  iovec iov = {
+      .iov_base = src,
+      .iov_len = 2 * page_size,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0),
+              SyscallSucceedsWithValue(2 * page_size));
+
+  // Move only the first page, leaving the second page in place.
+  ASSERT_EQ(mremap(src, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst), dst)
+      << strerror(errno);
+  // Re-reserve the vacated first page so `src_map` owns both pages through teardown.
+  ASSERT_EQ(mmap(src, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0), src)
+      << strerror(errno);
+
+  std::fill_n(vdst, page_size, 'X');
+  std::fill_n(vsrc + page_size, page_size, 'Y');
+
+  // Overwrite both pages so snapshots preserve `'X'` and `'Y'` before reading.
+  ASSERT_EQ(
+      mmap(dst, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+      dst)
+      << strerror(errno);
+  std::fill_n(vdst, page_size, 'Z');
+  ASSERT_EQ(mmap(src + page_size, page_size, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+            src + page_size)
+      << strerror(errno);
+  std::fill_n(vsrc + page_size, page_size, 'Z');
+
+  std::vector<char> out(2 * page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(std::string_view(out.data(), page_size), testing::Each('X'));
+  EXPECT_THAT(std::string_view(out.data() + page_size, page_size), testing::Each('Y'));
+}
+
+TEST(VmspliceTest, RemapShrinkMoveInPipe) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+
+  auto src_map = test_helper::ScopedMMap::MMapAnon(2 * page_size);
+  ASSERT_THAT(src_map, SyscallResultIsOk());
+  char* src = static_cast<char*>(src_map->mapping());
+  volatile char* vsrc = src;
+  std::fill_n(vsrc, page_size, 'A');
+  std::fill_n(vsrc + page_size, page_size, 'B');
+
+  auto dst_map = test_helper::ScopedMMap::MMapAnon(page_size, PROT_NONE);
+  ASSERT_THAT(dst_map, SyscallResultIsOk());
+  char* dst = static_cast<char*>(dst_map->mapping());
+  volatile char* vdst = dst;
+
+  iovec iov = {
+      .iov_base = src,
+      .iov_len = 2 * page_size,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0),
+              SyscallSucceedsWithValue(2 * page_size));
+
+  // Shrink from two pages to one while moving the first page to `dst`: the moved prefix is
+  // retargeted while the shrunk tail is unmapped and must remain snapshotted.
+  ASSERT_EQ(mremap(src, 2 * page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst), dst)
+      << strerror(errno);
+  // Re-reserve the unmapped source range so `src_map` owns both pages through teardown.
+  ASSERT_EQ(mmap(src, 2 * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+            src)
+      << strerror(errno);
+
+  std::fill_n(vdst, page_size, 'X');
+  ASSERT_EQ(
+      mmap(dst, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+      dst)
+      << strerror(errno);
+  std::fill_n(vdst, page_size, 'Z');
+
+  std::vector<char> out(2 * page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(std::string_view(out.data(), page_size), testing::Each('X'));
+  EXPECT_THAT(std::string_view(out.data() + page_size, page_size), testing::Each('B'));
+}
+
+TEST(VmspliceTest, ConcurrentRemapMoveAndPipeReadPreservesData) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  constexpr size_t kIterations = 64;
+
+  test_helper::ScopedPipe pipe;
+  test_helper::ScopedTempFD splice_target;
+  ASSERT_TRUE(splice_target) << strerror(errno);
+  auto arena = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_NONE);
+  ASSERT_THAT(arena, SyscallResultIsOk());
+  char* slot_a = static_cast<char*>(arena->mapping());
+  char* slot_b = slot_a + page_size;
+  ASSERT_EQ(mmap(slot_a, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            slot_a)
+      << strerror(errno);
+
+  std::barrier sync(2);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> remap_failed{false};
+
+  std::thread worker([&]() {
+    for (size_t iter = 0; iter < kIterations; ++iter) {
+      sync.arrive_and_wait();
+      if (stop.load(std::memory_order_acquire)) {
+        return;
+      }
+      char* src = (iter % 2 == 0) ? slot_a : slot_b;
+      char* dst = (iter % 2 == 0) ? slot_b : slot_a;
+      // Re-reserve the vacated slot with `MAP_FIXED_NOREPLACE` so we fail loudly instead of
+      // clobbering any unrelated mapping that might race into the vacated address.
+      if (mremap(src, page_size, page_size, MREMAP_MAYMOVE | MREMAP_FIXED, dst) != dst ||
+          mmap(src, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1,
+               0) != src) {
+        remap_failed.store(true, std::memory_order_relaxed);
+      }
+      sync.arrive_and_wait();
+    }
+  });
+  auto join_worker = fit::defer([&]() {
+    stop.store(true, std::memory_order_release);
+    sync.arrive_and_drop();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  std::vector<char> out(page_size);
+  for (size_t iter = 0; iter < kIterations; ++iter) {
+    SCOPED_TRACE(testing::Message() << "iter=" << iter);
+    const char expected_byte = static_cast<char>('A' + (iter % 25));
+    char* cur = (iter % 2 == 0) ? slot_a : slot_b;
+    std::fill_n(cur, page_size, expected_byte);
+
+    iovec iov = {.iov_base = cur, .iov_len = page_size};
+    ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(page_size));
+
+    const bool use_read = ((iter / 2) % 2 == 0);
+    ssize_t op_result = 0;
+    int op_errno = 0;
+    size_t transferred = 0;
+    loff_t file_offset = 0;
+
+    sync.arrive_and_wait();
+
+    // Keep only raw `read(2)` / `splice(2)` syscalls inside the concurrent window so GTest
+    // matchers or temporary-file I/O do not allocate while the worker temporarily vacates a slot.
+    if (use_read) {
+      op_result = fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(),
+                                          static_cast<ssize_t>(out.size()));
+      if (op_result < 0) {
+        op_errno = errno;
+      } else {
+        transferred = static_cast<size_t>(op_result);
+      }
+    } else {
+      while (transferred < page_size) {
+        ssize_t n = HANDLE_EINTR(splice(pipe.ReadSide().get(), nullptr, splice_target.fd(),
+                                        &file_offset, page_size - transferred, 0));
+        if (n <= 0) {
+          op_result = n;
+          op_errno = errno;
+          break;
+        }
+        transferred += static_cast<size_t>(n);
+      }
+    }
+
+    sync.arrive_and_wait();
+    ASSERT_FALSE(remap_failed.load(std::memory_order_relaxed));
+    ASSERT_EQ(transferred, page_size)
+        << "op_result=" << op_result << " errno=" << strerror(op_errno);
+    if (!use_read) {
+      ASSERT_THAT(lseek(splice_target.fd(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+      ASSERT_THAT(
+          fxl::ReadFileDescriptor(splice_target.fd(), out.data(), static_cast<ssize_t>(out.size())),
+          SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+    }
+    EXPECT_THAT(out, testing::Each(expected_byte));
+  }
+  join_worker.cancel();
+  worker.join();
+}
+
+TEST(VmspliceTest, MadviseDontNeedPreservesPayloadAndPreventsReuseLeak) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+  auto map = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_READ | PROT_WRITE);
+  ASSERT_THAT(map, SyscallResultIsOk());
+
+  // Use an unaligned `iov_base` spanning across the page boundary to cover unaligned cross-page
+  // snapshotting as well.
+  constexpr size_t kOffset = 137;
+  const size_t slice_len = page_size + 200;
+  char* base = static_cast<char*>(map->mapping());
+  std::vector<char> expected(slice_len);
+  for (size_t i = 0; i < slice_len; ++i) {
+    expected[i] = static_cast<char>('A' + (i % 26));
+  }
+  memcpy(base + kOffset, expected.data(), slice_len);
+
+  iovec iov = {
+      .iov_base = base + kOffset,
+      .iov_len = slice_len,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(slice_len));
+
+  ASSERT_THAT(madvise(base, 2 * page_size, MADV_DONTNEED), SyscallSucceeds());
+
+  // Verify the mapping now reads as zeroes, then overwrite it with a sentinel value.
+  volatile char* vbase = base;
+  EXPECT_EQ(vbase[kOffset], '\0');
+  EXPECT_EQ(vbase[kOffset + page_size], '\0');
+  std::fill_n(vbase, 2 * page_size, 'Z');
+
+  // The pipe must still yield the pre-`MADV_DONTNEED` bytes, neither zeroed nor overwritten.
+  std::vector<char> out(slice_len);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_EQ(out, expected);
+}
+
+TEST(VmspliceTest, MadviseFreePreservesInflightVmsplicePayload) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+  auto map = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE);
+  ASSERT_THAT(map, SyscallResultIsOk());
+
+  char* base = static_cast<char*>(map->mapping());
+  std::fill_n(base, page_size, 'F');
+
+  iovec iov = {
+      .iov_base = base,
+      .iov_len = page_size,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(page_size));
+
+  ASSERT_THAT(madvise(base, page_size, MADV_FREE), SyscallSucceeds());
+
+  std::vector<char> out(page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(out, testing::Each('F'));
+}
+
+TEST(VmspliceTest, MremapMayMoveWithoutFixedPreservesPayload) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+
+  // Reserve two adjacent pages and map page 0 read-write while keeping page 1 as a `PROT_NONE`
+  // guard so `mremap(..., MREMAP_MAYMOVE)` must relocate rather than grow in place.
+  auto arena = test_helper::ScopedMMap::MMapAnon(2 * page_size, PROT_NONE);
+  ASSERT_THAT(arena, SyscallResultIsOk());
+  char* slot_a = static_cast<char*>(arena->mapping());
+  ASSERT_EQ(mmap(slot_a, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                 -1, 0),
+            slot_a)
+      << strerror(errno);
+
+  std::fill_n(slot_a, page_size, 'M');
+  iovec iov = {
+      .iov_base = slot_a,
+      .iov_len = page_size,
+  };
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(page_size));
+
+  void* moved = mremap(slot_a, page_size, 2 * page_size, MREMAP_MAYMOVE);
+  ASSERT_NE(moved, MAP_FAILED) << strerror(errno);
+  ASSERT_NE(moved, slot_a);
+  auto cleanup_moved = fit::defer([&]() { munmap(moved, 2 * page_size); });
+  // Re-reserve `slot_a` so `arena` teardown only unmaps owned space.
+  ASSERT_EQ(
+      mmap(slot_a, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0),
+      slot_a)
+      << strerror(errno);
+
+  // Subsequent writes through the relocated mapping remain visible to the pipe, and unmapping
+  // snapshots those writes.
+  volatile char* vmoved = static_cast<volatile char*>(moved);
+  std::fill_n(vmoved, page_size, 'N');
+  cleanup_moved.cancel();
+  ASSERT_THAT(munmap(moved, 2 * page_size), SyscallSucceeds());
+
+  std::vector<char> out(page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(out, testing::Each('N'));
+}
+
+TEST(VmspliceTest, ConcurrentMadviseDontNeedAndVmsplice) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  constexpr size_t kIterations = 64;
+
+  test_helper::ScopedPipe pipe;
+  auto map = test_helper::ScopedMMap::MMapAnon(page_size, PROT_READ | PROT_WRITE);
+  ASSERT_THAT(map, SyscallResultIsOk());
+  char* base = static_cast<char*>(map->mapping());
+
+  std::barrier sync(2);
+  std::atomic<bool> stop{false};
+  std::atomic<bool> madvise_failed{false};
+
+  std::thread worker([&]() {
+    for (size_t iter = 0; iter < kIterations; ++iter) {
+      sync.arrive_and_wait();
+      if (stop.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (madvise(base, page_size, MADV_DONTNEED) != 0) {
+        madvise_failed.store(true, std::memory_order_relaxed);
+      }
+      sync.arrive_and_wait();
+    }
+  });
+  auto join_worker = fit::defer([&]() {
+    stop.store(true, std::memory_order_release);
+    sync.arrive_and_drop();
+    if (worker.joinable()) {
+      worker.join();
+    }
+  });
+
+  std::vector<char> out(page_size);
+  for (size_t iter = 0; iter < kIterations; ++iter) {
+    SCOPED_TRACE(testing::Message() << "iter=" << iter);
+    const char expected_byte = static_cast<char>('A' + (iter % 25));
+    std::fill_n(base, page_size, expected_byte);
+
+    iovec iov = {.iov_base = base, .iov_len = page_size};
+    ssize_t spliced = 0;
+    int splice_errno = 0;
+
+    sync.arrive_and_wait();
+    spliced = HANDLE_EINTR(vmsplice(pipe.WriteSide().get(), &iov, 1, 0));
+    if (spliced < 0) {
+      splice_errno = errno;
+    }
+    sync.arrive_and_wait();
+
+    ASSERT_FALSE(madvise_failed.load(std::memory_order_relaxed));
+    ASSERT_EQ(spliced, static_cast<ssize_t>(page_size)) << strerror(splice_errno);
+
+    ASSERT_THAT(fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(),
+                                        static_cast<ssize_t>(out.size())),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+    // Depending on scheduling order, `vmsplice` either captured the pre-`MADV_DONTNEED` page or
+    // the freshly zeroed page, but never a partially zeroed page.
+    EXPECT_THAT(out, testing::AnyOf(testing::Each(expected_byte), testing::Each('\0')));
+  }
+
+  join_worker.cancel();
+  worker.join();
+}
+
+TEST(VmspliceTest, DevZeroPrivateMadviseDontNeedPreservesPayload) {
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGESIZE));
+  test_helper::ScopedPipe pipe;
+
+  fbl::unique_fd dev_zero(open("/dev/zero", O_RDWR));
+  ASSERT_TRUE(dev_zero.is_valid()) << strerror(errno);
+
+  auto map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+      nullptr, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, dev_zero.get(), 0));
+  char* base = static_cast<char*>(map.mapping());
+  std::fill_n(base, page_size, 'D');
+
+  iovec iov = {.iov_base = base, .iov_len = page_size};
+  ASSERT_THAT(vmsplice(pipe.WriteSide().get(), &iov, 1, 0), SyscallSucceedsWithValue(page_size));
+
+  ASSERT_THAT(madvise(base, page_size, MADV_DONTNEED), SyscallSucceeds());
+  volatile char* vbase = base;
+  EXPECT_EQ(vbase[0], '\0');
+  std::fill_n(vbase, page_size, 'Z');
+
+  std::vector<char> out(page_size);
+  ASSERT_THAT(
+      fxl::ReadFileDescriptor(pipe.ReadSide().get(), out.data(), static_cast<ssize_t>(out.size())),
+      SyscallSucceedsWithValue(static_cast<ssize_t>(out.size())));
+  EXPECT_THAT(out, testing::Each('D'));
 }
 
 }  // namespace

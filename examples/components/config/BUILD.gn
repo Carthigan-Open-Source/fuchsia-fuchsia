@@ -13,7 +13,9 @@ group("config") {
   ]
 }
 
+# Intentionally empty: //examples/components:hermetic_tests still references
+# this target in GN while integration tests run via
+# //examples:bazel_target_tests.
 group("hermetic_tests") {
   testonly = true
-  deps = [ "integration_test:hermetic_tests" ]
 }

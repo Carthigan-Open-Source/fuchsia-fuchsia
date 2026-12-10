@@ -34,7 +34,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_package_ota_manifest_generate_test",
     crate = ":ffx_package_ota_manifest_generate",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/assembly/partitions_config",
         "//src/lib/fuchsia",

@@ -154,7 +154,6 @@ zx::result<> UsbVirtualBus::Start(fdf::DriverContext context) {
 
   fdfw::DevfsAddArgs devfs_args{{
       .connector = std::move(connector.value()),
-      .class_name = "usb-virtual-bus",
       .connector_supports = fdfs::ConnectionType::kController,
   }};
 
@@ -300,8 +299,7 @@ void UsbVirtualBus::StartNextPendingOp() {
     }
     SetConnectedState(ConnectedState::kDisconnecting);
     for (auto& ep : eps_) {
-      ep.host_.CommonCancelAll();
-      ep.device_.CommonCancelAll();
+      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
     }
     HciSetDisconnected();
     return;
@@ -588,8 +586,7 @@ void UsbVirtualBus::Disable(fit::callback<void(zx_status_t)> callback) {
   // We want to perform hardware cleanup after the bus has fully disconnected.
   DisconnectInternal([this](zx_status_t status) {
     for (auto& ep : eps_) {
-      ep.host_.CommonCancelAll();
-      ep.device_.CommonCancelAll();
+      ep.Disconnect(ZX_ERR_IO_NOT_PRESENT);
     }
     hci_intf_ = {};
     dci_intf_ = {};

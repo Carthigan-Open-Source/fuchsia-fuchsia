@@ -79,13 +79,16 @@ pub enum InsertionResult<V> {
 /// Each bucket is a linked list to hold the collision chain.
 type Bucket<K, V> = RcuList<Entry<K, V>, CollisionAdapter>;
 
+/// The default [`BuildHasher`] used by [`RcuRawHashMap`].
+pub type DefaultHashBuilder = rapidhash::fast::GlobalState;
+
 /// A hash map that uses read-copy-update (RCU) to manage concurrent accesses.
 ///
-/// By default, this map uses `rapidhash::RapidBuildHasher`, which provides high performance.
+/// By default, this map uses [`DefaultHashBuilder`], which provides high performance.
 /// However, if this map holds keys which may be attacker-controlled, consider using
 /// `std::collections::hash_map::RandomState` instead.
-#[derive(RcuDroppable)]
-pub struct RcuRawHashMap<K, V, S = rapidhash::RapidBuildHasher>
+#[derive(Debug, RcuDroppable)]
+pub struct RcuRawHashMap<K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -104,24 +107,24 @@ where
     hash_builder: S,
 }
 
-impl<K, V> Default for RcuRawHashMap<K, V, rapidhash::RapidBuildHasher>
+impl<K, V> Default for RcuRawHashMap<K, V, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
 {
     fn default() -> Self {
-        Self::with_capacity_and_hasher(0, rapidhash::RapidBuildHasher::default())
+        Self::with_capacity(0)
     }
 }
 
-impl<K, V> RcuRawHashMap<K, V, rapidhash::RapidBuildHasher>
+impl<K, V> RcuRawHashMap<K, V, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
 {
     /// Creates a new hash map with the given capacity.
     pub fn with_capacity(capacity: usize) -> Self {
-        Self::with_capacity_and_hasher(capacity, rapidhash::RapidBuildHasher::default())
+        Self::with_capacity_and_hasher(capacity, DefaultHashBuilder::default())
     }
 }
 
@@ -381,27 +384,10 @@ where
     }
 }
 
-// TODO(https://fxbug.dev/482462174): switch back to #[derive(Debug)]
-impl<K, V, S> std::fmt::Debug for RcuRawHashMap<K, V, S>
-where
-    K: Eq + Hash + Clone + RcuDroppable + Sync + std::fmt::Debug,
-    V: Clone + RcuDroppable + Sync + std::fmt::Debug,
-    S: std::hash::BuildHasher + Send + Sync + 'static,
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RcuRawHashMap")
-            .field("table", &self.table)
-            .field("num_entries", &self.num_entries)
-            .field("insertion_chain", &self.insertion_chain)
-            .field("hash_builder", &std::any::type_name::<S>())
-            .finish_non_exhaustive()
-    }
-}
-
 /// A cursor for traversing and modifying an `RcuRawHashMap`.
 ///
 /// See `RcuRawHashMap::cursor` for more information.
-pub struct RcuRawHashMapCursor<'a, K, V, S = rapidhash::RapidBuildHasher>
+pub struct RcuRawHashMapCursor<'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,

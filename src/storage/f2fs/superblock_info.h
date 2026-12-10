@@ -303,6 +303,16 @@ class SuperblockInfo {
     return zx::ok(LeToCpu(crc));
   }
 
+  // It returns |cp_pack_total_block_count| of |cp_block|. A checkpoint pack has more than two
+  // blocks, and it stays in a segment.
+  zx::result<uint32_t> GetCpPackTotalBlockCount(const Checkpoint &cp_block) const {
+    const uint32_t count = LeToCpu(cp_block.cp_pack_total_block_count);
+    if (count <= 2 || count > blocks_per_seg_) {
+      return zx::error(ZX_ERR_BAD_STATE);
+    }
+    return zx::ok(count);
+  }
+
   uint64_t GetCheckpointVer(bool with_crc = false) const {
     uint64_t version = checkpoint_ver_;
     if (with_crc && TestCpFlags(CpFlag::kCpCrcRecoveryFlag)) {
@@ -380,14 +390,14 @@ class SuperblockInfo {
       return ZX_ERR_BAD_STATE;
     }
 
-    const uint32_t cp_pack_total_block_count = LeToCpu(ckpt.cp_pack_total_block_count);
-    if (cp_pack_total_block_count <= 2 || cp_pack_total_block_count > blocks_per_seg_) {
-      return ZX_ERR_BAD_STATE;
+    zx::result cp_pack_total_block_count = GetCpPackTotalBlockCount(ckpt);
+    if (cp_pack_total_block_count.is_error()) {
+      return cp_pack_total_block_count.error_value();
     }
 
     const uint32_t cp_payload = LeToCpu(sb_->cp_payload);
     const uint32_t cp_pack_start_sum = LeToCpu(ckpt.cp_pack_start_sum);
-    if (cp_pack_start_sum < cp_payload + 1 || cp_pack_start_sum >= cp_pack_total_block_count ||
+    if (cp_pack_start_sum < cp_payload + 1 || cp_pack_start_sum >= *cp_pack_total_block_count ||
         cp_pack_start_sum > blocks_per_seg_ - 1 - kNrCursegType) {
       return ZX_ERR_BAD_STATE;
     }
@@ -400,7 +410,7 @@ class SuperblockInfo {
     const uint32_t min_sum_blocks =
         (has_compact_sum ? 1 : kNrCursegDataType) + (is_umount ? kNrCursegNodeType : 0);
     auto checked_sum_end = safemath::CheckAdd<uint32_t>(cp_pack_start_sum, min_sum_blocks, 1u);
-    if (!checked_sum_end.IsValid() || cp_pack_total_block_count < checked_sum_end.ValueOrDie()) {
+    if (!checked_sum_end.IsValid() || *cp_pack_total_block_count < checked_sum_end.ValueOrDie()) {
       return ZX_ERR_BAD_STATE;
     }
 
@@ -478,21 +488,6 @@ class SuperblockInfo {
 
   mutable std::shared_mutex mutex_;  // for checkpoint data
 };
-
-#if 0  // porting needed
-[[maybe_unused]] static inline void SetAclInode(InodeInfo *fi, umode_t mode) {
-  fi->i_acl_mode = mode;
-  SetInodeFlag(fi, InodeInfoFlag::kAclMode);
-}
-
-[[maybe_unused]] static inline int CondClearInodeFlag(InodeInfo *fi, InodeInfoFlag flag) {
-  if (IsInodeFlagSet(fi, InodeInfoFlag::kAclMode)) {
-    ClearInodeFlag(fi, InodeInfoFlag::kAclMode);
-    return 1;
-  }
-  return 0;
-}
-#endif
 
 }  // namespace f2fs
 

@@ -46,7 +46,6 @@ host_rustc_test(
     crate = ":lib",
     edition = "2024",
     test_data = ["//src/developer/ffx/lib/pkg:empty-repo-keys"],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/assembly/release_info",
         "//src/lib/fuchsia",

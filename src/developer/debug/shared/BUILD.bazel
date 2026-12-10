@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -28,7 +29,7 @@ cc_library(
 
 # Unit tests for this directory. These are intended to be referenced by unit
 # test targets for the consumers of this library.
-cc_library(
+fx_cc_library(
     name = "tests",
     testonly = True,
     srcs = [
@@ -48,9 +49,17 @@ cc_library(
         ":shared",
         "@com_google_googletest//:gtest",
     ],
+    visibility = [
+        "//src/developer/debug/debug_agent:__pkg__",
+        "//src/developer/debug/zxdb:__pkg__",
+    ],
     alwayslink = True,
 )
 
+# Allow GN dependents to #include transitive public_deps headers without
+# declaring direct dependencies on them.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 cc_library(
     name = "shared",
     srcs = [
@@ -131,6 +140,12 @@ cc_library(
             "message_loop_poll.h",
         ],
     }),
+    # event_pair_watcher.h uses an angled workspace-root #include <src/...>.
+    # @bazel2gn:skip
+    copts = ["-I."],
+    implementation_deps = [
+        "//sdk/lib/stdcompat",
+    ],
     visibility = ["//visibility:public"],
     deps = [
         "//sdk/lib/fit-promise",
@@ -138,7 +153,9 @@ cc_library(
         "//src/developer/debug/shared/logging",
         "//src/lib/containers/cpp",
         "//src/lib/fxl",
+        "//src/zircon/lib/zircon",
         "//third_party/re2",
+        "//zircon/system/ulib/fbl",
     ] + select({
         "@platforms//os:fuchsia": [
             "//sdk/lib/async:async-cpp",
@@ -149,7 +166,7 @@ cc_library(
             "//sdk/lib/fit",
             "//zircon/system/ulib/zx",
         ],
-        "//conditions:default": [],
+        "//conditions:default": ["//zircon/system/public"],
     }),
     alwayslink = True,
 )

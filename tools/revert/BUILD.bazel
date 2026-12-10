@@ -22,6 +22,8 @@ rustc_binary_host_tool(
         "src/revert.rs",
         "src/revert/discovery.rs",
         "src/revert/execute.rs",
+        "src/revert/guards.rs",
+        "src/revert/local_scan.rs",
         "src/revert/plan.rs",
         "src/revert/simulate.rs",
         "src/revert/test_util.rs",
@@ -66,5 +68,4 @@ host_py_test(
     data = [":fx_revert"],
     imports = ["."],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

@@ -380,6 +380,9 @@ zx_status_t BlockDevice::AddDevice(uint32_t max_transfer_bytes) {
                       : 0u) |
           (dpo_fua_available_
                ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kFuaSupport)
+               : 0u) |
+          (unmap_command_supported_
+               ? static_cast<uint32_t>(fuchsia_storage_block::wire::DeviceFlag::kTrimSupport)
                : 0u),
       .start_block = 0,
       .block_count = block_count_,

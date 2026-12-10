@@ -72,7 +72,6 @@ host_rustc_test(
         ":clidoc_test_scripts",
         ":clidoc_test_scripts_local",
     ],
-    visibility = ["//tools:__pkg__"],
     deps = [
         "//third_party/rust_crates/vendor:tempfile",
     ],

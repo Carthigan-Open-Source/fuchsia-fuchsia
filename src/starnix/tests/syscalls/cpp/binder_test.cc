@@ -10,7 +10,6 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -21,8 +20,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <format>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -101,11 +102,11 @@ class BinderTest : public ::testing::Test {
     ASSERT_FALSE(temp_dir_.path().empty());
 
     // Listen to uevents during mount.
-    uevent_fd = fbl::unique_fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT));
-    ASSERT_TRUE(uevent_fd) << strerror(errno);
+    uevent_fd_ = fbl::unique_fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_KOBJECT_UEVENT));
+    ASSERT_TRUE(uevent_fd_) << strerror(errno);
 
     int buf_sz = 16 * 1024 * 1024;
-    ASSERT_THAT(setsockopt(uevent_fd.get(), SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz)),
+    ASSERT_THAT(setsockopt(uevent_fd_.get(), SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz)),
                 SyscallSucceeds());
 
     struct sockaddr_nl addr = {
@@ -113,24 +114,44 @@ class BinderTest : public ::testing::Test {
         .nl_pid = 0,
         .nl_groups = 0xffffffff,
     };
-    ASSERT_THAT(bind(uevent_fd.get(), (struct sockaddr*)&addr, sizeof(addr)), SyscallSucceeds());
+    ASSERT_THAT(bind(uevent_fd_.get(), (struct sockaddr*)&addr, sizeof(addr)), SyscallSucceeds());
 
     // Mount sysfs to check for device presence.
     ASSERT_THAT(mkdir(TestPath("sys").c_str(), 0o700), SyscallSucceeds());
-    ASSERT_THAT(mount("sysfs", TestPath("sys").c_str(), "sysfs", 0, nullptr), SyscallSucceeds());
+    sysfs_mount_ = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMount::Mount("sysfs", TestPath("sys"), "sysfs", 0, nullptr));
 
     ASSERT_THAT(mkdir(TestPath("binderfs").c_str(), 0o700), SyscallSucceeds());
-    if (mount("binder", TestPath("binderfs").c_str(), "binder", 0, nullptr) < 0) {
-      ASSERT_EQ(errno, ENODEV);
+    auto binder_mount =
+        test_helper::ScopedMount::Mount("binder", TestPath("binderfs"), "binder", 0, nullptr);
+    if (binder_mount.is_error()) {
+      ASSERT_EQ(binder_mount.error_value(), ENODEV);
       GTEST_SKIP() << "binderfs is not available, skipping test.";
     }
+    binderfs_mount_ = std::move(binder_mount.value());
   }
 
   std::string TestPath(const char* path) const { return temp_dir_.path() + "/" + path; }
 
+  fbl::unique_fd OpenBinder() const { return starnix_binder::OpenBinder(TestPath("binderfs")); }
+
+  fbl::unique_fd OpenBinderControl() const {
+    return fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
+  }
+
+  void ExpectBinderCtlAddFails(std::string_view name, int expected_errno) const {
+    fbl::unique_fd binder_control = OpenBinderControl();
+    ASSERT_TRUE(binder_control) << strerror(errno);
+
+    struct binderfs_device new_device = {};
+    std::ranges::copy(name, new_device.name);
+    EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
+                SyscallFailsWithErrno(expected_errno));
+  }
+
   ::testing::AssertionResult NoUeventReceived() {
     char buffer[4096];
-    ssize_t bytes = recv(uevent_fd.get(), buffer, sizeof(buffer), MSG_DONTWAIT);
+    ssize_t bytes = recv(uevent_fd_.get(), buffer, sizeof(buffer), MSG_DONTWAIT);
     if (bytes != -1) {
       return ::testing::AssertionFailure() << "Received uevent";
     } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -142,22 +163,22 @@ class BinderTest : public ::testing::Test {
 
  private:
   test_helper::ScopedTempDir temp_dir_;
-  fbl::unique_fd uevent_fd;
+  test_helper::ScopedMount sysfs_mount_;
+  test_helper::ScopedMount binderfs_mount_;
+  fbl::unique_fd uevent_fd_;
 };
 
 TEST_F(BinderTest, NoUeventOnMount) { ASSERT_TRUE(NoUeventReceived()); }
 
 TEST_F(BinderTest, SetContextMgrWithNull) {
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   EXPECT_THAT(ioctl(binder.get(), BINDER_SET_CONTEXT_MGR, 0), SyscallSucceeds());
 }
 
 TEST_F(BinderTest, InvalidCommandError) {
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   uint32_t writebuf[1];
@@ -174,8 +195,7 @@ TEST_F(BinderTest, InvalidCommandError) {
 }
 
 TEST_F(BinderTest, ValidThenInvalidCommand) {
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   uint32_t writebuf[2];
@@ -193,8 +213,7 @@ TEST_F(BinderTest, ValidThenInvalidCommand) {
 }
 
 TEST_F(BinderTest, IgnoreAlreadyConsumed) {
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   uint32_t writebuf[2];
@@ -215,8 +234,7 @@ TEST_F(BinderTest, IgnoreAlreadyConsumed) {
 }
 
 TEST_F(BinderTest, BinderControl) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder_control = OpenBinderControl();
   ASSERT_TRUE(binder_control) << strerror(errno);
 
   struct binderfs_device new_device = {};
@@ -256,77 +274,19 @@ TEST_F(BinderTest, BinderControl) {
       SyscallFailsWithErrno(ENOENT));
 }
 
-TEST_F(BinderTest, BinderControlExists) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
+TEST_F(BinderTest, BinderControlExists) { ExpectBinderCtlAddFails("binder", EEXIST); }
 
-  struct binderfs_device new_device = {};
-  std::string kBinderName = "binder";
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EEXIST));
-}
+TEST_F(BinderTest, BinderControlInvalidPathDot) { ExpectBinderCtlAddFails(".", EACCES); }
 
-TEST_F(BinderTest, BinderControlInvalidPathDot) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
+TEST_F(BinderTest, BinderControlInvalidPathDotDot) { ExpectBinderCtlAddFails("..", EACCES); }
 
-  struct binderfs_device new_device = {};
-  std::string kBinderName = ".";
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EACCES));
-}
-
-TEST_F(BinderTest, BinderControlInvalidPathDotDot) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
-
-  struct binderfs_device new_device = {};
-  std::string kBinderName = "..";
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EACCES));
-}
-
-TEST_F(BinderTest, BinderControlInvalidPathEmpty) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
-
-  struct binderfs_device new_device = {};
-  std::string kBinderName;
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EACCES));
-}
+TEST_F(BinderTest, BinderControlInvalidPathEmpty) { ExpectBinderCtlAddFails("", EACCES); }
 
 TEST_F(BinderTest, BinderControlInvalidPathReserved) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
-
-  struct binderfs_device new_device = {};
-  std::string kBinderName = "binder-control";
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EEXIST));
+  ExpectBinderCtlAddFails("binder-control", EEXIST);
 }
 
-TEST_F(BinderTest, BinderControlInvalidPathSlash) {
-  fbl::unique_fd binder_control =
-      fbl::unique_fd(open(TestPath("binderfs/binder-control").c_str(), O_RDWR | O_CLOEXEC));
-  ASSERT_TRUE(binder_control) << strerror(errno);
-
-  struct binderfs_device new_device = {};
-  std::string kBinderName = "my/binder";
-  std::ranges::copy(kBinderName, new_device.name);
-  EXPECT_THAT(ioctl(binder_control.get(), BINDER_CTL_ADD, &new_device),
-              SyscallFailsWithErrno(EACCES));
-}
+TEST_F(BinderTest, BinderControlInvalidPathSlash) { ExpectBinderCtlAddFails("my/binder", EACCES); }
 
 // This test verifies that sending a file descriptor to a process that is in the middle of exiting
 // does not crash the kernel or return a protocol error. Instead, it should fail gracefully,
@@ -419,8 +379,7 @@ TEST_F(BinderTest, SendFdToExitingProcess) {
 // behavior.
 TEST_F(BinderTest, MmapRejectsProtWrite) {
   using namespace starnix_binder;
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   auto mapping = test_helper::ScopedMMap::MMap(nullptr, kBinderMMapSize, PROT_READ | PROT_WRITE,
@@ -431,8 +390,7 @@ TEST_F(BinderTest, MmapRejectsProtWrite) {
 
 TEST_F(BinderTest, MprotectCannotAddWriteToBinder) {
   using namespace starnix_binder;
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   auto mapping = test_helper::ScopedMMap::MMap(nullptr, kBinderMMapSize, PROT_READ, MAP_PRIVATE,
@@ -532,35 +490,25 @@ TEST_F(BinderTest, MremapCannotExpandBinderMapping) {
 TEST_F(BinderTest, BinderObjectCookieMismatch) {
   using namespace starnix_binder;
 
-  auto receiver_ready = test_helper::MakeRendezvous();
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
+  fork_helper.KillChildrenOnDestroy();
 
-  pid_t receiver_pid = fork_helper.RunInForkedProcess([&] {
-    auto fd_and_mapping = OpenBinderAndMap(TestPath("binderfs"));
-    ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_SET_CONTEXT_MGR, 0), SyscallSucceeds());
-    EnterLooper(fd_and_mapping.fd_);
-    receiver_ready.poker.poke();
-    while (true) {
-      std::array<uint32_t, 32> read_buffer = {};
-      struct binder_write_read write_read = {
-          .read_size = sizeof(read_buffer),
-          .read_consumed = 0,
-          .read_buffer = (binder_uintptr_t)read_buffer.data(),
-      };
-      if (ioctl(fd_and_mapping.fd_.get(), BINDER_WRITE_READ, &write_read) < 0) {
-        break;
-      }
-    }
-  });
-
-  receiver_ready.holder.hold();
-
-  auto cleanup_receiver = fit::defer([&] {
-    ASSERT_THAT(kill(receiver_pid, SIGKILL), SyscallSucceeds());
-    fork_helper.ExpectSignal(SIGKILL);
-    ASSERT_TRUE(fork_helper.WaitForChildren());
-  });
+  pid_t receiver_pid =
+      ForkContextManager(fork_helper, TestPath("binderfs"), [](const fbl::unique_fd& binder_fd) {
+        while (true) {
+          std::array<uint32_t, 32> read_buffer = {};
+          struct binder_write_read write_read = {
+              .read_size = sizeof(read_buffer),
+              .read_consumed = 0,
+              .read_buffer = (binder_uintptr_t)read_buffer.data(),
+          };
+          if (ioctl(binder_fd.get(), BINDER_WRITE_READ, &write_read) < 0) {
+            break;
+          }
+        }
+      });
+  ASSERT_GT(receiver_pid, 0);
 
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
   ASSERT_TRUE(binder_and_map.fd_);
@@ -581,68 +529,34 @@ TEST_F(BinderTest, BinderObjectCookieMismatch) {
     binder_size_t offset = 0;
     TransactionWriteBuffer write_buffer = {
         .command = BC_TRANSACTION,
-        .data =
-            {
-                .target = {.handle = kServiceManagerHandle},
-                .cookie = 0,
-                .code = 1,
-                .flags = TF_ONE_WAY,
-                .data_size = sizeof(obj),
-                .offsets_size = sizeof(offset),
-                .data =
-                    {
-                        .ptr =
-                            {
-                                .buffer = (binder_uintptr_t)&obj,
-                                .offsets = (binder_uintptr_t)&offset,
-                            },
-                    },
-            },
+        .data = TransactionDataWithObject(kServiceManagerHandle, TF_ONE_WAY, &obj, &offset),
     };
-    uint32_t read_buf[32] = {};
-    struct binder_write_read bwr = {
-        .write_size = sizeof(write_buffer),
-        .write_buffer = (binder_uintptr_t)&write_buffer,
-        .read_size = sizeof(read_buf),
-        .read_buffer = (binder_uintptr_t)read_buf,
-    };
-    EXPECT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &bwr), SyscallSucceeds());
-    return ParseMessage((binder_uintptr_t)read_buf, bwr.read_consumed);
+    return WriteRead(binder, &write_buffer, sizeof(write_buffer));
   };
 
   // 1. Send first transaction with (binder_ptr, cookie1) to the receiver.
-  ParsedMessage pm1 = send_binder_object(binder_ptr, cookie1);
+  BinderReadResult pm1 = send_binder_object(binder_ptr, cookie1);
 
   // When a new binder object is registered, the driver informs userspace that a reference
   // was acquired (BR_ACQUIRE), followed by transaction completion (BR_TRANSACTION_COMPLETE).
-  if (std::find(pm1.returns_.begin(), pm1.returns_.end(), BR_TRANSACTION_COMPLETE) ==
-      pm1.returns_.end()) {
-    EXPECT_THAT(pm1.returns_, testing::Contains(BR_ACQUIRE));
-    uint32_t read_buf1_comp[32] = {};
-    struct binder_write_read bwr1_comp = {
-        .read_size = sizeof(read_buf1_comp),
-        .read_buffer = (binder_uintptr_t)read_buf1_comp,
-    };
-    ASSERT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &bwr1_comp), SyscallSucceeds());
-    ParsedMessage pm1_comp =
-        ParseMessage((binder_uintptr_t)read_buf1_comp, bwr1_comp.read_consumed);
-    EXPECT_THAT(pm1_comp.returns_, testing::Contains(BR_TRANSACTION_COMPLETE));
-  } else {
-    EXPECT_THAT(pm1.returns_, testing::Contains(BR_TRANSACTION_COMPLETE));
+  if (!pm1.Contains(BR_TRANSACTION_COMPLETE)) {
+    EXPECT_TRUE(pm1.Contains(BR_ACQUIRE));
+    pm1 = ReadUntil(binder, std::move(pm1), BR_TRANSACTION_COMPLETE);
   }
-  EXPECT_THAT(pm1.returns_, testing::Not(testing::Contains(BR_FAILED_REPLY)));
+  EXPECT_TRUE(pm1.Contains(BR_TRANSACTION_COMPLETE));
+  EXPECT_FALSE(pm1.Contains(BR_FAILED_REPLY));
 
   // 2. Send second transaction with the SAME binder_ptr, but DIFFERENT cookie2.
   // This must fail with BR_FAILED_REPLY due to cookie mismatch.
-  ParsedMessage pm2 = send_binder_object(binder_ptr, cookie2);
-  EXPECT_THAT(pm2.returns_, testing::Contains(BR_FAILED_REPLY));
-  EXPECT_THAT(pm2.returns_, testing::Not(testing::Contains(BR_TRANSACTION_COMPLETE)));
+  BinderReadResult pm2 = send_binder_object(binder_ptr, cookie2);
+  EXPECT_TRUE(pm2.Contains(BR_FAILED_REPLY));
+  EXPECT_FALSE(pm2.Contains(BR_TRANSACTION_COMPLETE));
 
   // 3. Send third transaction with the SAME binder_ptr and matching cookie1.
   // This should succeed.
-  ParsedMessage pm3 = send_binder_object(binder_ptr, cookie1);
-  EXPECT_THAT(pm3.returns_, testing::Contains(BR_TRANSACTION_COMPLETE));
-  EXPECT_THAT(pm3.returns_, testing::Not(testing::Contains(BR_FAILED_REPLY)));
+  BinderReadResult pm3 = send_binder_object(binder_ptr, cookie1);
+  EXPECT_TRUE(pm3.Contains(BR_TRANSACTION_COMPLETE));
+  EXPECT_FALSE(pm3.Contains(BR_FAILED_REPLY));
 }
 
 // Only the process that opened a binder FD may mmap it, regardless of whether the mapping is
@@ -653,8 +567,7 @@ TEST_F(BinderTest, CrossProcessMmapFails) {
     SCOPED_TRACE(flags == MAP_PRIVATE ? "MAP_PRIVATE" : "MAP_SHARED");
 
     // Each binder FD can only be mapped once, so open a new one for each mapping type.
-    fbl::unique_fd binder =
-        fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+    fbl::unique_fd binder = OpenBinder();
     ASSERT_TRUE(binder) << strerror(errno);
 
     test_helper::ForkHelper helper;
@@ -677,8 +590,7 @@ TEST_F(BinderTest, CrossProcessMmapFails) {
 // Unlike mmap, ioctls on a binder FD are permitted from processes other than the one that opened
 // it, e.g. after the FD is inherited across fork() or passed to another process.
 TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
-  fbl::unique_fd binder =
-      fbl::unique_fd(open(TestPath("binderfs/binder").c_str(), O_RDWR | O_CLOEXEC));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   test_helper::ForkHelper helper;
@@ -687,100 +599,6 @@ TEST_F(BinderTest, CrossProcessIoctlSucceeds) {
     EXPECT_THAT(ioctl(binder.get(), BINDER_VERSION, &version), SyscallSucceeds());
   });
   ASSERT_TRUE(helper.WaitForChildren());
-}
-
-// The commands returned by binder reads, except BR_NOOP, and the payloads of the returned
-// BR_TRANSACTION and BR_REPLY commands.
-struct BinderReadResult {
-  std::vector<binder_driver_return_protocol> commands;
-  std::vector<binder_transaction_data> transactions;
-
-  bool Contains(binder_driver_return_protocol command) const {
-    return std::ranges::find(commands, command) != commands.end();
-  }
-};
-
-// Writes the `write_size` bytes of `write_buffer` to `binder`, without reading from it.
-void Write(const fbl::unique_fd& binder, const void* write_buffer, size_t write_size) {
-  struct binder_write_read write_read = {
-      .write_size = write_size,
-      .write_consumed = 0,
-      .write_buffer = (binder_uintptr_t)write_buffer,
-  };
-  EXPECT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &write_read), SyscallSucceeds());
-  EXPECT_EQ(write_read.write_consumed, write_size);
-}
-
-// Writes the `write_size` bytes of `write_buffer` to `binder`, and then reads from it, with a
-// single BINDER_WRITE_READ.
-BinderReadResult WriteRead(const fbl::unique_fd& binder, const void* write_buffer,
-                           size_t write_size) {
-  std::array<uint32_t, 32> read_buffer = {};
-  struct binder_write_read write_read = {
-      .write_size = write_size,
-      .write_consumed = 0,
-      .write_buffer = (binder_uintptr_t)write_buffer,
-      .read_size = sizeof(read_buffer),
-      .read_consumed = 0,
-      .read_buffer = (binder_uintptr_t)read_buffer.data(),
-  };
-  EXPECT_THAT(ioctl(binder.get(), BINDER_WRITE_READ, &write_read), SyscallSucceeds());
-
-  BinderReadResult result;
-  const char* const data = reinterpret_cast<const char*>(read_buffer.data());
-  size_t offset = 0;
-  while (offset < write_read.read_consumed) {
-    binder_driver_return_protocol command;
-    memcpy(&command, data + offset, sizeof(command));
-    offset += sizeof(command);
-    if (command == BR_TRANSACTION || command == BR_REPLY) {
-      binder_transaction_data transaction;
-      memcpy(&transaction, data + offset, sizeof(transaction));
-      result.transactions.push_back(transaction);
-    }
-    if (command != BR_NOOP) {
-      result.commands.push_back(command);
-    }
-    // The size of the parameters of a command is encoded in its value.
-    offset += _IOC_SIZE(command);
-  }
-  EXPECT_EQ(offset, write_read.read_consumed) << "binder read buffer did not parse cleanly";
-  return result;
-}
-
-// Reads from `binder` until `command`, or a transaction failure, has been returned. Returns all
-// the commands returned, starting with those of `result`.
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, BinderReadResult result,
-                           binder_driver_return_protocol command) {
-  while (!result.Contains(command) && !result.Contains(BR_DEAD_REPLY) &&
-         !result.Contains(BR_FAILED_REPLY) && !result.Contains(BR_ERROR) &&
-         !testing::Test::HasFailure()) {
-    BinderReadResult next = WriteRead(binder, nullptr, 0);
-    result.commands.insert(result.commands.end(), next.commands.begin(), next.commands.end());
-    result.transactions.insert(result.transactions.end(), next.transactions.begin(),
-                               next.transactions.end());
-  }
-  return result;
-}
-
-BinderReadResult ReadUntil(const fbl::unique_fd& binder, binder_driver_return_protocol command) {
-  return ReadUntil(binder, BinderReadResult(), command);
-}
-
-// Sends a two-way transaction without data to `handle`, and returns the commands read afterwards.
-BinderReadResult SendTwoWayTransaction(const fbl::unique_fd& binder, uint32_t handle) {
-  const starnix_binder::TransactionWriteBuffer transaction = {
-      .command = BC_TRANSACTION,
-      .data = {.target = {.handle = handle}},
-  };
-  return WriteRead(binder, &transaction, sizeof(transaction));
-}
-
-// Replies without data to the transaction being handled by the calling thread, and returns the
-// commands read afterwards.
-BinderReadResult SendEmptyReply(const fbl::unique_fd& binder) {
-  const starnix_binder::ReplyWriteBuffer reply = {.command = BC_REPLY, .data = {}};
-  return WriteRead(binder, &reply, sizeof(reply));
 }
 
 bool HasExtendedErrorFeature(const std::string& binder_dir) {
@@ -801,54 +619,6 @@ void ExpectExtendedError(const fbl::unique_fd& binder, bool has_extended_error,
   ASSERT_THAT(ioctl(binder.get(), kBinderGetExtendedError, &ee), SyscallSucceeds());
   EXPECT_EQ(ee.command, static_cast<__u32>(expected_command));
   EXPECT_EQ(ee.param, expected_param);
-}
-
-// A binder object owned by the calling process.
-constexpr flat_binder_object kLocalObject = {
-    .hdr = {.type = BINDER_TYPE_BINDER},
-    .flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS,
-    .binder = 0x1000,
-    .cookie = 0x2000,
-};
-
-// Returns the data of a transaction to `handle` that only contains `*object`, at offset `*offset`.
-binder_transaction_data TransactionDataWithObject(uint32_t handle, uint32_t flags,
-                                                  const flat_binder_object* object,
-                                                  const binder_size_t* offset) {
-  return {
-      .target = {.handle = handle},
-      .flags = flags,
-      .data_size = sizeof(*object),
-      .offsets_size = sizeof(*offset),
-      .data = {.ptr = {.buffer = (binder_uintptr_t)object, .offsets = (binder_uintptr_t)offset}},
-  };
-}
-
-// Forks a process that becomes the context manager of the binder device in `binder_dir`, and then
-// runs `serve` with its binder fd. Returns the child PID once the context manager has been set.
-pid_t ForkContextManager(test_helper::ForkHelper& fork_helper, const std::string& binder_dir,
-                         fit::function<void(const fbl::unique_fd&)> serve) {
-  auto ready = test_helper::MakeRendezvous();
-  pid_t pid = fork_helper.RunInForkedProcess([&] {
-    auto fd_and_mapping = starnix_binder::OpenBinderAndMap(binder_dir);
-    ASSERT_TRUE(fd_and_mapping.fd_);
-    ASSERT_THAT(fd_and_mapping.mapping_, SyscallResultIsOk());
-    ASSERT_THAT(ioctl(fd_and_mapping.fd_.get(), BINDER_SET_CONTEXT_MGR, 0), SyscallSucceeds());
-    starnix_binder::EnterLooper(fd_and_mapping.fd_);
-    ready.poker.poke();
-    serve(fd_and_mapping.fd_);
-  });
-  // Close the parent's copy of the pipe's write side, so that `hold()` returns if the child exits
-  // without poking.
-  ready.poker = test_helper::Poker();
-  ready.holder.hold();
-  return pid;
-}
-
-// Waits until `fd` is readable, for at most 10 seconds.
-void WaitUntilReadable(const fbl::unique_fd& fd) {
-  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN, .revents = 0};
-  EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 10'000)), SyscallSucceedsWithValue(1));
 }
 
 // A single write/read of a two-way transaction returns both its BR_TRANSACTION_COMPLETE and its
@@ -896,11 +666,12 @@ TEST_F(BinderTest, TransactionCompleteForNestedReplyIsReadAlone) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  // Written to by A once its reply to the nested transaction has returned.
-  test_helper::ScopedPipe nested_reply_sent;
+  // Signaled by A once its reply to the nested transaction has returned.
+  auto nested_reply_sent = test_helper::MakeRendezvous();
 
   // B, the context manager.
   ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+    nested_reply_sent.poker = {};
     // Receive A's transaction, which carries a binder object owned by A.
     BinderReadResult result = ReadUntil(binder, BR_TRANSACTION);
     ASSERT_EQ(result.transactions.size(), 1u);
@@ -918,9 +689,10 @@ TEST_F(BinderTest, TransactionCompleteForNestedReplyIsReadAlone) {
 
     // Only reply to A's transaction once A's reply to the nested transaction has returned. If that
     // reply waited for this one, the wait times out instead of deadlocking, and A reads both.
-    WaitUntilReadable(nested_reply_sent.ReadSide());
+    EXPECT_TRUE(nested_reply_sent.holder.hold(std::chrono::seconds(10)));
     SendEmptyReply(binder);
   });
+  nested_reply_sent.holder = {};
 
   // A.
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
@@ -946,7 +718,7 @@ TEST_F(BinderTest, TransactionCompleteForNestedReplyIsReadAlone) {
   EXPECT_THAT(result.commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
   // Let B reply to A's transaction.
-  ASSERT_THAT(write(nested_reply_sent.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  nested_reply_sent.poker.poke();
   EXPECT_TRUE(ReadUntil(binder, std::move(result), BR_REPLY).Contains(BR_REPLY));
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
@@ -957,14 +729,17 @@ TEST_F(BinderTest, TwoWayTransactionCompleteIsNotOverwrittenByRefcountCommand) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  // Written to once the first read has returned.
-  test_helper::ScopedPipe first_read_done;
+  // Signaled once the first read has returned.
+  auto first_read_done = test_helper::MakeRendezvous();
   ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+    first_read_done.poker = {};
     ASSERT_TRUE(ReadUntil(binder, BR_TRANSACTION).Contains(BR_TRANSACTION));
-    // Only reply once the first read has returned, so that it cannot return the reply.
-    WaitUntilReadable(first_read_done.ReadSide());
+    // Only reply once the first read has returned, so that it cannot return the reply. If that read
+    // waited for this reply, the wait times out instead of deadlocking.
+    EXPECT_TRUE(first_read_done.holder.hold(std::chrono::seconds(10)));
     SendEmptyReply(binder);
   });
+  first_read_done.holder = {};
 
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
   ASSERT_TRUE(binder_and_map.fd_);
@@ -981,12 +756,12 @@ TEST_F(BinderTest, TwoWayTransactionCompleteIsNotOverwrittenByRefcountCommand) {
     TransactionWriteBuffer oneway;
   } write_buffer = {
       .two_way = {.command = BC_TRANSACTION, .data = {.target = {.handle = kServiceManagerHandle}}},
-      .oneway = {.command = BC_TRANSACTION,
-                 .data = TransactionDataWithObject(kServiceManagerHandle, TF_ONE_WAY, &object,
-                                                   &offset)},
+      .oneway = {
+          .command = BC_TRANSACTION,
+          .data = TransactionDataWithObject(kServiceManagerHandle, TF_ONE_WAY, &object, &offset)},
   };
   BinderReadResult result = WriteRead(binder, &write_buffer, sizeof(write_buffer));
-  ASSERT_THAT(write(first_read_done.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  first_read_done.poker.poke();
   result = ReadUntil(binder, std::move(result), BR_REPLY);
 
   // Each transaction has its BR_TRANSACTION_COMPLETE.
@@ -1003,21 +778,26 @@ TEST_F(BinderTest, ReplyToExitedSenderIsCompleted) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  // Written to by the context manager once it has received the transaction.
-  test_helper::ScopedPipe transaction_received;
-  // Written to once the sender of the transaction has exited.
-  test_helper::ScopedPipe sender_exited;
+  // Signaled by the context manager once it has received the transaction.
+  auto transaction_received = test_helper::MakeRendezvous();
+  // Signaled once the sender of the transaction has exited.
+  auto sender_exited = test_helper::MakeRendezvous();
 
   ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+    transaction_received.holder = {};
+    sender_exited.poker = {};
     ASSERT_TRUE(ReadUntil(binder, BR_TRANSACTION).Contains(BR_TRANSACTION));
-    ASSERT_THAT(write(transaction_received.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
-    WaitUntilReadable(sender_exited.ReadSide());
+    transaction_received.poker.poke();
+    sender_exited.holder.hold();
     EXPECT_THAT(SendEmptyReply(binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
   });
+  transaction_received.poker = {};
+  sender_exited.holder = {};
 
   // The sender sends a two-way transaction to the context manager, and exits once the context
   // manager has received it, without waiting for the reply.
   pid_t sender_pid = fork_helper.RunInForkedProcess([&] {
+    sender_exited.poker = {};
     auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
     ASSERT_TRUE(binder_and_map.fd_);
     ASSERT_THAT(binder_and_map.mapping_, SyscallResultIsOk());
@@ -1026,12 +806,13 @@ TEST_F(BinderTest, ReplyToExitedSenderIsCompleted) {
         .data = {.target = {.handle = kServiceManagerHandle}},
     };
     Write(binder_and_map.fd_, &transaction, sizeof(transaction));
-    WaitUntilReadable(transaction_received.ReadSide());
+    transaction_received.holder.hold();
   });
+  transaction_received.holder = {};
   EXPECT_TRUE(fork_helper.WaitForChild(sender_pid).determined_result);
 
   // Let the context manager reply.
-  ASSERT_THAT(write(sender_exited.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  sender_exited.poker.poke();
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
@@ -1039,13 +820,13 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  test_helper::ScopedPipe oneway_received;
-  test_helper::ScopedPipe allow_oneway_free;
-  test_helper::ScopedPipe txn1_buffer_freed;
-  test_helper::ScopedPipe allow_reply_1;
-  test_helper::ScopedPipe txn2_buffer_freed;
-  test_helper::ScopedPipe allow_reply_2;
-  test_helper::ScopedPipe done;
+  auto oneway_received = test_helper::MakeRendezvous();
+  auto allow_oneway_free = test_helper::MakeRendezvous();
+  auto txn1_buffer_freed = test_helper::MakeRendezvous();
+  auto allow_reply_1 = test_helper::MakeRendezvous();
+  auto txn2_buffer_freed = test_helper::MakeRendezvous();
+  auto allow_reply_2 = test_helper::MakeRendezvous();
+  auto done = test_helper::MakeRendezvous();
 
   struct __attribute__((packed)) FreeBufferCmd {
     binder_driver_command_protocol free_cmd = BC_FREE_BUFFER;
@@ -1054,13 +835,21 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
 
   pid_t manager_pid =
       ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+        oneway_received.holder = {};
+        allow_oneway_free.poker = {};
+        txn1_buffer_freed.holder = {};
+        allow_reply_1.poker = {};
+        txn2_buffer_freed.holder = {};
+        allow_reply_2.poker = {};
+        done.poker = {};
+
         // Phase 1: Receive the first of two oneway transactions and hold its buffer before
         // BC_FREE_BUFFER so the second oneway transaction remains queued and unread.
         BinderReadResult oneway1 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway1.transactions.size(), 1u);
-        ASSERT_THAT(write(oneway_received.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+        oneway_received.poker.poke();
 
-        WaitUntilReadable(allow_oneway_free.ReadSide());
+        allow_oneway_free.holder.hold();
         FreeBufferCmd free_oneway1 = {.buffer = oneway1.transactions[0].data.ptr.buffer};
         Write(binder, &free_oneway1, sizeof(free_oneway1));
 
@@ -1076,9 +865,9 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         ASSERT_EQ(txn1.transactions.size(), 1u);
         FreeBufferCmd free_txn1 = {.buffer = txn1.transactions[0].data.ptr.buffer};
         Write(binder, &free_txn1, sizeof(free_txn1));
-        ASSERT_THAT(write(txn1_buffer_freed.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+        txn1_buffer_freed.poker.poke();
 
-        WaitUntilReadable(allow_reply_1.ReadSide());
+        allow_reply_1.holder.hold();
         EXPECT_THAT(SendEmptyReply(binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
         // Phase 3: Receive a second two-way transaction (verifying EINTR rolled back the freeze),
@@ -1087,17 +876,24 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
         ASSERT_EQ(txn2.transactions.size(), 1u);
         FreeBufferCmd free_txn2 = {.buffer = txn2.transactions[0].data.ptr.buffer};
         Write(binder, &free_txn2, sizeof(free_txn2));
-        ASSERT_THAT(write(txn2_buffer_freed.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+        txn2_buffer_freed.poker.poke();
 
-        WaitUntilReadable(allow_reply_2.ReadSide());
+        allow_reply_2.holder.hold();
         EXPECT_THAT(SendEmptyReply(binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
-        WaitUntilReadable(done.ReadSide());
+        done.holder.hold();
         BinderReadResult oneway3 = ReadUntil(binder, BR_TRANSACTION);
         ASSERT_EQ(oneway3.transactions.size(), 1u);
         FreeBufferCmd free_oneway3 = {.buffer = oneway3.transactions[0].data.ptr.buffer};
         Write(binder, &free_oneway3, sizeof(free_oneway3));
       });
+  oneway_received.poker = {};
+  allow_oneway_free.holder = {};
+  txn1_buffer_freed.poker = {};
+  allow_reply_1.holder = {};
+  txn2_buffer_freed.poker = {};
+  allow_reply_2.holder = {};
+  done.holder = {};
 
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
   ASSERT_TRUE(binder_and_map.fd_);
@@ -1108,18 +904,17 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   // active_transactions while the context manager's thread transaction stack is empty.
   const TransactionWriteBuffer oneway_txn = {
       .command = BC_TRANSACTION,
-      .data =
-          {
-              .target = {.handle = kServiceManagerHandle},
-              .flags = TF_ONE_WAY,
-          },
+      .data = {
+          .target = {.handle = kServiceManagerHandle},
+          .flags = TF_ONE_WAY,
+      },
   };
   EXPECT_THAT(WriteRead(binder, &oneway_txn, sizeof(oneway_txn)).commands,
               testing::ElementsAre(BR_TRANSACTION_COMPLETE));
   EXPECT_THAT(WriteRead(binder, &oneway_txn, sizeof(oneway_txn)).commands,
               testing::ElementsAre(BR_TRANSACTION_COMPLETE));
 
-  WaitUntilReadable(oneway_received.ReadSide());
+  oneway_received.holder.hold();
 
   binder_frozen_status_info status = {.pid = static_cast<uint32_t>(manager_pid)};
   ASSERT_THAT(ioctl(binder.get(), BINDER_GET_FROZEN_INFO, &status), SyscallSucceeds());
@@ -1128,7 +923,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
 
   std::thread delayed_oneway_free([&] {
     usleep(50'000);
-    EXPECT_THAT(write(allow_oneway_free.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+    allow_oneway_free.poker.poke();
   });
 
   binder_freeze_info freeze_info = {
@@ -1151,7 +946,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
     EXPECT_TRUE(res.Contains(BR_REPLY));
   });
 
-  WaitUntilReadable(txn1_buffer_freed.ReadSide());
+  txn1_buffer_freed.holder.hold();
 
   // Even after BC_FREE_BUFFER, while the two-way transaction is still on the receiver's thread
   // stack, BINDER_GET_FROZEN_INFO reports bit 1 of sync_recv set on both receiver and sender.
@@ -1226,7 +1021,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   freeze_returned.store(true, std::memory_order_release);
   interrupt_thread.join();
 
-  ASSERT_THAT(write(allow_reply_1.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  allow_reply_1.poker.poke();
   client_thread_1.join();
 
   // Phase 3: Without calling BINDER_FREEZE(enable = 0), start another two-way transaction. Because
@@ -1238,12 +1033,12 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
     EXPECT_TRUE(res.Contains(BR_REPLY));
   });
 
-  WaitUntilReadable(txn2_buffer_freed.ReadSide());
+  txn2_buffer_freed.holder.hold();
 
   // Unblock the context manager's BC_REPLY slightly after starting a blocking BINDER_FREEZE.
   std::thread delayed_reply([&] {
     usleep(50'000);
-    EXPECT_THAT(write(allow_reply_2.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+    allow_reply_2.poker.poke();
   });
 
   freeze_info.timeout_ms = 2000;
@@ -1299,7 +1094,7 @@ TEST_F(BinderTest, FreezeWaitsForPendingTransactions) {
   freeze_info.timeout_ms = 0;
   EXPECT_THAT(ioctl(binder.get(), BINDER_FREEZE, &freeze_info), SyscallFailsWithErrno(EAGAIN));
 
-  ASSERT_THAT(write(done.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  done.poker.poke();
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
@@ -1308,28 +1103,29 @@ TEST_F(BinderTest, FreezeWithMoreThan16BinderFds) {
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
   auto ready = test_helper::MakeRendezvous();
-  test_helper::ScopedPipe done;
+  auto done = test_helper::MakeRendezvous();
 
   pid_t target_pid = fork_helper.RunInForkedProcess([&] {
+    done.poker = {};
     constexpr size_t kBinderFdCount = 20;
     std::vector<fbl::unique_fd> binders;
     binders.reserve(kBinderFdCount);
     for (size_t i = 0; i < kBinderFdCount; ++i) {
-      fbl::unique_fd fd = OpenBinder(TestPath("binderfs"));
+      fbl::unique_fd fd = OpenBinder();
       ASSERT_TRUE(fd) << strerror(errno);
       binders.push_back(std::move(fd));
     }
 
-    done.WriteSide().reset();
     ready.poker.poke();
-    WaitUntilReadable(done.ReadSide());
+    done.holder.hold();
   });
-  ready.poker = test_helper::Poker();
+  ready.poker = {};
+  done.holder = {};
   ready.holder.hold();
   ASSERT_GT(target_pid, 0);
   ASSERT_FALSE(HasFailure());
 
-  fbl::unique_fd binder = OpenBinder(TestPath("binderfs"));
+  fbl::unique_fd binder = OpenBinder();
   ASSERT_TRUE(binder) << strerror(errno);
 
   binder_freeze_info freeze_info = {
@@ -1342,7 +1138,7 @@ TEST_F(BinderTest, FreezeWithMoreThan16BinderFds) {
   freeze_info.enable = 0;
   EXPECT_THAT(ioctl(binder.get(), BINDER_FREEZE, &freeze_info), SyscallSucceeds());
 
-  ASSERT_THAT(write(done.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  done.poker.poke();
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
@@ -1452,11 +1248,13 @@ TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  test_helper::ScopedPipe done_pipe;
+  auto done = test_helper::MakeRendezvous();
 
   ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
-    WaitUntilReadable(done_pipe.ReadSide());
+    done.poker = {};
+    done.holder.hold();
   });
+  done.holder = {};
 
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
   ASSERT_TRUE(binder_and_map.fd_);
@@ -1540,7 +1338,7 @@ TEST_F(BinderTest, ScatterGatherOverlappingAndUnalignedOffsetsRejected) {
     expect_tx_rejected(tx);
   }
 
-  ASSERT_THAT(write(done_pipe.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+  done.poker.poke();
   EXPECT_TRUE(fork_helper.WaitForChildren());
 }
 
@@ -1585,24 +1383,26 @@ TEST_F(BinderTest, DeferredTransactionCompleteDoesNotMakeBinderReadable) {
   using namespace starnix_binder;
   test_helper::ForkHelper fork_helper;
   fork_helper.OnlyWaitForForkedChildren();
-  // Written to by the context manager once it has checked that its binder is not readable.
-  test_helper::ScopedPipe not_readable;
+  // Signaled by the context manager once it has checked that its binder is not readable.
+  auto not_readable = test_helper::MakeRendezvous();
   ForkContextManager(fork_helper, TestPath("binderfs"), [&](const fbl::unique_fd& binder) {
+    not_readable.holder = {};
     ASSERT_TRUE(ReadUntil(binder, BR_TRANSACTION).Contains(BR_TRANSACTION));
     // Reply without reading.
     const ReplyWriteBuffer reply = {.command = BC_REPLY, .data = {.flags = kTfDeferComplete}};
     Write(binder, &reply, sizeof(reply));
     struct pollfd pfd = {.fd = binder.get(), .events = POLLIN, .revents = 0};
     EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
-    ASSERT_THAT(write(not_readable.WriteSide().get(), "", 1), SyscallSucceedsWithValue(1));
+    not_readable.poker.poke();
 
     // The next transaction makes the binder readable, and is read along with the
     // BR_TRANSACTION_COMPLETE.
-    WaitUntilReadable(binder);
+    EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 10'000)), SyscallSucceedsWithValue(1));
     EXPECT_THAT(WriteRead(binder, nullptr, 0).commands,
                 testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_TRANSACTION));
     EXPECT_THAT(SendEmptyReply(binder).commands, testing::ElementsAre(BR_TRANSACTION_COMPLETE));
   });
+  not_readable.poker = {};
 
   auto binder_and_map = OpenBinderAndMap(TestPath("binderfs"));
   ASSERT_TRUE(binder_and_map.fd_);
@@ -1612,7 +1412,7 @@ TEST_F(BinderTest, DeferredTransactionCompleteDoesNotMakeBinderReadable) {
               testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_REPLY));
   // Only send the next transaction once the context manager has checked that its binder is not
   // readable.
-  WaitUntilReadable(not_readable.ReadSide());
+  not_readable.holder.hold();
   EXPECT_THAT(SendTwoWayTransaction(binder, kServiceManagerHandle).commands,
               testing::ElementsAre(BR_TRANSACTION_COMPLETE, BR_REPLY));
   EXPECT_TRUE(fork_helper.WaitForChildren());
@@ -1675,11 +1475,10 @@ TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
           if (tx.code == kMalformedReplyCode) {
             const ReplyWriteBuffer bad_reply = {
                 .command = BC_REPLY,
-                .data =
-                    {
-                        .data_size = 16,
-                        .data = {.ptr = {.buffer = 0, .offsets = 0}},
-                    },
+                .data = {
+                    .data_size = 16,
+                    .data = {.ptr = {.buffer = 0, .offsets = 0}},
+                },
             };
             EXPECT_THAT(WriteRead(cm_binder, &bad_reply, sizeof(bad_reply)).commands,
                         testing::ElementsAre(BR_TRANSACTION_COMPLETE));
@@ -1707,12 +1506,11 @@ TEST_F(BinderTest, TransactionAndReplyErrorsWithContextManager) {
   {
     const TransactionWriteBuffer tx = {
         .command = BC_TRANSACTION,
-        .data =
-            {
-                .target = {.handle = kServiceManagerHandle},
-                .data_size = 16,
-                .data = {.ptr = {.buffer = 0, .offsets = 0}},
-            },
+        .data = {
+            .target = {.handle = kServiceManagerHandle},
+            .data_size = 16,
+            .data = {.ptr = {.buffer = 0, .offsets = 0}},
+        },
     };
     BinderReadResult result = WriteRead(binder, &tx, sizeof(tx));
     EXPECT_THAT(result.commands, testing::ElementsAre(BR_FAILED_REPLY));

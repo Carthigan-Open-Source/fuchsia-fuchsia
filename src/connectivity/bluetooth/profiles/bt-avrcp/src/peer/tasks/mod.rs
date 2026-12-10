@@ -291,8 +291,8 @@ async fn pump_notifications(peer: Arc<RwLock<RemotePeer>>) {
 
     for notif in supported_notifications {
         debug!("creating notification stream for {:?}", notif);
-        let stream = NotificationStream::new(peer.clone(), notif.clone(), 1)
-            .map_ok(move |data| (notif, data));
+        let stream =
+            NotificationStream::new(peer.clone(), notif.clone()).map_ok(move |data| (notif, data));
         notification_streams.push(stream);
     }
 
@@ -308,7 +308,10 @@ async fn pump_notifications(peer: Arc<RwLock<RemotePeer>>) {
             Ok(Ok(false)) => continue,
         }
     }
-    debug!("stopping notifications for {:?}", peer.read().peer_id);
+    let mut peer_guard = peer.write();
+    peer_guard.clear_cached_playback_position();
+    peer_guard.clear_position_change_waker();
+    debug!("stopping notifications for {:?}", peer_guard.peer_id);
 }
 
 /// Starts a task to poll notifications on the remote peer. Aborted when the peer connection is

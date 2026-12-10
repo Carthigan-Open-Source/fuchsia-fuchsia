@@ -38,7 +38,8 @@ use netstack3_ip::marker::OptionDelegationMarker;
 use netstack3_ip::socket::{
     DefaultIpSocketOptions, DelegatedRouteResolutionOptions, DelegatedSendOptions,
     DeviceIpSocketHandler, IpSockCreationError, IpSockDefinition, IpSockSendError, IpSocketArgs,
-    IpSocketHandler, MmsError, RouteResolutionOptions, SendOptions, TransportGsoInfo,
+    IpSocketCreator, IpSocketHandler, MmsError, RouteResolutionOptions, SendOptions,
+    TransportGsoInfo,
 };
 use netstack3_ip::testutil::IpCounterExpectations;
 use netstack3_ip::{
@@ -330,7 +331,7 @@ fn test_new<I: IpSocketIpExt + IpExt>(test_case: NewSocketTestCase) {
         proto,
     };
 
-    let res = IpSocketHandler::<I, _>::new_ip_socket(
+    let res = IpSocketCreator::<I, _>::new_ip_socket(
         &mut core_ctx.context(),
         bindings_ctx,
         IpSocketArgs {
@@ -401,7 +402,7 @@ fn test_send_local<I: IpSocketIpExt + IpExt>(
         AddressType::Unroutable => panic!("to_addr_type cannot be unroutable"),
     };
 
-    let sock = IpSocketHandler::<I, _>::new_ip_socket(
+    let sock = IpSocketCreator::<I, _>::new_ip_socket(
         &mut core_ctx.context(),
         bindings_ctx,
         IpSocketArgs {
@@ -481,7 +482,7 @@ fn test_send<I: IpSocketIpExt + IpExt>() {
     let (FakeCtx { core_ctx, mut bindings_ctx }, device_ids) =
         FakeCtxBuilder::with_addrs(cfg).build();
     // Create a normal, routable socket.
-    let sock = IpSocketHandler::<I, _>::new_ip_socket(
+    let sock = IpSocketCreator::<I, _>::new_ip_socket(
         &mut core_ctx.context(),
         &mut bindings_ctx,
         IpSocketArgs {
@@ -598,7 +599,7 @@ fn test_send_gso_reserves_ipv4_ids() {
     let TestAddrs::<_> { local_mac: _, remote_mac: _, local_ip, remote_ip, subnet: _ } = cfg;
     let (FakeCtx { core_ctx, mut bindings_ctx }, _device_ids) =
         FakeCtxBuilder::with_addrs(cfg).build();
-    let sock = IpSocketHandler::<Ipv4, _>::new_ip_socket(
+    let sock = IpSocketCreator::<Ipv4, _>::new_ip_socket(
         &mut core_ctx.context(),
         &mut bindings_ctx,
         IpSocketArgs {
@@ -717,7 +718,7 @@ fn test_send_hop_limits<I: IpSocketIpExt + IpExt>() {
 
     let (mut core_ctx, bindings_ctx) = ctx.contexts();
     let mut send_to = |destination_ip| {
-        let sock = IpSocketHandler::<I, _>::new_ip_socket(
+        let sock = IpSocketCreator::<I, _>::new_ip_socket(
             &mut core_ctx,
             bindings_ctx,
             IpSocketArgs {
@@ -801,7 +802,7 @@ fn get_mms_device_removed<I: IpSocketIpExt + IpExt>(remove_device: bool) {
         .unwrap();
 
     let (mut core_ctx, bindings_ctx) = ctx.contexts();
-    let ip_sock = IpSocketHandler::<I, _>::new_ip_socket(
+    let ip_sock = IpSocketCreator::<I, _>::new_ip_socket(
         &mut core_ctx,
         bindings_ctx,
         IpSocketArgs {

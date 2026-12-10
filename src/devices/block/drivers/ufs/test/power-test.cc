@@ -253,6 +253,9 @@ TEST_F(PowerTest, PowerSuspendResume) {
   ASSERT_FALSE(dut_->IsResumed());
   UfsPowerMode power_mode = UfsPowerMode::kSleep;
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), power_mode);
+  // UFS 4.0 Table 14.28 defines UFS-Sleep as 0x22 (0x21 is Reserved).
+  EXPECT_EQ(std::to_underlying(dut_->GetDeviceManager().GetCurrentPowerMode()), 0x22u);
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x22u);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerCondition(),
             GetPowerModeInfo(power_mode).power_condition);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(),
@@ -271,6 +274,13 @@ TEST_F(PowerTest, PowerSuspendResume) {
       ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_TRUE(power_suspended->value());
+
+  const auto* attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  const auto* b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x22u);
 
   // 2. Issue request while power is suspended.
   awake_complete.Reset();
@@ -381,6 +391,13 @@ TEST_F(PowerTest, PowerSuspendResume) {
   power_suspended = ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_FALSE(power_suspended->value());
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x11u);
+  attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x11u);
 
   // 4. Trigger power level change to kPowerLevelOff.
   sleep_complete.Reset();
@@ -457,6 +474,9 @@ TEST_F(PowerTest, BackgroundOperations) {
   ASSERT_FALSE(dut_->IsResumed());
   UfsPowerMode power_mode = UfsPowerMode::kSleep;
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), power_mode);
+  // UFS 4.0 Table 14.28 defines UFS-Sleep as 0x22 (0x21 is Reserved).
+  EXPECT_EQ(std::to_underlying(dut_->GetDeviceManager().GetCurrentPowerMode()), 0x22u);
+  EXPECT_EQ(mock_device_.GetAttribute(Attributes::bCurrentPowerMode), 0x22u);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerCondition(),
             GetPowerModeInfo(power_mode).power_condition);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(),
@@ -475,6 +495,13 @@ TEST_F(PowerTest, BackgroundOperations) {
       ufs->node().get_property<inspect::BoolPropertyValue>("power_suspended");
   ASSERT_NE(power_suspended, nullptr);
   EXPECT_TRUE(power_suspended->value());
+
+  const auto* attributes = hierarchy.value().GetByPath({"ufs", "controller", "attributes"});
+  ASSERT_NE(attributes, nullptr);
+  const auto* b_current_power_mode =
+      attributes->node().get_property<inspect::UintPropertyValue>("bCurrentPowerMode");
+  ASSERT_NE(b_current_power_mode, nullptr);
+  EXPECT_EQ(b_current_power_mode->value(), 0x22u);
 
   const auto* bkop_node = ufs->GetByPath({"controller"})->GetByPath({"background_operations"});
   const auto* is_background_op_enabled =
@@ -516,7 +543,25 @@ TEST_F(PowerTest, BackgroundOperations) {
 
   // 3. Background operations change from disabled to enabled when an Urgent Background Operation
   // Exception Event occurs.
+  static_assert([] {
+    ExceptionEventControl c;
+    return c.value;
+  }() == 0);
+  static_assert([] {
+    ExceptionEventStatus s;
+    return s.value;
+  }() == 0);
+  static_assert([] {
+    ExtendedUfsFeaturesSupport f;
+    return f.value;
+  }() == 0);
   ASSERT_OK(DisableBackgroundOp());
+  {
+    ExceptionEventControl expected_ee_control{};
+    expected_ee_control.set_urgent_bkops_en(true);
+    EXPECT_EQ(mock_device_.GetAttribute(Attributes::wExceptionEventControl),
+              expected_ee_control.value);
+  }
 
   hierarchy = fpromise::run_single_threaded(inspect::ReadFromInspector(dut_->inspect()));
   ASSERT_TRUE(hierarchy.is_ok());
@@ -698,7 +743,15 @@ TEST_F(PowerTest, PowerDownSuspendResume) {
     return Ufs::NotifyEventCallback(event, data);
   });
 
-  // 2. Wake up the driver from PowerDown; verify full controller + link reinitialization.
+  // 2. Wake up the driver from PowerDown; verify full controller + link reinitialization and that
+  //    a latched fatal controller fault is cleared by the controller reset.
+  dut_->RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
+  driver_test().runtime().RunUntilIdle();
+  {
+    auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_NE(FindHealthCondition(result.value(), kReasonDeviceFatalError), nullptr);
+  }
   libsync::Completion resume_reply;
   driver_test().RunInEnvironmentTypeContext([&](Environment& env) {
     env.power_broker()
@@ -711,6 +764,12 @@ TEST_F(PowerTest, PowerDownSuspendResume) {
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&]() { resume_reply.Wait(); }));
 
   ASSERT_TRUE(dut_->IsResumed());
+  driver_test().runtime().RunUntilIdle();
+  {
+    auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_EQ(FindHealthCondition(result.value(), kReasonDeviceFatalError), nullptr);
+  }
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentPowerCondition(), scsi::PowerCondition::kActive);
   ASSERT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kActive);
@@ -853,6 +912,24 @@ TEST_F(PowerTest, PowerDownResumeRetriesAfterReinitFailure) {
     EXPECT_GE(resume_failures->value(), 1u);
   }
 
+  // The failed resume stays latched as a single UFS_RESUME_FAILED episode across background
+  // retries while resume_failure_count tracks total retry attempts.
+  EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync([&] {
+    const zx::time deadline = zx::deadline_after(zx::sec(10));
+    while (dut_->resume_failure_count() < 2 && zx::clock::get_monotonic() < deadline) {
+      zx::nanosleep(zx::deadline_after(zx::msec(20)));
+    }
+  }));
+  ASSERT_GE(dut_->resume_failure_count(), 2u);
+  {
+    auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(result.is_ok());
+    auto cond = FindHealthCondition(result.value(), kReasonResumeFailed);
+    ASSERT_NE(cond, nullptr);
+    EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+    EXPECT_EQ(cond->occurrence_count(), 1u);
+  }
+
   // 2. Clear the fault: the next background retry starts over from kPreResume, succeeds, and only
   //    then is the SetLevel answered.
   fail_reinit.store(false);
@@ -865,6 +942,12 @@ TEST_F(PowerTest, PowerDownResumeRetriesAfterReinitFailure) {
   EXPECT_TRUE(HostControllerEnableReg::Get()
                   .ReadFrom(mock_device_.GetRegisters())
                   .host_controller_enable());
+  // The successful retry cleared the latched resume failure.
+  {
+    auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(result.is_ok());
+    EXPECT_TRUE(!result.value().conditions().has_value() || result.value().conditions()->empty());
+  }
 
   mock_device_.GetUicCmdProcessor().Reset();
 }
@@ -2005,6 +2088,29 @@ TEST_F(PowerTest, IsrHibernateStatusAndFatalErrorCounts) {
       .WriteTo(mock_device_.GetRegisters());
   mock_device_.TriggerInterrupt();
   WaitForInspectUint("fatal_error_count", 7u);
+  driver_test().runtime().RunUntilIdle();
+
+  // Verify the real ISR path latched all 5 fatal error HealthConditions before clearing W1C bits,
+  // and fatal_error_count diagnostic matches Inspect (7 total including ULLS).
+  auto health_result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(health_result.is_ok());
+  ASSERT_TRUE(health_result.value().conditions().has_value());
+  ASSERT_EQ(health_result.value().conditions()->size(), 5u);
+  for (const auto& cond : *health_result.value().conditions()) {
+    EXPECT_EQ(cond.status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+    if (cond.reason_code() == kReasonDeviceFatalError ||
+        cond.reason_code() == kReasonControllerFatalError) {
+      EXPECT_EQ(cond.occurrence_count(), 2u);
+    } else if (cond.reason_code() == kReasonUicLinkLostFatalError ||
+               cond.reason_code() == kReasonBusFatalError ||
+               cond.reason_code() == kReasonCryptoFatalError) {
+      EXPECT_EQ(cond.occurrence_count(), 1u);
+    } else {
+      ADD_FAILURE() << "Unexpected reason_code: " << cond.reason_code().value_or("<none>");
+    }
+  }
+  EXPECT_EQ(GetHealthDiagUint(health_result.value(), kDiagFatalErrorCount), 7u);
+
   auto is_after = InterruptStatusReg::Get().ReadFrom(mock_device_.GetRegisters());
   EXPECT_FALSE(is_after.device_fatal_error_status());
   EXPECT_FALSE(is_after.host_controller_fatal_error_status());
@@ -2189,6 +2295,9 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   const uint64_t suspend_entry_ms = residency.last_entry_timestamp_ms();
   EXPECT_GE(suspend_entry_ms, second_entry_ms);
 
+  dut_->RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
+  driver_test().runtime().RunUntilIdle();
+
   first_exit_failed.Reset();
   fail_hibern8_exit.store(true);
   std::shared_ptr<libsync::Completion> resume_replied = SetPowerLevelAsync(Ufs::kPowerLevelOn);
@@ -2203,6 +2312,13 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(true, &residency));
   EXPECT_EQ(residency.entry_count(), 3u);
   EXPECT_EQ(residency.last_entry_timestamp_ms(), suspend_entry_ms);
+  driver_test().runtime().RunUntilIdle();
+  {
+    auto health = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(health.is_ok());
+    EXPECT_NE(FindHealthCondition(health.value(), kReasonResumeFailed), nullptr);
+    EXPECT_NE(FindHealthCondition(health.value(), kReasonDeviceFatalError), nullptr);
+  }
 
   EXPECT_OK(driver_test().RunOnBackgroundDispatcherSync(
       [&] { EXPECT_OK(resume_replied->Wait(kResumeRetryMaxDelay + zx::sec(10))); }));
@@ -2212,6 +2328,17 @@ TEST_F(PowerTest, SoftwareHibernateFailureRollbackAndRetry) {
   EXPECT_TRUE(dut_->IsResumed());
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentPowerMode(), UfsPowerMode::kActive);
   EXPECT_EQ(dut_->GetDeviceManager().GetCurrentLinkState(), LinkState::kActive);
+  // Resuming from kSleep clears UFS_RESUME_FAILED, while a latched fatal hardware fault remains
+  // until a full controller re-initialization.
+  driver_test().runtime().RunUntilIdle();
+  {
+    auto health = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+    ASSERT_TRUE(health.is_ok());
+    EXPECT_EQ(FindHealthCondition(health.value(), kReasonResumeFailed), nullptr);
+    EXPECT_NE(FindHealthCondition(health.value(), kReasonDeviceFatalError), nullptr);
+  }
+  ClearControllerFaults();
+  driver_test().runtime().RunUntilIdle();
   EXPECT_OK(dut_->TestUnitReady(0, 0));
   // The retried resume ends the suspend's Hibern8 period.
   ASSERT_NO_FATAL_FAILURE(ExpectHibernatePeriodInProgress(false, &residency));

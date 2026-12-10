@@ -8,13 +8,17 @@
 #include <lib/zx/handle.h>
 #include <lib/zx/result.h>
 #include <lib/zx/socket.h>
+#include <zircon/syscalls-next.h>
+#include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/object.h>
 #include <zircon/types.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <span>
+#include <unordered_map>
 
 namespace debug_agent {
 
@@ -50,15 +54,41 @@ AspaceLayout ClassifyAspaces(std::span<const zx_info_maps_t> maps);
 // job archive.
 bool IsSharedChildMapping(const zx_info_maps_t& mapping, const AspaceLayout& layout);
 
-// Returns whether a core holds the bytes of a writable mapping.
+// Thread stack pointers (and arm64 x18 shadow call stack pointers) used by the segment pruner to
+// keep live stacks and skip shadow call stack mappings.
+struct ThreadPointers {
+  std::set<uint64_t> stack_pointers;
+  std::set<uint64_t> scs_pointers;
+};
+
+// Scans ZX_INFO_PROCESS_MAPS entries for Starnix "restricted_state_vmo:<tid>" mappings and returns
+// a map from thread KOID to the mapping's base address.
+std::unordered_map<zx_koid_t, uint64_t> ExtractRestrictedStateAddrs(
+    std::span<const zx_info_maps_t> maps);
+
+// Extracts the stack pointer from general or restricted-mode registers (handling AArch32 on arm64).
+uint64_t GetStackPointer(const zx_thread_state_general_regs_t& regs);
+uint64_t GetStackPointer(const zx_restricted_state_t& state);
+
+// Returns whether |mapping| is a relocated read-only (RELRO) segment protected read-only by the
+// dynamic linker after runtime relocations. These hold vtables and cannot be reconstructed from
+// the unrelocated ELF file on disk.
+bool IsRelroMapping(const zx_info_maps_t& mapping);
+
+// Returns whether a core holds the bytes of a writable (or RELRO) mapping.
+// - Sanitizer shadow VMOs ("asan-shadow", "hwasan-shadow") are left out.
 // - A kSharedChild leaves out its shared address space (via IsSharedChildMapping).
 // - A mapping without populated pages has nothing to dump and avoids faulting in pages from a
 //   suspended userpager.
 // - Physical VMOs and non-cached VMOs are left out to avoid reading device memory.
 // - A mapping of a pager-backed VMO itself (not a copy-on-write clone of it) holds file contents
 //   and is left out to avoid faulting in from a suspended userpager.
+// - Mappings holding a thread SP are kept, mappings holding an arm64 x18 shadow call stack
+//   pointer are left out, and for non-owner processes sparse mappings whose unpopulated bytes
+//   exceed the 16 MiB cap are left out.
 bool ShouldDumpWritableMapping(const zx_info_maps_t& mapping, const zx_info_vmo_t& vmo,
-                               const AspaceLayout& layout);
+                               const AspaceLayout& layout, const ThreadPointers& pointers = {},
+                               std::optional<uint64_t> segment_filesz = std::nullopt);
 
 // Finds the process that owns the shared address space among the processes of one job.
 // Returns std::nullopt when no process in the job takes part in a shared address space.

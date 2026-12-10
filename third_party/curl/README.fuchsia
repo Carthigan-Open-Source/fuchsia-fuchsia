@@ -2,8 +2,8 @@ Name: curl
 URL: https://github.com/curl/curl
 Original URL: https://curl.haxx.se/
 CPEPrefix: cpe:/a:haxx:curl
-Version: 8.23.0
-Revision: 3163ec065643ba20709f190111f42c3e1fe95273
+Version: 8.24.0
+Revision: e84766b621302deca6061aa5687a24e73bfaabbe
 Security Critical: yes
 
 License: BSD-3-Clause, BSD-4-Clause-UC, ISC, curl
@@ -13,7 +13,7 @@ Generated Notice File: NOTICE.fuchsia
 Description:
   Curl is a command-line tool for transferring data specified with URL
   syntax.
-  Revision is from `git merge-base JIRI_HEAD curl-8_23_0`.
+  Revision is from `git merge-base JIRI_HEAD curl-8_24_0`.
   How to upgrade the version of curl:
     Note: All paths and terminal commands below assume execution from the
     `fuchsia.git` repository root unless noted.

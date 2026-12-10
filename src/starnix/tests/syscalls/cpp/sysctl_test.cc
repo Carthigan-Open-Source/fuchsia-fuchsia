@@ -300,6 +300,29 @@ TEST_F(SysctlTest, DropCaches) {
   EXPECT_EQ(errno, EINVAL);
   EXPECT_FALSE(files::WriteFile(kDropCaches, "invalid"));
   EXPECT_EQ(errno, EINVAL);
+
+  {
+    fbl::unique_fd fd(open(kDropCaches, O_WRONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(lseek(fd.get(), -1, SEEK_SET), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(lseek(fd.get(), -1, SEEK_CUR), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(lseek(fd.get(), -1, SEEK_END), SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(lseek(fd.get(), 5, SEEK_SET), SyscallSucceedsWithValue(5));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(pwrite(fd.get(), "2", 1, 0), SyscallSucceedsWithValue(1));
+  }
+
+  {
+    fbl::unique_fd fd(open(kDropCaches, O_WRONLY | O_APPEND));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(write(fd.get(), "2", 1), SyscallSucceedsWithValue(1));
+  }
+
+  {
+    fbl::unique_fd fd(open(kDropCaches, O_WRONLY | O_APPEND));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    EXPECT_THAT(pwrite(fd.get(), "2", 1, 0), SyscallSucceedsWithValue(1));
+  }
 }
 
 TEST_F(SysctlTest, Swappiness) {

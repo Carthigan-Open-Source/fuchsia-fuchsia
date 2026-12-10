@@ -94,7 +94,7 @@ rustc_library("rust") {
     "//src/developer/ffx/plugins/trace:*",
     "//src/developer/ffx/tools/profiler:*",
     "//src/performance/lib/fxt/rust/tests/*",
-    "//src/starnix/kernel/core:*",
+    "//src/starnix/modules/perf:*",
     "//src/starnix/modules/perfetto_consumer:*",
     "//src/starnix/tests/diagnostics/correct_pid:*",
   ]

@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <fbl/unique_fd.h>
@@ -2454,10 +2455,18 @@ TEST_P(FileCapClearTest, ClearsFileCapabilities) {
   ASSERT_THAT(getxattr(test_file.c_str(), "security.capability", &read_data, sizeof(read_data)),
               SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(vfs_cap_data))));
 
+  struct stat before{};
+  ASSERT_THAT(stat(test_file.c_str(), &before), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+
   GetParam().operation(test_file);
 
   EXPECT_THAT(getxattr(test_file.c_str(), "security.capability", &read_data, sizeof(read_data)),
               SyscallFailsWithErrno(ENODATA));
+  struct stat after{};
+  ASSERT_THAT(stat(test_file.c_str(), &after), SyscallSucceeds());
+  EXPECT_GT(std::tie(after.st_ctim.tv_sec, after.st_ctim.tv_nsec),
+            std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -2465,64 +2474,57 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         FileCapClearParam{
             .name = "Write",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
-                  ASSERT_TRUE(fd.is_valid());
-                  ASSERT_THAT(write(fd.get(), "x", 1), SyscallSucceedsWithValue(1));
-                },
+            .operation = [](const std::filesystem::path &path) {
+              fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
+              ASSERT_TRUE(fd.is_valid());
+              ASSERT_THAT(write(fd.get(), "x", 1), SyscallSucceedsWithValue(1));
+            },
         },
         FileCapClearParam{
             .name = "Truncate",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  ASSERT_THAT(truncate(path.c_str(), 4), SyscallSucceeds());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              ASSERT_THAT(truncate(path.c_str(), 4), SyscallSucceeds());
+            },
         },
         FileCapClearParam{
             .name = "Ftruncate",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
-                  ASSERT_TRUE(fd.is_valid());
-                  ASSERT_THAT(ftruncate(fd.get(), 2), SyscallSucceeds());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
+              ASSERT_TRUE(fd.is_valid());
+              ASSERT_THAT(ftruncate(fd.get(), 2), SyscallSucceeds());
+            },
         },
         FileCapClearParam{
             .name = "OpenTrunc",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  fbl::unique_fd trunc_fd(open(path.c_str(), O_WRONLY | O_TRUNC));
-                  ASSERT_TRUE(trunc_fd.is_valid());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              fbl::unique_fd trunc_fd(open(path.c_str(), O_WRONLY | O_TRUNC));
+              ASSERT_TRUE(trunc_fd.is_valid());
+            },
         },
         FileCapClearParam{
             .name = "Chown",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              ASSERT_THAT(chown(path.c_str(), kUser1Uid, kUser1Gid), SyscallSucceeds());
+            },
         },
         FileCapClearParam{
             .name = "Fchown",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
-                  ASSERT_TRUE(fd.is_valid());
-                  ASSERT_THAT(fchown(fd.get(), kRootUid, kRootGid), SyscallSucceeds());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              fbl::unique_fd fd(open(path.c_str(), O_WRONLY));
+              ASSERT_TRUE(fd.is_valid());
+              ASSERT_THAT(fchown(fd.get(), kRootUid, kRootGid), SyscallSucceeds());
+            },
         },
         FileCapClearParam{
             .name = "ChownMinusOne",
-            .operation =
-                [](const std::filesystem::path &path) {
-                  test_helper::ForkHelper helper;
-                  helper.RunInForkedProcess([&]() {
-                    SwitchToUser1();
-                    ASSERT_THAT(chown(path.c_str(), -1, -1), SyscallSucceeds());
-                  });
-                  ASSERT_TRUE(helper.WaitForChildren());
-                },
+            .operation = [](const std::filesystem::path &path) {
+              test_helper::ForkHelper helper;
+              helper.RunInForkedProcess([&]() {
+                SwitchToUser1();
+                ASSERT_THAT(chown(path.c_str(), -1, -1), SyscallSucceeds());
+              });
+              ASSERT_TRUE(helper.WaitForChildren());
+            },
         }),
     [](const ::testing::TestParamInfo<FileCapClearParam> &info) { return info.param.name; });
 

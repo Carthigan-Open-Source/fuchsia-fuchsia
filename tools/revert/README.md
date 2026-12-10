@@ -14,11 +14,14 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
 ## Features
 
 - **Multi-CL & Cross-Repo Dependency Resolution**: Traces `submitted_together`
-  submission groups, cross-repo `Depends-on` footers, and intra-repo git
-  ancestry to build a complete dependency graph. Changes that depend on the
-  reverted change (reverse `Depends-on`) and atomic cross-repo pairs are
-  reverted with it; one-way prerequisites that landed earlier are not.
-  Changes that have already been reverted on Gerrit are skipped.
+  submission groups, cross-repo and same-repo `Depends-on` footers (by
+  `Change-Id`, change number, or Gerrit URL), and intra-repo git ancestry to
+  build a complete dependency graph. Changes that depend on the reverted change
+  (reverse `Depends-on`, discovered via both Gerrit search and a bounded local
+  `git log` scan) and atomic cross-repo pairs are reverted with it; one-way
+  prerequisites that landed earlier are not. Changes that already have a
+  **merged** active revert on Gerrit are skipped (open/unmerged reverts are
+  never skipped).
 - **Local Jiri Workspace Mapping**: Maps each Gerrit project and host to its
   local repository in the Jiri checkout (including `fx-worktree` checkouts),
   rejecting projects from mismatched hosts and paths outside the checkout.
@@ -36,11 +39,28 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
   minimal set needed to make the revert apply cleanly (bounded by
   `--max-discovered-cls`). Self-canceling pairs of a later commit and its exact
   revert are ignored.
-- **Relation Chain (Stack) Safety Gate**: Queries Gerrit's `/related` chain to
-  detect merged descendant CLs that landed in separate submissions without
-  physical conflicts. Prints their titles and URLs, and blocks `--upload` until
-  the caller explicitly passes `--whole-stack`, `--no-whole-stack`, or
-  `--include <cls> --no-whole-stack`.
+- **Pre-Upload Safety Gates**: Evaluates every planned CL before any mutating
+  Gerrit call, printing all findings as warnings in `--dry-run` and refusing
+  `--upload` in a single consolidated error until each active gate is
+  explicitly acknowledged:
+  - **Relation Chain (Stack) Gate**: Queries Gerrit's `/related` chain to
+    detect merged descendant CLs that landed in separate submissions without
+    physical conflicts (`--whole-stack`, `--no-whole-stack`, or
+    `--include <cls> --no-whole-stack`).
+  - **`[NoRollback]` Guard**: Scans commit subjects (with `Revert`/`Reland`
+    wrapper parity) and `NoRollback:` / `No-Rollback-Justification:` footers
+    across the full revert plan, surfacing justifications and blocking
+    `--upload` unless `--allow-no-rollback` is passed. (Note: batched roll
+    commits can still hide a `[NoRollback]` change.)
+  - **Open-Revert Deduplication**: Checks for existing open (`NEW`) reverts on
+    Gerrit (and flags failed lookups as unverified), blocking `--upload` unless
+    `--allow-duplicate-revert` is passed. (Note: an open revert created between
+    planning and upload is not caught.)
+  - **Unintended Reland Guard**: Detects revert CLs pulled into the plan
+    automatically (by conflict discovery, `submitted_together`, `Depends-on`, or
+    `--whole-stack`) whose revert would re-land an earlier change, blocking
+    `--upload` unless `--allow-reland` is passed or the CL is named explicitly
+    via `--include`.
 - **Topological Wave Sequencing**: For multi-repository or multi-submission
   stacks, partitions reverts into topological waves ($W_0, W_1, \dots$) and
   waits for preceding waves to merge before triggering dependent waves.
@@ -51,9 +71,13 @@ automatically recognizes the reverts and approves them with `Bot-Commit +1` /
   changes (or submissions spanning several clusters) are reverted atomically
   via Gerrit's `/revert_submission` endpoint; all other changes are reverted
   individually via `/revert`. A submission is also reverted change by change,
-  in dependency order, when one of its changes has already been reverted on
-  Gerrit (`/revert_submission` would revert it again) or is part of an atomic
-  cross-repo pair.
+  in dependency order, when one of its changes is part of an atomic cross-repo
+  pair or already has a revert on Gerrit that `/revert_submission` would
+  duplicate. A peer with a merged revert is skipped (only the remaining
+  changes are reverted). A peer with an open (unmerged) revert stays in the
+  plan: `--upload` is refused unless `--allow-duplicate-revert` is passed, in
+  which case every change of the submission, including that peer, is reverted
+  individually via `/revert`.
 - **Atomic Pair Linking**: The reverts of atomic cross-repo `Depends-on` pairs
   are created in the same wave and linked with `Depends-on` footers
   referencing each other (the revert created first is updated once its
@@ -113,6 +137,14 @@ modifies any user-visible repository state:
   is newer than the local branch). When offline, conflict simulation and
   downstream conflict discovery only see commits present in the local
   fallback ref.
+- **Local `Depends-on` history scan**: In addition to Gerrit search, `fx revert`
+  runs a read-only `git log --max-count=<N>` scan over recent commits in each
+  planned repository (at its resolved branch tip) and known cross-repo peers
+  (`fuchsia`, `vendor/google` at their local branch tips without network
+  fetches) to catch reverse `Depends-on` references (including numeric and URL
+  forms). Reverse dependents that reference a CL only by change number or URL
+  and lie outside the scan window (`--depends-on-scan-depth`, default 2000) are
+  not found automatically.
 - **Root commits and shallow clones**: Reverting an initial (root) commit, or
   a commit whose parent is missing from a shallow clone, is rejected. Run
   `git fetch --unshallow` or `jiri update` to fetch the missing history.
@@ -176,6 +208,22 @@ fx revert <gerrit_url> --include <cl1>,<cl2> --no-whole-stack --upload
 fx revert <gerrit_url> --no-whole-stack --upload
 ```
 
+### Safety Gates
+
+When `--dry-run` (or `--upload`) detects a potentially unsafe condition,
+`fx revert` prints every finding as a `WARNING` section and refuses `--upload`
+before creating any Gerrit CL until each active check is explicitly resolved:
+
+- **Excluded stack descendants**: pass `--whole-stack`, `--no-whole-stack`, or
+  `--include <cl1>,<cl2> --no-whole-stack`.
+- **`[NoRollback]` CL in plan**: prefer fixing forward or confirming with the
+  change owner, then pass `--allow-no-rollback` only if rollback is verified
+  safe.
+- **Open (`NEW`) revert on Gerrit (or unverified revert check)**: submit or
+  abandon the existing revert CL and re-run, or pass `--allow-duplicate-revert`.
+- **Pulled-in revert CL (unintended reland)**: inspect the reverted change, then
+  pass `--allow-reland` or name the CL explicitly with `--include`.
+
 ### 3. Auto-Submit (+1)
 To automatically set `Fuchsia-Auto-Submit +1` on the created revert CLs:
 
@@ -214,6 +262,17 @@ fx revert <gerrit_url> \
   plan.
 - `--max-discovered-cls`: Maximum number of additional downstream CLs that
   conflict discovery may add to the plan (default: 3).
+- `--allow-no-rollback`: Proceed with reverting planned CLs marked
+  `[NoRollback]` (subject tag or `NoRollback:` / `No-Rollback-Justification:`
+  footer).
+- `--allow-duplicate-revert`: Proceed when a planned CL already has an open
+  (unmerged) revert CL on Gerrit, or when that could not be checked, creating
+  another revert.
+- `--allow-reland`: Proceed when a CL pulled into the plan is itself a revert
+  (reverting it re-lands the change it reverted).
+- `--depends-on-scan-depth`: Number of most recent local commits per repository
+  scanned for `Depends-on` footers naming a planned CL (default: 2000; `0`
+  disables the local scan; larger values are capped at 100,000 with a warning).
 - `-h, --help`: Display usage and help information.
 
 ---

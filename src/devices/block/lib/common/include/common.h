@@ -47,7 +47,7 @@ inline uint32_t ReadFromBigEndian24(const uint8_t* ptr) {
   return ptr[0] << 16 | ptr[1] << 8 | ptr[2];
 }
 
-inline zx_status_t WriteToBigEndian24(uint32_t value, uint8_t* ptr) {
+[[nodiscard]] inline zx_status_t WriteToBigEndian24(uint32_t value, uint8_t* ptr) {
   if (value > 0xffffff) {
     return ZX_ERR_OUT_OF_RANGE;
   }
@@ -61,7 +61,7 @@ inline uint32_t ReadFromLittleEndian24(const uint8_t* ptr) {
   return ptr[2] << 16 | ptr[1] << 8 | ptr[0];
 }
 
-inline zx_status_t WriteToLittleEndian24(uint32_t value, uint8_t* ptr) {
+[[nodiscard]] inline zx_status_t WriteToLittleEndian24(uint32_t value, uint8_t* ptr) {
   if (value > 0xffffff) {
     return ZX_ERR_OUT_OF_RANGE;
   }

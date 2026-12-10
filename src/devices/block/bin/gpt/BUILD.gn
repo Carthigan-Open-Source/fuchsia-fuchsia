@@ -42,6 +42,8 @@ if (is_fuchsia) {
       "//src/storage/gpt",
       "//src/storage/lib/block_client/cpp",
       "//src/storage/lib/block_client/cpp:remote_rebindable_block_device",
+      "//src/zircon/lib/zircon",
+      "//zircon/system/public",
       "//zircon/system/ulib/zx",
     ]
   }

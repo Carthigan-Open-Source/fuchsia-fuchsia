@@ -6,6 +6,9 @@ import("//build/components.gni")
 import("//build/cpp/sdk_source_set.gni")
 
 # LINT.IfChange
+# Kept hand-written because it is an internal-category SDK atom, which
+# `idk_cc_source_library()` cannot express. Keep in sync with `cpp` in
+# BUILD.bazel (`alwayslink = True` and `includes = ["../../../.."]`).
 sdk_source_set("cpp") {
   # TODO(https://fxbug.dev/376105715): Promote to "partner" with devicetree.
   category = "internal"

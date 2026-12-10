@@ -14,6 +14,7 @@
         { service: "fuchsia.hardware.power.PowerTokenService" },
         { service: "fuchsia.hardware.serial.Service" },
         { service: "fuchsia.hardware.serialimpl.Service" },
+        { devfs_class: "serial" },
     ],
     use: [
         {

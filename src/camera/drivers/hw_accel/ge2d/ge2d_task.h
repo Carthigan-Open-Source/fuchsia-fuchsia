@@ -17,6 +17,14 @@
 
 namespace ge2d {
 
+// Maximum 13-bit coordinate/length value supported by GE2D clip and scaler registers.
+inline constexpr uint32_t kMaxDimension = 0x1FFF;
+// Amlogic canvas requires 8-byte aligned strides and encodes stride >> 3 in 12 bits.
+inline constexpr uint32_t kCanvasStrideAlignment = 8;
+inline constexpr uint32_t kMaxCanvasStride = 0xFFF * kCanvasStrideAlignment;
+// Amlogic canvas rounds non-wrapping heights up to a multiple of 8 and encodes height in 13 bits.
+inline constexpr uint32_t kMaxCanvasHeight = kMaxDimension & ~(kCanvasStrideAlignment - 1);
+
 // Move-only amlogic canvas ID wrappper.
 class ScopedCanvasId {
  public:
@@ -150,6 +158,16 @@ class Ge2dTask : public generictask::GenericTask {
 
   bool has_output_images() const { return Ge2dTaskType() != Ge2dTask::GE2D_IN_PLACE_WATERMARK; }
 
+  static bool IsImageFormatDimensionsValid(const image_format_2_t& format);
+  static bool IsCropRectValid(const rect_t& crop, const image_format_2_t& input_format);
+
+  bool IsInputFormatValid(uint32_t index) const {
+    return index < valid_input_formats_.size() && valid_input_formats_[index];
+  }
+  bool IsOutputFormatValid(uint32_t index) const {
+    return index < valid_output_formats_.size() && valid_output_formats_[index];
+  }
+
  private:
   zx_status_t Init(const buffer_collection_info_2_t* input_buffer_collection,
                    const buffer_collection_info_2_t* output_buffer_collection,
@@ -161,7 +179,8 @@ class Ge2dTask : public generictask::GenericTask {
                    const hw_accel_res_change_callback_t* res_callback,
                    const hw_accel_remove_task_callback_t* remove_task_callback, const zx::bti& bti);
   zx_status_t InitializeWatermarkImages(
-      const water_mark_info_t* wm_info, size_t image_format_table_count, const zx::bti& bti,
+      const water_mark_info_t* wm_info, const image_format_2_t* image_format_table_list,
+      size_t image_format_table_count, uint32_t image_format_index, const zx::bti& bti,
       std::vector<zx::vmo>& watermark_input_contiguous_vmos,
       zx::vmo& watermark_blended_contiguous_vmo,
       fidl::UnownedClientEnd<fuchsia_hardware_amlogiccanvas::Device> canvas);
@@ -209,6 +228,8 @@ class Ge2dTask : public generictask::GenericTask {
   std::unordered_map<zx_handle_t, image_canvas_id_t> buffer_map_;
   uint32_t num_input_canvas_ids_;
   std::unique_ptr<input_image_canvas_id_t[]> input_image_canvas_ids_;
+  std::vector<bool> valid_input_formats_;
+  std::vector<bool> valid_output_formats_;
 };
 }  // namespace ge2d
 

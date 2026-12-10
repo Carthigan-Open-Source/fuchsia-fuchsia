@@ -514,6 +514,7 @@ mod tests {
         assert!(is_init_step_service("fuchsia.clock.Init"));
         assert!(is_init_step_service("fuchsia.pwm.Init"));
         assert!(is_init_step_service("fuchsia.power.Init"));
+        assert!(is_init_step_service("fuchsia.interrupt.Init"));
         assert!(!is_init_step_service("fuchsia.hardware.gpio.Service"));
         assert!(!is_init_step_service("fuchsia.gpio"));
         assert!(!is_init_step_service("Init"));
@@ -1704,7 +1705,7 @@ mod tests {
             name: "sample",
             use: [
                 { name: "pdev", service: "fuchsia.hardware.platform.device.Service", primary: true, bind: { compat: "vendor,sample" } },
-                { name: "interrupt-controller-0", bind: { node_name: "interrupt-controller-0" } },
+                { name: "partition-0", bind: { node_name: "partition-0" } },
                 { name: "foo", protocol: ["fuchsia.foo.A", "fuchsia.foo.B"], bind: { node_name: "foo" } },
             ],
         }"#;
@@ -1760,7 +1761,7 @@ mod tests {
                     name: "sample",
                     use: [
                         { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
-                        { name: "interrupt-controller-0", bind: { node_name: "other" } },
+                        { name: "partition-0", bind: { node_name: "other" } },
                     ],
                 }"#,
                 "Unsatisfiable 'node_name:",
@@ -1771,7 +1772,7 @@ mod tests {
                     name: "sample",
                     use: [
                         { name: "pdev", primary: true, bind: { compat: "vendor,sample" } },
-                        { name: "interrupt-controller-0", bind: { node_name: ["interrupt-controller-0", "other"] } },
+                        { name: "partition-0", bind: { node_name: ["partition-0", "other"] } },
                     ],
                 }"#,
                 "Invalid array 'node_name'",

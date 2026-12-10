@@ -12,12 +12,9 @@ source_set("vm") {
   public_deps = [ ":headers" ]
 
   sources = [
-    "anonymous_page_request.cc",
     "compression.cc",
     "pmm_node.cc",
     "vm_address_region_ffi.cc",
-    "vm_cow_pages.cc",
-    "vm_cow_pages_ffi.cc",
     "vm_mapping_ffi.cc",
     "vm_object.cc",
     "vm_object_ffi.cc",
@@ -32,7 +29,6 @@ source_set("vm") {
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/btree",
     "//zircon/kernel/lib/console",
-    "//zircon/kernel/lib/counters",
     "//zircon/kernel/lib/dump",
     "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/init",
@@ -71,12 +67,9 @@ library_headers("headers") {
     "//zircon/system/ulib/zircon-internal:headers",
 
     # "pmm_arena.h" has #include <lib/zx/result.h>.
-    "//zircon/system/ulib/zx:headers",
-
-    # <vm/pmm_checker.h> has #include <lib/boot-options/boot-options.h>.
-    "//zircon/kernel/lib/boot-options:headers",
     "//zircon/kernel/lib/btree:headers",
     "//zircon/kernel/lib/object-constants:headers",
+    "//zircon/system/ulib/zx:headers",
   ]
 }
 
@@ -89,8 +82,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   notice_year = 2026
   var_allowlist = [
     "kRefCountedAdoptionValidator",
-    "kVmCowPagesState.*",
-    "kMultiPageRequest.*",
     "kVmPageList.*",
     "kPmmNodeIndexZeroBits",
     "kVmMappingProtectionRanges.*",
@@ -100,41 +91,6 @@ kernel_bindgen_crate("vm-constants-rs") {
   expect_lints = [ "non_upper_case_globals" ]
 
   raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("pmm-checker-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/pmm_checker.h" ]
-  non_rust_deps = [ ":vm" ]
-  output_name = "pmm_checker_bindings.rs"
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  type_allowlist = [ "PmmChecker" ]
-  function_blocklist = [ "PmmChecker_.*" ]
-
-  # bindgen emits enum-typed constexpr members as unresolvable extern statics,
-  # so only the integer form of kDefaultAction is exposed.
-  var_allowlist = [ "PmmChecker_kDefaultActionRaw" ]
-  var_blocklist = [ "PmmChecker_kDefaultAction" ]
-  type_blocklist = [
-    "CheckFailAction",
-    "PmmChecker_.*",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//zircon/kernel/lib/boot-options:boot-options-rs" ]
-
-  # pmm_checker.rs asserts that its PmmChecker matches the layout of this
-  # binding, so check the binding against the C++ layout.
-  layout_tests = true
-
-  raw_lines = [
-    "#![no_std]",
-    "pub use boot_options::CheckFailAction;",
-  ]
-  expect_lints = [ "non_upper_case_globals" ]
 }
 
 kernel_bindgen_crate("pmm-node-bindings") {
@@ -272,17 +228,11 @@ kernel_bindgen_crate("arch-vm-aspace-bindings") {
     "ARCH_ASPACE_FLAG_.*",
     "ARCH_MMU_FLAG_.*",
   ]
-  type_allowlist = [
-    "ArchVmAspace_ArchUnmapOptions",
-    "arch_mmu_flags_t",
-  ]
+  type_allowlist = [ "arch_mmu_flags_t" ]
   explicit_padding = false
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_camel_case_types" ]
 }
 
 kernel_bindgen_crate("vm-aspace-bindings") {
@@ -425,29 +375,6 @@ kernel_bindgen_crate("attribution-bindings") {
   ]
 }
 
-kernel_bindgen_crate("anonymous-page-request-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "include/vm/anonymous_page_request.h" ]
-  non_rust_deps = [ ":vm" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [ "AnonymousPageRequest" ]
-  type_blocklist = [ "vm_page_t" ]
-  function_blocklist = [ "AnonymousPageRequest_.*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ ":page-bindings" ]
-
-  # anonymous_page_request.rs asserts that its AnonymousPageRequest matches the
-  # layout of this binding, so check the binding against the C++ layout.
-  layout_tests = true
-
-  raw_lines = [
-    "#![no_std]",
-    "use page_bindings::vm_page_t;",
-  ]
-}
-
 kernel_bindgen_crate("page-source-bindings") {
   visibility = [ ":*" ]
   headers = [ "include/vm/page_source.h" ]
@@ -458,21 +385,14 @@ kernel_bindgen_crate("page-source-bindings") {
   edition = "2024"
   notice_year = 2026
   type_allowlist = [
-    "MultiPageRequest",
     "PageSource",
     "PageSourceProperties",
     "VmoDebugInfo",
     "page_request_type",
   ]
-  opaque_types = [
-    "MultiPageRequest",
-    "PageSource",
-  ]
+  opaque_types = [ "PageSource" ]
   rustified_enum = [ "page_request_type" ]
-  function_blocklist = [
-    "MultiPageRequest_.*",
-    "PageSource_.*",
-  ]
+  function_blocklist = [ "PageSource_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
   expect_lints = [ "non_camel_case_types" ]
@@ -511,21 +431,14 @@ kernel_bindgen_crate("vm-page-list-bindings") {
     "VmPageListBtreeConstCursor",
     "VmPageListBtreeCursor",
     "VmPageListBtreeUtilization",
-    "VmPageSpliceList",
   ]
   opaque_types = [
     "VmPageListBtree",
     "VmPageListBtreeConstCursor",
     "VmPageListBtreeCursor",
-    "VmPageSpliceList",
   ]
-  function_blocklist = [ "VmPageSpliceList_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   raw_lines = [ "#![no_std]" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
 }
 
 kernel_bindgen_crate("vm-object-bindings") {
@@ -554,8 +467,6 @@ kernel_bindgen_crate("vm-object-bindings") {
   type_allowlist = [
     "Resizability",
     "SnapshotType",
-    "SupplyOptions",
-    "VmDeferredDeleter",
     "VmMappingObserver_State",
     "VmMappingObserverState",
     "VmObject",
@@ -573,7 +484,6 @@ kernel_bindgen_crate("vm-object-bindings") {
     "VmObject_MappingTree",
   ]
   opaque_types = [
-    "VmDeferredDeleter",
     "VmObject",
     "VmObjectChildObserver",
     "VmObjectMappingTree",
@@ -582,19 +492,17 @@ kernel_bindgen_crate("vm-object-bindings") {
   rustified_enum = [
     "Resizability",
     "SnapshotType",
-    "SupplyOptions",
     "VmObject_ChildType",
     "VmObject_RangeChangeOp",
   ]
   function_blocklist = [
-    "VmDeferredDeleter_.*",
     "VmMappingObserver.*",
     "VmObject_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
 
-  # vm_object.rs asserts that its VmObject and VmDeferredDeleter match the
-  # layouts of these bindings, so check the bindings against the C++ layout.
+  # vm_object.rs asserts that its VmObject matches the layout of these
+  # bindings, so check the bindings against the C++ layout.
   layout_tests = true
   var_allowlist = [
     "VmObjectLayout_k.*",
@@ -623,31 +531,16 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
 
   notice_year = 2026
   function_allowlist = [
-    "cpp_vm_object_paged_commit_range",
-    "cpp_vm_object_paged_commit_range_pinned",
-    "cpp_vm_object_paged_create",
-    "cpp_vm_object_paged_create_child_reference",
-    "cpp_vm_object_paged_create_child_slice",
-    "cpp_vm_object_paged_create_clone",
-    "cpp_vm_object_paged_create_contiguous",
-    "cpp_vm_object_paged_create_external",
-    "cpp_vm_object_paged_create_from_wired_pages",
-    "cpp_vm_object_paged_dirty_pages",
-    "cpp_vm_object_paged_dump",
+    "cpp_vm_object_paged_alloc_uninit",
     "cpp_vm_object_paged_free",
-    "cpp_vm_object_paged_supply_pages",
-    "cpp_vm_object_paged_take_pages",
+    "cpp_vm_object_paged_free_uninit",
+    "cpp_vm_object_paged_init_in_place",
+    "cpp_vm_object_paged_new",
   ]
   type_allowlist = [ "VmObjectPaged" ]
   type_blocklist = [
-    "PageSource",
-    "Resizability",
-    "SnapshotType",
-    "SupplyOptions",
-    "VmObject",
+    "VmCowPages",
     "VmObjectPaged_.*",
-    "VmPageSpliceList",
-    "zx_status_t",
   ]
 
   # vm_object_paged.rs asserts that its VmObjectPaged matches the layout of
@@ -667,19 +560,10 @@ kernel_bindgen_crate("vm-object-paged-bindings") {
   function_blocklist = [ "VmObjectPaged_.*" ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
   expect_lints = [ "non_upper_case_globals" ]
-  deps = [
-    ":page-source-bindings",
-    ":vm-object-bindings",
-    ":vm-page-list-bindings",
-    "//sdk/rust/zx-types",
-  ]
 
   raw_lines = [
     "#![no_std]",
-    "use page_source_bindings::PageSource;",
-    "use vm_object_bindings::{Resizability, SnapshotType, SupplyOptions, VmObject};",
-    "use vm_page_list_bindings::VmPageSpliceList;",
-    "use zx_types::zx_status_t;",
+    "pub type VmCowPages = core::ffi::c_void;",
   ]
 }
 
@@ -740,76 +624,30 @@ kernel_bindgen_crate("compressor-bindings") {
 
 kernel_bindgen_crate("vm-cow-pages-bindings") {
   visibility = [ ":*" ]
-  headers = [ "include/vm/vm_cow_pages_ffi.h" ]
+  headers = [ "include/vm/vm_cow_pages.h" ]
   non_rust_deps = [ ":vm" ]
   cpp = true
 
   notice_year = 2026
-  function_allowlist = [
-    "cpp_vm_cow_pages_state",
-    "cpp_vm_cow_pages_free",
-    "cpp_vm_cow_pages_get_ref_counted",
-    "cpp_vm_cow_pages_lock_is_held",
-    "cpp_vm_cow_pages_discardable_tracker",
-    "cpp_vm_cow_pages_get_lock",
-    "cpp_vm_cow_pages_range_change_update_cow_children",
-    "cpp_vm_cow_pages_resize_update_child_limits",
-    "cpp_vm_cow_pages_upgrade_from_raw",
-    "cpp_vm_cow_pages_get_paged_backlink_locked",
-  ]
   type_allowlist = [
-    "PageSourceType",
-    "ScopedPageFreedList",
-    "VmCowPages",
-    "VmCowPages_CanOverwriteSlot",
     "VmCowPages_DeferredOps",
-    "VmCowPages_LifeCycle",
     "VmCowPagesOptions",
     "VmCowRange",
-    "DiscardableVmoTracker",
-    "VmCowPages_DiscardablePageCounts",
   ]
-  type_blocklist = [
-    "ScopedPageFreedList_.*",
-    "VmObjectPaged",
-    "VmPageDoublyLinkedList",
-    "VmCowPages_DeferredOps_.*",
-    "VmCowPages_LockedPtr",
-    "VmCowPages_LockedRefPtr",
-    "VmCowPages_ParentAndRange",
-    "VmCowPages_RangeChangeOp",
-    "VmObject_RangeChangeOp",
+  var_allowlist = [
+    "VmCowPagesOptions_.*",
+    "kVmCowPagesLock.*",
+    "kVmCowPagesRefCounted.*",
   ]
-  var_allowlist = [ "VmCowPagesOptions_.*" ]
-  opaque_types = [
-    "DiscardableVmoTracker",
-    "ScopedPageFreedList",
-    "VmCowPages",
-    "VmCowPages_DeferredOps",
-  ]
-  rustified_enum = [
-    "PageSourceType",
-    "VmCowPages_CanOverwriteSlot",
-  ]
+  opaque_types = [ "VmCowPages_DeferredOps" ]
   function_blocklist = [
-    "ScopedPageFreedList_.*",
     "VmCowPages_.*",
     "VmCowRange_.*",
   ]
   additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
+  expect_lints = [ "non_upper_case_globals" ]
 
-  deps = [ ":vm-object-bindings" ]
-
-  raw_lines = [
-    "#![no_std]",
-    "pub use vm_object_bindings::VmObject_RangeChangeOp;",
-    "pub type VmPageDoublyLinkedList = core::ffi::c_void;",
-    "pub type VmObjectPaged = core::ffi::c_void;",
-  ]
+  raw_lines = [ "#![no_std]" ]
 }
 
 kernel_rust_mod("vm-rs") {
@@ -854,12 +692,14 @@ kernel_rust_mod("vm-rs") {
     "vm_address_region.rs",
     "vm_address_region_enumerator.rs",
     "vm_aspace.rs",
+    "vm_cow_pages/clone.rs",
     "vm_cow_pages/lookup.rs",
     "vm_cow_pages/mod.rs",
     "vm_cow_pages/pager.rs",
     "vm_cow_pages/range_ops.rs",
     "vm_cow_pages/reclaim.rs",
     "vm_cow_pages/tests.rs",
+    "vm_cow_pages/tree_walk.rs",
     "vm_mapping.rs",
     "vm_object.rs",
     "vm_object_paged.rs",
@@ -869,7 +709,6 @@ kernel_rust_mod("vm-rs") {
   ]
 
   deps = [
-    ":anonymous-page-request-bindings",
     ":arch-vm-aspace-bindings",
     ":attribution-bindings",
     ":compression-bindings",
@@ -877,7 +716,6 @@ kernel_rust_mod("vm-rs") {
     ":page-bindings",
     ":page-source-bindings",
     ":pmm-arena-bindings",
-    ":pmm-checker-bindings",
     ":pmm-node-bindings",
     ":vm-address-region-bindings",
     ":vm-aspace-bindings",
@@ -952,11 +790,16 @@ kernel_rust_mod("vm-rs-unittests") {
   test_deps = [ "//zircon/kernel/lib/unittest:unittest-rs" ]
 }
 
-group("tests") {
+source_set("tests") {
   testonly = true
+  sources = [ "vm_object_deferred_delete_tests.cc" ]
   deps = [
     ":vm",
     ":vm-rs-unittests",
+    "//zircon/kernel/lib/fbl",
+    "//zircon/kernel/lib/ktl",
+    "//zircon/kernel/lib/page",
+    "//zircon/kernel/lib/unittest",
   ]
 }
 

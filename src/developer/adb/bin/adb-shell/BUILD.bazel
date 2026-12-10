@@ -44,7 +44,13 @@ fx_cc_binary(
     name = "adb-shell",
     srcs = ["main.cc"],
     target_compatible_with = ["@platforms//os:fuchsia"],
-    deps = [":common"],
+    deps = [
+        ":common",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/syslog/cpp",
+    ],
 )
 
 fx_packaged_binary(
@@ -76,8 +82,12 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.developer.console:fuchsia.developer.console_cpp_testing",
         "//sdk/fidl/fuchsia.hardware.adb:fuchsia.hardware.adb_cpp_testing",
         "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/async-loop-testing/cpp",
+        "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/component/outgoing/cpp",
         "//sdk/lib/sys/cpp/testing:cpp",
+        "//sdk/lib/syslog/cpp",
         "//zircon/system/ulib/zxtest",
     ],
 )

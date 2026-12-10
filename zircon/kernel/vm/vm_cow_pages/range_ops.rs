@@ -10,19 +10,21 @@
 use super::*;
 
 impl VmCowPages {
-    /// Attempts to release pages in the page list causing the range to become copy-on-write again.
-    /// For consistency if there is a parent or a backing page source, such that the range would not
-    /// explicitly copy-on-write the zero page then this will fail. Use `zero_pages_locked` for an
-    /// operation that is guaranteed to succeed, but may not release memory.
-    pub fn decommit_range(&self, range: VmCowRange) -> Result<(), Status> {
+    /// Locked version of [`VmCowPages::decommit_range`].
+    ///
+    /// # Safety
+    ///
+    /// * `token` must witness ownership of `self`'s own `VmCowPages` lock.
+    /// * `deferred` must have been constructed for `self`.
+    #[inline]
+    pub unsafe fn decommit_range_locked(
+        &self,
+        token: &mut LockToken<'_, VmCowPagesLockClass>,
+        range: VmCowRange,
+        deferred: Pin<&mut DeferredOps<'_>>,
+    ) -> Result<(), Status> {
         self.assert_canary();
-
-        stack_pin_init!(let deferred = DeferredOps::new(self));
-        #[rustfmt::skip]
-        ksync::lock!(let mut guard = self
-            .lock_ref()
-            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
-        let token = guard.as_mut().token_mut();
+        debug_assert!(ptr::eq(self, deferred.cow));
         // Validate the size and perform our zero-length hot-path check before we recurse
         // up to our top-level ancestor. Size bounding needs to take place relative
         // to the child the operation was originally targeted against.
@@ -54,11 +56,31 @@ impl VmCowPages {
             return Err(Status::INVALID_ARGS);
         }
 
-        // SAFETY: `guard` holds `self`'s own lock.
-        unsafe {
-            self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred.as_mut())
-        }
-        .map(|_| ())
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and `deferred`
+        // was constructed for `self`.
+        unsafe { self.unmap_and_free_pages_locked(token, range.offset, range.len, deferred) }
+            .map(|_| ())
+    }
+
+    /// Attempts to release pages in the page list causing the range to become copy-on-write again.
+    /// For consistency if there is a parent or a backing page source, such that the range would not
+    /// explicitly copy-on-write the zero page then this will fail. Use `zero_pages_locked` for an
+    /// operation that is guaranteed to succeed, but may not release memory.
+    // Kept out of line so ThinLTO does not inline `DeferredOps` into
+    // `VmObjectPaged::decommit_range` before its early checks.
+    #[inline(never)]
+    pub fn decommit_range(&self, range: VmCowRange) -> Result<(), Status> {
+        self.assert_canary();
+
+        stack_pin_init!(let deferred = DeferredOps::new(self));
+        #[rustfmt::skip]
+        ksync::lock!(let mut guard = self
+            .lock_ref()
+            .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+        let token = guard.as_mut().token_mut();
+        // SAFETY: `token` witnesses ownership of `self`'s own lock, and `deferred` was constructed
+        // for `self`.
+        unsafe { self.decommit_range_locked(token, range, deferred.as_mut()) }
     }
 
     /// Unmaps and frees all the committed pages in the specified range.
@@ -71,7 +93,8 @@ impl VmCowPages {
     ///
     /// # Safety
     ///
-    /// The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * The caller must ensure `token` witnesses ownership of `self`'s own `VmCowPages` lock.
+    /// * `deferred` must have been constructed for `self`.
     ///
     /// # Safety-usable invariant
     ///
@@ -107,7 +130,8 @@ impl VmCowPages {
         debug_assert!(!self.has_parent_locked(token));
 
         // unmap all of the pages in this range on all the mapping regions
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+        // `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -193,7 +217,7 @@ impl VmCowPages {
         // of `self`, which is a multiple of the page size and is where the range ends. For the last
         // clause: the range runs to the end of `self`, so afterwards no part of it can see the
         // parent, as `parent_limit` is at most the size of `self` (the invariant of
-        // `VmCowPagesState::parent_limit`).
+        // `VmCowPages::parent_limit`).
         unsafe {
             self.release_owned_pages_range_locked(token, start, len, parent, freed_list);
         }
@@ -259,7 +283,7 @@ impl VmCowPages {
         let _do_record = ::zr::defer(|| {
             let removed = populated_slots_removed_from_this.get();
             if removed > 0 {
-                // SAFETY: `tracker_ptr` points to `self.state().continuous_attribution_tracker`
+                // SAFETY: `tracker_ptr` points to `self.continuous_attribution_tracker`
                 // (obtained up front so `_do_record` does not borrow `token` across the body),
                 // `self`'s lock is held for the entire duration of this function, and no other
                 // reference to `self`'s tracker is live when this deferred closure runs on return.
@@ -487,6 +511,12 @@ impl VmCowPages {
     /// * No reference into `self.page_list` may be live across the call, and this must not be
     ///   called from a callback of a raw traversal of `self.page_list` (see
     ///   [`Self::begin_add_page_locked`]).
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned length is a multiple of `page::SIZE` and `<= range.len`. If the status is
+    /// `Ok(())`, the length is `range.len` and `page_request` holds no active request.
+    #[inline(never)]
     pub unsafe fn commit_range_locked(
         &self,
         token: &mut LockToken<'_, VmCowPagesLockClass>,
@@ -664,7 +694,8 @@ impl VmCowPages {
                 }
 
                 // unmap all of the pages in this range on all the mapping regions
-                // SAFETY: `guard` holds `self`'s own lock.
+                // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for
+                // `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -788,7 +819,8 @@ impl VmCowPages {
                 let len = end - start;
 
                 // inform all our children or mapping that there's new bits
-                // SAFETY: `guard` holds `self`'s own lock.
+                // SAFETY: `guard` holds `self`'s own lock, and `deferred` was constructed for
+                // `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -833,13 +865,41 @@ impl VmCowPages {
         // gets deleted then the cursor will just move to its sibling (or get deleted if no
         // sibling), which is the behavior that we want anyway.
         if update_child_limits {
-            // SAFETY: `self.as_raw()` is a valid `VmCowPages` whose lock was just released above,
-            // and `deferred` holds the hierarchy `page_source_lock`.
-            unsafe {
-                bindings::cpp_vm_cow_pages_resize_update_child_limits(self.as_raw(), s);
-            }
+            self.resize_update_child_limits(s);
         }
         Ok(())
+    }
+
+    /// Updates the parent limits of the direct children of `self` after a shrinking resize to `s`
+    /// has dropped the lock of `self`, which must not be held.
+    // `#[cold]` and out of line: only a shrinking resize of a node that has children gets here,
+    // and this keeps the `TreeWalkCursor` out of the stack frame of every other resize.
+    #[cold]
+    #[inline(never)]
+    fn resize_update_child_limits(&self, s: u64) {
+        // Use a TreeWalkCursor to walk all our children.
+        // A child's parent limit will also limit that child's descendants' views into this node,
+        // so this method only needs to touch the direct children.
+        TreeWalkCursor::with(self, |mut cursor| {
+            // Go to the first child, if we still have one.
+            if cursor.as_mut().next_child() {
+                // Update this child and all its siblings.
+                loop {
+                    let (cur, cur_token) = cursor.as_mut().cur_mut();
+                    // Ensure that we are only modifying direct descendants.
+                    debug_assert!(cur.parent_locked(cur_token).is_some_and(|p| ptr::eq(p, self)));
+                    let limit = clamped_limit(
+                        cur.parent_offset_locked(cur_token),
+                        cur.parent_limit_locked(cur_token),
+                        s,
+                    );
+                    cur.set_parent_limit_locked(cur_token, limit);
+                    if !cursor.as_mut().next_sibling() {
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Looks up and zeroes a pinned page at `offset` in a direct user-pager-backed VMO.
@@ -949,7 +1009,8 @@ impl VmCowPages {
         // regions. We do this on the assumption we are going to be able to free pages either
         // completely or by turning them into markers and it's more efficient to unmap once in bulk
         // here.
-        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+        // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+        // `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,
@@ -1492,7 +1553,8 @@ impl VmCowPages {
                 // Let's apply the range change to the entire remaining range, which may be more
                 // efficient than repeatedly unmapping smaller ranges (and doing the associated
                 // mapping walk).
-                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock.
+                // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own lock, and
+                // `deferred` was constructed for `self`.
                 unsafe {
                     self.range_change_update_locked(
                         token,
@@ -1879,7 +1941,13 @@ impl VmCowPages {
     /// * `pages` must be initialized and not yet finalized, and its length must be
     ///   `splice_offset + range.len`. The pages taken are bounded by the length of `pages`, while
     ///   the bounds check, the pin check and the unmap here cover only `range`.
-    pub unsafe fn take_pages(
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// The returned length is page-aligned and at most `range.len`. On `Err(Status::SHOULD_WAIT)`,
+    /// `pages` is left initialized and not finalized.
+    #[inline(never)]
+    pub(in crate::vm) unsafe fn take_pages(
         &self,
         range: VmCowRange,
         splice_offset: u64,
@@ -1932,7 +2000,7 @@ impl VmCowPages {
         // that was modified is not lost.
         // SAFETY: `guard` holds `self`'s own lock (witnessed by `token`), `range` is page-aligned
         // per `# Safety`, and `any_pages_pinned_locked` above returned false so no kernel-mapped
-        // pages exist in `range`.
+        // pages exist in `range`. `deferred` was constructed for `self`.
         unsafe {
             self.range_change_update_locked(
                 token,

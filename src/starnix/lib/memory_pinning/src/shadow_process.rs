@@ -7,7 +7,7 @@ use fidl_fuchsia_scheduler::{
 };
 use starnix_logging::log_warn;
 use starnix_uapi::errors::Errno;
-use starnix_uapi::from_status_like_fdio;
+use starnix_uapi::{errno, from_status_like_fdio};
 use std::sync::{Arc, Weak};
 
 /// A high-priority memory profile that (as of writing) disables reclamation for any mappings it
@@ -66,17 +66,26 @@ impl ShadowProcess {
         offset: u64,
         length: usize,
     ) -> Result<Arc<PinnedMapping>, Errno> {
-        let base = self
-            .vmar
-            .map(0, vmo, offset, length, zx::VmarFlags::PERM_READ)
-            .map_err(|e| from_status_like_fdio!(e))?;
-        Ok(Arc::new(PinnedMapping { vmar: Arc::downgrade(&self.vmar), base, length }))
+        pin_in_vmar(&self.vmar, Arc::downgrade(&self.vmar), vmo, offset, length)
     }
 
     /// Return a handle to the VMAR where all mappings are pinned.
     pub fn vmar(&self) -> Arc<zx::Vmar> {
         self.vmar.clone()
     }
+}
+
+fn pin_in_vmar(
+    vmar: &zx::Vmar,
+    weak_vmar: Weak<zx::Vmar>,
+    vmo: &zx::Vmo,
+    offset: u64,
+    length: usize,
+) -> Result<Arc<PinnedMapping>, Errno> {
+    let base = vmar
+        .map(0, vmo, offset, length, zx::VmarFlags::PERM_READ)
+        .map_err(|e| from_status_like_fdio!(e))?;
+    Ok(Arc::new(PinnedMapping { vmar: weak_vmar, base, length }))
 }
 
 impl Drop for ShadowProcess {
@@ -94,6 +103,19 @@ pub struct PinnedMapping {
     vmar: Weak<zx::Vmar>,
     base: usize,
     length: usize,
+}
+
+impl PinnedMapping {
+    /// Pins `[offset, offset + length)` of `vmo` in the same shadow-process VMAR.
+    pub fn pin_in_same_vmar(
+        &self,
+        vmo: &zx::Vmo,
+        offset: u64,
+        length: usize,
+    ) -> Result<Arc<PinnedMapping>, Errno> {
+        let vmar = self.vmar.upgrade().ok_or_else(|| errno!(ENOMEM))?;
+        pin_in_vmar(&vmar, self.vmar.clone(), vmo, offset, length)
+    }
 }
 
 impl Drop for PinnedMapping {

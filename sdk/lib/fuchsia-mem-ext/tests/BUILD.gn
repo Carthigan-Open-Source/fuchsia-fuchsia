@@ -48,8 +48,4 @@ fuchsia_unittest_package("fuchsia-mem-ext-test-package") {
   package_name = "fuchsia-mem-ext-test-package-gn"
   component_name = "fuchsia-mem-ext-test-package"
   deps = [ ":fuchsia-mem-ext-test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

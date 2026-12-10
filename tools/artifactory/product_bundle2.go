@@ -67,6 +67,7 @@ func productBundle2Uploads(mods productBundlesModules, blobsRemote string, produ
 					Destination: path.Join(pbRemoteDir, gceUploadName),
 					Compress:    true,
 					Signed:      true,
+					Sparse:      true,
 					TarHeader: &tar.Header{
 						Format: tar.FormatGNU,
 						Name:   gceImageName,

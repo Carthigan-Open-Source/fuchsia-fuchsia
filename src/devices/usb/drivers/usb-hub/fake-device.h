@@ -265,10 +265,14 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     while (true) {
       auto message = request_completion_.Wait();
       switch (message->type) {
-        case OperationType::kUsbRequestQueue:
+        case OperationType::kUsbRequestQueue: {
+          if (message->request->header.ep_address != 0) {
+            interrupt_requests_in_flight_--;
+          }
           message->completion.callback(message->completion.ctx, message->request);
           pending_requests_--;
           break;
+        }
         case OperationType::kExitEventLoop:
           Complete(std::move(message));
           return;
@@ -338,7 +342,8 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
           break;
         case OperationType::kUsbCancelAll:
           message->status = UsbCancelAllDispatch(message->ep_address);
-          if (pending_requests_) {
+          // A failed CancelAll() cancels nothing, so do not wait.
+          if (message->status == ZX_OK && pending_requests_) {
             // TODO(https://fxbug.dev/42139221): Make CancelAll async
             queue_.Insert(std::move(message));
           } else {
@@ -469,6 +474,15 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
             return ZX_OK;
           } break;
           case USB_FEATURE_PORT_RESET: {
+            port_reset_count_++;
+            if (zx_status_t status = next_port_reset_status_.exchange(ZX_OK); status != ZX_OK) {
+              return status;
+            }
+            if (disconnect_on_next_port_reset_.exchange(false)) {
+              DisconnectDeviceDispatch(static_cast<uint8_t>(index - 1));
+              InterruptDispatch();
+              return ZX_OK;
+            }
             if (port_status_[index - 1].CheckBit(PortStatusBit::kConnected)) {
               port_status_[index - 1].SetBit(PortStatusBit::kEnabled);
               port_status_[index - 1].ClearFeature(PortStatusBit::kReset);
@@ -562,6 +576,10 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
         }
       } break;
       case Opcode::GetPortStatus: {
+        get_port_status_count_++;
+        if (zx_status_t status = get_port_status_status_.load(); status != ZX_OK) {
+          return status;
+        }
         auto status = port_status_[index - 1].GetStatus();
         memcpy(out_read_buffer, &status, sizeof(status));
         *out_read_actual = sizeof(status);
@@ -614,7 +632,7 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
       uint8_t* mask;
       usb_request_mmap(usb_request, reinterpret_cast<void**>(&mask));
       *mask = GeneratePortBitmask();
-      CompleteRequest(std::move(entry), ZX_OK, 1);
+      CompleteRequest(std::move(entry), ZX_OK, interrupt_actual_.load());
       return;
     }
     {
@@ -623,6 +641,11 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
         return;
       }
       request_ = std::move(entry);
+      {
+        fbl::AutoLock l(&interrupt_park_lock_);
+        interrupt_park_count_++;
+        interrupt_park_cv_.Broadcast();
+      }
     }
   }
 
@@ -634,8 +657,21 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
       UsbRequestQueueDispatch(std::move(entry));
       return;
     }
+    if (request->header.ep_address != 0) {
+      std::shared_ptr<const InterruptQueueHook> hook;
+      {
+        fbl::AutoLock l(&interrupt_queue_hook_lock_);
+        hook = interrupt_queue_hook_;
+      }
+      if (hook && (*hook)(request, completion)) {
+        return;
+      }
+    }
     auto entry = MakeSyncEntry(OperationType::kUsbRequestQueue);
     pending_requests_++;
+    if (request->header.ep_address != 0) {
+      interrupt_requests_in_flight_++;
+    }
     entry->request = request;
     entry->completion = *completion;
     queue_.Insert(std::move(entry));
@@ -719,12 +755,15 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
     if (interrupt_endpoint_ == 0 || ep_address != interrupt_endpoint_) {
       return ZX_ERR_IO;
     }
-    if (request_) {
+    zx_status_t status = cancel_all_status_.load();
+    // A failed CancelAll() leaves the request pending.
+    if (request_ && status == ZX_OK) {
       auto req = std::move(request_);
+      interrupt_requests_in_flight_--;
       usb_request_complete(req->request, ZX_ERR_CANCELED, 0, &req->completion);
       pending_requests_--;
     }
-    return cancel_all_status_.load();
+    return status;
   }
 
   zx_status_t UsbCancelAll(uint8_t ep_address) {
@@ -790,7 +829,7 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
       auto req = request_->request;
       usb_request_mmap(req, reinterpret_cast<void**>(&mask));
       *mask = GeneratePortBitmask();
-      CompleteRequest(std::move(request_), ZX_OK, 1);
+      CompleteRequest(std::move(request_), ZX_OK, interrupt_actual_.load());
     } else {
       interrupt_pending_ = true;
     }
@@ -878,6 +917,36 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
 
   void SetCancelAllStatus(zx_status_t status) { cancel_all_status_ = status; }
 
+  // Sets the status returned by GetPortStatus control transfers.
+  void SetGetPortStatusStatus(zx_status_t status) { get_port_status_status_ = status; }
+
+  // Sets the status returned by the next USB_FEATURE_PORT_RESET transfer only.
+  void SetNextPortResetStatus(zx_status_t status) { next_port_reset_status_ = status; }
+
+  // Simulates a port disconnect inside the next USB_FEATURE_PORT_RESET
+  // transfer instead of enabling the port.
+  void SetDisconnectOnNextPortReset(bool disconnect) {
+    disconnect_on_next_port_reset_ = disconnect;
+  }
+
+  // Sets the length that completed interrupt requests report.
+  void SetInterruptActual(size_t actual) { interrupt_actual_ = actual; }
+
+  // Optional hook invoked on the caller's thread when a non-EP0 interrupt
+  // request is queued. Returning true indicates the hook completed the request
+  // inline; returning false proceeds with normal async queuing.
+  using InterruptQueueHook =
+      fit::function<bool(usb_request_t*, const usb_request_complete_callback_t*)>;
+
+  void SetInterruptQueueHook(InterruptQueueHook hook) {
+    std::shared_ptr<const InterruptQueueHook> wrapped =
+        hook ? std::make_shared<const InterruptQueueHook>(std::move(hook)) : nullptr;
+    {
+      fbl::AutoLock l(&interrupt_queue_hook_lock_);
+      std::swap(interrupt_queue_hook_, wrapped);
+    }
+  }
+
   void SetDescriptorOverride(cpp20::span<const uint8_t> descriptor) {
     descriptor_override_ = descriptor;
   }
@@ -887,6 +956,19 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   uint32_t enable_endpoint_seq() const { return enable_endpoint_seq_.load(); }
   uint32_t power_on_seq() const { return power_on_seq_.load(); }
   uint32_t cancel_all_count() const { return cancel_all_count_.load(); }
+  uint32_t get_port_status_count() const { return get_port_status_count_.load(); }
+  uint32_t port_reset_count() const { return port_reset_count_.load(); }
+  // Queued interrupt requests not yet handed to their completion callback.
+  int32_t interrupt_requests_in_flight() const { return interrupt_requests_in_flight_.load(); }
+  // Waits until at least `target_count` interrupt requests have been parked
+  // and returns the observed count.
+  uint32_t WaitForInterruptParked(uint32_t target_count = 1) {
+    fbl::AutoLock l(&interrupt_park_lock_);
+    while (interrupt_park_count_ < target_count) {
+      interrupt_park_cv_.Wait(&interrupt_park_lock_);
+    }
+    return interrupt_park_count_;
+  }
   uint32_t clear_port_enable_count() const { return clear_port_enable_count_.load(); }
   uint8_t interrupt_endpoint() const { return interrupt_endpoint_; }
   std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion() const {
@@ -913,6 +995,19 @@ class FakeDevice : public ddk::UsbBusProtocol<FakeDevice>, public ddk::UsbProtoc
   std::atomic<zx_status_t> configure_hub_status_ = ZX_OK;
   std::atomic<zx_status_t> enable_endpoint_status_ = ZX_OK;
   std::atomic<zx_status_t> cancel_all_status_ = ZX_OK;
+  std::atomic<zx_status_t> get_port_status_status_ = ZX_OK;
+  std::atomic<zx_status_t> next_port_reset_status_ = ZX_OK;
+  std::atomic<bool> disconnect_on_next_port_reset_ = false;
+  std::atomic<size_t> interrupt_actual_ = 1;
+  std::atomic<int32_t> interrupt_requests_in_flight_ = 0;
+  std::atomic<uint32_t> get_port_status_count_ = 0;
+  std::atomic<uint32_t> port_reset_count_ = 0;
+  fbl::Mutex interrupt_park_lock_;
+  fbl::ConditionVariable interrupt_park_cv_ __TA_GUARDED(interrupt_park_lock_);
+  uint32_t interrupt_park_count_ __TA_GUARDED(interrupt_park_lock_) = 0;
+  fbl::Mutex interrupt_queue_hook_lock_;
+  std::shared_ptr<const InterruptQueueHook> interrupt_queue_hook_
+      __TA_GUARDED(interrupt_queue_hook_lock_);
   std::optional<usb_ss_ep_comp_descriptor_t> enabled_ss_companion_;
   std::optional<cpp20::span<const uint8_t>> descriptor_override_;
   fbl::Mutex trace_mutex_;

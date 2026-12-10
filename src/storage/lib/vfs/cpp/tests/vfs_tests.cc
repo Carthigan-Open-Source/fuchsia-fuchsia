@@ -8,11 +8,13 @@
 #include <lib/async-loop/default.h>
 #include <lib/async-testing/test_loop.h>
 #include <lib/fidl/cpp/wire/channel.h>
+#include <lib/zx/event.h>
 #include <lib/zx/result.h>
 #include <lib/zx/time.h>
 #include <zircon/errors.h>
 #include <zircon/types.h>
 
+#include <string_view>
 #include <utility>
 
 #include <fbl/ref_ptr.h>
@@ -22,6 +24,7 @@
 #include "src/storage/lib/vfs/cpp/fuchsia_vfs.h"
 #include "src/storage/lib/vfs/cpp/managed_vfs.h"
 #include "src/storage/lib/vfs/cpp/pseudo_dir.h"
+#include "src/storage/lib/vfs/cpp/remote_dir.h"
 #include "src/storage/lib/vfs/cpp/synchronous_vfs.h"
 #include "src/storage/lib/vfs/cpp/vnode.h"
 
@@ -301,3 +304,75 @@ TEST(VfsTest, DeprecatedTruncateCalledOnExisting) {
   ASSERT_EQ(open_result.error(), ZX_ERR_NOT_SUPPORTED);
 }
 #endif
+
+namespace {
+
+TEST(VfsTest, IsValidNameRejectsEmbeddedNul) {
+  EXPECT_FALSE(fs::IsValidName(std::string_view("\0", 1)));
+  EXPECT_FALSE(fs::IsValidName(std::string_view("a\0b", 3)));
+  EXPECT_FALSE(fs::IsValidName(std::string_view("a\0", 2)));
+  EXPECT_FALSE(fs::IsValidName(std::string_view("\0a", 2)));
+  EXPECT_TRUE(fs::IsValidName("abc"));
+}
+
+TEST(VfsTest, OpenRejectsEmbeddedNul) {
+  async::TestLoop loop;
+  fs::SynchronousVfs vfs(loop.dispatcher());
+
+  auto root = fbl::MakeRefCounted<fs::PseudoDir>();
+  auto subdir = fbl::MakeRefCounted<fs::PseudoDir>();
+  ASSERT_EQ(root->AddEntry("subdir", subdir), ZX_OK);
+
+  zx::result remote_endpoints = fidl::CreateEndpoints<fuchsia_io::Directory>();
+  ASSERT_EQ(remote_endpoints.status_value(), ZX_OK);
+  auto remote = fbl::MakeRefCounted<fs::RemoteDir>(std::move(remote_endpoints->client));
+  ASSERT_EQ(root->AddEntry("remote", remote), ZX_OK);
+
+  constexpr std::string_view kBadPaths[] = {
+      {"\0", 1}, {"a\0b", 3}, {"subdir/a\0b", 10}, {"nonexistent/a\0b", 15}, {"remote/a\0b", 10},
+  };
+  for (std::string_view path : kBadPaths) {
+    auto result = vfs.Open(root, path, fuchsia_io::Flags{}, nullptr, fuchsia_io::Rights::kTraverse);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error_value(), ZX_ERR_INVALID_ARGS);
+  }
+#if FUCHSIA_API_LEVEL_LESS_THAN(32) || FUCHSIA_API_LEVEL_AT_LEAST(PLATFORM)
+  for (std::string_view path : kBadPaths) {
+    auto result =
+        vfs.DeprecatedOpen(root, path, fs::DeprecatedOptions{}, fuchsia_io::Rights::kTraverse);
+    ASSERT_TRUE(result.is_error());
+    EXPECT_EQ(result.error(), ZX_ERR_INVALID_ARGS);
+  }
+#endif
+}
+
+TEST(VfsTest, RenameAndLinkRejectEmbeddedNul) {
+  async::TestLoop loop;
+  fs::SynchronousVfs vfs(loop.dispatcher());
+
+  auto dir = fbl::MakeRefCounted<fs::PseudoDir>();
+  zx::event ios_token;
+  auto get_token = [&] {
+    zx::event token;
+    EXPECT_EQ(vfs.VnodeToToken(dir, &ios_token, &token), ZX_OK);
+    return token;
+  };
+
+  constexpr std::string_view kBadNames[] = {
+      {"\0", 1},
+      {"a\0b", 3},
+      {"a\0b/", 4},
+  };
+  for (std::string_view bad_name : kBadNames) {
+    EXPECT_EQ(vfs.Rename(get_token(), dir, bad_name, "dest", fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Rename(get_token(), dir, "src", bad_name, fuchsia_io::kRwStarDir),
+              ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Link(get_token(), dir, bad_name, "dest"), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(vfs.Link(get_token(), dir, "src", bad_name), ZX_ERR_INVALID_ARGS);
+  }
+
+  vfs.TokenDiscard(std::move(ios_token));
+}
+
+}  // namespace

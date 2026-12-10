@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 
 from build.auth import auth_env
 from build.rbe import rbe_profile
+from build.resultstore import rs_profile
 from build.scripts import python_subprocess
 
 _FUCHSIA_DIR = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -39,6 +40,10 @@ _RESET = "\033[0m"
 
 class BazelRbeE2eError(Exception):
     """Raised when end-to-end Bazel RBE verification fails."""
+
+
+class BazelRemoteExecRootMismatchError(BazelRbeE2eError):
+    """Raised when a Bazel RBE worker's working directory mismatches RbeProfile."""
 
 
 def _format_green(text: str) -> str:
@@ -128,6 +133,51 @@ def _setup_bazel_workspace(
     return completed.returncode == 0
 
 
+def _validate_bazel_pwd_outputs(
+    workspace_dir: pathlib.Path,
+    profile: rbe_profile.RbeProfile,
+) -> None:
+    """Validates remote working directory outputs if materialized by Bazel."""
+    bazel_bin = workspace_dir / "bazel-bin"
+    for pool, filename in (("default", "pwd.txt"), ("large", "pwd_large.txt")):
+        pwd_file = bazel_bin / filename
+        if not pwd_file.is_file():
+            continue
+        lines = tuple(
+            line
+            for line in pwd_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+        if not lines:
+            continue
+        observed_pwd = lines[-1].strip()
+        print(f"  remote working dir (bazel {pool}): {observed_pwd}")
+        if not profile.matches_remote_exec_root(observed_pwd):
+            raise BazelRemoteExecRootMismatchError(
+                f"Pool '{pool}': "
+                f"{profile.format_remote_exec_root_mismatch(observed_pwd)}"
+            )
+
+
+def _should_disable_resultstore(
+    fuchsia_dir: pathlib.Path,
+    env: Mapping[str, str],
+    profile: rbe_profile.RbeProfile,
+    *,
+    no_resultstore: bool,
+) -> bool:
+    # Disable ResultStore when RBE auth is "none" so end-to-end verification
+    # does not fail on Google-specific BES uploads when testing local or
+    # third-party RBE endpoints without Google credentials.
+    if no_resultstore or profile.auth_type == auth_env.AuthType.NONE.value:
+        return True
+    rs_prof = rs_profile.load_if_present(fuchsia_dir, env)
+    return (
+        rs_prof is not None
+        and rs_prof.auth_type == auth_env.AuthType.NONE.value
+    )
+
+
 def _run_single_bazel_attempt(
     fuchsia_dir: pathlib.Path,
     active_env: dict[str, str],
@@ -136,35 +186,39 @@ def _run_single_bazel_attempt(
     no_resultstore: bool,
     gcloud_args: Sequence[str],
 ) -> bool:
-    try:
-        resolved_auth = auth_env.resolve_and_cache_auth_type(
-            fuchsia_dir, env=active_env
-        )
-        out_dir = fuchsia_dir / "out"
-        auth_env.ensure_credentials(
-            resolved_auth,
-            out_dir=out_dir,
-            quota_project=profile.quota_project,
-            gcloud_args=gcloud_args,
-            env=active_env,
-        )
-        creds_path = auth_env.resolve_credentials_file(
-            resolved_auth,
-            auth_env.AuthType.NONE,
-            out_dir=out_dir.resolve(),
-            rbe_quota_project=profile.quota_project,
-            env=active_env,
-        )
-    except (RuntimeError, ValueError) as err:
-        print(str(err), file=sys.stderr)
-        return False
-
-    if creds_path is not None:
-        active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(
-            creds_path
-        )
-    else:
+    if profile.auth_type == auth_env.AuthType.NONE.value:
+        resolved_auth = auth_env.AuthType.NONE
         active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
+    else:
+        try:
+            resolved_auth = auth_env.resolve_and_cache_auth_type(
+                fuchsia_dir, env=active_env
+            )
+            out_dir = fuchsia_dir / "out"
+            auth_env.ensure_credentials(
+                resolved_auth,
+                out_dir=out_dir,
+                quota_project=profile.quota_project,
+                gcloud_args=gcloud_args,
+                env=active_env,
+            )
+            creds_path = auth_env.resolve_credentials_file(
+                resolved_auth,
+                auth_env.AuthType.NONE,
+                out_dir=out_dir.resolve(),
+                rbe_quota_project=profile.quota_project,
+                env=active_env,
+            )
+        except (RuntimeError, ValueError) as err:
+            print(str(err), file=sys.stderr)
+            return False
+
+        if creds_path is not None:
+            active_env[auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS] = str(
+                creds_path
+            )
+        else:
+            active_env.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
 
     bazel_test_dir = fuchsia_dir / _BAZEL_TEST_SUBDIR
     if not _setup_bazel_workspace(fuchsia_dir, bazel_test_dir, active_env):
@@ -183,8 +237,11 @@ def _run_single_bazel_attempt(
     if shutdown_proc.returncode != 0:
         return False
 
+    disable_rs = _should_disable_resultstore(
+        fuchsia_dir, active_env, profile, no_resultstore=no_resultstore
+    )
     extra_args: tuple[str, ...] = (
-        ("--bes_backend=",) if no_resultstore else ("--config=resultstore",)
+        ("--bes_backend=",) if disable_rs else ("--config=resultstore",)
     )
     auth_config_args: tuple[str, ...] = (
         ("--config=gcertauth",)
@@ -211,6 +268,7 @@ def _run_single_bazel_attempt(
         env=active_env,
         check=False,
     )
+    _validate_bazel_pwd_outputs(workspace_dir, profile)
     return test_proc.returncode == 0
 
 
@@ -233,15 +291,37 @@ def run_bazel_rbe_e2e(
         Updated environment dictionary (including isolated credentials if any).
 
     Raises:
+        BazelRemoteExecRootMismatchError: If a worker's working directory
+            mismatched `profile.remote_exec_root`.
         BazelRbeE2eError: If the remote Bazel test fails across all attempts.
     """
+    profile = rbe_profile.load(fuchsia_dir, env)
+    active_env = dict(env)
+
+    if profile.auth_type == auth_env.AuthType.NONE.value:
+        print("Testing a small remote-enabled bazel build end-to-end.")
+        if _run_single_bazel_attempt(
+            fuchsia_dir,
+            active_env,
+            profile,
+            no_resultstore=no_resultstore,
+            gcloud_args=gcloud_args,
+        ):
+            print(
+                _format_green(
+                    "bazel+RBE remote execution verification successful"
+                )
+            )
+            return active_env
+        raise BazelRbeE2eError(
+            f"Failed to execute remote Bazel build against '{profile.rbe_service}'!"
+        )
+
     print(
         "Testing a small remote-enabled bazel build end-to-end.\n"
         "If the first build attempt fails, follow the authentication prompts.\n"
         "It will retry twice before reporting failure."
     )
-    profile = rbe_profile.load(fuchsia_dir, env)
-    active_env: dict[str, str] = dict(env)
 
     _check_credential_helper_latency(fuchsia_dir, active_env)
 

@@ -97,6 +97,7 @@ fx_cc_test_binary(
     gn_output_name = "lsusb-test",
     deps = [
         "//sdk/lib/fdio",
+        "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],
 )

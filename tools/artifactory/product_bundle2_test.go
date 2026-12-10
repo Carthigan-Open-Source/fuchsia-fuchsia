@@ -6,6 +6,7 @@ package artifactory
 
 import (
 	"archive/tar"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -198,6 +199,7 @@ func TestProductBundle2Uploads(t *testing.T) {
 			Destination: filepath.Join("PRODUCT_BUNDLES", "my-product-bundle", gceUploadName),
 			Compress:    true,
 			Signed:      true,
+			Sparse:      true,
 			TarHeader: &tar.Header{
 				Format: tar.FormatGNU,
 				Name:   gceImageName,
@@ -212,6 +214,29 @@ func TestProductBundle2Uploads(t *testing.T) {
 		}
 		if !reflect.DeepEqual(actualWithDisk, expectedWithDisk) {
 			t.Fatalf("unexpected product bundle uploads with GCE disk:\nexpected: %v\nactual: %v\n", expectedWithDisk, actualWithDisk)
+		}
+
+		// Verify JSON manifest serialization emits "sparse": true only on the
+		// GCE disk entry and omits "sparse" on non-sparse entries.
+		manifestJSON, err := json.Marshal(actualWithDisk)
+		if err != nil {
+			t.Fatalf("failed to marshal uploads: %v", err)
+		}
+		var rawEntries []map[string]any
+		if err := json.Unmarshal(manifestJSON, &rawEntries); err != nil {
+			t.Fatalf("failed to unmarshal raw uploads: %v", err)
+		}
+		if len(rawEntries) != len(expectedWithDisk) {
+			t.Fatalf("unexpected raw entry count: got %d, want %d", len(rawEntries), len(expectedWithDisk))
+		}
+		for i, raw := range rawEntries[:len(rawEntries)-1] {
+			if _, ok := raw["sparse"]; ok {
+				t.Errorf("non-sparse upload entry %d (%v) unexpectedly serialized \"sparse\" field", i, raw["destination"])
+			}
+		}
+		diskRaw := rawEntries[len(rawEntries)-1]
+		if got, ok := diskRaw["sparse"].(bool); !ok || !got {
+			t.Errorf("GCE disk upload JSON missing \"sparse\": true; got %v (present=%v)", diskRaw["sparse"], ok)
 		}
 	})
 }

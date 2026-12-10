@@ -40,7 +40,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_dispatcher_handle_ownership_tests",
     unit_tests = [":fidl_cpp_wire_dispatcher_handle_ownership_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -60,7 +59,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_unknown_interactions_tests",
     unit_tests = [":fidl_cpp_wire_unknown_interactions_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -87,7 +85,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_gen_api_tests",
     unit_tests = [":fidl_cpp_wire_gen_api_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fidl_library(
@@ -128,7 +125,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_flexible_tests",
     unit_tests = [":fidl_cpp_wire_flexible_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fidl_library(
@@ -156,7 +152,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_handle_rights_tests",
     unit_tests = [":fidl_cpp_wire_handle_rights_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fidl_library(
@@ -190,7 +185,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_protocol_tests",
     unit_tests = [":fidl_cpp_wire_protocol_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fidl_library(
@@ -218,7 +212,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_handle_raii_tests",
     unit_tests = [":fidl_cpp_wire_handle_raii_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fidl_library(
@@ -244,7 +237,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_v2_integration_tests",
     unit_tests = [":fidl_cpp_wire_v2_integration_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -264,7 +256,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_header_coding_tests",
     unit_tests = [":fidl_cpp_wire_header_coding_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/503359085): Migrate to Bazel once

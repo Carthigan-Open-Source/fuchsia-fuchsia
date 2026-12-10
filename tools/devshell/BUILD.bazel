@@ -9,6 +9,11 @@ load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    ["helpdoc"],
+    visibility = ["//tools/devshell/fx_cli:__pkg__"],
+)
+
 # Bash devshell tests rely on GNU/Linux bash 4+ features and run only on Linux hosts.
 _LINUX_HOST_CONSTRAINTS = [
     "@platforms//os:linux",

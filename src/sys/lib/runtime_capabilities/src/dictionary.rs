@@ -64,12 +64,17 @@ impl Drop for DictInner {
     }
 }
 
-/// Represents a change to a dictionary, where an entry is either added or removed.
+/// Represents an update or liveness probe on a dictionary's entries.
 #[derive(Debug, Copy, Clone)]
 pub enum EntryUpdate<'a> {
     Add(&'a Key, &'a Capability),
     Remove(&'a BorrowedKey),
+    /// Sent once after initial `Add` replay completes during
+    /// `register_update_notifier()`.
     Idle,
+    /// Carries no entry change. Sent to already-registered notifiers when a new
+    /// one registers; return `Drop_` if you no longer need updates.
+    CheckLiveness,
 }
 
 /// Represents whether an update notifier should be retained and thus continue to be called for
@@ -123,7 +128,9 @@ impl Dictionary {
     /// Registers a new update notifier function with this dictionary. The function will be called
     /// whenever an entry is added to or removed from this dictionary. The function will be
     /// immediately called with an `EntryUpdate::Add` value for any entries already in this
-    /// dictionary.
+    /// dictionary. Stale notifiers are pruned via `EntryUpdate::CheckLiveness`
+    /// before insertion. Pruning is lazy and runs in O(live notifiers) time
+    /// under the dictionary lock per registration.
     ///
     /// Note that this function will be called while the internal dictionary structure is locked,
     /// so it must not interact with the dictionary on which it is registered. It shouldn't even
@@ -131,6 +138,9 @@ impl Dictionary {
     /// make LSAN sad.
     pub fn register_update_notifier(&self, mut notifier_fn: UpdateNotifierFn) {
         let mut guard = self.lock();
+        // Prune dead observers before inserting so read-only dictionaries do
+        // not accumulate stale notifiers when never mutated.
+        guard.update_notifiers.prune_dead();
         for (key, value) in guard.entries.iter() {
             if let UpdateNotifierRetention::Drop_ = (notifier_fn)(EntryUpdate::Add(key, value)) {
                 // The notifier has signaled that it doesn't want to process any more updates.
@@ -241,6 +251,11 @@ impl Dictionary {
         if let Some(not_found_handler) = &self.lock().not_found {
             not_found_handler(entry);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_notifiers_len(&self) -> usize {
+        self.lock().update_notifiers.0.len()
     }
 }
 
@@ -481,6 +496,12 @@ impl UpdateNotifiers {
             UpdateNotifierRetention::Retain => true,
             UpdateNotifierRetention::Drop_ => false,
         });
+    }
+
+    /// Lazily probes existing notifiers in O(live notifiers) time and drops any
+    /// whose observer is dead.
+    fn prune_dead(&mut self) {
+        self.update(EntryUpdate::CheckLiveness);
     }
 }
 

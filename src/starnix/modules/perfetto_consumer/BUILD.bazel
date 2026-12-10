@@ -54,14 +54,14 @@ rustc_test(
     crate = ":perfetto_consumer",
     # Matches program.binary in meta/perfetto_consumer_tests.cml for the GN copy.
     crate_name = "starnix_modules_perfetto_consumer_lib_test",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
     link_deps = ["//zircon/system/ulib/trace-test-utils"],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
-        "manual",
-    ],
+    tags = ["manual"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = ["//src/lib/fuchsia"],
 )
@@ -105,14 +105,5 @@ fx_package(
 
 fx_test(
     name = "perfetto_consumer_tests",
-    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-    # Bazel ignores exclude_toolchain_tags on the GN binary, so mark the Bazel
-    # test build_only under asan and hwasan variants.
-    # @bazel2gn:skip
-    build_only = select({
-        "//build/bazel/config/variant_features/asan:true": True,
-        "//build/bazel/config/variant_features/hwasan:true": True,
-        "//conditions:default": False,
-    }),
     package = ":perfetto_consumer_tests_package",
 )

@@ -48,7 +48,6 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_args = ["-test_data_dir=testdata"],
     test_data = [":clang_doc_filter_testdata"],
-    visibility = ["//sdk:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
         "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",

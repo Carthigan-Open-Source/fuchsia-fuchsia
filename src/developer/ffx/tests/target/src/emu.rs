@@ -55,6 +55,9 @@ impl Emu {
             crate::ROOT_BUILD_DIR.join(concat!(env!("QEMU_PATH"), "/bin"))
         });
 
+        static EDK2_PATH: std::sync::LazyLock<PathBuf> =
+            std::sync::LazyLock::new(|| crate::ROOT_BUILD_DIR.join(env!("EDK2_PATH")));
+
         let emu_serial = emu_dir.path().join("serial");
         let emu_serial_log = ctx.isolate().log_dir().join("emulator.serial.log");
 
@@ -76,6 +79,11 @@ impl Emu {
             })
             .arg("-q")
             .arg(&*QEMU_PATH)
+            .arg({
+                let mut arg = OsString::from("--edk2-dir=");
+                arg.push(&*EDK2_PATH);
+                arg
+            })
             // QEMU rewrites the system TMPDIR from /tmp to /var/tmp.
             // Instead use the directory the emulator is running in.
             // https://gitlab.com/qemu-project/qemu/-/issues/1626

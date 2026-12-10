@@ -99,5 +99,4 @@ fuchsia_unittest_package("captive-thread-tests") {
   package_name = "captive-thread-tests-gn"
   component_name = "captive-thread-tests"
   deps = [ ":captive-thread-unittests" ]
-  visibility = [ ":*" ]
 }

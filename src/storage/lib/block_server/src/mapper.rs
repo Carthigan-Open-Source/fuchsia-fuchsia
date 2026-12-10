@@ -9,7 +9,9 @@ use fidl::endpoints::{ControlHandle as _, RequestStream as _, ServerEnd};
 use fidl_fuchsia_storage_block as fblock;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
+use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt as _};
+use futures::select_biased;
 use futures::stream::TryStreamExt as _;
 use mapping::reader::{BlockService, ChildBlockService, MAX_READ_BUFFER_SIZE};
 use mapping::{
@@ -21,23 +23,38 @@ use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use storage_device::Device;
 use storage_device::buffer::OwnedBuffer;
 use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
 use storage_ptr_slice::MutPtrByteSlice;
 use storage_units::{BlockSize, page_size};
-use vmo_fifo::{Receiver, SIG_SHUTDOWN};
+use vmo_fifo::Receiver;
 
 /// Adapter that implements [`BlockService`] over a [`Device`].
 pub struct DeviceBlockService {
     device: Arc<dyn Device>,
     scope: fasync::Scope,
+    // Must remain the last field (Rust drops struct fields in declaration order) so `device`
+    // and `scope` are dropped before `with_drop_signal` wakes any teardown waiter.
+    _drop_signal: Option<oneshot::Sender<()>>,
 }
 
 impl DeviceBlockService {
     pub fn new(device: Arc<dyn Device>) -> Self {
-        Self { device, scope: fasync::Scope::new_with_name("device_block_service") }
+        Self {
+            device,
+            scope: fasync::Scope::new_with_name("device_block_service"),
+            _drop_signal: None,
+        }
+    }
+
+    /// Returns `self` paired with a future that resolves once `self` is dropped (after `device`
+    /// has already been dropped).
+    pub fn with_drop_signal(mut self) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = oneshot::channel();
+        self._drop_signal = Some(tx);
+        // Dropping `tx` without sending closes the channel (`Err(Canceled)`), waking `rx`.
+        (self, rx.map(|_| ()))
     }
 }
 
@@ -63,6 +80,9 @@ impl BlockService for DeviceBlockService {
         let device = self.device.clone();
         self.scope.spawn(async move {
             let res = device.read(device_offset, dest_buffer.as_mut()).await;
+            // Drop `device` before invoking `on_complete` so `with_drop_signal` cannot resolve
+            // while a completed read task is still holding a clone of `Arc<dyn Device>`.
+            drop(device);
             on_complete(res.map(|_| dest_buffer));
         });
         Ok(())
@@ -71,11 +91,24 @@ impl BlockService for DeviceBlockService {
 
 /// Serves a [`fblock::MapperRequestStream`] backed by `device`.
 pub async fn serve_device_mapper(device: Arc<dyn Device>, mut stream: fblock::MapperRequestStream) {
-    let service: Arc<dyn BlockService> = Arc::new(DeviceBlockService::new(device));
+    // Hold an active guard on the caller's scope so cooperative `Scope::cancel()` cannot drop this
+    // future mid-flight and skip the teardown sequence below (leaving in-flight reads or detached
+    // worker threads still holding `device` after cancellation returns).
+    let Some(guard) = fasync::Scope::current().active_guard() else {
+        return;
+    };
+    let (service, service_dropped) = DeviceBlockService::new(device).with_drop_signal();
+    let read_scope = service.scope.to_handle();
+    let service: Arc<dyn BlockService> = Arc::new(service);
     let handler: Arc<dyn MapperHandler> =
         Arc::new(|_mapping_vmo: &zx::Vmo, delivery_queue: zx::Vmo| Verifier::new(delivery_queue));
-    let scope = fasync::Scope::new();
-    while let Ok(Some(request)) = stream.try_next().await {
+    let session_scope = fasync::Scope::new();
+    // Poll `guard.on_cancel()` first so cancellation stops accepting new sessions immediately,
+    // even if an `OpenSession` request is already buffered in `stream`.
+    while let Some(request) = select_biased! {
+        () = guard.on_cancel().fuse() => None,
+        res = stream.try_next().fuse() => res.ok().flatten(),
+    } {
         match request {
             fblock::MapperRequest::OpenSession {
                 session,
@@ -93,7 +126,7 @@ pub async fn serve_device_mapper(device: Arc<dyn Device>, mut stream: fblock::Ma
                     delivery_queue,
                 ) {
                     Ok(fut) => {
-                        scope.spawn(async move {
+                        session_scope.spawn(async move {
                             let _ = fut.await;
                         });
                         let _ = responder.send(Ok(()));
@@ -106,7 +139,35 @@ pub async fn serve_device_mapper(device: Arc<dyn Device>, mut stream: fblock::Ma
             fblock::MapperRequest::_UnknownMethod { .. } => {}
         }
     }
-    scope.join().await;
+    // Teardown order is load-bearing to avoid deadlocks and ensure `device` is fully released
+    // before returning:
+    //
+    // 1. Finish or abort all session tasks. If `stream` closed normally, let open sessions drain
+    //    unless the caller's scope is cancelled in the meantime. If cancellation already fired
+    //    (exiting the loop above) or arrives now, `guard.on_cancel()` resolves first (it is
+    //    level-triggered) and aborts all parent and child session tasks. Dropping those tasks
+    //    drops every `PagerThread` / `MapperVmoThread` guard (signaling detached threads to exit)
+    //    and releases all session-held `Arc<dyn BlockService>` clones.
+    let session_scope_handle = session_scope.to_handle();
+    select_biased! {
+        () = guard.on_cancel().fuse() => session_scope_handle.abort().await,
+        () = session_scope.join().fuse() => {}
+    }
+    // 2. Cancel all in-flight `Device::read` tasks and close `read_scope` *before* waiting for
+    //    detached threads (unconditionally, even on normal stream close, because `Scope::drop`
+    //    only aborts asynchronously without awaiting task termination):
+    //    - Releases any `Arc<Files>` (e.g. metadata read callbacks) or buffers held by in-flight
+    //      reads that could keep `DeviceBlockService` alive or block exiting threads; awaiting
+    //      `service_dropped` first would deadlock.
+    //    - Releases every read task's `Arc<dyn Device>` clone and prevents exiting threads from
+    //      spawning new reads.
+    read_scope.cancel().await;
+    // 3. Release our own `Arc<dyn BlockService>` so the strong count can reach 0 once all
+    //    detached parent and child worker threads finish exiting.
+    drop(service);
+    // 4. Wait for all detached worker threads to exit and drop the last `Arc<DeviceBlockService>`,
+    //    which drops `device` before dropping `_drop_signal`.
+    service_dropped.await;
 }
 
 pub trait MapperHandler: Send + Sync + 'static {
@@ -450,45 +511,39 @@ impl Drop for DirectPageRequest {
     }
 }
 
+/// RAII guard for the detached mapping VMO command thread.
+///
+/// The thread is detached rather than joined synchronously in `Drop` for the same reason as
+/// [`mapping::PagerThread`]: this guard is dropped on an async executor thread, while metadata
+/// reads triggered by `process_mapping_command` can block on `BufferAllocator` capacity waiting
+/// for async `BlockService` completions on that same executor.
+///
+/// Dropping this guard signals `SIG_SHUTDOWN` on the VMO FIFO; the thread retains its
+/// `Arc<Files>` until just before it exits.
 struct MapperVmoThread {
-    mapping_vmo: zx::Vmo,
-    thread: Option<JoinHandle<()>>,
+    receiver: Arc<Receiver<RawMappingCommand>>,
 }
 
 impl MapperVmoThread {
     fn spawn<D: DeliveryHandler>(
-        mapping_vmo: &zx::Vmo,
+        receiver: Arc<Receiver<RawMappingCommand>>,
         files: Arc<Files<dyn BlockService, D>>,
-    ) -> Result<Self, zx::Status> {
-        let mapping_vmo_dup = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let thread_vmo = mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS)?;
-        let files_for_vmo = files.clone();
-        let thread = std::thread::spawn(move || {
-            match Receiver::<RawMappingCommand>::new(mapping_vmo_dup, PENDING_COMMANDS_CAPACITY) {
-                Ok(receiver) => {
-                    let receiver = Arc::new(receiver);
-                    while let Ok(msg) = receiver.claim() {
-                        if let Err(error) = process_mapping_command(msg, &receiver, &files_for_vmo)
-                        {
-                            log::error!(error:?; "Failed to process mapping command");
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::error!(error:?; "Failed to create mapping VMO FIFO receiver");
+    ) -> Self {
+        let thread_receiver = receiver.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = thread_receiver.claim() {
+                if let Err(error) = process_mapping_command(msg, &thread_receiver, &files) {
+                    log::error!(error:?; "Failed to process mapping command");
                 }
             }
         });
-        Ok(Self { mapping_vmo: thread_vmo, thread: Some(thread) })
+        Self { receiver }
     }
 }
 
 impl Drop for MapperVmoThread {
     fn drop(&mut self) {
-        let _ = self.mapping_vmo.signal(zx::Signals::empty(), SIG_SHUTDOWN);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.receiver.shutdown();
     }
 }
 
@@ -541,13 +596,17 @@ impl PreparedMapperSession {
         session_pager: SessionPager,
         pager_thread_name: &'static str,
     ) -> Result<Self, zx::Status> {
-        let mapper_vmo_thread = MapperVmoThread::spawn(&mapping_vmo, files.clone())?;
-        let pager_thread = files.spawn_pager_thread(pager_thread_name);
+        // Map and validate `mapping_vmo` synchronously so `OpenSession` / `OpenChildSession`
+        // reject invalid handles up front, while deferring worker thread startup until the
+        // returned future is polled (for example, after `async_interface::Interface::on_attach_vmo`
+        // has completed).
+        let receiver =
+            Arc::new(Receiver::<RawMappingCommand>::new(mapping_vmo, PENDING_COMMANDS_CAPACITY)?);
         Ok(Self {
             run: Box::new(move |session| {
                 async move {
-                    let _pager_thread = pager_thread;
-                    let _mapper_vmo_thread = mapper_vmo_thread;
+                    let _pager_thread = files.spawn_pager_thread(pager_thread_name);
+                    let _mapper_vmo_thread = MapperVmoThread::spawn(receiver, files.clone());
                     run_mapper_session_loop(handler, service, session, files, session_pager).await
                 }
                 .boxed()
@@ -794,7 +853,7 @@ mod tests {
     use storage_device::buffer_allocator::{BufferAllocator, BufferSource};
     use storage_device::fake_device::FakeDevice;
     use storage_profile::{FileMessage, Message as _};
-    use vmo_fifo::{Alignment, SyncSender};
+    use vmo_fifo::{Alignment, SIG_SHUTDOWN, SyncSender};
 
     struct FakeHandler;
     impl MapperHandler for FakeHandler {
@@ -1886,9 +1945,9 @@ mod tests {
         direct_task.await;
 
         // 2. Verifier root session: test nested `OpenChildSession` (`NOT_SUPPORTED`),
-        // `MapperVmoThread::spawn` failure (`ACCESS_DENIED`) on both multi-parent and single-parent
-        // child sessions, `on_open_mapper_session` failure (`ACCESS_DENIED`), and cancelled
-        // `wait_for_file` (`NOT_FOUND`).
+        // `PreparedMapperSession::new` failure (`ACCESS_DENIED`) on both multi-parent and
+        // single-parent child sessions, `on_open_mapper_session` failure (`ACCESS_DENIED`), and
+        // cancelled `wait_for_file` (`NOT_FOUND`).
         let (root_proxy, root_server) = create_proxy::<fblock::MapperSessionMarker>();
         let root_mapping_vmo = zx::Vmo::create(65536).expect("create root_mapping_vmo");
         let root_port = zx::Port::create();
@@ -1959,14 +2018,14 @@ mod tests {
         expect_epitaph(nested_proxy, zx::Status::NOT_SUPPORTED).await;
         child_proxy.close().await.expect("close child fidl").expect("close child");
 
-        // `MapperVmoThread::spawn` failure (no `DUPLICATE` right on `mapping_vmo`) on both child
-        // session modes sends `ACCESS_DENIED`.
-        let no_dup_rights = zx::Rights::VMO_DEFAULT - zx::Rights::DUPLICATE;
+        // `PreparedMapperSession::new` failure (`Receiver::new` rejects unmappable `mapping_vmo`)
+        // on both child session modes sends `ACCESS_DENIED`.
+        let no_map_rights = zx::Rights::VMO_DEFAULT - zx::Rights::MAP;
         let (bad_multi_proxy, bad_multi_server) = create_proxy::<fblock::MapperSessionMarker>();
         root_proxy
             .open_child_session(
                 bad_multi_server,
-                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                zx::Vmo::create(65536).unwrap().replace_handle(no_map_rights).unwrap(),
                 fblock::ChildSessionOptions {
                     port: Some(zx::Port::create()),
                     ..Default::default()
@@ -1979,7 +2038,7 @@ mod tests {
         root_proxy
             .open_child_session(
                 bad_single_server,
-                zx::Vmo::create(65536).unwrap().replace_handle(no_dup_rights).unwrap(),
+                zx::Vmo::create(65536).unwrap().replace_handle(no_map_rights).unwrap(),
                 fblock::ChildSessionOptions { parent_key: Some(1), ..Default::default() },
             )
             .expect("open bad single child");
@@ -1987,7 +2046,6 @@ mod tests {
 
         // `prepare_mapper_session` failure (`Verifier::new` rejects unmappable `delivery_queue`)
         // sends `ACCESS_DENIED`.
-        let no_map_rights = zx::Rights::VMO_DEFAULT - zx::Rights::MAP;
         let (bad_verifier_proxy, bad_verifier_server) =
             create_proxy::<fblock::MapperSessionMarker>();
         root_proxy
@@ -2313,5 +2371,141 @@ mod tests {
         vmo.read(&mut first_page, 0).expect("read reused page");
         assert_eq!(&first_page[..16], &[0x55u8; 16]);
         assert_eq!(&first_page[16..], &vec![0u8; page_size - 16][..]);
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_device_mapper_drops_device_after_child_session_shutdown() {
+        // Exercise both explicit child-then-parent close and closing the parent while the child
+        // channel is still open (repeating 10x to catch teardown timing races).
+        for close_child_first in [true, false] {
+            for _ in 0..10 {
+                let device: Arc<dyn Device> = Arc::new(FakeDevice::new(64, 512));
+                let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+                let mapper_task = fasync::Task::spawn(serve_device_mapper(
+                    device.clone(),
+                    mapper_server.into_stream(),
+                ));
+
+                let (parent_proxy, parent_server) = create_proxy::<fblock::MapperSessionMarker>();
+                let parent_vmo = zx::Vmo::create(65536).expect("create parent_vmo");
+                let parent_port = zx::Port::create();
+                let delivery_queue = zx::Vmo::create(DELIVERY_VMO_SIZE as u64).unwrap();
+                mapper_proxy
+                    .open_session(
+                        parent_server,
+                        parent_vmo,
+                        Some(parent_port),
+                        Some(delivery_queue),
+                    )
+                    .await
+                    .expect("open_session fidl")
+                    .expect("open_session");
+
+                let (child_proxy, child_server) = create_proxy::<fblock::MapperSessionMarker>();
+                let child_vmo = zx::Vmo::create(65536).expect("create child_vmo");
+                let child_port = zx::Port::create();
+                parent_proxy
+                    .open_child_session(
+                        child_server,
+                        child_vmo,
+                        fblock::ChildSessionOptions {
+                            port: Some(child_port),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("open_child_session");
+
+                if close_child_first {
+                    drop(child_proxy);
+                    drop(parent_proxy);
+                } else {
+                    // Intentionally keep `child_proxy` alive until after `mapper_task` finishes to
+                    // verify closing the parent session tears down still-open child sessions.
+                    drop(parent_proxy);
+                }
+                drop(mapper_proxy);
+                mapper_task.await;
+
+                // All session and child-session worker threads must have exited and released
+                // `device` before `serve_device_mapper` returns.
+                assert_eq!(Arc::strong_count(&device), 1);
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_serve_device_mapper_cancel_drops_device() {
+        // Test cancelling both before and after parent/child worker threads are known to be
+        // running, and both with client proxies still open and dropped just before cancel
+        // (repeating 10x to catch teardown timing races).
+        for (ensure_started, drop_proxies_before_cancel) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            for _ in 0..10 {
+                let device: Arc<dyn Device> = Arc::new(FakeDevice::new(64, 512));
+                let (mapper_proxy, mapper_server) = create_proxy::<fblock::MapperMarker>();
+                let scope = fasync::Scope::new();
+                scope.spawn(serve_device_mapper(device.clone(), mapper_server.into_stream()));
+
+                let (parent_proxy, parent_server) = create_proxy::<fblock::MapperSessionMarker>();
+                let parent_vmo = zx::Vmo::create(65536).expect("create parent_vmo");
+                let parent_port = zx::Port::create();
+                let delivery_queue = zx::Vmo::create(DELIVERY_VMO_SIZE as u64).unwrap();
+                mapper_proxy
+                    .open_session(
+                        parent_server,
+                        parent_vmo,
+                        Some(parent_port),
+                        Some(delivery_queue),
+                    )
+                    .await
+                    .expect("open_session fidl")
+                    .expect("open_session");
+
+                let (child_proxy, child_server) = create_proxy::<fblock::MapperSessionMarker>();
+                let child_vmo = zx::Vmo::create(65536).expect("create child_vmo");
+                let child_port = zx::Port::create();
+                parent_proxy
+                    .open_child_session(
+                        child_server,
+                        child_vmo,
+                        fblock::ChildSessionOptions {
+                            port: Some(child_port),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("open_child_session");
+
+                if ensure_started {
+                    // Round-trip two-way calls on both parent and child so both session loops have
+                    // polled and spawned their detached worker threads before cancellation.
+                    assert_eq!(
+                        parent_proxy
+                            .create_vmo(4096, fblock::CreateVmoOptions::empty())
+                            .await
+                            .expect("create_vmo fidl"),
+                        Err(zx::Status::NOT_SUPPORTED.into_raw())
+                    );
+                    assert_eq!(
+                        child_proxy
+                            .create_vmo(4096, fblock::CreateVmoOptions::empty())
+                            .await
+                            .expect("child create_vmo fidl"),
+                        Err(zx::Status::NOT_SUPPORTED.into_raw())
+                    );
+                }
+
+                if drop_proxies_before_cancel {
+                    drop(child_proxy);
+                    drop(parent_proxy);
+                    drop(mapper_proxy);
+                }
+                scope.cancel().await;
+
+                // Cooperative scope cancellation must wait for detached mapper worker threads to
+                // exit and drop `device` before returning.
+                assert_eq!(Arc::strong_count(&device), 1);
+            }
+        }
     }
 }

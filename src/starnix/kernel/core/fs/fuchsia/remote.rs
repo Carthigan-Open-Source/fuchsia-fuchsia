@@ -38,7 +38,7 @@ use starnix_crypt::EncryptionKeyId;
 use starnix_logging::{CATEGORY_STARNIX_MM, impossible_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, FuchsiaRemoteMemoryLock, FuchsiaRemoteTargetLock, LockDepMutex,
-    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
+    LockDepReadGuard, LockDepRwLock, LockDepWriteGuard, WriteProofToken,
 };
 use starnix_syscalls::{SyscallArg, SyscallResult};
 use starnix_types::vfs::default_statfs;
@@ -54,7 +54,7 @@ use starnix_uapi::{
     mode, off_t, statfs,
 };
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use sync_io_client::{RemoteIo, SyncIo, SyncIoDirectory};
 use syncio::zxio::{
@@ -682,7 +682,11 @@ impl<I: SyncIo> BaseNode<I> {
     fn fetch_and_refresh_info<'a>(
         &self,
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
+            return Ok(info.read());
+        }
         self.info_state.maybe_refresh(
             info,
             |info| {
@@ -703,29 +707,33 @@ impl<I: SyncIo> BaseNode<I> {
 
     fn update_attributes(&self, info: &FsNodeInfo, has: FsNodeAttrFlags) -> Result<(), Errno> {
         // Omit updating creation_time. By definition, there shouldn't be a change in creation_time.
+        let attributes = fio::MutableNodeAttributes {
+            modification_time: has
+                .contains(FsNodeAttrFlags::TIME_MODIFY)
+                .then_some(info.time_modify.into_nanos() as u64),
+            access_time: has
+                .contains(FsNodeAttrFlags::TIME_ACCESS)
+                .then_some(info.time_access.into_nanos() as u64),
+            mode: has.contains(FsNodeAttrFlags::MODE).then_some(info.mode.bits()),
+            uid: has.contains(FsNodeAttrFlags::UID).then_some(info.uid),
+            gid: has.contains(FsNodeAttrFlags::GID).then_some(info.gid),
+            rdev: has.contains(FsNodeAttrFlags::RDEV).then_some(info.rdev.bits()),
+            casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
+            encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
+                info.encryption_policy.map(|p| fio::FscryptPolicy {
+                    key_identifier: p.key_identifier,
+                    flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
+                })
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        if attributes == fio::MutableNodeAttributes::default() {
+            return Ok(());
+        }
         will_dirty(&[self], || {
-            let res = self.io.attr_set(fio::MutableNodeAttributes {
-                modification_time: has
-                    .contains(FsNodeAttrFlags::TIME_MODIFY)
-                    .then_some(info.time_modify.into_nanos() as u64),
-                access_time: has
-                    .contains(FsNodeAttrFlags::TIME_ACCESS)
-                    .then_some(info.time_access.into_nanos() as u64),
-                mode: has.contains(FsNodeAttrFlags::MODE).then_some(info.mode.bits()),
-                uid: has.contains(FsNodeAttrFlags::UID).then_some(info.uid),
-                gid: has.contains(FsNodeAttrFlags::GID).then_some(info.gid),
-                rdev: has.contains(FsNodeAttrFlags::RDEV).then_some(info.rdev.bits()),
-                casefold: has.contains(FsNodeAttrFlags::CASEFOLD).then_some(info.casefold),
-                encryption_policy: if has.contains(FsNodeAttrFlags::ENCRYPTION_POLICY) {
-                    info.encryption_policy.map(|p| fio::FscryptPolicy {
-                        key_identifier: p.key_identifier,
-                        flags: fio::FscryptPolicyFlags::from_bits_retain(p.flags.bits()),
-                    })
-                } else {
-                    None
-                },
-                ..Default::default()
-            });
+            let res = self.io.attr_set(attributes);
             res.map_err(|status| from_status_like_fdio!(status))
         })
     }
@@ -1586,10 +1594,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
-            return Ok(info.read());
-        }
-        self.node.fetch_and_refresh_info(info)
+        self.node.fetch_and_refresh_info(info, flags)
     }
 
     fn update_attributes(
@@ -1598,6 +1603,7 @@ impl<I: SyncIo> FsNodeOps for RemoteNode<I> {
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of regular remote nodes (files, directory) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
@@ -1830,12 +1836,23 @@ impl<I: SyncIo> FsNodeOps for RemoteSpecialNode<I> {
         Pipe::open(current_task, node.fifo(current_task), flags)
     }
 
+    fn fetch_and_refresh_info<'a>(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+        flags: StatxFlags,
+    ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+        self.node.fetch_and_refresh_info(info, flags)
+    }
+
     fn update_attributes(
         &self,
         _node: &FsNode,
         _current_task: &CurrentTask,
         info: &FsNodeInfo,
         has: FsNodeAttrFlags,
+        _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
     ) -> Result<(), Errno> {
         // Attributes of special remote nodes (sockets, devices, etc.) are valid to update.
         // Their metadata is stored and managed by the underlying Fuchsia filesystem.
@@ -2124,39 +2141,12 @@ impl RemoteMemoryCache {
 }
 
 struct RemoteFileObject<I> {
-    /// Tracks whether data written through this open file description still needs a close-time
-    /// flush. Bit 0 is the dirty flag; the upper bits form a monotonic write generation so
-    /// `sync` and `flush` only clear the dirty bit if no concurrent write raced with them.
-    dirty_write_state: AtomicU64,
-
     _phantom: std::marker::PhantomData<fn() -> I>,
 }
 
 impl<I> Default for RemoteFileObject<I> {
     fn default() -> Self {
-        Self { dirty_write_state: AtomicU64::new(0), _phantom: std::marker::PhantomData }
-    }
-}
-
-impl<I> RemoteFileObject<I> {
-    const DIRTY_BIT: u64 = 1;
-    const GENERATION_STEP: u64 = 2;
-
-    fn mark_written(&self) {
-        let _ = self.dirty_write_state.try_update(Ordering::Release, Ordering::Relaxed, |state| {
-            Some(state.wrapping_add(Self::GENERATION_STEP) | Self::DIRTY_BIT)
-        });
-    }
-
-    fn clear_dirty_if_unchanged(&self, expected: u64) {
-        if expected & Self::DIRTY_BIT != 0 {
-            let _ = self.dirty_write_state.compare_exchange(
-                expected,
-                expected & !Self::DIRTY_BIT,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-        }
+        Self { _phantom: std::marker::PhantomData }
     }
 }
 
@@ -2248,26 +2238,6 @@ impl<T: SyncIo> RemoteIoExt for T {
 impl<I: SyncIo> FileOps for RemoteFileObject<I> {
     fileops_impl_seekable!();
 
-    fn flush(&self, file: &FileObject, _current_task: &CurrentTask) {
-        let state = self.dirty_write_state.load(Ordering::Acquire);
-        if state & Self::DIRTY_BIT == 0 {
-            return;
-        }
-        if let Some(node) = file.node().downcast_ops::<RemoteNode<RemoteIo>>()
-            && let Ok(proxy) = node.node.io.clone_proxy()
-        {
-            let _ = proxy.close(zx::MonotonicInstant::INFINITE);
-        }
-        self.clear_dirty_if_unchanged(state);
-    }
-
-    fn sync(&self, file: &FileObject, current_task: &CurrentTask) -> Result<(), Errno> {
-        let state = self.dirty_write_state.load(Ordering::Acquire);
-        file.node().ops().sync(file.node(), current_task)?;
-        self.clear_dirty_if_unchanged(state);
-        Ok(())
-    }
-
     fn read(
         &self,
         file: &FileObject,
@@ -2293,7 +2263,6 @@ impl<I: SyncIo> FileOps for RemoteFileObject<I> {
             // truncated, then the size might not be accurate, but we track that separately and
             // `get_size` will fetch the file size from the remote end in that case.
             if written > 0 {
-                self.mark_written();
                 file.node().update_info(|info| {
                     if offset + written > info.size {
                         info.size = offset + written;
@@ -2613,10 +2582,7 @@ impl<I: SyncIo> FsNodeOps for RemoteSymlink<I> {
         info: &'a DynamicLockDepRwLock<FsNodeInfo>,
         flags: StatxFlags,
     ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
-        if flags.contains(StatxFlags::AT_STATX_DONT_SYNC) {
-            return Ok(info.read());
-        }
-        self.node.fetch_and_refresh_info(info)
+        self.node.fetch_and_refresh_info(info, flags)
     }
 
     fn forget(self: Box<Self>, _current_task: &CurrentTask, info: FsNodeInfo) -> Result<(), Errno> {
@@ -3467,6 +3433,40 @@ mod test {
                     panic!("truncate failed with error {:?}", e)
                 }
             };
+
+            // Verify `chmod` and `chown` refresh `time_status_change` from Fxfs via
+            // `RemoteSpecialNode::fetch_and_refresh_info`.
+            let ctime_before = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            fifo_node
+                .entry
+                .node
+                .chmod(&current_task, &fifo_node.mount, mode!(IFIFO, 0o640))
+                .expect("chmod failed");
+            let ctime_after_chmod = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            assert!(ctime_after_chmod > ctime_before);
+
+            fifo_node
+                .entry
+                .node
+                .chown(&current_task, &fifo_node.mount, Some(100), Some(200))
+                .expect("chown failed");
+            let ctime_after_chown = fifo_node
+                .entry
+                .node
+                .fetch_and_refresh_info(&current_task)
+                .expect("fetch_and_refresh_info failed")
+                .time_status_change;
+            assert!(ctime_after_chown > ctime_after_chmod);
 
             // Create regular RemoteNode
             root.create_node(&current_task, "file".into(), REG_MODE, DeviceId::NONE)
@@ -4568,7 +4568,8 @@ mod test {
             // 1. Initial fetch. Should return cached info immediately.
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
 
@@ -4585,13 +4586,17 @@ mod test {
 
                 // Now the node is dirty. Fetching attributes should trigger a request.
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
                 // A second fetch should trigger another request.
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
 
@@ -4601,13 +4606,15 @@ mod test {
 
             // 3. Operation finished. The next fetch should trigger a request.
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
 
             // 4. Subsequent fetch should return cached info.
             {
-                let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                let _info =
+                    node.fetch_and_refresh_info(&info, StatxFlags::empty()).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
         })
@@ -4687,7 +4694,9 @@ mod test {
             std::thread::scope(|s| {
                 // 1. Start Refresh Thread
                 let refresh_thread = s.spawn(|| {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 });
 
                 get_attrs_started.wait();
@@ -4708,7 +4717,9 @@ mod test {
 
                 // 4. Refresh #2 (Should fetch because dirty op is in flight)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 2);
 
@@ -4718,13 +4729,17 @@ mod test {
 
                 // 6. Refresh #3 (Should fetch because dirty op finished, but state was 0)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
 
                 // 7. Refresh #4 (Should be cached)
                 {
-                    let _info = node.fetch_and_refresh_info(&info).expect("fetch failed");
+                    let _info = node
+                        .fetch_and_refresh_info(&info, StatxFlags::empty())
+                        .expect("fetch failed");
                 }
                 assert_eq!(get_attrs_count.load(Ordering::SeqCst), 3);
             });
@@ -4739,6 +4754,9 @@ mod test {
         let (client, mut stream) = create_request_stream::<fio::DirectoryMarker>();
         let get_attrs_count = Arc::new(AtomicU32::new(0));
         let get_attrs_count_clone = get_attrs_count.clone();
+        let update_attrs_count = Arc::new(AtomicU32::new(0));
+        let update_attrs_count_clone = update_attrs_count.clone();
+        const DIR_MODE: FileMode = mode!(IFDIR, 0o755);
 
         let server_task = fasync::Task::spawn(async move {
             let mut sub_tasks = Vec::new();
@@ -4747,6 +4765,7 @@ mod test {
                     fio::DirectoryRequest::Open { path, object, flags, .. } => {
                         assert_eq!(path, ".", "Unexpected open() for non-self");
                         let get_attrs_count = get_attrs_count_clone.clone();
+                        let update_attrs_count = update_attrs_count_clone.clone();
                         sub_tasks.push(fasync::Task::spawn(async move {
                             let (mut stream, control_handle) =
                                 ServerEnd::<fio::DirectoryMarker>::new(object)
@@ -4754,11 +4773,16 @@ mod test {
                             assert!(flags.contains(fio::Flags::FLAG_SEND_REPRESENTATION));
 
                             // The Representation provides the initial attributes to cache.
-                            let mutable_attributes =
-                                fio::MutableNodeAttributes { ..Default::default() };
+                            let mutable_attributes = fio::MutableNodeAttributes {
+                                mode: Some(DIR_MODE.bits()),
+                                uid: Some(0),
+                                gid: Some(0),
+                                ..Default::default()
+                            };
                             let immutable_attributes = fio::ImmutableNodeAttributes {
                                 id: Some(1),
                                 link_count: Some(1),
+                                change_time: Some(1000),
                                 ..Default::default()
                             };
                             let info = fio::DirectoryInfo {
@@ -4777,12 +4801,18 @@ mod test {
                                         query: _,
                                         responder,
                                     } => {
-                                        get_attrs_count.fetch_add(1, Ordering::SeqCst);
-                                        let mutable_attrs =
-                                            fio::MutableNodeAttributes { ..Default::default() };
+                                        let count =
+                                            get_attrs_count.fetch_add(1, Ordering::SeqCst) + 1;
+                                        let mutable_attrs = fio::MutableNodeAttributes {
+                                            mode: Some(DIR_MODE.bits()),
+                                            uid: Some(0),
+                                            gid: Some(0),
+                                            ..Default::default()
+                                        };
                                         let immutable_attrs = fio::ImmutableNodeAttributes {
                                             id: Some(1),
                                             link_count: Some(1),
+                                            change_time: Some(1000 + u64::from(count) * 1000),
                                             ..Default::default()
                                         };
                                         responder
@@ -4793,6 +4823,7 @@ mod test {
                                         payload: _,
                                         responder,
                                     } => {
+                                        update_attrs_count.fetch_add(1, Ordering::SeqCst);
                                         responder.send(Ok(())).unwrap();
                                     }
                                     fio::DirectoryRequest::Close { responder } => {
@@ -4828,34 +4859,71 @@ mod test {
                 fio::PERM_READABLE | fio::PERM_WRITABLE,
             )
             .expect("failed to mount test remote FS");
+            let ns = Namespace::new(fs);
+            let root = ns.root();
 
             // 1. Initial fetch. Should use cached information from OnRepresentation.
             {
                 let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
 
             // 2. Update attributes. This should dirty the node.
-            fs.root()
+            root.entry
                 .node
-                .update_attributes(current_task, /* force = */ false, |attrs| {
+                .update_attributes(current_task, FsNodeAttrFlags::empty(), |attrs| {
                     attrs.time_modify += UtcDuration::from_seconds(1);
                     Ok(())
                 })
                 .expect("update_attributes failed");
+            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
 
-            // 3. Fetch again. Should trigger a request.
+            // 3a. `AT_STATX_DONT_SYNC` returns cached info without refreshing while dirty.
             {
-                let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                let _info = root
+                    .entry
+                    .node
+                    .fetch_and_refresh_info_with_flags(current_task, StatxFlags::AT_STATX_DONT_SYNC)
+                    .expect("fetch with AT_STATX_DONT_SYNC failed");
             }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 0);
+
+            // 3b. Regular fetch should trigger a request.
+            let ctime_after_first_refresh = {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                info.time_status_change
+            };
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
 
             // 4. Subsequent fetch should use cached information.
             {
                 let _info =
-                    fs.root().node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+            }
+            assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
+
+            // 5. Updates with no mutable remote attributes skip `UpdateAttributes` and keep cache
+            // clean.
+            root.entry.node.update_info(|info| {
+                root.entry
+                    .node
+                    .ops()
+                    .update_attributes(
+                        &root.entry.node,
+                        current_task,
+                        info,
+                        FsNodeAttrFlags::SIZE,
+                        WriteProofToken::from(&*info),
+                    )
+                    .expect("empty update_attributes failed");
+            });
+            assert_eq!(update_attrs_count.load(Ordering::SeqCst), 1);
+            {
+                let info =
+                    root.entry.node.fetch_and_refresh_info(current_task).expect("fetch failed");
+                assert_eq!(info.time_status_change, ctime_after_first_refresh);
             }
             assert_eq!(get_attrs_count.load(Ordering::SeqCst), 1);
         })
@@ -4884,7 +4952,6 @@ mod test {
         clone_count: AtomicU32,
         close_count: AtomicU32,
         sync_count: AtomicU32,
-        sync_status: Mutex<Option<zx::Status>>,
         file_size: AtomicUsize,
         write_offsets: Mutex<Vec<u64>>,
         open_paths: Mutex<Vec<String>>,
@@ -4893,7 +4960,6 @@ mod test {
         data: Mutex<Vec<u8>>,
         get_attrs_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         write_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
-        sync_hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
         file_stream: Option<zx::Stream>,
         backing_memory_parent_vmo: Option<zx::Vmo>,
     }
@@ -5097,19 +5163,8 @@ mod test {
                             }
                         }
                         fio::FileRequest::Sync { responder } => {
-                            let self_clone = Arc::clone(&self);
-                            sub_tasks.push(fasync::Task::spawn(async move {
-                                self_clone.sync_count.fetch_add(1, Ordering::SeqCst);
-                                let hook = self_clone.sync_hook.lock().take();
-                                if let Some(hook) = hook {
-                                    hook.await;
-                                }
-                                let result = match self_clone.sync_status.lock().take() {
-                                    Some(status) => Err(status.into_raw()),
-                                    None => Ok(()),
-                                };
-                                responder.send(result).unwrap();
-                            }));
+                            self.sync_count.fetch_add(1, Ordering::SeqCst);
+                            responder.send(Ok(())).unwrap();
                         }
                         fio::FileRequest::Close { responder } => {
                             self.close_count.fetch_add(1, Ordering::SeqCst);
@@ -6475,7 +6530,7 @@ mod test {
             assert_eq!(
                 root.entry.node.update_attributes(
                     &current_task,
-                    /* force = */ false,
+                    FsNodeAttrFlags::empty(),
                     |info| {
                         info.casefold = true;
                         Ok(())
@@ -6533,9 +6588,7 @@ mod test {
     }
 
     #[::fuchsia::test]
-    async fn test_close_flushes_written_file() {
-        use crate::vfs::FdFlags;
-
+    async fn test_close_does_not_flush_written_file_until_syncfs() {
         let commits = Arc::new(AtomicUsize::new(0));
         let commits_clone = commits.clone();
         let (mut hooks, fs_hooks) = fxfs_testing::Hooks::new();
@@ -6551,82 +6604,47 @@ mod test {
         let (server, client) = zx::Channel::create();
         fixture.root().clone(server.into()).expect("clone failed");
 
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                current_task.kernel(),
-                client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("new_fs failed");
-            let ns = Namespace::new(fs);
-            let file = ns
-                .root()
-                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
-                .expect("create_node failed")
-                .open(&current_task, OpenFlags::RDWR)
-                .expect("open failed");
-            file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+        spawn_kernel_with_features_and_run(
+            async move |current_task| {
+                let fs = RemoteFs::new_fs(
+                    current_task.kernel(),
+                    client,
+                    FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
+                    fio::PERM_READABLE | fio::PERM_WRITABLE,
+                )
+                .expect("new_fs failed");
+                let ns = Namespace::new(fs.clone());
+                let file = ns
+                    .root()
+                    .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                    .expect("create_node failed")
+                    .open(&current_task, OpenFlags::RDWR)
+                    .expect("open failed");
+                file.write(&current_task, &mut VecInputBuffer::new(b"hello"))
+                    .expect("write failed");
+                let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
 
-            // close(2), without fsync, should make Fxfs flush (commit) the file's data.
-            let commits_before_close = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert!(commits.load(Ordering::SeqCst) > commits_before_close);
-        })
-        .await;
-        fixture.close().await;
-    }
+                // close(2) should not synchronously flush/commit buffered writes.
+                let commits_before_close = commits.load(Ordering::SeqCst);
+                current_task.files().close(fd).expect("close failed");
+                current_task.trigger_delayed_releaser();
+                assert_eq!(commits.load(Ordering::SeqCst), commits_before_close);
 
-    #[::fuchsia::test]
-    async fn test_close_after_sync_skips_extra_fxfs_commit() {
-        let commits = Arc::new(AtomicUsize::new(0));
-        let commits_clone = commits.clone();
-        let (mut hooks, fs_hooks) = fxfs_testing::Hooks::new();
-        hooks.set_pre_commit(move |_transaction| {
-            commits_clone.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        });
-        let fixture = TestFixture::open(
-            DeviceHolder::new(FakeDevice::new(16384, 512)),
-            TestFixtureOptions { hooks: Some(fs_hooks), ..Default::default() },
+                // syncfs(2) flushes the written data even after the file descriptor was closed.
+                fs.sync(&current_task).expect("syncfs failed");
+                assert!(commits.load(Ordering::SeqCst) > commits_before_close);
+            },
+            // Keep the DirEntry and RemoteNode cached across close(fd) (as in production
+            // containers) rather than immediately dropping the fuchsia.io/File channel and
+            // triggering Fxfs's PreClose flush.
+            KernelFeatures { dirent_cache_size: 16, ..Default::default() },
         )
         .await;
-        let (server, client) = zx::Channel::create();
-        fixture.root().clone(server.into()).expect("clone failed");
-
-        spawn_kernel_and_run(async move |current_task| {
-            let fs = RemoteFs::new_fs(
-                current_task.kernel(),
-                client,
-                FileSystemOptions { source: FlyByteStr::new(b"/"), ..Default::default() },
-                fio::PERM_READABLE | fio::PERM_WRITABLE,
-            )
-            .expect("new_fs failed");
-            let ns = Namespace::new(fs);
-            let file = ns
-                .root()
-                .create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
-                .expect("create_node failed")
-                .open(&current_task, OpenFlags::RDWR)
-                .expect("open failed");
-            file.write(&current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            file.sync(&current_task).expect("sync failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-
-            // Data was already flushed by fsync(2), so close(2) should not trigger another flush.
-            let commits_before_close = commits.load(Ordering::SeqCst);
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(commits.load(Ordering::SeqCst), commits_before_close);
-        })
-        .await;
         fixture.close().await;
     }
 
     #[::fuchsia::test]
-    async fn test_remote_file_sync_clears_flush_state() {
+    async fn test_remote_file_write_o_sync_and_o_dsync() {
         let (client, stream) = create_request_stream::<fio::DirectoryMarker>();
         let state = Arc::new(MockRemoteFs::default());
         let server_task = fasync::Task::spawn(Arc::clone(&state).run(stream));
@@ -6647,91 +6665,52 @@ mod test {
                 .lookup_child(current_task, &mut context, "file".into())
                 .expect("lookup failed");
 
-            // 1. write -> sync -> close skips Clone + Close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            // O_SYNC triggers remote sync on non-zero write, skips 0-byte write, and close does
+            // not trigger extra Clone + Close.
+            let file = file_node
+                .open(current_task, OpenFlags::RDWR | OpenFlags::SYNC)
+                .expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(&[])).expect("0-byte write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 0);
+
             file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("write failed");
-            file.sync(current_task).expect("sync failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
             assert_eq!(state.sync_count.load(Ordering::SeqCst), 1);
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
             assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
             assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
 
-            // 2. write -> data_sync -> close also skips Clone + Close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            // O_DSYNC also triggers remote sync on non-zero write without close-time Clone + Close.
+            let file = file_node
+                .open(current_task, OpenFlags::RDWR | OpenFlags::DSYNC)
+                .expect("open failed");
             file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("write failed");
-            file.data_sync(current_task).expect("data_sync failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
             let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
             current_task.files().close(fd).expect("close failed");
             current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
             assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
             assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
 
-            // 3. write -> sync -> write -> close still flushes the post-sync write.
+            // Regular write without O_SYNC / O_DSYNC does not trigger sync or close-time flush.
             let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"first")).expect("write failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"plain")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
+            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
+            current_task.files().close(fd).expect("close failed");
+            current_task.trigger_delayed_releaser();
+            assert_eq!(state.clone_count.load(Ordering::SeqCst), 0);
+            assert_eq!(state.close_count.load(Ordering::SeqCst), 0);
+
+            // Explicit fsync(2) / fdatasync(2) on a plain file still trigger remote sync.
+            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
+            file.write(current_task, &mut VecInputBuffer::new(b"sync")).expect("write failed");
+            assert_eq!(state.sync_count.load(Ordering::SeqCst), 2);
             file.sync(current_task).expect("sync failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"second")).expect("write failed");
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
             assert_eq!(state.sync_count.load(Ordering::SeqCst), 3);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 1);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 1);
-
-            // 4. A failed sync must not clear dirty state, so close still flushes.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"retry")).expect("write failed");
-            *state.sync_status.lock() = Some(zx::Status::IO);
-            assert_eq!(file.sync(current_task), error!(EIO));
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
+            file.data_sync(current_task).expect("data_sync failed");
             assert_eq!(state.sync_count.load(Ordering::SeqCst), 4);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 2);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 2);
-
-            // 5. A concurrent write racing with an in-flight sync must still be flushed on close.
-            let file = file_node.open(current_task, OpenFlags::RDWR).expect("open failed");
-            file.write(current_task, &mut VecInputBuffer::new(b"before")).expect("write failed");
-
-            let sync_entered = Arc::new(Barrier::new(2));
-            let release_sync = Arc::new(Barrier::new(2));
-            let sync_done = Arc::new(Barrier::new(2));
-            {
-                let sync_entered = Arc::clone(&sync_entered);
-                let release_sync = Arc::clone(&release_sync);
-                *state.sync_hook.lock() = Some(Box::pin(async move {
-                    sync_entered.async_wait().await;
-                    release_sync.async_wait().await;
-                }));
-            }
-
-            let file_for_sync = file.clone();
-            let sync_done_for_thread = Arc::clone(&sync_done);
-            current_task.kernel().kthreads.spawner().spawn_from_request(
-                SpawnRequestBuilder::new()
-                    .with_sync_closure(move |current_task| {
-                        file_for_sync.sync(current_task).expect("sync failed");
-                        drop(file_for_sync);
-                        sync_done_for_thread.wait();
-                    })
-                    .build(),
-            );
-
-            sync_entered.async_wait().await;
-            file.write(current_task, &mut VecInputBuffer::new(b"during")).expect("write failed");
-            release_sync.async_wait().await;
-            sync_done.async_wait().await;
-
-            let fd = current_task.add_file(file, FdFlags::empty()).expect("add_file failed");
-            current_task.files().close(fd).expect("close failed");
-            current_task.trigger_delayed_releaser();
-            assert_eq!(state.sync_count.load(Ordering::SeqCst), 5);
-            assert_eq!(state.clone_count.load(Ordering::SeqCst), 3);
-            assert_eq!(state.close_count.load(Ordering::SeqCst), 3);
         })
         .await;
 

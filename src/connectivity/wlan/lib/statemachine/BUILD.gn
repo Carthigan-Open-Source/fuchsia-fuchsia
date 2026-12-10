@@ -54,8 +54,4 @@ fuchsia_unittest_package("wlan-statemachine-tests") {
   package_name = "wlan-statemachine-tests-gn"
   component_name = "wlan-statemachine-tests"
   deps = [ ":wlan-statemachine_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

@@ -6,8 +6,8 @@
 
 # Getting descriptors and endpoints from USB
 
-The `usb` class contains several subclasses providing access to the interfaces, descriptors,
-and endpoints of the usb device. The subclasses included are:
+The `usb` namespace contains several classes providing access to the interfaces, descriptors,
+and endpoints of the usb device. The classes included are:
 
 *   [`InterfaceList`](/src/devices/usb/lib/usb/include/usb/usb.h#523)
 *   [`Interface`](/src/devices/usb/lib/usb/include/usb/usb.h#405)
@@ -28,7 +28,7 @@ These methods allow access to all the descriptors and endpoints of the interface
 Note: Endpoints are still considered descriptors and therefore can also be
 accessible through the `GetDescriptorList()` method.
 
-The hierarchy of these subclasses can be seen in **Figure 1.**
+The hierarchy of these classes can be seen in **Figure 1.**
 
 ![Diagram of USB class hierarchy](images/usbstructure.jpg)
 

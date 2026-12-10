@@ -22,8 +22,8 @@ declare explicit dependencies on CIPD packages instead of hardcoding raw
 -   **Core Rule Definitions**:
     -   Bazel rules: [`//build/bazel/rules/cipd_prebuilt.bzl`](/build/bazel/rules/cipd_prebuilt.bzl)
         (`cipd_prebuilt_file` and `cipd_prebuilt_directory`).
-    -   GN template: [`cipd_prebuilt.gni`](cipd_prebuilt.gni) (`cipd_prebuilt`
-        and `cipd_prebuilt_root`).
+    -   GN templates: [`cipd_prebuilt.gni`](cipd_prebuilt.gni) (`cipd_prebuilt`,
+        `cipd_prebuilt_license`, and `cipd_prebuilt_root`).
 -   **Centralized Package Layout**:
     -   Prebuilt build targets live under `//build/prebuilt/<path>`
         mirroring the corresponding `//prebuilt/<path>` checkout directory (for

@@ -1248,7 +1248,7 @@ where
 }
 
 /// A handle for driving Handle Value Indications side-by-side with an actively running Server instance.
-pub struct ServerIndicator<'a, Tx, Rx, Mtx = SingleThreadMutex> {
+pub struct ServerIndicator<'a, Tx, Rx, Mtx: RawMutex = SingleThreadMutex> {
     bearer_tx: BearerTx<Tx>,
     cfm_rx_handle: BearerRxHandle<'a, Rx, Mtx>,
 }

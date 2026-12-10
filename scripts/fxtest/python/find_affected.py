@@ -2,17 +2,39 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 import asyncio
+import contextlib
 import dataclasses
 import os
 import tempfile
+from collections.abc import Collection, Mapping, Sequence
 
 import args
 import async_utils.command as command
 import environment
 import event
 import execution
+import fx_cmd.lib as fx_cmd_lib
 import statusinfo
-from fx_cmd.lib import FxCmd
+
+_INVALID_PURE_LABELS = frozenset({"", "//", "@", "@@", "@//", "@@//"})
+
+
+@dataclasses.dataclass(frozen=True)
+class BuildConfig:
+    """Represents a product/board configuration for finding affected tests."""
+
+    product_board: str
+    with_args: Sequence[str]
+
+
+_BUILD_CONFIGURATIONS = (
+    BuildConfig("core.x64", ("//bundles/buildbot/core",)),
+    BuildConfig("core.arm64", ("//bundles/buildbot/core",)),
+    BuildConfig("minimal.x64", ("//bundles/buildbot/minimal",)),
+    BuildConfig("minimal.arm64", ("//bundles/buildbot/minimal",)),
+    BuildConfig("bringup_with_tests.x64", ("//bundles/buildbot/bringup",)),
+    BuildConfig("bringup_with_tests.arm64", ("//bundles/buildbot/bringup",)),
+)
 
 
 async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
@@ -26,7 +48,11 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
         recorder=recorder,
     )
     upstream = ""
-    if upstream_res and upstream_res.return_code == 0 and upstream_res.stdout:
+    if (
+        upstream_res is not None
+        and upstream_res.return_code == 0
+        and upstream_res.stdout
+    ):
         upstream = upstream_res.stdout.strip()
 
     if not upstream:
@@ -38,7 +64,7 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
             "HEAD",
             recorder=recorder,
         )
-        if ancestor_res and ancestor_res.return_code == 0:
+        if ancestor_res is not None and ancestor_res.return_code == 0:
             upstream = "origin/main"
         else:
             ancestor_res = await execution.run_command(
@@ -49,7 +75,7 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
                 "HEAD",
                 recorder=recorder,
             )
-            if ancestor_res and ancestor_res.return_code == 0:
+            if ancestor_res is not None and ancestor_res.return_code == 0:
                 ancestor_res2 = await execution.run_command(
                     "git",
                     "merge-base",
@@ -58,7 +84,7 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
                     "origin/main",
                     recorder=recorder,
                 )
-                if ancestor_res2 and ancestor_res2.return_code == 0:
+                if ancestor_res2 is not None and ancestor_res2.return_code == 0:
                     mb_res = await execution.run_command(
                         "git",
                         "merge-base",
@@ -66,7 +92,11 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
                         "origin/main",
                         recorder=recorder,
                     )
-                    if mb_res and mb_res.return_code == 0 and mb_res.stdout:
+                    if (
+                        mb_res is not None
+                        and mb_res.return_code == 0
+                        and mb_res.stdout
+                    ):
                         upstream = mb_res.stdout.strip()
                 else:
                     upstream = "JIRI_HEAD"
@@ -86,27 +116,25 @@ async def get_diff_base(recorder: event.EventRecorder | None = None) -> str:
     )
 
     if (
-        not rev_list_res
-        or rev_list_res.return_code != 0
-        or not rev_list_res.stdout
+        rev_list_res is not None
+        and rev_list_res.return_code == 0
+        and rev_list_res.stdout
     ):
-        return "HEAD"
-
-    lines = rev_list_res.stdout.splitlines()
-    if not lines:
-        return "HEAD"
-
-    local_commit = lines[-1].strip()
-
-    parent_res = await execution.run_command(
-        "git",
-        "rev-parse",
-        f"{local_commit}^",
-        recorder=recorder,
-    )
-
-    if parent_res and parent_res.return_code == 0 and parent_res.stdout:
-        return parent_res.stdout.strip()
+        lines = rev_list_res.stdout.splitlines()
+        if lines:
+            local_commit = lines[-1].strip()
+            parent_res = await execution.run_command(
+                "git",
+                "rev-parse",
+                f"{local_commit}^",
+                recorder=recorder,
+            )
+            if (
+                parent_res is not None
+                and parent_res.return_code == 0
+                and parent_res.stdout
+            ):
+                return parent_res.stdout.strip()
 
     return "HEAD"
 
@@ -126,81 +154,87 @@ async def get_dirty_files(
     Returns:
         A list of modified files relative to fuchsia_dir, or None if clean/invalid.
     """
+    normalized_since: str | None = None
+    if affected_since is not None:
+        stripped_since = affected_since.strip()
+        if not stripped_since or stripped_since.startswith("-"):
+            if recorder is not None:
+                recorder.emit_warning_message(
+                    f"Invalid git revision for --affected-since: {affected_since!r}"
+                )
+            return None
+        normalized_since = stripped_since
+
     toplevel_res = await execution.run_command(
         "git",
         "rev-parse",
         "--show-toplevel",
         recorder=recorder,
     )
-    if not toplevel_res or toplevel_res.return_code != 0:
-        if recorder:
-            stdout = toplevel_res.stdout if toplevel_res else "None"
-            stderr = toplevel_res.stderr if toplevel_res else "None"
+    if toplevel_res is None or toplevel_res.return_code != 0:
+        if recorder is not None:
+            stdout = toplevel_res.stdout if toplevel_res is not None else "None"
+            stderr = toplevel_res.stderr if toplevel_res is not None else "None"
             recorder.emit_instruction_message(
                 "ERROR: You must run fx test from inside a git repository to use --show-affected-tests.\n"
-                + f"STDOUT: {stdout}\n"
-                + f"STDERR: {stderr}"
+                f"STDOUT: {stdout}\n"
+                f"STDERR: {stderr}"
             )
         return None
 
     repo_root = toplevel_res.stdout.strip() if toplevel_res.stdout else ""
-    if recorder:
+    if recorder is not None:
         recorder.emit_instruction_message(f"Querying repository: {repo_root}")
 
-    dirty_files: list[str] = []
-    diff_base = affected_since
-    if not diff_base:
-        diff_base = await get_diff_base(recorder)
+    diff_base = (
+        normalized_since
+        if normalized_since is not None
+        else await get_diff_base(recorder=recorder)
+    )
 
-    if recorder:
+    if recorder is not None:
         recorder.emit_instruction_message(
             f"Querying files changed since {diff_base}"
         )
 
-    diff_args = ["git", "diff", "--name-only", diff_base]
-
     diff_res = await execution.run_command(
-        *diff_args,
+        "git",
+        "diff",
+        "--name-only",
+        "-z",
+        diff_base,
+        "--",
         recorder=recorder,
     )
 
-    if not diff_res or diff_res.return_code != 0:
-        if recorder:
-            stdout = diff_res.stdout if diff_res else "None"
-            stderr = diff_res.stderr if diff_res else "None"
+    if diff_res is None or diff_res.return_code != 0:
+        if recorder is not None:
+            stdout = diff_res.stdout if diff_res is not None else "None"
+            stderr = diff_res.stderr if diff_res is not None else "None"
             recorder.emit_warning_message(
                 f"Failed to run git diff against {diff_base}\n"
-                + f"STDOUT: {stdout}\n"
-                + f"STDERR: {stderr}"
+                f"STDOUT: {stdout}\n"
+                f"STDERR: {stderr}"
             )
         return None
 
-    for line in diff_res.stdout.splitlines():
-        rel_path = line.strip()
-        if not rel_path:
-            continue
-        abs_path = os.path.join(repo_root, rel_path)
-        dirty_files.append(os.path.relpath(abs_path, fuchsia_dir))
+    dirty_files: list[str] = []
+    for raw_file in diff_res.stdout.split("\0"):
+        if raw_file and "\n" not in raw_file and "\r" not in raw_file:
+            abs_path = os.path.join(repo_root, raw_file)
+            dirty_files.append(os.path.relpath(abs_path, fuchsia_dir))
 
     if not dirty_files:
         msg = (
-            f"\nNo files changed since {affected_since}."
-            if affected_since
+            f"\nNo files changed since {normalized_since}."
+            if normalized_since is not None
             else "\nYour repository is completely clean. No files are modified, so no tests are affected."
         )
-        if recorder:
+        if recorder is not None:
             recorder.emit_instruction_message(msg)
         return None
 
     return dirty_files
-
-
-@dataclasses.dataclass(frozen=True)
-class BuildConfig:
-    """Represents a product/board configuration for finding affected tests."""
-
-    product_board: str
-    with_args: list[str]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -238,27 +272,47 @@ class AffectedTarget:
 
 
 def format_affected_targets(
-    label_to_results: dict[str, FormattedResult]
+    label_to_results: (
+        Mapping[tuple[str, bool], FormattedResult]
+        | Mapping[str, FormattedResult]
+    ),
 ) -> list[AffectedTarget]:
     """Sorts and formats affected targets into their respective commands."""
-    results: list[AffectedTarget] = []
-    for label, res in sorted(label_to_results.items()):
-        pure_label = label.split("(")[0]
-        if res.is_host:
-            cmd = f"fx add-host-test {pure_label}"
+    normalized: list[tuple[str, bool, FormattedResult]] = []
+    for key, formatted in label_to_results.items():
+        if isinstance(key, tuple):
+            pure_label = key[0].partition("(")[0].strip()
+            is_host = key[1]
         else:
-            cmd = f"fx add-test {pure_label}"
-        results.append(
-            AffectedTarget(pure_label, res.pb_configs, cmd, is_host=res.is_host)
+            pure_label = key.partition("(")[0].strip()
+            is_host = formatted.is_host
+        normalized.append((pure_label, is_host, formatted))
+
+    targets: list[AffectedTarget] = []
+    for pure_label, is_host, formatted in sorted(
+        normalized, key=lambda item: (item[0], item[1])
+    ):
+        cmd_prefix = "fx add-host-test" if is_host else "fx add-test"
+        targets.append(
+            AffectedTarget(
+                pure_label,
+                formatted.pb_configs,
+                f"{cmd_prefix} {pure_label}",
+                is_host=is_host,
+            )
         )
-    return results
+    return targets
 
 
-def format_affected_commands(targets: list[AffectedTarget]) -> list[str]:
+def format_affected_commands(targets: Sequence[AffectedTarget]) -> list[str]:
     """Formats grouped command lines for all identified affected targets."""
     commands: list[str] = []
-    device_targets = [t.pure_label for t in targets if not t.is_host]
-    host_targets = [t.pure_label for t in targets if t.is_host]
+    device_targets = tuple(
+        dict.fromkeys(t.pure_label for t in targets if not t.is_host)
+    )
+    host_targets = tuple(
+        dict.fromkeys(t.pure_label for t in targets if t.is_host)
+    )
     if device_targets:
         commands.append(f"fx add-test {' '.join(device_targets)}")
     if host_targets:
@@ -267,23 +321,26 @@ def format_affected_commands(targets: list[AffectedTarget]) -> list[str]:
 
 
 def clean_gathered_results(
-    results: list[GatheredResult],
-) -> dict[str, FormattedResult]:
-    """Maps explicitly affected test GN labels back to configured board products."""
-    label_to_results: dict[str, FormattedResult] = {}
-    for res in results:
-        pb = res.product_board
-        for affected in res.affected_results:
-            label = affected.label
-            is_host = affected.is_host
-            if not label or not label.startswith(("//", "@")):
+    results: Collection[GatheredResult],
+) -> dict[tuple[str, bool], FormattedResult]:
+    """Maps affected test labels (stripped of GN toolchains) to configured board products."""
+    keyed_results: dict[tuple[str, bool], FormattedResult] = {}
+    for gathered in results:
+        pb = gathered.product_board
+        for affected in gathered.affected_results:
+            pure_label = affected.label.partition("(")[0].strip()
+            if (
+                pure_label in _INVALID_PURE_LABELS
+                or not pure_label.startswith(("//", "@"))
+                or any(ch.isspace() for ch in pure_label)
+            ):
                 continue
-            if label not in label_to_results:
-                label_to_results[label] = FormattedResult(is_host, [])
-            # Append configs
-            if pb not in label_to_results[label].pb_configs:
-                label_to_results[label].pb_configs.append(pb)
-    return label_to_results
+            key = (pure_label, affected.is_host)
+            if key not in keyed_results:
+                keyed_results[key] = FormattedResult(affected.is_host, [])
+            if pb not in keyed_results[key].pb_configs:
+                keyed_results[key].pb_configs.append(pb)
+    return keyed_results
 
 
 def parse_build_api_output(
@@ -294,20 +351,22 @@ def parse_build_api_output(
     Returns:
         A list of AffectedResult objects.
     """
-    if not out_client or out_client.return_code != 0:
+    if (
+        out_client is None
+        or out_client.return_code != 0
+        or not out_client.stdout
+    ):
         return []
 
-    out_text = out_client.stdout.strip() if out_client.stdout else ""
     parsed_results: list[AffectedResult] = []
-    for line in out_text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = line.split(",")
-        if len(parts) >= 2:
-            parsed_results.append(AffectedResult(parts[0], parts[1] == "host"))
-        else:
-            parsed_results.append(AffectedResult(parts[0], False))
+    for line in out_client.stdout.splitlines():
+        if stripped := line.strip():
+            label, sep, env_name = stripped.partition(",")
+            parsed_results.append(
+                AffectedResult(
+                    label.strip(), bool(sep) and env_name.strip() == "host"
+                )
+            )
     return parsed_results
 
 
@@ -315,7 +374,7 @@ async def find_affected_tests(
     fuchsia_dir: str,
     product_board: str,
     out_dir: str,
-    with_args: list[str],
+    with_args: Sequence[str],
     files_list: str,
 ) -> GatheredResult:
     """Configures a temporary build graph and finds affected tests using build-api-client.
@@ -323,7 +382,7 @@ async def find_affected_tests(
     Returns:
         A GatheredResult object containing board info and affected test list.
     """
-    fx = FxCmd(build_directory=out_dir)
+    fx = fx_cmd_lib.FxCmd(build_directory=out_dir)
     set_args = [
         "set",
         product_board,
@@ -333,27 +392,44 @@ async def find_affected_tests(
     for w in with_args:
         set_args.extend(["--with", w])
 
+    running_cmd: command.AsyncCommand | None = None
     try:
-        running_fx = await fx.start(*set_args)
-        out_set = await running_fx.run_to_completion()
+        running_cmd = await fx.start(*set_args)
+        out_set = await running_cmd.run_to_completion()
+        running_cmd = None
         if out_set.return_code != 0:
             return GatheredResult(product_board, [])
 
-        client_cmd = [
-            f"{fuchsia_dir}/build/api/client",
+        running_cmd = await command.AsyncCommand.create(
+            os.path.join(fuchsia_dir, "build/api/client"),
             "--build-dir",
             out_dir,
             "affected_tests",
             f"--files-list={files_list}",
-        ]
-
-        out_client = await execution.run_command(
-            *client_cmd,
         )
-
+        out_client = await running_cmd.run_to_completion()
+        running_cmd = None
         return GatheredResult(product_board, parse_build_api_output(out_client))
-
-    except Exception:
+    except asyncio.CancelledError:
+        if running_cmd is not None:
+            running_cmd.kill()
+            with contextlib.suppress(
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                command.AsyncCommandError,
+                asyncio.CancelledError,
+            ):
+                await asyncio.wait_for(
+                    running_cmd.run_to_completion(), timeout=5.0
+                )
+        raise
+    except (
+        OSError,
+        RuntimeError,
+        command.AsyncCommandError,
+        fx_cmd_lib.CommandFailed,
+    ):
         return GatheredResult(product_board, [])
 
 
@@ -363,20 +439,19 @@ async def get_affected_targets(
     recorder: event.EventRecorder | None = None,
 ) -> list[AffectedTarget]:
     """Orchestrates discovering which tests are affected by dirty files across several different configurations."""
-
     dirty_files = await get_dirty_files(
         exec_env.fuchsia_dir, affected_since, recorder
     )
     if dirty_files is None:
         return []
 
-    if recorder:
+    if recorder is not None:
         recorder.emit_instruction_message(
             f"Found {len(dirty_files)} modified file(s)."
         )
 
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".txt", delete=True
+        mode="w", suffix=".txt", delete=True, encoding="utf-8"
     ) as dirty_files_file:
         dirty_files_file.write("\n".join(dirty_files) + "\n")
         # Ensure it's fully flushed to disk!
@@ -384,34 +459,26 @@ async def get_affected_targets(
         dirty_files_path = dirty_files_file.name
 
         with tempfile.TemporaryDirectory(dir=exec_env.out_dir) as out_tmp_dir:
-            build_configurations = [
-                BuildConfig("core.x64", ["//bundles/buildbot/core"]),
-                BuildConfig("core.arm64", ["//bundles/buildbot/core"]),
-                BuildConfig("minimal.x64", ["//bundles/buildbot/minimal"]),
-                BuildConfig("minimal.arm64", ["//bundles/buildbot/minimal"]),
-                BuildConfig(
-                    "bringup_with_tests.x64", ["//bundles/buildbot/bringup"]
-                ),
-                BuildConfig(
-                    "bringup_with_tests.arm64", ["//bundles/buildbot/bringup"]
-                ),
-            ]
-
-            group_id = None
-            if recorder:
-                group_id = recorder.emit_event_group(
+            group_id = (
+                recorder.emit_event_group(
                     "Finding affected tests",
-                    queued_events=len(build_configurations),
+                    queued_events=len(_BUILD_CONFIGURATIONS),
                 )
+                if recorder is not None
+                else None
+            )
 
             async def run_find_affected(
                 config: BuildConfig,
             ) -> GatheredResult:
-                child_id = None
-                if recorder:
-                    child_id = recorder.emit_event_group(
+                child_id = (
+                    recorder.emit_event_group(
                         f"Checking {config.product_board}", parent=group_id
                     )
+                    if recorder is not None
+                    else None
+                )
+                child_error: str | None = None
                 try:
                     pb_slug = config.product_board.replace(".", "_")
                     out_dir = os.path.join(out_tmp_dir, pb_slug)
@@ -423,27 +490,58 @@ async def get_affected_targets(
                         config.with_args,
                         dirty_files_path,
                     )
+                except BaseException as e:
+                    child_error = str(e) or type(e).__name__
+                    raise
                 finally:
-                    if recorder and child_id:
-                        recorder.emit_end(id=child_id)
+                    if recorder is not None and child_id is not None:
+                        recorder.emit_end(error=child_error, id=child_id)
 
-            if recorder:
-                recorder.emit_instruction_message(
-                    f"Spawning parallel evaluations for {len(build_configurations)} product/board configurations (this might take a minute)..."
-                )
-
+            group_error: str | None = None
             try:
-                results = await asyncio.gather(
-                    *(
-                        run_find_affected(config)
-                        for config in build_configurations
+                if recorder is not None:
+                    recorder.emit_instruction_message(
+                        f"Spawning parallel evaluations for {len(_BUILD_CONFIGURATIONS)} product/board configurations (this might take a minute)..."
                     )
-                )
-            finally:
-                if recorder and group_id:
-                    recorder.emit_end(id=group_id)
 
-            label_to_results = clean_gathered_results(results)
+                tasks = tuple(
+                    asyncio.create_task(run_find_affected(config))
+                    for config in _BUILD_CONFIGURATIONS
+                )
+                try:
+                    done, pending = await asyncio.wait(
+                        tasks, return_when=asyncio.FIRST_EXCEPTION
+                    )
+                except BaseException:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                first_exc: BaseException | None = None
+                for task in tasks:
+                    if task in done and not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None and first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+
+                gathered_results = tuple(task.result() for task in tasks)
+            except BaseException as e:
+                group_error = str(e) or type(e).__name__
+                raise
+            finally:
+                if recorder is not None and group_id is not None:
+                    recorder.emit_end(error=group_error, id=group_id)
+
+            label_to_results = clean_gathered_results(gathered_results)
             if not label_to_results:
                 return []
 
@@ -461,14 +559,30 @@ async def show_affected_tests(
     )
 
     if not targets:
-        recorder.emit_info_message(
-            "\nNone of your modified files affect any known tests across the 6 major configurations."
-        )
+        if flags.affected_since:
+            empty_msg = (
+                f"\nNo affected tests found for changes since {flags.affected_since} "
+                "across the 6 major configurations."
+            )
+        else:
+            empty_msg = (
+                "\nNone of your modified files affect any known tests "
+                "across the 6 major configurations."
+            )
+        recorder.emit_info_message(empty_msg)
         return
 
-    recorder.emit_info_message(
-        f"\nFound {len(targets)} affected test(s) matching your uncommitted files:\n"
-    )
+    if flags.affected_since:
+        header_msg = (
+            f"\nFound {len(targets)} affected test(s) for changes since "
+            f"{flags.affected_since}:\n"
+        )
+    else:
+        header_msg = (
+            f"\nFound {len(targets)} affected test(s) matching your "
+            "uncommitted files:\n"
+        )
+    recorder.emit_info_message(header_msg)
 
     for target in targets:
         recorder.emit_verbatim_message(

@@ -80,8 +80,4 @@ fuchsia_unittest_package("rust-inspect-benchmarks-test") {
   package_name = "rust-inspect-benchmarks-test-gn"
   component_name = "rust-inspect-benchmarks-test"
   deps = [ ":snapshot-filter-bin_test" ]
-  visibility = [
-    ":*",
-    "//src/lib/diagnostics:*",
-  ]
 }

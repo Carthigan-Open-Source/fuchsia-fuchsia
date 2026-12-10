@@ -80,6 +80,7 @@ fx_package(
     name = "collector",
     package_name = "stacktrack-collector",
     components = [":collector_component"],
+    visibility = ["//src/memory/stacktrack/example:__pkg__"],
 )
 
 rustc_test(

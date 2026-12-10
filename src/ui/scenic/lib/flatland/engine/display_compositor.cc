@@ -12,6 +12,7 @@
 #include <lib/async/default.h>
 #include <lib/async/time.h>
 #include <lib/fidl/cpp/wire/status.h>
+#include <lib/fit/defer.h>
 #include <lib/fpromise/promise.h>
 #include <lib/trace/event.h>
 #include <zircon/status.h>
@@ -729,9 +730,15 @@ void DisplayCompositor::OnVsync(display::DisplayId display_id, zx::time_monotoni
   FX_DCHECK(main_dispatcher_ == async_get_default_dispatcher());
   TRACE_DURATION("gfx", "Flatland::DisplayCompositor::OnVsync");
 
-  // Forward every vsync before the repeated-stamp early return so `EngineImageImporter` observes
-  // idle time when the scene stops changing (image_import/DESIGN.md#config).
-  image_importer_->OnVsync(displayed_config_stamp, timestamp);
+  // Forward every vsync to `image_importer_` (including repeated-stamp and dark-display early
+  // returns) so `EngineImageImporter` observes idle time when the scene stops changing
+  // (image_import/DESIGN.md#config).
+  // TODO(https://fxbug.dev/594860215): this is deferred until after all `TRACE_FLOW_END` calls
+  // due to a Perfetto bug that associates the flow with the most recently started slice (even if
+  // that slice has ended), which would break FPS trace metrics.
+  auto notify_importer = fit::defer([this, displayed_config_stamp, timestamp] {
+    image_importer_->OnVsync(displayed_config_stamp, timestamp);
+  });
 
   // We might receive multiple `OnVsync()` callbacks with the same `displayed_config_stamp` if the
   // scene doesn't change. Early exit for these cases.
@@ -767,13 +774,19 @@ void DisplayCompositor::OnVsync(display::DisplayId display_id, zx::time_monotoni
 
   // Handle the presented committed configuration (`CommitValidatedConfig()` / `ApplyConfig()`), as
   // well as the skipped ones.
-  auto it = pending_apply_configs_.begin();
-  auto end = std::next(vsync_frame_it);
-  while (it != end) {
-    TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
-    release_fence_manager_.OnVsync(it->frame_number, timestamp);
-    it = pending_apply_configs_.erase(it);
+  const auto end = std::next(vsync_frame_it);
+  if (TRACE_CATEGORY_ENABLED("gfx")) {
+    // TODO(https://fxbug.dev/594860215): emit all `render_frame_to_vsync` flow ends before calling
+    // `release_fence_manager_.OnVsync()` so child duration slices emitted by frame-presented
+    // callbacks cannot steal flow attachment from subsequent entries in a coalesced vsync.
+    for (auto it = pending_apply_configs_.begin(); it != end; ++it) {
+      TRACE_FLOW_END("gfx", "render_frame_to_vsync", it->trace_flow_id);
+    }
   }
+  for (auto it = pending_apply_configs_.begin(); it != end; ++it) {
+    release_fence_manager_.OnVsync(it->frame_number, timestamp);
+  }
+  pending_apply_configs_.erase(pending_apply_configs_.begin(), end);
   last_presented_config_stamp_ = displayed_config_stamp;
 }
 

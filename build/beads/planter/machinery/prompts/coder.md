@@ -129,7 +129,7 @@ above (such as `build/bazel/toplevel.BUILD.bazel`), abort with `macro_change_nee
 - **Import migrated IDK shared libraries into GN**: an `idk_cc_shared_library{,_zx}` ships in both
   GN- and Bazel-built packages unless GN uses the Bazel build (see
   `//build/bazel/bazel_shared_library.gni`). Annotate the macro with
-  `# @bazel2gn:raw_attribute:bazel_target = ":<name>_gn_outputs"`, below a plain comment saying
+  `# @bazel2gn:raw_attribute:bazel_target = ":<name>.gn_outputs"`, below a plain comment saying
   that GN uses the Bazel-built library (in a hand-written `BUILD.gn`, set `bazel_target` on the GN
   target instead), and add `"//<dir>:<name>.build_id"` to the sorted Bazel shared library entries
   of `//build:non_hermetic_deps` in `build/BUILD.gn` (an allowed `//build/` edit). Only import if

@@ -1088,17 +1088,22 @@ impl PipeFileObject {
                 }
             }
         }
-        let mut buffer =
-            SpliceInputBuffer { guard: read_guard, buffer: VecInputBuffer::from(data) };
-        let bytes_written =
-            to.splice_write(current_task, maybe_offset, &mut buffer, non_blocking)?;
-        if bytes_written > 0 {
-            if clamped_by_fsize {
-                send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
-            }
-            buffer.guard.consume(bytes_written);
+        let buffer = SpliceInputBuffer { guard: read_guard, buffer: VecInputBuffer::from(data) };
+        let mut bytes_consumed = false;
+        let result = to.splice_write(
+            current_task,
+            maybe_offset,
+            buffer,
+            non_blocking,
+            |buffer, bytes_written| {
+                bytes_consumed = true;
+                buffer.guard.consume(bytes_written);
+            },
+        );
+        if clamped_by_fsize && bytes_consumed {
+            send_standard_signal(current_task, SignalInfo::kernel(SIGXFSZ));
         }
-        Ok(bytes_written)
+        result
     }
 
     /// Share the mappings backing the given input buffer into the pipe.

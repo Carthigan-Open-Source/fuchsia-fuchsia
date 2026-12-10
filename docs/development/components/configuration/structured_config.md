@@ -86,8 +86,8 @@ To package the component, add it to an `fx_package` (Bazel) or `fuchsia_package`
 
 * {Rust}
 
-  ```gn
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.gn" region_tag="package" adjust_indentation="auto" %}
+  ```bazel
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.bazel" region_tag="package" adjust_indentation="auto" %}
   ```
 
 The build system verifies your component's configuration schema. A component with a faulty
@@ -127,9 +127,9 @@ using the following build rules:
 
 * {Rust}
 
-  ```gn
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.gn" region_tag="binary" adjust_indentation="auto" %}
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.gn" region_tag="library" adjust_indentation="auto" %}
+  ```bazel
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.bazel" region_tag="binary" adjust_indentation="auto" %}
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/components/config/rust/BUILD.bazel" region_tag="library" adjust_indentation="auto" %}
   ```
 
 Use the following functions from the library to read configuration values:

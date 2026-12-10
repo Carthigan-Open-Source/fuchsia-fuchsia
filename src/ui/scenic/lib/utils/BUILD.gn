@@ -2,81 +2,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/test.gni")
-
+# LINT.IfChange(pmr_stack_arena_config)
 config("pmr_stack_arena_config") {
   cflags_cc = [ "-fdeclspec" ]
+  visibility = [
+    ":*",
+    "//src/ui/scenic/*",
+    "//src/virtualization/bin/vmm/device/tests:*",
+  ]
 }
 
-source_set("utils") {
-  sources = [
-    "check_is_on_thread.cc",
-    "check_is_on_thread.h",
-    "dispatcher_holder.cc",
-    "dispatcher_holder.h",
-    "escher_provider.cc",
-    "escher_provider.h",
-    "fidl_array_cast.h",
-    "logging.h",
-    "math.cc",
-    "math.h",
-    "metrics.h",
-    "metrics_impl.cc",
-    "metrics_impl.h",
-    "object_linker.cc",
-    "object_linker.h",
-    "pmr_stack_arena.h",
-    "pmr_stats_resource.h",
-    "range_inclusive.h",
-    "shader_warmup.cc",
-    "shader_warmup.h",
-    "task_utils.h",
-    "time.h",
-    "validate_eventpair.cc",
-    "validate_eventpair.h",
-  ]
-
-  defines = []
-
-  if (is_debug) {
-    defines += [ "SCENIC_ENABLE_VULKAN_VALIDATION" ]
-  }
-
-  public_deps = [
-    ":helpers",
-    ":pixel",
-    "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
-    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
-    "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
-    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
-    "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
-    "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
-    "//sdk/lib/async:async-cpp",
-    "//sdk/lib/async-loop:async-loop-cpp",
-    "//sdk/lib/component/incoming/cpp",
-    "//sdk/lib/sys/cpp",
-    "//src/lib/fidl/contrib/connection:service_hub_connector",
-    "//src/ui/lib/escher",
-    "//src/ui/scenic/lib/scheduling:frame_metrics_registry_cc",
-    "//third_party/glm",
-    "//zircon/system/ulib/image-format",
-  ]
-
-  deps = [
-    "//sdk/lib/fdio",
-    "//sdk/lib/fit",
-    "//sdk/lib/syslog/cpp",
-    "//src/lib/fsl",
-    "//src/lib/fxl",
-    "//src/ui/scenic/lib/flatland:image_formats",
-    "//src/ui/scenic/lib/scenic/util",
-    "//zircon/system/public",
-    "//zircon/system/ulib/zx",
-  ]
-
-  public_configs = [ ":pmr_stack_arena_config" ]
-}
+# LINT.ThenChange(BUILD.bazel:pmr_stack_arena_config)
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
@@ -103,6 +39,80 @@ source_set("utils") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_fuchsia) {
+  source_set("utils") {
+    sources = [
+      "check_is_on_thread.cc",
+      "dispatcher_holder.cc",
+      "escher_provider.cc",
+      "math.cc",
+      "metrics_impl.cc",
+      "object_linker.cc",
+      "shader_warmup.cc",
+      "validate_eventpair.cc",
+    ]
+    public = [
+      "check_is_on_thread.h",
+      "dispatcher_holder.h",
+      "escher_provider.h",
+      "fidl_array_cast.h",
+      "logging.h",
+      "math.h",
+      "metrics.h",
+      "metrics_impl.h",
+      "object_linker.h",
+      "pmr_stack_arena.h",
+      "pmr_stats_resource.h",
+      "range_inclusive.h",
+      "shader_warmup.h",
+      "task_utils.h",
+      "time.h",
+      "validate_eventpair.h",
+    ]
+    configs += [ ":pmr_stack_arena_config" ]
+    if (is_debug) {
+      defines = [ "SCENIC_ENABLE_VULKAN_VALIDATION" ]
+    } else {
+      defines = []
+    }
+    deps = [
+      "//sdk/lib/fdio",
+      "//src/lib/fsl",
+      "//src/ui/scenic/lib/flatland:image_formats",
+    ]
+    public_configs = [ ":pmr_stack_arena_config" ]
+    visibility = [
+      ":*",
+      "//src/ui/scenic/*",
+      "//src/virtualization/bin/vmm/device/tests:*",
+    ]
+    public_deps = [
+      ":helpers",
+      ":pixel",
+      "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+      "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+      "//sdk/fidl/fuchsia.metrics:fuchsia.metrics_cpp",
+      "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+      "//sdk/fidl/fuchsia.ui.composition:fuchsia.ui.composition_cpp",
+      "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+      "//sdk/lib/async:async-cpp",
+      "//sdk/lib/async-loop:async-loop-cpp",
+      "//sdk/lib/component/incoming/cpp",
+      "//sdk/lib/fit",
+      "//sdk/lib/sys/cpp",
+      "//sdk/lib/syslog/cpp",
+      "//src/lib/fidl/contrib/connection:service_hub_connector",
+      "//src/lib/fxl",
+      "//src/ui/lib/escher",
+      "//src/ui/scenic/lib/scenic/util",
+      "//src/ui/scenic/lib/scheduling:frame_metrics_registry_cc",
+      "//third_party/glm",
+      "//zircon/system/public",
+      "//zircon/system/ulib/image-format",
+      "//zircon/system/ulib/zx",
+    ]
+  }
+}
 if (is_fuchsia) {
   source_set("pixel") {
     sources = [ "pixel.cc" ]

@@ -102,8 +102,4 @@ fuchsia_unittest_package("wlantool-tests") {
   package_name = "wlantool-tests-gn"
   component_name = "wlantool-tests"
   deps = [ ":wlan-dev_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

@@ -1,0 +1,33 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests for VX Bazel build rules."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/vx/tests:lean_roles_test.bzl", "lean_roles_test")
+load("//build/vx/tests:lean_soundness_test.bzl", "lean_soundness_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+lean_roles_test(
+    name = "lean_roles_unit_test",
+    size = "small",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+host_test(
+    name = "lean_roles_test",
+    size = "small",
+    binary = ":lean_roles_unit_test",
+)
+
+# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
+# `formal_verification` Jiri attribute.
+lean_soundness_test(
+    name = "lean_soundness_test",
+    size = "small",
+    tags = ["manual"],
+)

@@ -6,7 +6,7 @@ __all__ = ["USES"]
 
 from typing import IO, Callable, List
 
-from common import *
+from common import ScopedIdentifier, Use
 
 # Define places that identifiers may appear in a FIDL library:
 USES: List[Use] = []

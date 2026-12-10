@@ -32,16 +32,12 @@ zx_status_t F2fs::GetMetaPage(pgoff_t index, LockedPage *out) {
     return ret;
   }
 
-  if (auto status =
-          MakeReadOperation(page, safemath::checked_cast<block_t>(index), PageType::kMeta);
+  if (auto status = MakeReadOperation(page, safemath::checked_cast<block_t>(index));
       status.is_error()) {
     FX_LOGS(WARNING) << "GetMetaPage() fails. index: " << index
                      << zx_status_get_string(status.error_value());
     return status.status_value();
   }
-#if 0  // porting needed
-  // mark_page_accessed(page);
-#endif
   *out = std::move(page);
   return ZX_OK;
 }
@@ -97,9 +93,6 @@ zx_status_t F2fs::PurgeOrphanInodes() {
   block_t start_blk = superblock_info_->StartCpAddr() + superblock_info_->GetNumCpPayload() + 1;
   block_t start_sum = superblock_info_->StartSumAddr();
   block_t num_cp_payload = superblock_info_->GetNumCpPayload();
-  if (start_sum <= num_cp_payload) {
-    return ZX_ERR_BAD_STATE;
-  }
   block_t orphan_blocks = start_sum - 1 - num_cp_payload;
   SetOnRecovery();
   auto cleanup = fit::defer([this] { ClearOnRecovery(); });
@@ -191,14 +184,14 @@ zx_status_t F2fs::ValidateCheckpoint(block_t cp_addr, uint64_t *version, LockedP
     // The checkpoint header and its copy are located in the first and last blocks on a checkpoint
     // pack respectively.
     if (i == kFirstCheckpointHeaderBlock) {
-      uint32_t total_cp_blocks = LeToCpu(cp_block->cp_pack_total_block_count);
-      if (total_cp_blocks <= 2 || total_cp_blocks > superblock_info_->GetBlocksPerSeg()) {
-        return ZX_ERR_BAD_STATE;
+      zx::result total_cp_blocks = superblock_info_->GetCpPackTotalBlockCount(*cp_block);
+      if (total_cp_blocks.is_error()) {
+        return total_cp_blocks.error_value();
       }
       checkpoint_version = LeToCpu(cp_block->checkpoint_ver);
       header = std::move(cp_page);
       // Set |cp_addr| to read a copy of the header page in this checkpoint pack
-      cp_addr += total_cp_blocks - 1;
+      cp_addr += *total_cp_blocks - 1;
     } else if (checkpoint_version != LeToCpu(cp_block->checkpoint_ver)) {
       return ZX_ERR_BAD_STATE;
     }
@@ -487,10 +480,6 @@ zx_status_t F2fs::DoCheckpoint(bool is_umount) {
   }
   return ZX_OK;
 }
-
-// Release-acquire ordering between the writeback (loader) and others such as checkpoint and gc.
-bool F2fs::IsTearDown() const { return teardown_flag_.test(std::memory_order_relaxed); }
-void F2fs::SetTearDown() { teardown_flag_.test_and_set(std::memory_order_relaxed); }
 
 // We guarantee that this checkpoint procedure should not fail.
 zx_status_t F2fs::WriteCheckpoint(bool is_umount) {

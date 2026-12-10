@@ -38,10 +38,21 @@ source_set("tests") {
     "message_unittests.cc",
     "protocol_unittests.cc",
   ]
-  deps = [
+  deps = []
+  deps += [
     "//src/developer/debug/shared",
     "//src/developer/debug/shared:test_support",
     "//third_party/googletest:gtest",
+  ]
+  if (is_fuchsia) {
+    deps += []
+  } else {
+    deps += [ "//zircon/system/public" ]
+  }
+  visibility = [
+    ":*",
+    "//src/developer/debug/debug_agent:*",
+    "//src/developer/debug/zxdb:*",
   ]
   public_deps = [ ":ipc" ]
 }
@@ -67,15 +78,14 @@ static_library("ipc") {
     "records.h",
     "unwinder_support.h",
   ]
-  deps = []
-  deps += [ "//src/developer/debug/shared" ]
   if (is_fuchsia) {
-    deps += []
+    deps = []
   } else {
-    deps += [ "//zircon/system/public" ]
+    deps = [ "//zircon/system/public" ]
   }
   visibility = [ "*" ]
   public_deps = [
+    "//src/developer/debug/shared",
     "//src/lib/fxl",
     "//src/lib/unwinder",
   ]

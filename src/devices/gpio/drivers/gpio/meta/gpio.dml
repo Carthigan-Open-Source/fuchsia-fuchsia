@@ -182,6 +182,7 @@
                 },
             },
         },
+        { devfs_class: "gpio" },
     ],
     use: [
         {

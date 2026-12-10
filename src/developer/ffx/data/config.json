@@ -49,10 +49,19 @@
         }
     },
     "gce": {
+        "auth_mode": "user",
         "bucket": "",
-        "default_machine_type": "n2-standard-4",
+        "iap_gcloud_binary": "gcloud",
         "instance_dir": "$SHARED_DATA/gce_instances",
+        "instance_labels": {},
+        "machine_type": "",
+        "max_run_duration_seconds": 0,
+        "network": "default",
         "project": "",
+        "skip_firewall_check": false,
+        "ssh_ingress_source_range": "",
+        "ssh_tunnel_mode": "direct",
+        "subnetwork": "",
         "vbmeta": {
             "key": "",
             "metadata": ""

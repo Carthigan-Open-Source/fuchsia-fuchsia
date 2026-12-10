@@ -405,9 +405,5 @@ if (is_host) {
              "//third_party/rust_crates:tempfile",
            ]
     output_name = "fuchsia_controller_staticlib_test"
-    visibility = [
-      ":*",
-      "//src/developer:*",
-    ]
   }
 }

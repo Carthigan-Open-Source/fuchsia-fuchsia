@@ -19,6 +19,7 @@ import("//build/test.gni")
 if (is_host) {
   executable("zxdb") {
     sources = [ "main.cc" ]
+    public = []
     deps = [
       "//src/developer/debug/ipc",
       "//src/developer/debug/zxdb/client",

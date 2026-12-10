@@ -2,7 +2,7 @@
 // found in the LICENSE file.
 
 use cm_types::{NamespacePath, Path, RelativePath};
-use fidl::endpoints::ClientEnd;
+use fidl::endpoints::{ClientEnd, ServerEnd};
 use fidl_fuchsia_component_runtime::RouteRequest;
 use fidl_fuchsia_io as fio;
 use fuchsia_async as fasync;
@@ -129,9 +129,7 @@ impl NamespaceBuilder {
                     // We don't wait to sit around for the results of this task, so we drop the
                     // fuchsia_async::JoinHandle which causes the task to be detached.
                     let _ = self.namespace_scope.spawn(async move {
-                        let res =
-                            fasync::OnSignals::new(&server, fidl::Signals::OBJECT_READABLE).await;
-                        if res.is_err() {
+                        if !wait_for_readable(&server).await {
                             return;
                         }
                         // We set the rights to `None` because no rights are given to us by the
@@ -149,9 +147,7 @@ impl NamespaceBuilder {
                     // fuchsia_async::JoinHandle which causes the task to be detached.
                     let token = self.token.clone();
                     let _ = self.namespace_scope.spawn(async move {
-                        let res =
-                            fasync::OnSignals::new(&server, fidl::Signals::OBJECT_READABLE).await;
-                        if res.is_err() {
+                        if !wait_for_readable(&server).await {
                             return;
                         }
                         match c.route(RouteRequest::default(), token.clone()).await {
@@ -205,9 +201,7 @@ impl NamespaceBuilder {
                     let scope = self.namespace_scope.clone();
                     let token = self.token.clone();
                     let _ = self.namespace_scope.spawn(async move {
-                        let res =
-                            fasync::OnSignals::new(&server, fidl::Signals::OBJECT_READABLE).await;
-                        if res.is_err() {
+                        if !wait_for_readable(&server).await {
                             return;
                         }
                         match router.route(RouteRequest::default(), token.clone()).await {
@@ -261,6 +255,23 @@ impl NamespaceBuilder {
         });
         new_dict
     }
+}
+
+/// Waits for `server` to become readable, returning false on peer closure.
+///
+/// Simultaneous `OBJECT_READABLE | CHANNEL_PEER_CLOSED` intentionally returns
+/// `true` so pipelined requests written before peer closure are still served.
+/// Awaiting `CHANNEL_PEER_CLOSED` prevents unused detached namespace tasks from
+/// leaking forever when a client drops its namespace handle without sending.
+async fn wait_for_readable(server: &ServerEnd<fio::DirectoryMarker>) -> bool {
+    matches!(
+        fasync::OnSignals::new(
+            server,
+            fidl::Signals::OBJECT_READABLE | fidl::Signals::CHANNEL_PEER_CLOSED,
+        )
+        .await,
+        Ok(signals) if signals.contains(fidl::Signals::OBJECT_READABLE)
+    )
 }
 
 /// Returns a disconnected sender which should ignore all the path-not-found errors.
@@ -707,5 +718,107 @@ mod tests {
 
         // The MockDir should receive the Open request.
         open_rx.next().await.unwrap();
+    }
+
+    /// Regression hangs in ExecutionScope::wait() (timeout), not an assert.
+    #[fuchsia::test]
+    async fn test_unused_namespace_entries_exit_on_peer_closed() {
+        let scope = ExecutionScope::new();
+        let mut namespace = NamespaceBuilder::new(
+            scope.clone(),
+            ignore_not_found(),
+            WeakInstanceToken::new_invalid(),
+        );
+        namespace.add_entry(dir_connector_cap(), &ns_path("/dir_conn")).unwrap();
+        namespace
+            .add_entry(
+                Capability::DirConnectorRouter(
+                    runtime_capabilities::Router::<DirConnector>::new_error(
+                        router_error::RouterError::Unknown,
+                    ),
+                ),
+                &ns_path("/dir_router"),
+            )
+            .unwrap();
+        namespace
+            .add_entry(
+                Capability::DictionaryRouter(
+                    runtime_capabilities::Router::<Dictionary>::new_error(
+                        router_error::RouterError::Unknown,
+                    ),
+                ),
+                &ns_path("/dict_router"),
+            )
+            .unwrap();
+
+        let ns = namespace.serve().unwrap();
+        let entries = ns.flatten();
+        assert_eq!(entries.len(), 3);
+        drop(entries);
+
+        // Dropping the unused client ends should let all three tasks exit on
+        // PEER_CLOSED without shutting down `scope`.
+        scope.wait().await;
+    }
+
+    #[fuchsia::test]
+    async fn test_pipelined_write_then_close_still_serves() {
+        let (open_tx, mut open_rx) = mpsc::channel(1);
+
+        struct MockDir(mpsc::Sender<()>);
+        impl DirectoryEntry for MockDir {
+            fn open_entry(self: Arc<Self>, request: OpenRequest<'_>) -> Result<(), zx::Status> {
+                request.open_remote(self)
+            }
+        }
+        impl GetEntryInfo for MockDir {
+            fn entry_info(&self) -> EntryInfo {
+                EntryInfo::new(fio::INO_UNKNOWN, fio::DirentType::Directory)
+            }
+        }
+        impl RemoteLike for MockDir {
+            fn open(
+                self: Arc<Self>,
+                _scope: ExecutionScope,
+                relative_path: path::Path,
+                _flags: fio::Flags,
+                _object_request: ObjectRequestRef<'_>,
+            ) -> Result<(), zx::Status> {
+                assert_eq!(relative_path.into_string(), "");
+                self.0.clone().try_send(()).unwrap();
+                Ok(())
+            }
+        }
+
+        let fs = pseudo_directory! {
+            "foo" => Arc::new(MockDir(open_tx)),
+        };
+        let dir = DirConnector::from_directory_entry(fs, fio::PERM_READABLE);
+
+        let scope = ExecutionScope::new();
+        let mut namespace = NamespaceBuilder::new(
+            scope.clone(),
+            ignore_not_found(),
+            WeakInstanceToken::new_invalid(),
+        );
+        namespace.add_entry(Into::into(dir), &ns_path("/dir")).unwrap();
+        let mut ns = namespace.serve().unwrap();
+        let dir_proxy = ns.remove(&"/dir".parse().unwrap()).unwrap().into_proxy();
+
+        let (_node, server_end) = endpoints::create_endpoints::<fio::NodeMarker>();
+        dir_proxy
+            .open(
+                "foo",
+                fio::Flags::PROTOCOL_DIRECTORY | fio::PERM_READABLE,
+                &fio::Options::default(),
+                server_end.into_channel(),
+            )
+            .unwrap();
+        // Close the client immediately so `server` observes both
+        // OBJECT_READABLE and CHANNEL_PEER_CLOSED simultaneously.
+        drop(dir_proxy);
+
+        open_rx.next().await.unwrap();
+        scope.wait().await;
     }
 }

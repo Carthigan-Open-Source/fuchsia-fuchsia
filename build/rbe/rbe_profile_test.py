@@ -5,6 +5,7 @@
 
 """Unit-tests for rbe_profile.py."""
 
+import dataclasses
 import pathlib
 import tempfile
 import unittest
@@ -48,6 +49,13 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.profile_name, "fake-profile")
         self.assertEqual(profile.os_family, "fake-os")
         self.assertEqual(profile.auth_type, "fake-auth")
+        self.assertEqual(profile.rbe_service, rbe_profile.DEFAULT_RBE_SERVICE)
+        self.assertEqual(profile.rbe_endpoint.port, 443)
+        self.assertEqual(
+            profile.rbe_endpoint.host_port,
+            "remotebuildexecution.googleapis.com:443",
+        )
+        self.assertFalse(profile.rbe_endpoint.no_security)
         self.assertEqual(profile.quota_project, "fake-project")
 
     def test_rbe_profile_from_dict_success(self) -> None:
@@ -211,12 +219,16 @@ class RbeProfileTest(unittest.TestCase):
             profile_name="default",
             os_family="fake-os",
             auth_type="fake-auth",
+            rbe_service="grpc://localhost:50051",
         )
         env_dict = profile.to_env_dict()
         self.assertDictEqual(
             env_dict,
             {
                 rbe_profile._ENV_RBE_INSTANCE: "projects/test-project/instances/default",
+                rbe_profile._ENV_RBE_SERVICE_URI: "grpc://localhost:50051",
+                rbe_profile._ENV_RECLIENT_SERVICE: "localhost:50051",
+                rbe_profile._ENV_RECLIENT_SERVICE_NO_SECURITY: "true",
                 rbe_profile._ENV_EXEC_ROOT: "/test/exec/root",
                 rbe_profile._ENV_CONTAINER_IMAGE: "docker://gcr.io/fake/image",
                 rbe_profile._ENV_OS_FAMILY: "fake-os",
@@ -234,6 +246,33 @@ class RbeProfileTest(unittest.TestCase):
         # Fast path: load reconstructs this exact profile directly from env without disk I/O
         loaded = rbe_profile.load(pathlib.Path("/nonexistent"), env_dict)
         self.assertEqual(loaded, profile)
+
+        tls_profile = rbe_profile.fake(
+            rbe_service="grpcs://my-rbe.example.com:8980",
+            tls_ca_cert="build/rbe/certs/ca.pem",
+        )
+        tls_env = tls_profile.to_env_dict()
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_RECLIENT_SERVICE],
+            "my-rbe.example.com:8980",
+        )
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_RECLIENT_SERVICE_NO_SECURITY], "false"
+        )
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_TLS_CA_CERT], "build/rbe/certs/ca.pem"
+        )
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_TLS_CA_CERT, tls_env)
+        tls_env_resolved = tls_profile.to_env_dict(
+            fuchsia_dir=pathlib.Path("/fake/fuchsia")
+        )
+        self.assertEqual(
+            tls_env_resolved[rbe_profile._ENV_RECLIENT_TLS_CA_CERT],
+            "/fake/fuchsia/build/rbe/certs/ca.pem",
+        )
+        self.assertEqual(
+            rbe_profile.RbeProfile.from_env_dict(tls_env), tls_profile
+        )
 
     def test_from_env_dict_missing_rbe_instance_raises(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -508,9 +547,15 @@ class RbeProfileTest(unittest.TestCase):
         self.assertIn("recursive '**' wildcards are not supported", msg)
 
     def test_serialized_env_vars_and_profile_override_helpers(self) -> None:
-        ambient_env = rbe_profile.fake().to_env_dict() | {"KEEP": "1"}
+        full_profile = rbe_profile.fake(
+            cas_service="grpcs://cas.example.com:443",
+            tls_ca_cert="certs/ca.pem",
+            tls_server_name="rbe.example.com",
+            compression_threshold=0,
+        )
+        ambient_env = full_profile.to_env_dict() | {"KEEP": "1"}
         self.assertTrue(
-            set(rbe_profile.fake().to_env_dict().keys()).issubset(
+            set(full_profile.to_env_dict().keys()).issubset(
                 rbe_profile._SERIALIZED_ENV_VARS
             )
         )
@@ -536,10 +581,308 @@ class RbeProfileTest(unittest.TestCase):
                 )
             self.assertEqual(
                 rbe_profile.load_if_present(fuchsia_dir, ambient_env),
-                rbe_profile.fake(),
+                full_profile,
             )
             with self.assertRaises(AttributeError):
                 setattr(rbe_profile.fake(), "rbe_instance", "mutated")
+
+    def test_rbe_service_parsing_and_validation(self) -> None:
+        for (
+            raw_uri,
+            expected_uri,
+            expected_host,
+            expected_reclient,
+            expected_no_sec,
+        ) in (
+            (
+                "grpcs://remotebuildexecution.googleapis.com:443",
+                "grpcs://remotebuildexecution.googleapis.com:443",
+                "remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com:443",
+                False,
+            ),
+            (
+                "grpcs://remotebuildexecution.googleapis.com",
+                "grpcs://remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com:443",
+                False,
+            ),
+            (
+                "GRPCS://My-RBE.Example.com:8980/",
+                "grpcs://my-rbe.example.com:8980",
+                "my-rbe.example.com",
+                "my-rbe.example.com:8980",
+                False,
+            ),
+            (
+                "grpc://localhost:50051",
+                "grpc://localhost:50051",
+                "localhost",
+                "localhost:50051",
+                True,
+            ),
+            (
+                "grpc://buildgrid.local",
+                "grpc://buildgrid.local",
+                "buildgrid.local",
+                "buildgrid.local:80",
+                True,
+            ),
+            (
+                "grpc://[::1]:50051",
+                "grpc://[::1]:50051",
+                "::1",
+                "[::1]:50051",
+                True,
+            ),
+        ):
+            with self.subTest(valid_service=raw_uri):
+                prof = rbe_profile.fake(rbe_service=raw_uri)
+                self.assertEqual(prof.rbe_service, expected_uri)
+                self.assertEqual(prof.rbe_endpoint.uri, expected_uri)
+                self.assertEqual(prof.rbe_endpoint.host, expected_host)
+                self.assertEqual(prof.rbe_endpoint.host_port, expected_reclient)
+                self.assertEqual(prof.rbe_endpoint.no_security, expected_no_sec)
+                self.assertEqual(prof.rbe_endpoint.use_tls, not expected_no_sec)
+
+        replaced = dataclasses.replace(
+            rbe_profile.fake(rbe_service="grpcs://old.example.com:443"),
+            rbe_service="grpc://new.example.com:50051",
+        )
+        self.assertEqual(
+            replaced.rbe_endpoint.host_port, "new.example.com:50051"
+        )
+        self.assertTrue(replaced.rbe_endpoint.no_security)
+
+        for invalid_uri, expected_msg in (
+            ("", "non-empty URI"),
+            ("grpcs://host :443", "without whitespace"),
+            ("remotebuildexecution.googleapis.com:443", "scheme"),
+            ("https://remotebuildexecution.googleapis.com:443", "scheme"),
+            ("grpcs://", "hostname"),
+            ("grpc://:50051", "hostname"),
+            ("grpc://localhost:0", "port 0"),
+            ("grpc://localhost:99999", "Invalid port"),
+            ("grpc://localhost:abc", "Invalid port"),
+            ("grpcs://host:443/v2", "path"),
+            ("grpcs://user@host:443", "credentials"),
+            ("grpcs://@host:443", "credentials"),
+            ("grpcs://host:443?tls=1", "query"),
+        ):
+            with self.subTest(invalid_service=invalid_uri):
+                with self.assertRaises(ValueError) as ctx:
+                    rbe_profile.fake(rbe_service=invalid_uri)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051", auth_type="google"
+            )
+        self.assertIn("Plaintext 'grpc://'", str(ctx.exception))
+
+    def test_tls_ca_cert_resolution_and_validation(self) -> None:
+        fuchsia_dir = pathlib.Path("/fake/fuchsia")
+        self.assertIsNone(rbe_profile.fake().resolve_tls_ca_cert(fuchsia_dir))
+        self.assertIsNone(
+            rbe_profile.fake(tls_ca_cert="").resolve_tls_ca_cert(fuchsia_dir)
+        )
+
+        abs_prof = rbe_profile.fake(tls_ca_cert="/etc/ssl/certs/ca.pem")
+        self.assertEqual(
+            abs_prof.resolve_tls_ca_cert(fuchsia_dir),
+            pathlib.Path("/etc/ssl/certs/ca.pem"),
+        )
+
+        rel_prof = rbe_profile.fake(tls_ca_cert="build/rbe/certs/ca.pem")
+        self.assertEqual(
+            rel_prof.resolve_tls_ca_cert(fuchsia_dir),
+            pathlib.Path("/fake/fuchsia/build/rbe/certs/ca.pem"),
+        )
+        # Even when fuchsia_dir itself is relative, the resolved certificate
+        # path must be absolute so Bazel and reclient remain cwd-independent.
+        rel_fuchsia_resolved = rel_prof.resolve_tls_ca_cert(
+            pathlib.Path("rel/fuchsia")
+        )
+        assert rel_fuchsia_resolved is not None
+        self.assertTrue(rel_fuchsia_resolved.is_absolute())
+        self.assertEqual(
+            rel_fuchsia_resolved,
+            pathlib.Path("rel/fuchsia").absolute() / "build/rbe/certs/ca.pem",
+        )
+
+        with mock.patch.dict("os.environ", {"HOME": "/home/tester"}):
+            tilde_prof = rbe_profile.fake(tls_ca_cert="~/certs/ca.pem")
+            self.assertEqual(
+                tilde_prof.resolve_tls_ca_cert(fuchsia_dir),
+                pathlib.Path("/home/tester/certs/ca.pem"),
+            )
+
+        with mock.patch.object(
+            pathlib.Path,
+            "expanduser",
+            autospec=True,
+            side_effect=RuntimeError("no home directory"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                rbe_profile.fake(
+                    tls_ca_cert="~/certs/ca.pem"
+                ).resolve_tls_ca_cert(fuchsia_dir)
+            self.assertIn(
+                "Failed to expand TLS CA cert path", str(ctx.exception)
+            )
+
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051",
+                tls_ca_cert="/etc/ssl/certs/ca.pem",
+            )
+        self.assertIn("plaintext 'grpc://'", str(ctx.exception))
+
+        for bad_cert in ("   ", "/etc/ssl/ca.pem\ninjected"):
+            with self.subTest(bad_cert=bad_cert):
+                with self.assertRaises(ValueError):
+                    rbe_profile.fake(tls_ca_cert=bad_cert)
+
+    def test_cas_service_tls_server_name_and_compression_threshold(
+        self,
+    ) -> None:
+        default_prof = rbe_profile.fake()
+        self.assertIsNone(default_prof.cas_service)
+        self.assertIsNone(default_prof.cas_endpoint)
+        self.assertEqual(
+            default_prof.effective_cas_endpoint.uri,
+            rbe_profile.DEFAULT_RBE_SERVICE,
+        )
+        self.assertEqual(
+            default_prof.effective_cas_endpoint.host,
+            "remotebuildexecution.googleapis.com",
+        )
+        self.assertEqual(default_prof.effective_cas_endpoint.port, 443)
+        self.assertIsNone(default_prof.tls_server_name)
+        self.assertEqual(
+            default_prof.rbe_endpoint.effective_tls_server_name,
+            "remotebuildexecution.googleapis.com",
+        )
+        self.assertIsNone(default_prof.compression_threshold)
+        default_env = default_prof.to_env_dict()
+        self.assertNotIn(rbe_profile._ENV_CAS_SERVICE_URI, default_env)
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_CAS_SERVICE, default_env)
+        self.assertNotIn(rbe_profile._ENV_TLS_SERVER_NAME, default_env)
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_TLS_SERVER_NAME, default_env)
+        self.assertNotIn(
+            rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD, default_env
+        )
+
+        # Full round-trip with split cas_service, explicit SNI, and compression=-1.
+        custom = rbe_profile.RbeProfile.from_dict(
+            {
+                "rbe_instance": "main",
+                "remote_exec_root": "/b/f/w",
+                "container_image": "docker://gcr.io/fake/image",
+                "worker_pools": {
+                    "default": "Pool=default",
+                    "large": "Pool=large",
+                },
+                "profile_name": "custom",
+                "os_family": "Linux",
+                "auth_type": "none",
+                "rbe_service": "grpcs://127.0.0.1:8980",
+                "cas_service": "GRPCS://CAS.Example.com:8981/",
+                "tls_server_name": "rbe.internal.example.com",
+                "compression_threshold": -1,
+            }
+        )
+        self.assertEqual(custom.cas_service, "grpcs://cas.example.com:8981")
+        self.assertIsNotNone(custom.cas_endpoint)
+        assert custom.cas_endpoint is not None
+        self.assertEqual(
+            custom.effective_cas_endpoint.uri, "grpcs://cas.example.com:8981"
+        )
+        self.assertEqual(custom.effective_cas_endpoint.host, "cas.example.com")
+        self.assertEqual(custom.effective_cas_endpoint.port, 8981)
+        self.assertEqual(custom.cas_endpoint.host_port, "cas.example.com:8981")
+        self.assertEqual(
+            custom.rbe_endpoint.effective_tls_server_name,
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom.effective_cas_endpoint.effective_tls_server_name,
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(custom.compression_threshold, -1)
+
+        custom_env = custom.to_env_dict()
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_CAS_SERVICE_URI],
+            "grpcs://cas.example.com:8981",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_CAS_SERVICE],
+            "cas.example.com:8981",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_TLS_SERVER_NAME],
+            "rbe.internal.example.com",
+        )
+        self.assertEqual(
+            custom_env[rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD], "-1"
+        )
+        self.assertEqual(
+            rbe_profile.RbeProfile.from_env_dict(custom_env), custom
+        )
+
+        # Scheme mismatch between rbe_service and cas_service is rejected.
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpcs://exec.example.com:443",
+                cas_service="grpc://cas.example.com:8980",
+                auth_type="none",
+            )
+        self.assertIn("same scheme", str(ctx.exception))
+
+        # Invalid tls_server_name cases.
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051",
+                tls_server_name="rbe.example.com",
+                auth_type="none",
+            )
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(tls_server_name="bad name")
+
+        # Invalid compression_threshold cases (including JSON bool/float/str
+        # before serialization.instance_from_dict int() coercion).
+        with self.assertRaises(ValueError):
+            rbe_profile.fake(compression_threshold=True)
+        for bad_threshold in (False, True, 1.5, "1024"):
+            with self.subTest(bad_threshold=bad_threshold):
+                with self.assertRaises(ValueError) as ctx:
+                    rbe_profile.RbeProfile.from_dict(
+                        {
+                            "rbe_instance": "main",
+                            "remote_exec_root": "/b/f/w",
+                            "container_image": "docker://gcr.io/fake/image",
+                            "worker_pools": {
+                                "default": "Pool=default",
+                                "large": "Pool=large",
+                            },
+                            "profile_name": "custom",
+                            "os_family": "Linux",
+                            "auth_type": "none",
+                            "compression_threshold": bad_threshold,
+                        }
+                    )
+                self.assertIn("compression_threshold", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            bad_env = custom_env | {
+                rbe_profile._ENV_RECLIENT_COMPRESSION_THRESHOLD: "not-an-int"
+            }
+            rbe_profile.RbeProfile.from_env_dict(bad_env)
 
 
 if __name__ == "__main__":

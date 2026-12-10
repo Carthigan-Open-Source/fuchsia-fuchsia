@@ -6,6 +6,8 @@
 
 #include <lib/syslog/cpp/macros.h>
 
+#include <bit>
+
 #include "src/storage/f2fs/file_cache.h"
 
 namespace f2fs {
@@ -16,11 +18,18 @@ size_t CountBits(const RawBitmap &bits, size_t offset, size_t len) {
   len = std::min(len, bits.size() - offset);
   constexpr size_t kNumBits = kBitsPerByte * sizeof(uint64_t);
   const uint64_t *raw_bits = static_cast<const uint64_t *>(bits.StorageUnsafe()->GetData());
-  uint64_t sum = 0;
-  uint64_t end = CheckedDivRoundUp(offset + len, kNumBits);
-  for (uint64_t i = offset / kNumBits; i < end; ++i) {
-    std::bitset<kNumBits> node{raw_bits[i]};
-    sum += node.count();
+  const size_t end = offset + len;
+  size_t sum = 0;
+  while (offset < end) {
+    // It takes the bits of [|offset|, |end|) in a word. The bit 0 of a word is its LSB.
+    const size_t bit = offset % kNumBits;
+    const size_t num_bits = std::min(kNumBits - bit, end - offset);
+    uint64_t word = raw_bits[offset / kNumBits] >> bit;
+    if (num_bits < kNumBits) {
+      word &= (uint64_t{1} << num_bits) - 1;
+    }
+    sum += static_cast<size_t>(std::popcount(word));
+    offset += num_bits;
   }
   return sum;
 }

@@ -64,8 +64,4 @@ fuchsia_unittest_package("eapol-tests") {
   package_name = "eapol-tests-gn"
   component_name = "eapol-tests"
   deps = [ ":eapol_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

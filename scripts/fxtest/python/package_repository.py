@@ -6,9 +6,37 @@ import functools
 import json
 import os
 import re
-import typing
+from collections.abc import Mapping
+from typing import Self
 
 import environment
+
+MERKLE_ERROR_HELP_SUFFIX = "\nTry running fx build."
+
+_FUCHSIA_PKG_URL_RE = re.compile(
+    r"^(?P<prefix>fuchsia-pkg://[^/?#\s]+/"
+    r"(?P<name>(?!(?:\.|\.\.)(?:[/?#]|\Z))[A-Za-z0-9._-]+)"
+    r"(?:/(?!(?:\.|\.\.)(?:[/?#]|\Z))[A-Za-z0-9._-]+)?)"
+    r"(?:\?[^#?\s]*)?"
+    r"(?:#(?P<resource>[^#?\s]+))?\Z"
+)
+
+
+def extract_package_name_from_url(url: str) -> str | None:
+    """Given a fuchsia-pkg URL, extract and return the package name.
+
+    Example:
+      fuchsia-pkg://fuchsia.com/my-package#meta/my-component.cm -> my-package
+
+    Args:
+        url: A fuchsia-pkg:// URL.
+
+    Returns:
+        str | None: The package name from the URL, or None if parsing failed.
+    """
+    if (match := _FUCHSIA_PKG_URL_RE.match(url)) is not None:
+        return match.group("name")
+    return None
 
 
 class PackageRepositoryError(Exception):
@@ -18,66 +46,92 @@ class PackageRepositoryError(Exception):
 class PackageRepository:
     """Wrapper for package repository data created during the build process."""
 
-    def __init__(self, name_to_merkle: dict[str, str]):
+    def __init__(self, name_to_merkle: dict[str, str]) -> None:
         """Create a representation of a package directory.
 
         Args:
-            name_to_merkle (dict[str, str]): Mapping of package name to merkle hash.
+            name_to_merkle: Mapping of package name to merkle hash.
         """
         self.name_to_merkle: dict[str, str] = name_to_merkle
 
     @classmethod
-    def from_env(
-        cls, exec_env: environment.ExecutionEnvironment
-    ) -> PackageRepository:
+    def from_env(cls, exec_env: environment.ExecutionEnvironment) -> Self:
         """Create a package repository wrapper from an environment.
 
         Args:
-            exec_env (environment.ExecutionEnvironment): Environment to load from.
+            exec_env: Environment to load from.
 
         Raises:
             PackageRepositoryError: If there was an issue loading the package repository information.
         """
-        targets_path: str
-
         if exec_env.package_repositories_file is None:
             raise PackageRepositoryError(
                 "No package-repositories.json file was found for the build."
             )
 
         try:
-            with open(exec_env.package_repositories_file, "r") as f:
-                targets_path = os.path.join(
-                    os.path.dirname(exec_env.package_repositories_file),
-                    json.load(f)[0]["targets"],
-                )
+            with open(exec_env.package_repositories_file) as f:
+                repos = json.load(f)
+            if (
+                not isinstance(repos, list)
+                or not repos
+                or not isinstance(repos[0], Mapping)
+                or not isinstance(repos[0].get("targets"), str)
+            ):
+                raise ValueError("Invalid package-repositories.json structure.")
+            targets_path = os.path.join(
+                os.path.dirname(exec_env.package_repositories_file),
+                repos[0]["targets"],
+            )
 
-            name_to_merkle: dict[str, str] = dict()
-            with open(targets_path, "r") as f:
+            with open(targets_path) as f:
                 entries = json.load(f)
-                key: str
-                value: dict[str, typing.Any]
-                for key, value in entries["signed"]["targets"].items():
-                    if "custom" in value:
-                        name = key.split("/")[0]
-                        name_to_merkle[name] = value["custom"]["merkle"]
+
+            if (
+                not isinstance(entries, Mapping)
+                or not isinstance(signed := entries.get("signed"), Mapping)
+                or not isinstance(targets := signed.get("targets"), Mapping)
+            ):
+                raise ValueError("Invalid targets.json structure.")
+
+            name_to_merkle: dict[str, str] = {}
+            for key, value in targets.items():
+                if not isinstance(key, str):
+                    continue
+                custom = (
+                    value.get("custom") if isinstance(value, Mapping) else None
+                )
+                merkle = (
+                    custom.get("merkle")
+                    if isinstance(custom, Mapping)
+                    else None
+                )
+                name, _, _ = key.partition("/")
+                if name and isinstance(merkle, str) and merkle:
+                    name_to_merkle[name] = merkle
 
             return cls(name_to_merkle)
-
-        except Exception as e:
+        except (
+            OSError,
+            json.JSONDecodeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as e:
             raise PackageRepositoryError(
                 f"Error loading package repository: {e}"
-            )
+            ) from e
 
     @classmethod
     @functools.lru_cache()
     def from_env_cached(
         cls, exec_env: environment.ExecutionEnvironment
-    ) -> PackageRepository:
+    ) -> Self:
         """Create a package repository wrapper from an environment, reusing previous results if present.
 
         Args:
-            exec_env (environment.ExecutionEnvironment): Environment to load from.
+            exec_env: Environment to load from.
 
         Raises:
             PackageRepositoryError: If there was an issue loading the package repository information.
@@ -88,7 +142,7 @@ class PackageRepository:
         """Resolve a component URL to include its Merkle hash.
 
         Args:
-            component_url (str): The component URL.
+            component_url: The component URL.
 
         Returns:
             str: The component URL with ?hash=<merkle> inserted.
@@ -96,39 +150,19 @@ class PackageRepository:
         Raises:
             PackageRepositoryError: If parsing fails or the Merkle hash is missing.
         """
-        name = extract_package_name_from_url(component_url)
-        if name is None:
+        match = _FUCHSIA_PKG_URL_RE.match(component_url)
+        if match is None or match.group("resource") is None:
             raise PackageRepositoryError(
                 f"Failed to parse package name for Merkle root matching: {component_url} "
                 f"{MERKLE_ERROR_HELP_SUFFIX}"
             )
+        name = match.group("name")
         if name not in self.name_to_merkle:
             raise PackageRepositoryError(
                 f"Could not find a Merkle hash for this test: {component_url} "
                 f"{MERKLE_ERROR_HELP_SUFFIX}"
             )
-        suffix = f"?hash={self.name_to_merkle[name]}"
-        return component_url.replace("#", f"{suffix}#", 1)
-
-
-MERKLE_ERROR_HELP_SUFFIX = "\nTry running fx build."
-
-_PACKAGE_NAME_REGEX = re.compile(r"fuchsia-pkg://[^/#]+/([^/#]+)#")
-
-
-def extract_package_name_from_url(url: str) -> str | None:
-    """Given a fuchsia-pkg URL, extract and return the package name.
-
-    Example:
-      fuchsia-pkg://fuchsia.com/my-package#meta/my-component.cm -> my-package
-
-    Args:
-        url (str): A fuchsia-pkg:// URL.
-
-    Returns:
-        str | None: The package name from the URL, or None if parsing failed.
-    """
-    match = _PACKAGE_NAME_REGEX.match(url)
-    if match is None:
-        return None
-    return match.group(1)
+        return (
+            f"{match.group('prefix')}?hash={self.name_to_merkle[name]}"
+            f"#{match.group('resource')}"
+        )

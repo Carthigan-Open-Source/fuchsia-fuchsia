@@ -59,6 +59,13 @@ _all_named_fuchsia_envs += [
   },
 ]
 
+aemu_x64_env = {
+  dimensions = {
+    device_type = device_types.aemu
+    cpu = "x64"
+  }
+}
+
 # An AEMU environment with external internet access enabled, mirrored by
 # `aemu_internet_env` in //build/testing/environments/BUILD.bazel. Only AEMU on
 # x64 is supported and tested so far, so there are no equivalents for other
@@ -229,22 +236,6 @@ wlan_nuc11_ap_iperf_attenuator_env = {
     access_points = "1"
     iperf_servers = "1"
     attenuators = "1"
-  }
-}
-
-wlan_sorrel_ap_env = {
-  dimensions = {
-    access_points = "1"
-    device_type = device_types.sorrel
-    pool = "fuchsia.tests.connectivity"
-  }
-}
-
-wlan_sorrel_ap_env_testbed_prototype = {
-  dimensions = {
-    access_points = "1"
-    device_type = device_types.sorrel
-    pool = "fuchsia.dev.tests.connectivity.openwrt"
   }
 }
 
@@ -457,6 +448,28 @@ qemu_1cpu_env = {
   }
 }
 
+qemu_arm64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "arm64"
+    host_device_type = host_device_types.gcp_c4a_highmem_96_bm
+  }
+}
+
+qemu_riscv64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "riscv64"
+  }
+}
+
+qemu_x64_env = {
+  dimensions = {
+    device_type = device_types.qemu
+    cpu = "x64"
+  }
+}
+
 sherlock_env = {
   dimensions = {
     device_type = device_types.sherlock
@@ -492,6 +505,13 @@ _all_named_fuchsia_envs += [
     env = gce_env
   },
 ]
+
+gce_arm64_env = {
+  dimensions = {
+    device_type = device_types.gce
+    cpu = "arm64"
+  }
+}
 
 atlas_env = {
   dimensions = {
@@ -630,7 +650,6 @@ wlan_ap_envs = [
   wlan_sherlock_ap_env,
   wlan_nelson_ap_env,
   wlan_nuc11_ap_env,
-  wlan_sorrel_ap_env,
   wlan_iris_ap_env,
 ]
 

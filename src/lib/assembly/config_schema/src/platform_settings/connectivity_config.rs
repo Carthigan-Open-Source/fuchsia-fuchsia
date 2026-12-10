@@ -91,9 +91,11 @@ pub struct PlatformNetworkConfig {
 
     /// Whether to enable multi-VMO data path for network device sessions in
     /// Netstack3.
+    ///
+    /// Defaults to `true` if unspecified.
     // TODO(https://fxbug.dev/545307151): Remove this flag.
-    #[serde(skip_serializing_if = "crate::common::is_default")]
-    pub netstack_multi_vmo: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub netstack_multi_vmo: Option<bool>,
 
     /// Whether to enable TCP Generic Receive Offload (GRO) in Netstack3.
     // TODO(https://fxbug.dev/573166201): Remove this flag.

@@ -49,7 +49,10 @@ constexpr KTraceCategory kGroupCategories[] = {
     {"kernel:power", KTRACE_GRP_POWER,
      "Counters and events related to power (DVFS, idle, hotplug, etc...)."},
     {"kernel:oom", KTRACE_GRP_OOM, "Memory pressure and OOM events"},
-    {"kernel:sched-demand", KTRACE_GRP_SCHEDULER_DEMAND, "CPU bandwidth demand counters"},
+    {"kernel:sched-demand", KTRACE_GRP_SCHEDULER_DEMAND,
+     "CPU variable and total bandwidth demand counters"},
+    {"kernel:sched-demand-deadline", KTRACE_GRP_SCHEDULER_DEMAND_DEADLINE,
+     "Per-CPU deadline (constant) bandwidth demand counters"},
 };
 
 // Meta category to retain current contents of ktrace buffer.

@@ -75,8 +75,4 @@ fuchsia_unittest_package("fake_resource_test_package") {
   package_name = "fake_resource_test_package-gn"
   component_name = "fake_resource_test_package"
   deps = [ ":fake_resource_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

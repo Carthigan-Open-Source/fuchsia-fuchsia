@@ -205,6 +205,15 @@ pub struct ThreadGroupMutableState {
 
     /// Notifier for name changes.
     pub notifier: Option<std::sync::mpsc::Sender<MemoryAttributionLifecycleEvent>>,
+
+    /// Process-wide OOM score adjustment (`-1000..=1000`), exposed via
+    /// `/proc/<pid>/{oom_score_adj,oom_adj}` and inherited across `fork`/`clone`.
+    pub oom_score_adj: i16,
+
+    /// Minimum OOM score adjustment floor last set by a `CAP_SYS_RESOURCE`-capable writer
+    /// (`-1000..=1000`), inherited across `fork`/`clone`. Unprivileged writers to
+    /// `/proc/<pid>/oom_score_adj` may adjust down to this floor.
+    pub oom_score_adj_min: i16,
 }
 
 /// Wrapper around a [`ThreadGroup`]'s process group [`PidEntry`] that allows lock-free RCU
@@ -709,6 +718,10 @@ impl ThreadGroup {
                     allowed_ptracers: PtraceAllowedPtracers::None,
                     exit_notifier: None,
                     notifier: None,
+                    oom_score_adj: parent.map(|(_, state)| state.oom_score_adj).unwrap_or(0),
+                    oom_score_adj_min: parent
+                        .map(|(_, state)| state.oom_score_adj_min)
+                        .unwrap_or(0),
                 }
                 .into(),
                 log_syscalls_as_info: LockGuarded::new(AtomicBool::new(false)),
@@ -828,16 +841,22 @@ impl ThreadGroup {
     /// Causes the thread group to exit.
     ///
     /// Transitions the thread group to exiting, marks and interrupts sibling tasks to initiate
-    /// teardown, and delivers any `PTRACE_EVENT_EXIT` stop for `current_task`.
+    /// teardown, and delivers any `PTRACE_EVENT_EXIT` stop for `current_task`. When `current_task`
+    /// is `None`, this delegates to [`ThreadGroupWriteGuard::kill()`] so any remaining running
+    /// tasks (such as a tracee blocked in `PTRACE_EVENT_EXIT`) are also woken and terminated while
+    /// preserving an existing [`ExitStatus`].
     ///
     /// If this is being called from a task that is part of the current thread group, the caller
     /// should pass `current_task` (or call [`CurrentTask::kill_thread_group()`]).
-    pub fn kill(&self, exit_status: ExitStatus, mut current_task: Option<&mut CurrentTask>) {
+    pub fn kill(&self, exit_status: ExitStatus, current_task: Option<&mut CurrentTask>) {
         let state = self.write();
+        let Some(current_task) = current_task else {
+            state.kill(exit_status);
+            return;
+        };
+        debug_assert!(std::ptr::eq(Arc::as_ptr(current_task.thread_group()), self));
         if !self.is_running() {
-            if let Some(current_task) = current_task {
-                current_task.write().set_exiting(exit_status);
-            }
+            current_task.write().set_exiting(exit_status);
             return;
         }
 
@@ -845,8 +864,8 @@ impl ThreadGroup {
         // sibling thread can execute in userspace once the thread group transitions to `Exiting`.
         // Keep `current_task` unexited (`!TaskFlags::EXITED`) until after `ptrace_event` so it can
         // block in `PTRACE_EVENT_EXIT`.
-        let current_tid = current_task.as_ref().map(|task| task.tid.clone());
-        state.terminate_tasks(exit_status.clone(), current_tid.as_ref());
+        let current_tid = current_task.tid.clone();
+        state.terminate_tasks(exit_status.clone(), Some(&current_tid));
 
         // From <https://man7.org/linux/man-pages/man2/ptrace.2.html>:
         //
@@ -861,14 +880,12 @@ impl ThreadGroup {
         // have been marked `TaskFlags::EXITED` and interrupted, `process_mrelease(2)`
         // can safely release memory while `current_task` is stopped in
         // `PTRACE_EVENT_EXIT`.
-        if let Some(ref mut current_task) = current_task {
-            current_task
-                .ptrace()
-                .on_event(PtraceOptions::TRACEEXIT, exit_status.signal_info_status() as u64);
-            let mut task_state = current_task.write();
-            task_state.set_exiting(exit_status);
-            task_state.force_wake_for_exit();
-        }
+        current_task
+            .ptrace()
+            .on_event(PtraceOptions::TRACEEXIT, exit_status.signal_info_status() as u64);
+        let mut task_state = current_task.write();
+        task_state.set_exiting(exit_status);
+        task_state.force_wake_for_exit();
     }
 
     /// Links this newly created thread group to `parent` and adds it to `parent`'s children set.
@@ -901,6 +918,10 @@ impl ThreadGroup {
     /// ThreadGroup are always valid as they are still valid when removed.
     pub fn remove(&self, mut pids: PidTableGuard<'_>, task: &Arc<Task>) {
         task.set_ptrace_zombie(&mut pids);
+
+        // Disconnect under the PID table lock so a waiting tracer observes the task either as an
+        // attached tracee or as a queued zombie ptracee, never as neither.
+        task.ptrace_disconnect();
 
         let mut state = self.write();
 
@@ -2863,19 +2884,42 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
     }
 }
 
+impl ThreadGroupWriteGuard<'_> {
+    /// Causes the thread group to exit while already holding its write guard, consuming the
+    /// guard before interrupting member tasks.
+    ///
+    /// If the thread group is `Running`, this transitions it to `Exiting(exit_status)`. If it is
+    /// already `Exiting` (for example, while an exiting task is blocked in `PTRACE_EVENT_EXIT`),
+    /// the existing [`ExitStatus`] is preserved while any remaining running member tasks are marked
+    /// exiting, woken, and interrupted. If the thread group has already `Exited`, this is a no-op.
+    ///
+    /// Callers killing their own thread group should call [`ThreadGroup::kill()`] (or
+    /// [`CurrentTask::kill_thread_group()`]) so `current_task` receives `PTRACE_EVENT_EXIT`.
+    pub fn kill(self, exit_status: ExitStatus) {
+        if !self.base.is_exited() {
+            self.terminate_tasks(exit_status, /* excluded_tid = */ None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
     use crate::ptrace::{PtraceAttachType, ptrace_attach, ptrace_dispatch, ptrace_traceme};
+    use crate::signals::syscalls::{RUsagePtr, sys_wait4};
     use crate::signals::{dequeue_signal, send_signal};
     use crate::task::Waiter;
+    use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use crate::testing::*;
     use starnix_syscalls::SUCCESS;
+    use starnix_uapi::signals::SIGTRAP;
     use starnix_uapi::user_address::{UserAddress, UserRef};
     use starnix_uapi::{
-        CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT, PTRACE_KILL, PTRACE_O_EXITKILL,
-        SI_TKILL,
+        __WALL, CLONE_PARENT, CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, PTRACE_CONT,
+        PTRACE_EVENT_EXIT, PTRACE_KILL, PTRACE_O_EXITKILL, PTRACE_O_TRACEEXIT, SI_TKILL,
     };
+    use std::sync::{Barrier, mpsc};
 
     #[::fuchsia::test]
     async fn test_setsid() {
@@ -4227,6 +4271,233 @@ mod test {
 
             assert_eq!(child.thread_group().read().get_ppid(), current_task.tid.id);
             assert_eq!(waiter.wait_until(&current_task, zx::MonotonicInstant::ZERO), Ok(()));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_oom_score_adj_inheritance_on_fork_and_clone() {
+        spawn_kernel_and_run(async |current_task| {
+            // Root init thread group starts with oom_score_adj == 0 and oom_score_adj_min == 0.
+            assert_eq!(current_task.thread_group().read().oom_score_adj, 0);
+            assert_eq!(current_task.thread_group().read().oom_score_adj_min, 0);
+
+            // Set init's oom_score_adj = -1000 (as Android init does for /proc/1/oom_score_adj)
+            // and verify child processes inherit both oom_score_adj and oom_score_adj_min.
+            {
+                let mut state = current_task.thread_group().write();
+                state.oom_score_adj = -1000;
+                state.oom_score_adj_min = -1000;
+            }
+
+            let daemon = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(daemon.thread_group().read().oom_score_adj, -1000);
+            assert_eq!(daemon.thread_group().read().oom_score_adj_min, -1000);
+
+            // Update child's oom_score_adj/min and verify CLONE_PARENT inherits from the
+            // calling process (700/200), not from the grandparent (-1000/-1000).
+            {
+                let mut state = daemon.thread_group().write();
+                state.oom_score_adj = 700;
+                state.oom_score_adj_min = 200;
+            }
+
+            let sibling = daemon.clone_task_for_test(CLONE_PARENT as u64, Some(SIGCHLD));
+            {
+                let sibling_state = sibling.thread_group().read();
+                assert_eq!(sibling_state.oom_score_adj, 700);
+                assert_eq!(sibling_state.oom_score_adj_min, 200);
+                assert_eq!(
+                    sibling_state.parent().map(|parent| parent.leader.id),
+                    Some(current_task.get_pid())
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_set_ptrace_zombie_notifies_tracer_waiter() {
+        spawn_kernel_and_run(async |current_task| {
+            let child = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            assert_eq!(
+                ptrace_attach(
+                    current_task,
+                    &child.tid,
+                    PtraceAttachType::Attach,
+                    UserAddress::NULL,
+                ),
+                Ok(SUCCESS)
+            );
+
+            // Transition to `ForceAwake` first so `set_ptrace_zombie()`'s `set_stopped()` call is
+            // a no-op and only the post-queue `notify_ptracers()` can wake `waiter`.
+            child.write().set_stopped(StopState::ForceAwake, None, None, None);
+
+            let waiter = Waiter::new();
+            child
+                .read()
+                .ptrace
+                .as_ref()
+                .expect("ptrace state")
+                .tracer_waiters()
+                .wait_async(&waiter);
+
+            {
+                let mut pids = current_task.kernel().pids.lock();
+                child.set_ptrace_zombie(&mut pids);
+            }
+            assert_eq!(
+                waiter.wait_until(current_task, zx::MonotonicInstant::INFINITE_PAST),
+                Ok(())
+            );
+
+            child.thread_group().kill(ExitStatus::Exit(0), None);
+            drop(child);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_thread_group_write_guard_kill_under_lock() {
+        spawn_kernel_and_run(async |current_task| {
+            let victim_leader = current_task.clone_task_for_test(0, Some(SIGCHLD));
+            let victim_sibling = victim_leader
+                .clone_task_for_test((CLONE_THREAD | CLONE_SIGHAND | CLONE_VM) as u64, None);
+            victim_leader.thread_group().write().oom_score_adj = 900;
+
+            // Verify eligibility and kill atomically while holding ThreadGroupWriteGuard without
+            // self-deadlocking on ThreadGroupMutableStateLock.
+            {
+                let state = victim_leader.thread_group().write();
+                assert!(state.base.is_running());
+                assert_eq!(state.oom_score_adj, 900);
+                state.kill(ExitStatus::Kill(SIGKILL));
+            }
+
+            assert!(!victim_leader.thread_group().is_running());
+            assert_eq!(victim_leader.thread_group().exit_status(), Some(ExitStatus::Kill(SIGKILL)));
+            assert!(victim_leader.is_exitted());
+            assert!(victim_sibling.is_exitted());
+
+            // Calling kill again under a fresh write guard is an idempotent no-op.
+            victim_leader.thread_group().write().kill(ExitStatus::Exit(1));
+            assert_eq!(victim_leader.thread_group().exit_status(), Some(ExitStatus::Kill(SIGKILL)));
+
+            drop(victim_sibling);
+            drop(victim_leader);
+            assert_eq!(
+                current_task.thread_group().read().zombie_children[0].state.exit_status,
+                ExitStatus::Kill(SIGKILL)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_thread_group_external_kill_wakes_ptrace_event_exit() {
+        spawn_kernel_and_run(async |current_task| {
+            let wait_status_address = map_memory(&current_task, UserAddress::default(), *PAGE_SIZE);
+            let wait_status_reference = UserRef::<i32>::new(wait_status_address);
+
+            for kill_via_write_guard in [true, false] {
+                let attach_barrier = Arc::new(Barrier::new(2));
+                let worker_attach_barrier = Arc::clone(&attach_barrier);
+                let (details_sender, details_receiver) = mpsc::sync_channel(1);
+
+                // Spawn a kernel thread that owns and exits a ptraced victim task so it blocks
+                // deterministically in `PTRACE_EVENT_EXIT` until externally killed.
+                let (worker_completion, spawn_request) = SpawnRequestBuilder::new()
+                    .with_debug_name("ptrace_exit_victim_worker")
+                    .with_sync_closure(move |worker_current_task| {
+                        let mut victim =
+                            create_task(worker_current_task.kernel(), "ptrace_exit_victim");
+                        // Mark the test task as spawned so exit runs the full `set_ptrace_zombie`
+                        // path.
+                        victim.write().set_spawned();
+                        let victim_pid = victim.get_pid();
+                        let victim_tid = victim.tid.clone();
+                        let victim_thread_group = Arc::clone(victim.thread_group());
+                        let victim_task = Arc::clone(&victim.task);
+                        details_sender
+                            .send((victim_pid, victim_tid, victim_thread_group, victim_task))
+                            .expect("send victim details");
+                        worker_attach_barrier.wait();
+                        victim.kill_thread_group(ExitStatus::Exit(42));
+                    })
+                    .build_with_async_result();
+                current_task.kernel().kthreads.spawner().spawn_from_request(spawn_request);
+
+                let (victim_pid, victim_tid, victim_thread_group, victim_task) =
+                    details_receiver.recv().expect("receive victim details");
+                assert_eq!(
+                    ptrace_attach(
+                        current_task,
+                        &victim_tid,
+                        PtraceAttachType::Seize,
+                        UserAddress::from(PTRACE_O_TRACEEXIT as u64),
+                    ),
+                    Ok(SUCCESS)
+                );
+                attach_barrier.wait();
+
+                // Block in `wait4` until the victim reports `PTRACE_EVENT_EXIT`, guaranteeing the
+                // thread group is `Exiting(Exit(42))` while the victim task is still unexited.
+                assert_eq!(
+                    sys_wait4(
+                        current_task,
+                        victim_pid,
+                        wait_status_reference,
+                        __WALL,
+                        RUsagePtr::default(),
+                    ),
+                    Ok(victim_pid)
+                );
+                let wait_status =
+                    current_task.read_object(wait_status_reference).expect("read wait status");
+                assert_eq!(wait_status, ExitStatus::Stop(SIGTRAP, PtraceEvent::Exit).wait_status());
+                assert_eq!((wait_status >> 16) as u32, PTRACE_EVENT_EXIT);
+                assert!(!victim_thread_group.is_running());
+                assert!(!victim_thread_group.is_exited());
+                assert!(!victim_task.is_exitted());
+
+                // Both external-kill entry points must mark the trapped tracee exited, wake it
+                // from `PTRACE_EVENT_EXIT`, and preserve the original `ExitStatus::Exit(42)`.
+                if kill_via_write_guard {
+                    victim_thread_group.write().kill(ExitStatus::Kill(SIGKILL));
+                } else {
+                    victim_thread_group.kill(ExitStatus::Kill(SIGKILL), None);
+                }
+
+                assert!(victim_task.is_exitted());
+                assert_eq!(victim_thread_group.exit_status(), Some(ExitStatus::Exit(42)));
+
+                // Wait for the worker thread to finish exiting and dropping `victim`.
+                worker_completion.await.expect("worker completes");
+                assert!(victim_thread_group.is_exited());
+                assert_eq!(victim_thread_group.exit_status(), Some(ExitStatus::Exit(42)));
+
+                // Once `is_exited()` is true, subsequent external kills must remain safe no-ops.
+                victim_thread_group.write().kill(ExitStatus::Exit(1));
+                victim_thread_group.kill(ExitStatus::Exit(1), None);
+                assert_eq!(victim_thread_group.exit_status(), Some(ExitStatus::Exit(42)));
+
+                // Reap the exited child and verify the preserved exit status.
+                assert_eq!(
+                    sys_wait4(
+                        current_task,
+                        victim_pid,
+                        wait_status_reference,
+                        __WALL,
+                        RUsagePtr::default(),
+                    ),
+                    Ok(victim_pid)
+                );
+                assert_eq!(
+                    current_task.read_object(wait_status_reference),
+                    Ok(ExitStatus::Exit(42).wait_status())
+                );
+            }
         })
         .await;
     }

@@ -216,22 +216,52 @@ impl futures::AsyncRead for &Socket {
     }
 }
 
+/// Convert an FDomain socket write error to a `std::io::Error`, mapping
+/// peer-closed and write-disabled errors to `BrokenPipe`.
+fn convert_write_error_to_io_error(err: Error) -> std::io::Error {
+    match err {
+        Error::SocketWrite(proto::WriteSocketError {
+            error: proto::Error::TargetError(e), ..
+        })
+        | Error::FDomain(proto::Error::TargetError(e))
+            if e == zx_status::Status::PEER_CLOSED.into_raw()
+                || e == zx_status::Status::BAD_STATE.into_raw() =>
+        {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)
+        }
+        other => std::io::Error::other(other),
+    }
+}
+
 impl futures::AsyncWrite for Socket {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let _ = self.fdomain_write_all(buf);
-        Poll::Ready(Ok(buf.len()))
+        let client = self.0.client();
+        Poll::Ready(
+            ready!(client.poll_write_socket(self.0.proto(), cx, buf))
+                .map_err(convert_write_error_to_io_error),
+        )
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
+        let client = self.0.client();
+        Poll::Ready(
+            ready!(client.poll_flush_socket(self.0.proto()))
+                .map_err(convert_write_error_to_io_error),
+        )
     }
 
     fn poll_close(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        self.0 = Handle::invalid();
+        if !self.0.is_invalid() {
+            let client = self.0.client();
+            let res = ready!(client.poll_flush_socket(self.0.proto()))
+                .map_err(convert_write_error_to_io_error);
+            self.0 = Handle::invalid();
+            return Poll::Ready(res);
+        }
         Poll::Ready(Ok(()))
     }
 }

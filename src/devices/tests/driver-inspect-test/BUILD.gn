@@ -63,6 +63,7 @@ test("inspect-test") {
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/diagnostics/reader/cpp",
     "//sdk/lib/fdio",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/testing/driver-integration-test-shim",
     "//src/lib/ddk",

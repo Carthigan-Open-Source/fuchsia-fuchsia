@@ -70,7 +70,6 @@ host_rustc_test(
     name = "assembled_system_test",
     crate = ":assembled_system",
     lint_config = "//build/config/rust/lints:clippy_warn_all",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/test_keys",
         "//src/lib/fuchsia-async",

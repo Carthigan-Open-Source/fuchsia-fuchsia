@@ -87,7 +87,6 @@ if (is_host) {
       "tester_test.go",
     ]
     embed = [ ":lib" ]
-    visibility = [ "//*" ]
     deps = [
       "//third_party/golibs:github.com/google/go-cmp/cmp",
       "//third_party/golibs:github.com/google/go-cmp/cmp/cmpopts",

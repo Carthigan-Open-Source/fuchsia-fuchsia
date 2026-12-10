@@ -65,10 +65,11 @@ idk_cc_shared_library(
     #
     # BUILD.gn's other visibility entries are omitted: the same package is always
     # visible in Bazel, the IDK macros add //sdk:__pkg__ to the atom, and the
-    # //build/sdk and driver_manager entries are GN-only. If driver_manager is
-    # migrated to Bazel, see BUILD.gn for why it needs access.
+    # //build/sdk entry is GN-only. See BUILD.gn for why driver_manager needs
+    # access.
     visibility = [
         "//sdk/lib/vfs/cpp:__pkg__",
+        "//src/devices/bin/driver_manager:__pkg__",
     ],
     deps = [
         "//sdk/lib/async",

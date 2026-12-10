@@ -5,71 +5,66 @@
 #ifndef SRC_UI_TESTING_SCENE_PROVIDER_SCENE_PROVIDER_H_
 #define SRC_UI_TESTING_SCENE_PROVIDER_SCENE_PROVIDER_H_
 
-#include <fuchsia/element/cpp/fidl.h>
-#include <fuchsia/session/scene/cpp/fidl.h>
-#include <fuchsia/ui/observation/test/cpp/fidl.h>
-#include <fuchsia/ui/test/scene/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/sys/cpp/component_context.h>
+#include <fidl/fuchsia.element/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/fidl.h>
+#include <fidl/fuchsia.session.scene/cpp/fidl.h>
+#include <fidl/fuchsia.ui.test.scene/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/fit/function.h>
 
-#include <memory>
+#include <optional>
+#include <vector>
 
 namespace ui_testing {
 
-class FakeViewController : public fuchsia::element::ViewController {
+class FakeViewController : public fidl::Server<fuchsia_element::ViewController> {
  public:
-  explicit FakeViewController(
-      fidl::InterfaceRequest<fuchsia::element::ViewController> view_controller,
-      fit::function<void()> dismiss) {
-    view_controller_bindings_.AddBinding(this, std::move(view_controller));
-    dismiss_ = std::move(dismiss);
-  }
+  explicit FakeViewController(async_dispatcher_t* dispatcher,
+                              fidl::ServerEnd<fuchsia_element::ViewController> view_controller,
+                              fit::function<void()> dismiss)
+      : dismiss_(std::move(dismiss)),
+        binding_(dispatcher, std::move(view_controller), this, fidl::kIgnoreBindingClosure) {}
   ~FakeViewController() override = default;
 
   // |fuchsia.element.ViewController|
-  void Dismiss() override;
+  void Dismiss(DismissCompleter::Sync& completer) override;
 
  private:
-  fidl::BindingSet<fuchsia::element::ViewController> view_controller_bindings_;
   fit::function<void()> dismiss_;
+  // Declared last so the binding is destroyed before other members.
+  fidl::ServerBinding<fuchsia_element::ViewController> binding_;
 };
 
-class SceneProvider : public fuchsia::ui::test::scene::Controller,
-                      public fuchsia::element::GraphicalPresenter {
+class SceneProvider : public fidl::Server<fuchsia_ui_test_scene::Controller>,
+                      public fidl::Server<fuchsia_element::GraphicalPresenter> {
  public:
-  explicit SceneProvider(sys::ComponentContext* context);
+  explicit SceneProvider(async_dispatcher_t* dispatcher,
+                         fidl::ClientEnd<fuchsia_io::Directory> svc);
   ~SceneProvider() override = default;
 
-  // |fuchsia::ui::test::scene::Controller|
-  void AttachClientView(fuchsia::ui::test::scene::ControllerAttachClientViewRequest request,
-                        AttachClientViewCallback callback) override;
+  // |fuchsia.ui.test.scene.Controller|
+  void AttachClientView(AttachClientViewRequest& request,
+                        AttachClientViewCompleter::Sync& completer) override;
 
-  // |fuchsia::ui::test::scene::Controller|
-  void PresentClientView(
-      fuchsia::ui::test::scene::ControllerPresentClientViewRequest request) override;
+  // |fuchsia.ui.test.scene.Controller|
+  void PresentClientView(PresentClientViewRequest& request,
+                         PresentClientViewCompleter::Sync& completer) override;
 
-  // |fuchsia::ui::test::scene::Controller|
-  void RegisterViewTreeWatcher(
-      fidl::InterfaceRequest<fuchsia::ui::observation::geometry::ViewTreeWatcher> view_tree_watcher,
-      RegisterViewTreeWatcherCallback callback) override;
+  // |fuchsia.ui.test.scene.Controller|
+  void RegisterViewTreeWatcher(RegisterViewTreeWatcherRequest& request,
+                               RegisterViewTreeWatcherCompleter::Sync& completer) override;
 
-  // |fuchsia::ui::test::scene::Controller|
-  void WatchViewPresentation(WatchViewPresentationCallback callback) override;
+  // |fuchsia.ui.test.scene.Controller|
+  void WatchViewPresentation(WatchViewPresentationCompleter::Sync& completer) override;
 
-  // |fuchsia::element::GraphicalPresenter|
-  void PresentView(
-      fuchsia::element::ViewSpec view_spec,
-      fidl::InterfaceHandle<fuchsia::element::AnnotationController> annotation_controller,
-      fidl::InterfaceRequest<fuchsia::element::ViewController> view_controller,
-      PresentViewCallback callback) override;
+  // |fuchsia.element.GraphicalPresenter|
+  void PresentView(PresentViewRequest& request, PresentViewCompleter::Sync& completer) override;
 
-  // Returns a scene controller interface request handler bound to this object.
-  fidl::InterfaceRequestHandler<fuchsia::ui::test::scene::Controller> GetSceneControllerHandler();
+  // Returns a scene controller protocol handler bound to this object.
+  fidl::ProtocolHandler<fuchsia_ui_test_scene::Controller> GetSceneControllerHandler();
 
-  // Returns a graphical presenter interface request handler bound to this
-  // object.
-  fidl::InterfaceRequestHandler<fuchsia::element::GraphicalPresenter>
-  GetGraphicalPresenterHandler();
+  // Returns a graphical presenter protocol handler bound to this object.
+  fidl::ProtocolHandler<fuchsia_element::GraphicalPresenter> GetGraphicalPresenterHandler();
 
   // Drops the existing view.
   void DismissView();
@@ -83,20 +78,24 @@ class SceneProvider : public fuchsia::ui::test::scene::Controller,
   //   * `fuchsia.element.GraphicalPresenter/PresentView()`
   void NotifyViewPresentationWatcher();
 
-  fidl::BindingSet<fuchsia::ui::test::scene::Controller> scene_controller_bindings_;
-  fidl::BindingSet<fuchsia::element::GraphicalPresenter> graphical_presenter_bindings_;
-  fuchsia::session::scene::ManagerSyncPtr scene_manager_;
+  async_dispatcher_t* dispatcher_;
+  fidl::ClientEnd<fuchsia_io::Directory> svc_;
+  fidl::SyncClient<fuchsia_session_scene::Manager> scene_manager_;
   std::optional<FakeViewController> fake_view_controller_;
-  fuchsia::element::AnnotationControllerPtr annotation_controller_;
-  sys::ComponentContext* context_ = nullptr;
+  fidl::Client<fuchsia_element::AnnotationController> annotation_controller_;
 
   // A registered view presentation watcher, if any, as registered through
   // `fuchsia.ui.test.scene.Controller/WatchViewPresentation()`.
-  WatchViewPresentationCallback view_presentation_callback_;
+  std::optional<WatchViewPresentationCompleter::Async> view_presentation_completer_;
+  // Duplicate `WatchViewPresentation()` requests are ignored per the FIDL
+  // protocol contract, so their completers are held here unreplied instead of
+  // being dropped (which would close the client's channel). Unbounded by design
+  // in this test-only server.
+  std::vector<WatchViewPresentationCompleter::Async> ignored_watch_completers_;
 
   // The number of views that have been `Present()`-ed but not yet communicated
-  // to any registered view presentation watcher view the
-  // `view_presentation_callback_`.
+  // to any registered view presentation watcher via the
+  // `view_presentation_completer_`.
   //
   // This count is incremented once any of the following presentation methods
   // completes:
@@ -104,8 +103,12 @@ class SceneProvider : public fuchsia::ui::test::scene::Controller,
   //   * `fuchsia.ui.test.scene.Controller/PresentClientView()`
   //   * `fuchsia.element.GraphicalPresenter/PresentView()`
   //
-  // This count is decremented any time `view_presentation_callback_` is called.
+  // This count is decremented any time `view_presentation_completer_` is replied to.
   uint32_t pending_presented_view_count_ = 0;
+
+  // Declared last so bindings are destroyed before other members.
+  fidl::ServerBindingGroup<fuchsia_ui_test_scene::Controller> scene_controller_bindings_;
+  fidl::ServerBindingGroup<fuchsia_element::GraphicalPresenter> graphical_presenter_bindings_;
 };
 
 }  // namespace ui_testing

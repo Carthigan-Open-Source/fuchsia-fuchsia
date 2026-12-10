@@ -5,9 +5,9 @@
 """Helper functions for Fuchsia specific aspects."""
 
 _IGNORED_ATTR_NAMES = (
-    "_binary_runtime_info",
-    "_default_runtime_info",
+    "_default_variant_packaging_info",
     "disable_build_flags",
+    "variant_packaging_info",
 )
 
 def get_target_deps_from_attributes(rule_attr, attr_names = None):

@@ -5,12 +5,16 @@
 #ifndef SRC_UI_EXAMPLES_SIMPLEST_SYSMEM_VIEW_PROVIDER_H_
 #define SRC_UI_EXAMPLES_SIMPLEST_SYSMEM_VIEW_PROVIDER_H_
 
-#include <fuchsia/sysmem2/cpp/fidl.h>
-#include <fuchsia/ui/app/cpp/fidl.h>
-#include <fuchsia/ui/composition/cpp/fidl.h>
-#include <fuchsia/ui/views/cpp/fidl.h>
-#include <lib/fidl/cpp/binding_set.h>
-#include <lib/sys/cpp/component_context.h>
+#include <fidl/fuchsia.images2/cpp/fidl.h>
+#include <fidl/fuchsia.io/cpp/markers.h>
+#include <fidl/fuchsia.sysmem2/cpp/fidl.h>
+#include <fidl/fuchsia.ui.app/cpp/fidl.h>
+#include <fidl/fuchsia.ui.composition/cpp/fidl.h>
+#include <lib/async/dispatcher.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
+#include <lib/syslog/cpp/macros.h>
+
+#include <cstdint>
 
 namespace sysmem_example {
 
@@ -20,20 +24,49 @@ enum class RenderType {
   COLOR_BLOCK  // Generates a 4 colored block and render using sysmem.
 };
 
-class ViewProviderImpl final : fuchsia::ui::app::ViewProvider {
+class ViewProviderImpl final : public fidl::Server<fuchsia_ui_app::ViewProvider> {
  public:
-  ViewProviderImpl(sys::ComponentContext* component_context, sysmem_example::RenderType type);
+  // Registers `fuchsia_ui_app::ViewProvider` on `outgoing`.
+  //
+  // Preconditions:
+  // - `outgoing` and `dispatcher` must outlive `ViewProviderImpl`.
+  // - `dispatcher` must be non-null and match `outgoing`'s synchronized dispatcher.
+  // - Construction and destruction must occur on that `dispatcher` thread.
+  // - `svc` must be valid.
+  ViewProviderImpl(component::OutgoingDirectory& outgoing,
+                   fidl::ClientEnd<fuchsia_io::Directory> svc, async_dispatcher_t* dispatcher,
+                   RenderType type);
   ~ViewProviderImpl() override;
 
-  // |fuchsia::ui::app::ViewProvider|
-  void CreateView2(fuchsia::ui::app::CreateView2Args args) override;
-  void CreateViewWithViewRef(zx::eventpair token,
-                             fuchsia::ui::views::ViewRefControl view_ref_control,
-                             fuchsia::ui::views::ViewRef view_ref) override {
+  // |fidl::Server<fuchsia_ui_app::ViewProvider>|
+  void CreateView2(CreateView2Request& request, CreateView2Completer::Sync& completer) override;
+  void CreateViewWithViewRef(CreateViewWithViewRefRequest& request,
+                             CreateViewWithViewRefCompleter::Sync& completer) override {
     ZX_PANIC("Not Implemented");
   }
 
  private:
+  class FlatlandEventHandler final
+      : public fidl::AsyncEventHandler<fuchsia_ui_composition::Flatland> {
+   public:
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      FX_LOGS(ERROR) << "Lost connection to Scenic: " << error;
+    }
+
+    void handle_unknown_event(
+        fidl::UnknownEventMetadata<fuchsia_ui_composition::Flatland> metadata) override {
+      FX_LOGS(WARNING) << "Ignoring unknown Flatland event with ordinal " << metadata.event_ordinal;
+    }
+  };
+
+  class ParentWatcherEventHandler final
+      : public fidl::AsyncEventHandler<fuchsia_ui_composition::ParentViewportWatcher> {
+   public:
+    void on_fidl_error(fidl::UnbindInfo error) override {
+      FX_LOGS(ERROR) << "Error from fuchsia_ui_composition::ParentViewportWatcher: " << error;
+    }
+  };
+
   // Generates a 4 block image based on `image_width` and `image_height`
   //
   // @param image_width Image width in number of pixels.
@@ -49,16 +82,19 @@ class ViewProviderImpl final : fuchsia::ui::app::ViewProvider {
   // @param image_height Image height in number of pixels.
   // @param pixel_format One of pixel supported pixel format (ex: BGRA32, R8G8B8A8).
   void WriteToSysmem(uint8_t* image_data, uint32_t image_width, uint32_t image_height,
-                     fuchsia::images2::PixelFormat pixel_format);
+                     fuchsia_images2::PixelFormat pixel_format);
 
-  fidl::BindingSet<fuchsia::ui::app::ViewProvider> bindings_;
-  std::optional<fuchsia::ui::composition::LayoutInfo> layout_;
-  fuchsia::sysmem2::AllocatorSyncPtr sysmem_allocator_;
-  fuchsia::ui::composition::FlatlandPtr flatland_;
-  fuchsia::ui::composition::AllocatorSyncPtr flatland_allocator_;
-  fuchsia::ui::composition::ParentViewportWatcherPtr parent_watcher_;
-  std::unique_ptr<sys::ComponentContext> context_;
+  component::OutgoingDirectory& outgoing_;
+  fidl::ClientEnd<fuchsia_io::Directory> svc_;
+  async_dispatcher_t* dispatcher_;
   RenderType render_type_;
+  fidl::SyncClient<fuchsia_sysmem2::Allocator> sysmem_allocator_;
+  fidl::SyncClient<fuchsia_ui_composition::Allocator> flatland_allocator_;
+  FlatlandEventHandler flatland_event_handler_;
+  fidl::Client<fuchsia_ui_composition::Flatland> flatland_;
+  ParentWatcherEventHandler parent_watcher_event_handler_;
+  fidl::Client<fuchsia_ui_composition::ParentViewportWatcher> parent_watcher_;
+  fidl::ServerBindingGroup<fuchsia_ui_app::ViewProvider> bindings_;
 
   static constexpr uint64_t kRootTransformId = 1;
 

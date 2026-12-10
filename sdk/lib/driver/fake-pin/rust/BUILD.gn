@@ -70,8 +70,4 @@ fuchsia_unittest_package("fake_pin_tests") {
   package_name = "fake_pin_tests-gn"
   component_name = "fake_pin_tests"
   deps = [ ":fake_pin_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

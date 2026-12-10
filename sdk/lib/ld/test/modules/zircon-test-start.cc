@@ -9,14 +9,18 @@
 
 #include "backtrace.h"
 
-extern "C" int64_t TestStart(zx_handle_t bootstrap, void* vdso, zx_handle_t svc_server_end);
+extern "C" int64_t TestStart(           //
+    zx_handle_t bootstrap, void* vdso,  //
+    zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end);
 
-extern "C" [[noreturn]] void _start(zx_handle_t bootstrap, void* vdso, zx_handle_t svc_server_end) {
+extern "C" [[noreturn]] void _start(    //
+    zx_handle_t bootstrap, void* vdso,  //
+    zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end) {
   ZX_ASSERT(__builtin_return_address(0) == nullptr);
   const FramePointer* fp = FramePointer::Get();
   ZX_ASSERT(fp->ra == 0);
   ZX_ASSERT(fp->fp == nullptr);
-  int64_t exit_code = TestStart(bootstrap, vdso, svc_server_end);
+  int64_t exit_code = TestStart(bootstrap, vdso, svc_server_end, ldsvc_client_end);
   __asm__(
       // This doesn't really need to be at the end of _start, just past the
       // call to TestStart so its return address will be here or earlier,

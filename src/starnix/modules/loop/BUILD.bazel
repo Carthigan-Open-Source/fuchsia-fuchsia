@@ -49,11 +49,11 @@ rustc_library(
 rustc_test(
     name = "starnix_modules_loop_lib_test",
     crate = ":loop",
-    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
-    tags = [
-        "exclude_toolchain_tags=asan",
-        "exclude_toolchain_tags=hwasan",
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
     ],
+    lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
         "//src/lib/fidl/rust/fidl",

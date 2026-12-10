@@ -67,10 +67,6 @@ if (is_host) {
       "testserver_test.go",
     ]
     embed = [ ":sshutil" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [
       "//third_party/golibs:golang.org/x/crypto",
       "//tools/lib/retry",

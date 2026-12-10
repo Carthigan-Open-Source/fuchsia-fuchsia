@@ -108,6 +108,43 @@ TEST(FsTest, ReadlinkOnDirectoryFailsWithoutCheck) {
 
 constexpr char kFallocateFileLabel[] = "test_u:object_r:test_fs_fallocate_file_t:s0";
 constexpr char kNoWriteFileLabel[] = "test_u:object_r:test_fs_test_no_write_file_t:s0";
+constexpr char kTmpfileDirLabel[] = "test_u:object_r:test_fs_tmpfile_dir_t:s0";
+
+// Verify that O_TMPFILE succeeds when the domain has both dir { write } and dir { search }
+// (without requiring dir { add_name } or file { create }).
+TEST(FsTest, TmpfileAllowedWithWriteAndSearch) {
+  auto temp_dir = ScopedTempDirWithLabel(kTmpfileDirLabel);
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_write_search_t:s0", [&]() {
+    fbl::unique_fd fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  }));
+}
+
+// Verify that O_TMPFILE fails with EACCES when the domain has dir { write } but lacks
+// dir { search } on the target directory.
+TEST(FsTest, TmpfileDeniedWithoutSearch) {
+  auto temp_dir = ScopedTempDirWithLabel(kTmpfileDirLabel);
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_write_only_t:s0", [&]() {
+    fbl::unique_fd fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
+
+// Verify that O_TMPFILE fails with EACCES when the domain has dir { search } but lacks
+// dir { write } on the target directory.
+TEST(FsTest, TmpfileDeniedWithoutWrite) {
+  auto temp_dir = ScopedTempDirWithLabel(kTmpfileDirLabel);
+  auto enforcing = ScopedEnforcement::SetEnforcing();
+
+  EXPECT_TRUE(RunSubprocessAs("test_u:test_r:test_fs_tmpfile_search_only_t:s0", [&]() {
+    fbl::unique_fd fd(open(temp_dir.path().c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  }));
+}
 
 // Verify that fallocate succeeds for a domain with write permission.
 TEST(FsTest, FallocateAllowed) {

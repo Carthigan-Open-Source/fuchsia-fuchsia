@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -26,8 +24,7 @@ var cmdline = []string{
 
 // See that `k crash` crashes the kernel.
 func TestBasicCrash(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -52,8 +49,7 @@ func TestBasicCrash(t *testing.T) {
 
 // See that reading a userspace page from the kernel is fatal.
 func TestReadUserMemoryViolation(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -83,8 +79,7 @@ func TestReadUserMemoryViolation(t *testing.T) {
 
 // See that executing a userspace page from the kernel is fatal.
 func TestExecuteUserMemoryViolation(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -113,8 +108,7 @@ func TestExecuteUserMemoryViolation(t *testing.T) {
 
 // Common helper for verifying that the pmm checker can detect pmm free list corruption.
 func pmmCheckerTestCommon(t *testing.T, ctx context.Context, check_action string) *emulatortest.Instance {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -175,8 +169,7 @@ func TestPmmCheckerPanic(t *testing.T) {
 
 // See that `k crash assert` crashes the kernel.
 func TestCrashAssert(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -204,8 +197,7 @@ func TestCrashAssert(t *testing.T) {
 // See that `k crash rust_panic` crashes the kernel through the Rust panic handler, and that the
 // whole of a long formatted panic message is printed.
 func TestCrashRustPanic(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -231,12 +223,4 @@ func TestCrashRustPanic(t *testing.T) {
 	i.WaitForLogMessage("KERNEL PANIC (Rust):")
 	i.WaitForLogMessage("top/debug.rs:")
 	i.WaitForLogMessage("end of rust_panic test message")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

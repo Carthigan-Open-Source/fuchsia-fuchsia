@@ -16,10 +16,13 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import cl_utils
-import fuchsia
-import remote_action
-import remotetool
+# GN actions run this with `python3 -S` and may not set PYTHONPATH, so make
+# sure the Fuchsia root is on sys.path for the imports below.
+_FUCHSIA_DIR = Path(__file__).resolve().parent.parent.parent
+if str(_FUCHSIA_DIR) not in sys.path:
+    sys.path.insert(0, str(_FUCHSIA_DIR))
+
+from build.rbe import cl_utils, fuchsia, remote_action, remotetool  # noqa: E402
 
 _SCRIPT_BASENAME = Path(__file__).name
 

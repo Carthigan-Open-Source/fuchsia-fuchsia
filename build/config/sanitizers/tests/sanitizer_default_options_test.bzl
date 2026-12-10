@@ -46,6 +46,12 @@ def _compile_test_impl(ctx):
                 flag in argv,
                 "Expected %r in CppCompile argv: %s" % (flag, argv),
             )
+        for sub in ctx.attr.expected_flag_substrings:
+            asserts.true(
+                env,
+                any([sub in flag for flag in argv]),
+                "Expected substring %r in CppCompile argv: %s" % (sub, argv),
+            )
         for flag in ctx.attr.unexpected_flags:
             asserts.false(
                 env,
@@ -63,6 +69,10 @@ def _make_variant_test(enabled_features):
                 default = True,
                 doc = "Whether the target is expected to compile any source.",
             ),
+            "expected_flag_substrings": attr.string_list(
+                default = [],
+                doc = "Substrings expected to appear in at least one flag in every CppCompile action.",
+            ),
             "expected_flags": attr.string_list(
                 doc = "Flags expected in every CppCompile action.",
             ),
@@ -77,12 +87,88 @@ def _make_variant_test(enabled_features):
     )
 
 # Each rule below analyzes `target_under_test` with the C++ toolchain
-# features that the corresponding GN variant enables by default, and checks
-# the flags of its CppCompile actions.
-hwasan_variant_compile_test = _make_variant_test(["hwasan", "lsan", "ubsan", "instrumented"])
+# features that the corresponding GN variant enables by default (leaf features
+# only - "lsan" and "instrumented" are derived dynamically by feature_flag()),
+# and checks the flags of its CppCompile actions.
+hwasan_variant_compile_test = _make_variant_test(["hwasan", "ubsan"])
 
-asan_variant_compile_test = _make_variant_test(["asan", "lsan", "ubsan", "instrumented"])
+asan_variant_compile_test = _make_variant_test(["asan", "ubsan"])
 
-ubsan_variant_compile_test = _make_variant_test(["ubsan", "instrumented"])
+asan_fuzzer_variant_compile_test = _make_variant_test(["asan", "fuzzer"])
+
+ubsan_variant_compile_test = _make_variant_test(["ubsan"])
 
 no_variant_compile_test = _make_variant_test([])
+
+def _link_inputs_test_impl(ctx):
+    env = analysistest.begin(ctx)
+
+    link_actions = [
+        a
+        for a in analysistest.target_actions(env)
+        if a.mnemonic in ("CppLink", "Rustc")
+    ]
+    asserts.true(
+        env,
+        len(link_actions) > 0,
+        "Expected at least one CppLink or Rustc action, got none.",
+    )
+    input_basenames = [
+        f.basename
+        for a in link_actions
+        for f in a.inputs.to_list()
+    ]
+    all_argv = [
+        arg
+        for a in link_actions
+        for arg in a.argv
+    ]
+    for substr in ctx.attr.expected_input_substrings:
+        asserts.true(
+            env,
+            any([substr in b for b in input_basenames]),
+            "Expected link input matching %r in %s" % (substr, input_basenames),
+        )
+    if ctx.attr.expected_input_substrings:
+        # sanitizer_default_options.c defines __<san>_default_options with no
+        # direct callers, so alwayslink (--whole-archive) is load-bearing.
+        asserts.true(
+            env,
+            any(["whole-archive" in arg for arg in all_argv]),
+            "Expected whole-archive flag in link argv for alwayslink sanitizer options: %s" % all_argv,
+        )
+    for substr in ctx.attr.unexpected_input_substrings:
+        asserts.false(
+            env,
+            any([substr in b for b in input_basenames]),
+            "Unexpected link input matching %r in %s" % (substr, input_basenames),
+        )
+
+    return analysistest.end(env)
+
+def _make_link_inputs_test(enabled_features):
+    return analysistest.make(
+        _link_inputs_test_impl,
+        attrs = {
+            "expected_input_substrings": attr.string_list(
+                doc = "Substrings expected in link action input basenames.",
+            ),
+            "unexpected_input_substrings": attr.string_list(
+                doc = "Substrings that must not appear in link action input basenames.",
+            ),
+        },
+        config_settings = {
+            "//command_line_option:platforms": _TEST_PLATFORM,
+            _ENABLED_FEATURES_FLAG: enabled_features,
+        },
+    )
+
+asan_variant_link_test = _make_link_inputs_test(["asan", "ubsan"])
+
+hwasan_variant_link_test = _make_link_inputs_test(["hwasan", "ubsan"])
+
+tsan_variant_link_test = _make_link_inputs_test(["tsan"])
+
+ubsan_variant_link_test = _make_link_inputs_test(["ubsan"])
+
+no_variant_link_test = _make_link_inputs_test([])

@@ -14,6 +14,14 @@ load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "generic-suspend.cc",
+        "generic-suspend.h",
+    ],
+    visibility = ["//src/devices/suspend/drivers/generic-suspend/tests:__pkg__"],
+)
+
 dml_outputs(
     name = "generic-suspend-dml",
     dml = "meta/generic-suspend.dml",
@@ -118,8 +126,8 @@ cc_driver(
     srcs = [
         "generic-suspend.cc",
         "generic-suspend.h",
-        "tests/generic-suspend-for-tests.cc",
-        "tests/generic-suspend-for-tests.h",
+        "//src/devices/suspend/drivers/generic-suspend/tests:generic-suspend-for-tests.cc",
+        "//src/devices/suspend/drivers/generic-suspend/tests:generic-suspend-for-tests.h",
     ],
     output_name = "generic-suspend-with-fake-syscall",
     deps = [

@@ -67,7 +67,6 @@ fx_unittest_package(
     name = "rust-tests",
     package_name = "heapdump-instrumentation-rust-tests",
     unit_tests = [":core_test"],
-    visibility = ["//src/memory:__pkg__"],
 )
 
 # bazel2gn does not translate genrule; GN keeps the hand-written generated_file("exported_symbols.ld") above the sentinel.
@@ -86,7 +85,13 @@ genrule(
 # Processes that link to this library must call either
 # `heapdump_bind_with_channel` or `heapdump_bind_with_fdio` themselves.
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
+# In GN, the Bazel-built library replaces the GN-built one in the toolchain that
+# matches Bazel's build configuration. See //build/bazel/bazel_shared_library.gni.
+# `data_deps` preserves the runtime `DT_NEEDED` dependency on libfdio.so since
+# `bazel_shared_library_import()` ignores `deps`.
 # GN links the generated linker script via `libs` and `deps` on `exported_symbols.ld`, whereas Bazel passes `version_script`.
+# @bazel2gn:raw_attribute:bazel_target = ":instrumentation.gn_outputs"
+# @bazel2gn:raw_attribute:data_deps = [ "//sdk/lib/fdio" ]
 # @bazel2gn:raw_attribute:deps += [ ":exported_symbols.ld" ]
 # @bazel2gn:raw_attribute:libs = get_target_outputs(":exported_symbols.ld")
 idk_cc_shared_library(

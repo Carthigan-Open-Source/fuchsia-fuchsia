@@ -44,8 +44,4 @@ fuchsia_unittest_package("wlan-bitfield-tests") {
   package_name = "wlan-bitfield-tests-gn"
   component_name = "wlan-bitfield-tests"
   deps = [ ":wlan-bitfield-wrapper_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

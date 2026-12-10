@@ -1087,6 +1087,28 @@ impl Resolution {
         Self::from_target(ResolutionTarget::Addr(addr))
     }
 
+    /// Probes a single target directly at `addr` via `IdentifyHost` and returns its [`TargetInfo`]
+    /// without running discovery, consulting the discovery cache, or enforcing
+    /// `agent.target_ownership`.
+    ///
+    /// - [`TargetAddr::Net`] addresses with port `0` are rewritten to `TARGET_DEFAULT_PORT` (`22`)
+    ///   via `From<TargetAddr> for ResolutionTarget`.
+    /// - `expected_query` is unset, so no `IdentifyHost` identity verification is performed.
+    /// - Transport enablement (`connectivity.enable_*`) and [`TargetAddr::Uart`] endpoint
+    ///   validation are deferred until connection.
+    /// - Non-read-only callers resolving the active target should use
+    ///   [`Resolution::try_from_env_context_with_resolver`] or [`crate::TargetConnector`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if connecting to `addr` or querying `IdentifyHost` fails.
+    pub async fn probe_target_addr(
+        addr: TargetAddr,
+        context: &EnvironmentContext,
+    ) -> Result<TargetInfo> {
+        Self::from_target(addr.clone().into()).get_target_info(addr, context).await
+    }
+
     pub fn from_target_handle(
         th: TargetHandle,
     ) -> std::result::Result<Self, crate::FfxTargetCrateError> {
@@ -1487,6 +1509,36 @@ pub(crate) mod test {
     use ffx_config::environment::ExecutableKind;
     use std::cmp::Ordering;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    #[fuchsia::test]
+    fn test_resolution_target_from_target_addr() {
+        let v4_default_port = TargetAddr::Net(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        assert!(matches!(
+            ResolutionTarget::from(v4_default_port),
+            ResolutionTarget::Addr(sa) if sa == SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), TARGET_DEFAULT_PORT)
+        ));
+
+        let v6_scoped = TargetAddr::Net(SocketAddr::V6(SocketAddrV6::new(
+            Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+            8022,
+            0,
+            7,
+        )));
+        assert!(matches!(
+            ResolutionTarget::from(v6_scoped),
+            ResolutionTarget::Addr(SocketAddr::V6(sa)) if sa.port() == 8022 && sa.scope_id() == 7
+        ));
+
+        assert!(matches!(
+            ResolutionTarget::from(TargetAddr::VSockCtx(42)),
+            ResolutionTarget::Vsock(42)
+        ));
+        assert!(matches!(ResolutionTarget::from(TargetAddr::UsbCtx(9)), ResolutionTarget::Usb(9)));
+        assert!(matches!(
+            ResolutionTarget::from(TargetAddr::Uart("/dev/ttyUSB0".to_string())),
+            ResolutionTarget::Uart(ep) if ep == "/dev/ttyUSB0"
+        ));
+    }
 
     #[fuchsia::test]
     async fn test_sort_socket_addrs() {

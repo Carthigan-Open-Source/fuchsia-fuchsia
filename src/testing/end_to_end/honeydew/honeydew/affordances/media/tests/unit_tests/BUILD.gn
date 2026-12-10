@@ -2,19 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/python/python_host_test.gni")
-
-assert(is_host, "Python targets only supported on a host toolchain")
-
-python_host_test("media_test") {
-  main_source = "media_test.py"
-  libraries = [
-    "//src/testing/end_to_end/honeydew",
-    "//third_party/mobly",
-  ]
-}
-
+# Intentionally empty: media_test has been migrated to Bazel and is covered by
+# //src/testing:bazel_tests, while //src/testing/end_to_end/honeydew:unit_tests
+# still references this group.
 group("unit_tests") {
   testonly = true
-  public_deps = [ ":media_test" ]
 }

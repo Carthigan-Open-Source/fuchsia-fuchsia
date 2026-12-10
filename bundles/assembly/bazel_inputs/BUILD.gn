@@ -170,6 +170,10 @@ group("display_drivers_base") {
   deps = [ "//bundles/assembly/bazel_inputs/src/graphics/display/drivers/coordinator:package" ]
 }
 
+group("adc_driver") {
+  deps = []
+}
+
 group("pwm_driver") {
   deps = []
 }
@@ -185,11 +189,11 @@ group("registers_driver") {
 }
 
 group("usb_cdc_function_boot") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package" ]
+  deps = []
 }
 
 group("usb_cdc_function_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/usb-cdc-function:package" ]
+  deps = []
 }
 
 group("usb_zero_function_base") {
@@ -205,11 +209,11 @@ group("usb_policy_starnix") {
 }
 
 group("network_drivers_boot") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package" ]
+  deps = []
 }
 
 group("network_drivers_base") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/ethernet/netdevice-migration:package" ]
+  deps = []
 }
 
 group("usb_peripheral_drivers_boot") {
@@ -221,10 +225,7 @@ group("usb_peripheral_drivers_base") {
 }
 
 group("input_drivers") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid:package",
-    "//bundles/assembly/bazel_inputs/src/ui/input/drivers/hid-input-report:package",
-  ]
+  deps = []
 }
 
 group("usb_host_drivers") {
@@ -239,7 +240,7 @@ group("usb_host_drivers") {
 }
 
 group("usb_rndis_function") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/ethernet/drivers/rndis-function:package" ]
+  deps = []
 }
 
 group("usb_ums_function") {
@@ -342,8 +343,7 @@ group("realtek_8211f_driver") {
 }
 
 group("xhci_driver") {
-  deps =
-      [ "//bundles/assembly/bazel_inputs/src/devices/usb/drivers/xhci:package" ]
+  deps = []
 }
 
 group("usb_bus_driver") {
@@ -637,10 +637,7 @@ group("network_realm") {
 }
 
 group("network_realm_packages") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/connectivity/network/dns:package",
-    "//bundles/assembly/bazel_inputs/src/connectivity/policy/reachability:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/policy/reachability:package" ]
 }
 
 group("core_realm_eng") {
@@ -1197,7 +1194,7 @@ group("wlan_policy") {
 }
 
 group("wlan_development") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/connectivity/wlan/tools/wlantool:wlan-dev" ]
+  deps = []
 }
 
 group("wlan_core") {
@@ -1228,10 +1225,7 @@ group("location_emergency") {
 }
 
 group("intel_hda") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/codecs/realtek:package",
-    "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/controller:package",
-  ]
+  deps = [ "//bundles/assembly/bazel_inputs/src/media/audio/drivers/intel-hda/controller:package" ]
 }
 
 group("audio_development_support") {
@@ -1505,8 +1499,10 @@ icu_aib_bazel_inputs("setui_with_camera") {
       [ "//bundles/assembly/bazel_inputs/src/settings/service:setui_service" ]
 }
 
+# Kept empty because `group("platform_inputs")` depends on `:${aib}` for every
+# entry in `platform_aib_names`.
 group("fonts") {
-  deps = [ "//bundles/assembly/bazel_inputs/src/fonts:pkg" ]
+  deps = []
 }
 
 group("fonts_hermetic") {
@@ -1615,6 +1611,5 @@ group("gnss") {
 group("resources") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/diagnostics/sampler:default-config",
-    "//bundles/assembly/bazel_inputs/src/lib/icu/tzdata:revision_txt",
   ]
 }

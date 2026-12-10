@@ -391,18 +391,24 @@ Bazel's reserved `"thin_lto"`):
   `ctx.features`, `ctx.disabled_features`, and
   `@fuchsia_rules_common//build_flags:enabled_features` without depending on
   `cc_toolchain`, preventing dependency cycles in default build flags.
+  It also provides composite evaluation:
+  - `"instrumented"` evaluates to `True` if any leaf feature in
+    `INSTRUMENTED_TAG_FEATURES` is enabled (and `"instrumented"` is not disabled).
+  - `"lto"` evaluates to `True` if `"thinlto"` or `"cfi"` is enabled (and `"lto"` is not disabled).
+  - `"lsan"` evaluates to `True` if `"asan"` or `"hwasan"` is enabled (and `"lsan"` is not disabled).
 - **GN flag propagation**: `//build/bazel/config/bazel_args.gni` inspects
   `toolchain_variant.tags` and `toolchain_variant.configs` and passes the
-  active feature names via `--@fuchsia_rules_common//build_flags:enabled_features`
+  active leaf feature names via `--@fuchsia_rules_common//build_flags:enabled_features`
   (working around https://github.com/bazelbuild/bazel/issues/22453 instead of
   repeating `--features=<name>`).
 - **`config_setting()` predicates for `select()`**: Defined in
-  `//build/bazel/config/variant_features/<feature>/BUILD.bazel` as `:true`,
-  `:false`, and `:<feature>` (alias for `:true`), matching against `flag_values`
-  on `//build/bazel/config/variant_features:<feature>`.
+  `//build/bazel/config/variant_features/BUILD.bazel` as `:<feature>_true` and
+  `:<feature>_false`, matching against `flag_values` on
+  `//build/bazel/config/variant_features:<feature>`.
 - **Starlark transitions**: Rules that transition variants (such as
-  `transitive_features` via `@fuchsia_rules_common//:transition_utils.bzl`)
-  manipulate `--features` and propagate transitions across the build graph.
+  `disable_instrumentation` and `transitive_features` via
+  `@fuchsia_rules_common//:transition_utils.bzl`) manipulate `--features` and
+  propagate transitions across the build graph.
 
 ---
 

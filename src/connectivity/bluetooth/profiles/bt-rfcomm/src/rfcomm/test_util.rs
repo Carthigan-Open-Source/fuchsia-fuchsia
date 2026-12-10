@@ -14,6 +14,11 @@ use futures::task::Poll;
 use futures::{SinkExt, StreamExt, pin_mut};
 use packet_encoding::Encodable;
 
+/// The diagnostics backend used by the RFCOMM Inspect unit tests.
+pub mod inspect {
+    pub use fuchsia_inspect::{Inspector, Node};
+}
+
 /// Simulates the peer sending an RFCOMM frame over the L2CAP `remote` channel
 #[track_caller]
 pub fn send_peer_frame(exec: &mut fasync::TestExecutor, remote: &mut Channel, frame: Frame) {

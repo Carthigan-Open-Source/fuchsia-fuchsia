@@ -32,7 +32,6 @@ host_go_test(
     ],
     embed = [":measurer"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )
 
 go_library(

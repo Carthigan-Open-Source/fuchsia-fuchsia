@@ -73,5 +73,4 @@ fx_package(
 fx_test(
     name = "lifecycle_controller_test",
     package = ":lifecycle_controller_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

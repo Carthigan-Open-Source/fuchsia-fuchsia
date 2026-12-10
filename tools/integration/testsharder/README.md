@@ -71,6 +71,21 @@ the duration files have not been updated since it was added) then testsharder
 will use the duration file entry with name `*` for that test. That entry's
 data is an average of all existing tests' data.
 
+### Randomizing shard partitioning
+
+Normally, testsharder's shard partitioning stays largely fixed between
+`test_durations.json` rolls. Because a test's flakiness and performance
+results can depend on which tests ran earlier in the same shard, periodic
+duration rolls can cause abrupt shifts in flake rates or performance metrics
+instead of sampling shard groupings evenly (see https://fxbug.dev/42148044).
+
+When `-random-shard-partitioning-seed` is specified, test durations are
+perturbed with random jitter (controlled by
+`-random-shard-partitioning-jitter-percent`) before running the greedy
+scheduling algorithm described above. Adding bounded jitter varies which tests
+share a shard across builds rather than dividing tests purely at random, which
+could produce unbalanced shards and delay builds.
+
 ### Test ordering
 
 In the current implementation, tests can get ordered within shards in
@@ -99,7 +114,7 @@ the following ways:
 ### Determinism
 
 Given the inputs (`tests.json`, `test_durations.json`, `-modifiers` file,
-params file, seed argument, etc.), testsharder's output is completely
+params file, seed arguments, etc.), testsharder's output is completely
 deterministic.
 
 However, adding, deleting, or renaming a test can completely change the

@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1144,6 +1145,134 @@ func TestDefaultExponentialBackoff(t *testing.T) {
 	}
 }
 
+type recordingBackoff struct {
+	label      string
+	delay      time.Duration
+	order      *[]string
+	onNext     func()
+	nextCalls  int
+	resetCalls int
+}
+
+func (b *recordingBackoff) Reset() {
+	b.resetCalls++
+}
+
+func (b *recordingBackoff) Next() time.Duration {
+	b.nextCalls++
+	if b.order != nil {
+		*b.order = append(*b.order, b.label)
+	}
+	if b.onNext != nil {
+		b.onNext()
+	}
+	return b.delay
+}
+
+func TestCreateInstanceBackoffTransitions(t *testing.T) {
+	t.Run("routes and resets independent backoffs", func(t *testing.T) {
+		var order []string
+		defaultBO := &recordingBackoff{
+			label: "default",
+			delay: 11 * time.Millisecond,
+			order: &order,
+		}
+		imageNotReadyBO := &recordingBackoff{
+			label: "image-not-ready",
+			delay: 3 * time.Millisecond,
+			order: &order,
+		}
+		b := (&GCE{
+			serialConnectBackoff: defaultBO,
+			imageNotReadyBackoff: imageNotReadyBO,
+		}).newCreateInstanceBackoff()
+
+		b.useImageNotReady = true
+		b.Reset()
+		if b.useImageNotReady {
+			t.Errorf("b.useImageNotReady = true after initial Reset(), want false")
+		}
+		if defaultBO.resetCalls != 1 || imageNotReadyBO.resetCalls != 1 {
+			t.Errorf("initial resetCalls = (default=%d, imageNotReady=%d), want (1, 1)", defaultBO.resetCalls, imageNotReadyBO.resetCalls)
+		}
+
+		if got := b.Next(); got != defaultBO.delay {
+			t.Errorf("Next() with useImageNotReady=false = %s, want %s", got, defaultBO.delay)
+		}
+		b.useImageNotReady = true
+		if got := b.Next(); got != imageNotReadyBO.delay {
+			t.Errorf("image-not-ready Next() call 1 = %s, want %s", got, imageNotReadyBO.delay)
+		}
+		if got := b.Next(); got != imageNotReadyBO.delay {
+			t.Errorf("image-not-ready Next() call 2 = %s, want %s", got, imageNotReadyBO.delay)
+		}
+		b.useImageNotReady = false
+		if got := b.Next(); got != defaultBO.delay {
+			t.Errorf("default Next() after image-not-ready = %s, want %s", got, defaultBO.delay)
+		}
+		b.useImageNotReady = true
+		if got := b.Next(); got != imageNotReadyBO.delay {
+			t.Errorf("image-not-ready Next() after default = %s, want %s", got, imageNotReadyBO.delay)
+		}
+
+		// Reset clears useImageNotReady and resets both underlying backoffs.
+		b.Reset()
+		if b.useImageNotReady {
+			t.Errorf("b.useImageNotReady = true after Reset(), want false")
+		}
+		if defaultBO.resetCalls != 2 || imageNotReadyBO.resetCalls != 2 {
+			t.Errorf("resetCalls after Reset() = (default=%d, imageNotReady=%d), want (2, 2)", defaultBO.resetCalls, imageNotReadyBO.resetCalls)
+		}
+		if got := b.Next(); got != defaultBO.delay {
+			t.Errorf("Next() after Reset() = %s, want %s", got, defaultBO.delay)
+		}
+
+		wantOrder := []string{"default", "image-not-ready", "image-not-ready", "default", "image-not-ready", "default"}
+		if !slices.Equal(order, wantOrder) {
+			t.Errorf("backoff order = %v, want %v", order, wantOrder)
+		}
+		if defaultBO.nextCalls != 3 || imageNotReadyBO.nextCalls != 3 {
+			t.Errorf("nextCalls = (default=%d, imageNotReady=%d), want (3, 3)", defaultBO.nextCalls, imageNotReadyBO.nextCalls)
+		}
+	})
+
+	t.Run("routes both paths through serialConnectBackoff override", func(t *testing.T) {
+		override := &recordingBackoff{delay: 7 * time.Millisecond}
+		overridden := (&GCE{serialConnectBackoff: override}).newCreateInstanceBackoff()
+
+		overridden.useImageNotReady = true
+		overridden.Reset()
+		if overridden.useImageNotReady {
+			t.Errorf("overridden.useImageNotReady = true after Reset(), want false")
+		}
+		if override.resetCalls != 1 {
+			t.Errorf("override.resetCalls = %d, want 1", override.resetCalls)
+		}
+
+		overridden.useImageNotReady = true
+		if got := overridden.Next(); got != override.delay {
+			t.Errorf("overridden image-not-ready Next() = %s, want %s", got, override.delay)
+		}
+		overridden.useImageNotReady = false
+		if got := overridden.Next(); got != override.delay {
+			t.Errorf("overridden default Next() = %s, want %s", got, override.delay)
+		}
+		if override.nextCalls != 2 {
+			t.Errorf("override.nextCalls = %d, want 2", override.nextCalls)
+		}
+	})
+
+	t.Run("initializes non-nil defaults when unset", func(t *testing.T) {
+		defaults := (&GCE{}).newCreateInstanceBackoff()
+		if defaults.defaultBackoff == nil {
+			t.Errorf("(&GCE{}).newCreateInstanceBackoff().defaultBackoff = nil, want non-nil")
+		}
+		if defaults.imageNotReady == nil {
+			t.Errorf("(&GCE{}).newCreateInstanceBackoff().imageNotReady = nil, want non-nil")
+		}
+	})
+}
+
 func TestHelperGCEMClient(t *testing.T) {
 	if os.Getenv("GO_WANT_GCEM_HELPER_PROCESS") != "1" {
 		return
@@ -1304,6 +1433,11 @@ func TestIsPermanentCreateInstanceError(t *testing.T) {
 			want:   false,
 		},
 		{
+			name:   "transient image NOT_FOUND creating in Datastore",
+			stderr: "CreateInstance() call failed: rpc error: code = NotFound desc = source image fuchsia-123 in project p: NOT_FOUND (Creating in Datastore)",
+			want:   false,
+		},
+		{
 			name:   "empty stderr",
 			stderr: "",
 			want:   false,
@@ -1314,6 +1448,73 @@ func TestIsPermanentCreateInstanceError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isPermanentCreateInstanceError(tc.stderr); got != tc.want {
 				t.Errorf("isPermanentCreateInstanceError(%q) = %v, want %v", tc.stderr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsImageNotReadyCreateInstanceError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "image PENDING",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)"),
+			want: true,
+		},
+		{
+			name: "image NOT_FOUND creating in Datastore",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = NotFound desc = source image fuchsia-123 in project p: NOT_FOUND (Creating in Datastore)"),
+			want: true,
+		},
+		{
+			name: "terminal image FAILED",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is in terminal status FAILED"),
+			want: false,
+		},
+		{
+			name: "terminal image DELETING",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is in terminal status DELETING"),
+			want: false,
+		},
+		{
+			name: "stockout Unavailable",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = Unavailable desc = ZONE_RESOURCE_POOL_EXHAUSTED"),
+			want: false,
+		},
+		{
+			name: "generic NotFound",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = NotFound desc = source image fuchsia-123 does not exist"),
+			want: false,
+		},
+		{
+			name: "DeadlineExceeded",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = DeadlineExceeded desc = context deadline exceeded"),
+			want: false,
+		},
+		{
+			name: "InvalidArgument",
+			err:  errors.New("CreateInstance() call failed: rpc error: code = InvalidArgument desc = machine shape bad is unsupported"),
+			want: false,
+		},
+		{
+			name: "empty error",
+			err:  errors.New(""),
+			want: false,
+		},
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isImageNotReadyCreateInstanceError(tc.err); got != tc.want {
+				t.Errorf("isImageNotReadyCreateInstanceError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -1431,6 +1632,277 @@ func TestGCECreateInstanceRetriesTransientStderrAndSucceeds(t *testing.T) {
 	if g.config.MachineShape != "c4a-standard-4" {
 		t.Errorf("g.config.MachineShape = %q, want %q (must preserve requested shape)", g.config.MachineShape, "c4a-standard-4")
 	}
+}
+
+func TestGCEInitTargetCreateInstanceBackoffSelection(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx := context.Background()
+
+	var order []string
+	defaultBO := &recordingBackoff{
+		label: "default",
+		delay: time.Millisecond,
+		order: &order,
+	}
+	imageNotReadyBO := &recordingBackoff{
+		label: "image-not-ready",
+		delay: time.Millisecond,
+		order: &order,
+	}
+	stderrs := []string{
+		"CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)",
+		"CreateInstance() call failed: rpc error: code = NotFound desc = source image fuchsia-123 in project p: NOT_FOUND (Creating in Datastore)",
+		"CreateInstance() call failed: rpc error: code = Unavailable desc = ZONE_RESOURCE_POOL_EXHAUSTED",
+		"CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)",
+		"CreateInstance() call failed: rpc error: code = DeadlineExceeded desc = context deadline exceeded",
+	}
+	var execCalls atomic.Int32
+
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser:           "swarming",
+		loggerCtx:             ctx,
+		createInstanceTimeout: 5 * time.Second,
+		serialConnectBackoff:  defaultBO,
+		imageNotReadyBackoff:  imageNotReadyBO,
+		connectToSerialFn: func() error {
+			return nil
+		},
+		resolveIPv4Fn: func() error {
+			return nil
+		},
+		execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			idx := int(execCalls.Add(1)) - 1
+			if idx < len(stderrs) {
+				return fakeGCEMCommand("fail", "", stderrs[idx])(ctx, name, args...)
+			}
+			return fakeGCEMCommand("succeed", `{"instanceName":"fuchsia-gce-1","zone":"us-central1-a"}`, "")(ctx, name, args...)
+		},
+	}
+
+	if err := g.initTarget(ctx); err != nil {
+		t.Fatalf("g.initTarget() failed: %s", err)
+	}
+	wantOrder := []string{"image-not-ready", "image-not-ready", "default", "image-not-ready", "default"}
+	if !slices.Equal(order, wantOrder) {
+		t.Errorf("backoff order = %v, want %v", order, wantOrder)
+	}
+	if got := int(execCalls.Load()); got != len(stderrs)+1 {
+		t.Errorf("execCalls = %d, want %d", got, len(stderrs)+1)
+	}
+	if g.instanceName != "fuchsia-gce-1" || g.zone != "us-central1-a" {
+		t.Errorf("g.(instanceName, zone) = (%q, %q), want (\"fuchsia-gce-1\", \"us-central1-a\")", g.instanceName, g.zone)
+	}
+}
+
+func TestGCEInitTargetCreateInstancePermanentErrorStopsAfterImageNotReady(t *testing.T) {
+	tests := []struct {
+		name          string
+		stderrs       []string
+		wantOrder     []string
+		wantErrSubstr string
+	}{
+		{
+			name: "pending followed by terminal FAILED",
+			stderrs: []string{
+				"CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is not ready yet (status: PENDING)",
+				"CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 in project p is in terminal status FAILED",
+			},
+			wantOrder:     []string{"image-not-ready"},
+			wantErrSubstr: "is in terminal status FAILED",
+		},
+		{
+			name: "permanent error containing pending substring remains fatal",
+			stderrs: []string{
+				"CreateInstance() call failed: rpc error: code = InvalidArgument desc = source image fuchsia-123 is not ready yet (status: PENDING)",
+			},
+			wantOrder:     nil,
+			wantErrSubstr: "code = InvalidArgument",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SWARMING_TASK_ID", "task-123")
+			ctx := context.Background()
+			var order []string
+			var execCalls atomic.Int32
+
+			g := &GCE{
+				config: GCEConfig{
+					MediatorURL:    "mediator.example.com",
+					CloudProject:   "fuchsia-testing-vms",
+					BuildID:        "build-123",
+					SwarmingServer: "chromium-swarm.appspot.com",
+					MachineShape:   "c4a-standard-4",
+				},
+				currentUser:           "swarming",
+				loggerCtx:             ctx,
+				createInstanceTimeout: 5 * time.Second,
+				serialConnectBackoff:  &recordingBackoff{label: "default", delay: time.Millisecond, order: &order},
+				imageNotReadyBackoff:  &recordingBackoff{label: "image-not-ready", delay: time.Millisecond, order: &order},
+				execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+					idx := int(execCalls.Add(1)) - 1
+					return fakeGCEMCommand("fail", "", tc.stderrs[idx])(ctx, name, args...)
+				},
+			}
+
+			err := g.initTarget(ctx)
+			if err == nil {
+				t.Fatal("g.initTarget() succeeded, want fatal error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Errorf("g.initTarget() error = %q, want substring %q", err.Error(), tc.wantErrSubstr)
+			}
+			if got := int(execCalls.Load()); got != len(tc.stderrs) {
+				t.Errorf("execCalls = %d, want %d", got, len(tc.stderrs))
+			}
+			if !slices.Equal(order, tc.wantOrder) {
+				t.Errorf("backoff order = %v, want %v", order, tc.wantOrder)
+			}
+		})
+	}
+}
+
+func TestGCEInitTargetCancelsDuringImageNotReadyBackoff(t *testing.T) {
+	t.Setenv("SWARMING_TASK_ID", "task-123")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	enteredBackoff := make(chan struct{})
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-enteredBackoff:
+			cancel()
+		case <-done:
+		}
+	}()
+
+	var execCalls atomic.Int32
+	g := &GCE{
+		config: GCEConfig{
+			MediatorURL:    "mediator.example.com",
+			CloudProject:   "fuchsia-testing-vms",
+			BuildID:        "build-123",
+			SwarmingServer: "chromium-swarm.appspot.com",
+			MachineShape:   "c4a-standard-4",
+		},
+		currentUser:           "swarming",
+		loggerCtx:             ctx,
+		createInstanceTimeout: 10 * time.Second,
+		serialConnectBackoff:  retry.NewConstantBackoff(10 * time.Second),
+		imageNotReadyBackoff: &recordingBackoff{
+			delay: 10 * time.Second,
+			onNext: func() {
+				close(enteredBackoff)
+			},
+		},
+		execCommand: func(ctx context.Context, name string, args ...string) *exec.Cmd {
+			execCalls.Add(1)
+			return fakeGCEMCommand("fail", "", "CreateInstance() call failed: rpc error: code = FailedPrecondition desc = source image fuchsia-123 is not ready yet (status: PENDING)")(ctx, name, args...)
+		},
+	}
+
+	start := time.Now()
+	err := g.initTarget(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("g.initTarget() error = %v, want errors.Is(..., %v)", err, context.Canceled)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("g.initTarget() took %s after cancel during image-not-ready backoff, want prompt exit", elapsed)
+	}
+	if got := execCalls.Load(); got != 1 {
+		t.Errorf("execCalls = %d, want 1", got)
+	}
+}
+
+func TestGCEInitTargetConnectSerialBackoff(t *testing.T) {
+	t.Run("honors serialConnectBackoff override", func(t *testing.T) {
+		ctx := context.Background()
+		override := &recordingBackoff{delay: time.Millisecond}
+		var connectCalls int
+
+		g := &GCE{
+			config: GCEConfig{
+				CloudProject: "fuchsia-infra",
+				MachineShape: "c4a-standard-4",
+			},
+			loggerCtx:            ctx,
+			serialConnectTimeout: time.Second,
+			serialConnectBackoff: override,
+			createInstanceFn: func() error {
+				return nil
+			},
+			connectToSerialFn: func() error {
+				connectCalls++
+				if connectCalls < 3 {
+					return errors.New("serial not ready")
+				}
+				return nil
+			},
+			resolveIPv4Fn: func() error {
+				return nil
+			},
+		}
+		if err := g.initTarget(ctx); err != nil {
+			t.Fatalf("g.initTarget() failed: %s", err)
+		}
+		if connectCalls != 3 {
+			t.Errorf("connectCalls = %d, want 3", connectCalls)
+		}
+		if override.nextCalls != 2 {
+			t.Errorf("override.nextCalls = %d, want 2", override.nextCalls)
+		}
+	})
+
+	t.Run("uses short default backoff when unset", func(t *testing.T) {
+		ctx := context.Background()
+		var connectCalls int
+
+		g := &GCE{
+			config: GCEConfig{
+				CloudProject: "fuchsia-infra",
+				MachineShape: "c4a-standard-4",
+			},
+			loggerCtx: ctx,
+			// Strictly below defaultExponentialBackoff()'s 15s minimum and well
+			// above defaultSerialConnectBackoff()'s 1s-1.5s first sleep.
+			serialConnectTimeout: 10 * time.Second,
+			createInstanceFn: func() error {
+				return nil
+			},
+			connectToSerialFn: func() error {
+				connectCalls++
+				if connectCalls == 1 {
+					return errors.New("serial not ready")
+				}
+				return nil
+			},
+			resolveIPv4Fn: func() error {
+				return nil
+			},
+		}
+		start := time.Now()
+		if err := g.initTarget(ctx); err != nil {
+			t.Fatalf("g.initTarget() failed: %s", err)
+		}
+		elapsed := time.Since(start)
+		if connectCalls != 2 {
+			t.Errorf("connectCalls = %d, want 2", connectCalls)
+		}
+		if elapsed < time.Second {
+			t.Errorf("connectSerial retry elapsed = %s, want >= 1s", elapsed)
+		}
+	})
 }
 
 func TestGCECreateInstanceCancelsSubprocessOnContextCancel(t *testing.T) {

@@ -265,7 +265,12 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
     let block_size: u64 = gpt_disk.logical_block_size().clone().into();
 
     let abr_partitions = if !args.no_abr {
-        let (unused_abr_size, unused_vbmeta_size) = if args.no_dup_abr {
+        let (b_abr_size, b_vbmeta_size) = if args.no_dup_abr || args.recovery_only {
+            (block_size, block_size)
+        } else {
+            (args.abr_size, args.vbmeta_size)
+        };
+        let (r_abr_size, r_vbmeta_size) = if args.no_dup_abr {
             (block_size, block_size)
         } else {
             (args.abr_size, args.vbmeta_size)
@@ -286,25 +291,25 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
             zircon_b: add_partition(
                 &mut gpt_disk,
                 get_zbi_partition_name(&product_bundle_partitions, Slot::B)?,
-                unused_abr_size,
+                b_abr_size,
                 GPT_ZIRCON_ABR_TYPE_GUID,
             )?,
             vbmeta_b: add_partition(
                 &mut gpt_disk,
                 get_vbmeta_partition_name(&product_bundle_partitions, Slot::B)?,
-                unused_vbmeta_size,
+                b_vbmeta_size,
                 GPT_VBMETA_ABR_TYPE_GUID,
             )?,
             zircon_r: add_partition(
                 &mut gpt_disk,
                 get_zbi_partition_name(&product_bundle_partitions, Slot::R)?,
-                unused_abr_size,
+                r_abr_size,
                 GPT_ZIRCON_ABR_TYPE_GUID,
             )?,
             vbmeta_r: add_partition(
                 &mut gpt_disk,
                 get_vbmeta_partition_name(&product_bundle_partitions, Slot::R)?,
-                unused_vbmeta_size,
+                r_vbmeta_size,
                 GPT_VBMETA_ABR_TYPE_GUID,
             )?,
             abr_meta: add_partition(
@@ -459,74 +464,137 @@ pub fn run(mut args: TopLevel) -> Result<(), Error> {
     let preserve_holes = args.resize.is_some();
 
     if let Some(partitions) = abr_partitions {
-        copy_partition(&mut disk, partitions.zircon_a, &args.zircon_a.unwrap(), preserve_holes)?;
-        copy_partition(&mut disk, partitions.vbmeta_a, &args.vbmeta_a.unwrap(), preserve_holes)?;
-        if args.no_dup_abr {
-            if args.resize.is_none() {
-                // Clear stale data when reusing an untruncated existing disk/file;
-                // truncated --resize images already leave these blocks as sparse zeros.
-                let zeros = vec![0u8; block_size as usize];
-                for part in [
-                    &partitions.zircon_b,
-                    &partitions.vbmeta_b,
-                    &partitions.zircon_r,
-                    &partitions.vbmeta_r,
-                ] {
-                    disk.write_all_at(&zeros, part.start)?;
-                }
-            }
-        } else {
-            copy_partition(
-                &mut disk,
-                partitions.zircon_b,
-                &args.zircon_b.unwrap(),
-                preserve_holes,
-            )?;
-            copy_partition(
-                &mut disk,
-                partitions.vbmeta_b,
-                &args.vbmeta_b.unwrap(),
-                preserve_holes,
-            )?;
+        if args.recovery_only {
             copy_partition(
                 &mut disk,
                 partitions.zircon_r,
                 &args.zircon_r.unwrap(),
                 preserve_holes,
             )?;
+            let vbmeta_r_start = partitions.vbmeta_r.start;
+            if let Some(vbmeta_r) = &args.vbmeta_r {
+                copy_partition(&mut disk, partitions.vbmeta_r, vbmeta_r, preserve_holes)?;
+            }
+            if args.resize.is_none() {
+                // Clear stale data when reusing an untruncated existing disk/file;
+                // truncated --resize images already leave these blocks as sparse zeros.
+                let zeros = vec![0u8; block_size as usize];
+                for part in [
+                    &partitions.zircon_a,
+                    &partitions.vbmeta_a,
+                    &partitions.zircon_b,
+                    &partitions.vbmeta_b,
+                ] {
+                    disk.write_all_at(&zeros, part.start)?;
+                }
+                if args.vbmeta_r.is_none() {
+                    disk.write_all_at(&zeros, vbmeta_r_start)?;
+                }
+            }
+        } else {
             copy_partition(
                 &mut disk,
-                partitions.vbmeta_r,
-                &args.vbmeta_r.unwrap(),
+                partitions.zircon_a,
+                &args.zircon_a.unwrap(),
                 preserve_holes,
             )?;
+            copy_partition(
+                &mut disk,
+                partitions.vbmeta_a,
+                &args.vbmeta_a.unwrap(),
+                preserve_holes,
+            )?;
+            if args.no_dup_abr {
+                if args.resize.is_none() {
+                    // Clear stale data when reusing an untruncated existing disk/file;
+                    // truncated --resize images already leave these blocks as sparse zeros.
+                    let zeros = vec![0u8; block_size as usize];
+                    for part in [
+                        &partitions.zircon_b,
+                        &partitions.vbmeta_b,
+                        &partitions.zircon_r,
+                        &partitions.vbmeta_r,
+                    ] {
+                        disk.write_all_at(&zeros, part.start)?;
+                    }
+                }
+            } else {
+                copy_partition(
+                    &mut disk,
+                    partitions.zircon_b,
+                    &args.zircon_b.unwrap(),
+                    preserve_holes,
+                )?;
+                copy_partition(
+                    &mut disk,
+                    partitions.vbmeta_b,
+                    &args.vbmeta_b.unwrap(),
+                    preserve_holes,
+                )?;
+                copy_partition(
+                    &mut disk,
+                    partitions.zircon_r,
+                    &args.zircon_r.unwrap(),
+                    preserve_holes,
+                )?;
+                copy_partition(
+                    &mut disk,
+                    partitions.vbmeta_r,
+                    &args.vbmeta_r.unwrap(),
+                    preserve_holes,
+                )?;
+            }
         }
         write_abr(&mut disk, partitions.abr_meta.start, args.abr_boot, args.no_dup_abr)?;
     }
 
     if let Some(fvm_part) = fvm_part {
-        if args.verbose {
-            println!("Populating FVM in GPT image");
-        }
-        if args.use_sparse_fvm {
-            copy_partition(&mut disk, fvm_part, &args.sparse_fvm.unwrap(), preserve_holes)?;
+        if args.empty_system_disk {
+            if args.verbose {
+                println!("Allocating empty FVM partition in GPT image");
+            }
+            if args.resize.is_none() {
+                // Clear stale FVM/Fxfs header blocks (and the 512 KiB Fxfs backup
+                // superblock region) when reusing an untruncated existing disk/file;
+                // truncated --resize images already leave blocks as sparse zeros.
+                const FXFS_BACKUP_SUPERBLOCK_OFFSET: u64 = 512 * 1024;
+                let fvm_len = fvm_part.end - fvm_part.start;
+                let zeros = vec![0u8; std::cmp::min(fvm_len, 64 * 1024) as usize];
+                disk.write_all_at(&zeros, fvm_part.start)?;
+                if let Some(rem) =
+                    fvm_len.checked_sub(FXFS_BACKUP_SUPERBLOCK_OFFSET).filter(|&r| r > 0)
+                {
+                    let backup_len = std::cmp::min(rem, zeros.len() as u64) as usize;
+                    disk.write_all_at(
+                        &zeros[..backup_len],
+                        fvm_part.start + FXFS_BACKUP_SUPERBLOCK_OFFSET,
+                    )?;
+                }
+            }
         } else {
-            let status = Command::new("fvm")
-                .arg(&args.disk_path)
-                .arg("create")
-                .arg("--offset")
-                .arg(format!("{}", fvm_part.start))
-                .arg("--length")
-                .arg(format!("{}", fvm_part.end - fvm_part.start))
-                .arg("--slice")
-                .arg("8388608")
-                .arg("--blob")
-                .arg(args.blob.unwrap())
-                .arg("--with-empty-minfs")
-                .env("PATH", &search_path)
-                .status()
-                .context("Failed to run fvm tool")?;
-            ensure!(status.success(), "fvm tool failed");
+            if args.verbose {
+                println!("Populating FVM in GPT image");
+            }
+            if args.use_sparse_fvm {
+                copy_partition(&mut disk, fvm_part, &args.sparse_fvm.unwrap(), preserve_holes)?;
+            } else {
+                let status = Command::new("fvm")
+                    .arg(&args.disk_path)
+                    .arg("create")
+                    .arg("--offset")
+                    .arg(format!("{}", fvm_part.start))
+                    .arg("--length")
+                    .arg(format!("{}", fvm_part.end - fvm_part.start))
+                    .arg("--slice")
+                    .arg("8388608")
+                    .arg("--blob")
+                    .arg(args.blob.unwrap())
+                    .arg("--with-empty-minfs")
+                    .env("PATH", &search_path)
+                    .status()
+                    .context("Failed to run fvm tool")?;
+                ensure!(status.success(), "fvm tool failed");
+            }
         }
     }
 
@@ -547,6 +615,32 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
         }
     } else if (args.blob.is_some()) && (args.sparse_fvm.is_some() || args.use_sparse_fvm) {
         bail!("--blob incompatbile with --use-sparse-fvm|--sparse-fvm");
+    }
+
+    if args.empty_system_disk
+        && (args.ramdisk_only
+            || args.sparse_fvm.is_some()
+            || args.use_sparse_fvm
+            || args.blob.is_some()
+            || args.use_fxfs
+            || args.fxfs.is_some())
+    {
+        bail!(
+            "--empty-system-disk incompatible with --ramdisk-only, --blob, \
+               --sparse-fvm, --use-sparse-fvm, --fxfs and --use-fxfs"
+        );
+    }
+
+    if args.recovery_only {
+        if args.no_abr {
+            bail!("--recovery-only incompatible with --no-abr");
+        }
+        if args.no_dup_abr {
+            bail!("--recovery-only incompatible with --no-dup-abr");
+        }
+        if !matches!(args.abr_boot, BootPart::BootR) {
+            bail!("--recovery-only is only supported with --abr-boot r");
+        }
     }
 
     if args.no_dup_abr {
@@ -594,11 +688,22 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
     //      b)  the full image (as it's being removed as an output)
 
     // Apply the --zbi argument to the zircon_[a|b] args, if it's been specified.
-    if let Some(path) = &args.zbi {
+    if !args.recovery_only
+        && let Some(path) = &args.zbi
+    {
         args.zircon_a.get_or_insert_with(|| path.clone());
         if !args.no_dup_abr {
             args.zircon_b.get_or_insert_with(|| path.clone());
         }
+    }
+
+    // Apply --zedboot as a fallback for --zircon-r in --recovery-only mode before reading
+    // product_bundle so explicit CLI --zedboot takes precedence over product_bundle.system_r,
+    // while explicit CLI --zircon-r retains highest precedence.
+    if args.recovery_only
+        && let Some(path) = &args.zedboot
+    {
+        args.zircon_r.get_or_insert_with(|| path.clone());
     }
 
     // If there's a product bundle, use that for all remaining, unset, image paths.
@@ -608,6 +713,7 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                 // If the bundle contains images for slot b, use them for slot b args that haven't
                 // been provided.
                 if !args.no_dup_abr
+                    && !args.recovery_only
                     && let Some(system_b) = product_bundle.system_b
                 {
                     for image in &system_b {
@@ -628,14 +734,14 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                 if let Some(system_a) = product_bundle.system_a {
                     for image in &system_a {
                         match image {
-                            Image::ZBI { path, .. } => {
+                            Image::ZBI { path, .. } if !args.recovery_only => {
                                 args.zircon_a.get_or_insert_with(|| path.clone());
                                 if !args.no_dup_abr {
                                     args.zbi.get_or_insert_with(|| path.clone());
                                     args.zircon_b.get_or_insert_with(|| path.clone());
                                 }
                             }
-                            Image::VBMeta(utf8_path_buf) => {
+                            Image::VBMeta(utf8_path_buf) if !args.recovery_only => {
                                 args.vbmeta_a.get_or_insert_with(|| utf8_path_buf.clone());
                                 if !args.no_dup_abr {
                                     args.vbmeta_b.get_or_insert_with(|| utf8_path_buf.clone());
@@ -643,35 +749,38 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                             }
 
                             // Always set these paths if present in the product bundle, but they
-                            // won't be used if args.ramdisk_only is true.
-                            Image::FVMSparse(utf8_path_buf) => {
+                            // won't be used if args.ramdisk_only or args.empty_system_disk is true.
+                            Image::FVMSparse(utf8_path_buf) if !args.empty_system_disk => {
                                 args.sparse_fvm.get_or_insert_with(|| utf8_path_buf.clone());
                             }
-                            Image::BlobFS { path, .. } => {
+                            Image::BlobFS { path, .. } if !args.empty_system_disk => {
                                 args.blob.get_or_insert_with(|| path.clone());
                             }
-                            Image::FxfsSparse { path, .. } => {
+                            Image::FxfsSparse { path, .. } if !args.empty_system_disk => {
                                 args.fxfs.get_or_insert_with(|| path.clone());
                             }
                             _ => {}
                         }
                     }
 
-                    // fall back to the full (non-sparse) Fxfs image if we didn't find a sparse one.
-                    if args.fxfs.is_none() {
-                        args.fxfs = system_a.iter().find_map(|i| match i {
-                            Image::Fxfs(path) => Some(path.clone()),
-                            _ => None,
-                        });
-                    }
+                    if !args.empty_system_disk {
+                        // fall back to the full (non-sparse) Fxfs image if we didn't find a
+                        // sparse one.
+                        if args.fxfs.is_none() {
+                            args.fxfs = system_a.iter().find_map(|i| match i {
+                                Image::Fxfs(path) => Some(path.clone()),
+                                _ => None,
+                            });
+                        }
 
-                    if !args.ramdisk_only && !args.use_sparse_fvm && args.blob.is_none() {
-                        if args.fxfs.is_some() {
-                            args.use_fxfs = true;
-                        } else if args.sparse_fvm.is_none() {
-                            // If the product bundle has no filesystem images in system_a (e.g.
-                            // bringup), build a ramdisk-only UEFI volume.
-                            args.ramdisk_only = true;
+                        if !args.ramdisk_only && !args.use_sparse_fvm && args.blob.is_none() {
+                            if args.fxfs.is_some() {
+                                args.use_fxfs = true;
+                            } else if args.sparse_fvm.is_none() {
+                                // If the product bundle has no filesystem images in system_a (e.g.
+                                // bringup), build a ramdisk-only UEFI volume.
+                                args.ramdisk_only = true;
+                            }
                         }
                     }
                 }
@@ -683,7 +792,9 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
                     for image in &system_r {
                         match image {
                             Image::ZBI { path, .. } => {
-                                args.zedboot.get_or_insert_with(|| path.clone());
+                                if !args.recovery_only {
+                                    args.zedboot.get_or_insert_with(|| path.clone());
+                                }
                                 args.zircon_r.get_or_insert_with(|| path.clone());
                             }
                             Image::VBMeta(utf8_path_buf) => {
@@ -716,7 +827,7 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
         dependencies.push(bootloader);
     }
 
-    if !args.no_dup_abr {
+    if !args.no_dup_abr && !args.recovery_only {
         ensure!(args.zbi.is_some(), "Missing --zbi");
         dependencies.push(args.zbi.as_ref().unwrap());
         ensure!(args.zedboot.is_some(), "Missing --zedboot");
@@ -724,23 +835,31 @@ fn check_args(args: &mut TopLevel) -> Result<(), Error> {
     }
 
     if !args.no_abr {
-        ensure!(args.zircon_a.is_some(), "Missing --zircon_a");
-        dependencies.push(args.zircon_a.as_ref().unwrap());
-        ensure!(args.vbmeta_a.is_some(), "Missing --vbmeta_a");
-        dependencies.push(args.vbmeta_a.as_ref().unwrap());
-        if !args.no_dup_abr {
-            ensure!(args.zircon_b.is_some(), "Missing --zircon_b");
-            dependencies.push(args.zircon_b.as_ref().unwrap());
-            ensure!(args.vbmeta_b.is_some(), "Missing --vbmeta_b");
-            dependencies.push(args.vbmeta_b.as_ref().unwrap());
-            ensure!(args.zircon_r.is_some(), "Missing --zircon_r");
+        if args.recovery_only {
+            ensure!(args.zircon_r.is_some(), "Missing --zircon-r");
             dependencies.push(args.zircon_r.as_ref().unwrap());
-            ensure!(args.vbmeta_r.is_some(), "Missing --vbmeta_r");
-            dependencies.push(args.vbmeta_r.as_ref().unwrap());
+            if let Some(vbmeta_r) = &args.vbmeta_r {
+                dependencies.push(vbmeta_r);
+            }
+        } else {
+            ensure!(args.zircon_a.is_some(), "Missing --zircon_a");
+            dependencies.push(args.zircon_a.as_ref().unwrap());
+            ensure!(args.vbmeta_a.is_some(), "Missing --vbmeta_a");
+            dependencies.push(args.vbmeta_a.as_ref().unwrap());
+            if !args.no_dup_abr {
+                ensure!(args.zircon_b.is_some(), "Missing --zircon_b");
+                dependencies.push(args.zircon_b.as_ref().unwrap());
+                ensure!(args.vbmeta_b.is_some(), "Missing --vbmeta_b");
+                dependencies.push(args.vbmeta_b.as_ref().unwrap());
+                ensure!(args.zircon_r.is_some(), "Missing --zircon_r");
+                dependencies.push(args.zircon_r.as_ref().unwrap());
+                ensure!(args.vbmeta_r.is_some(), "Missing --vbmeta_r");
+                dependencies.push(args.vbmeta_r.as_ref().unwrap());
+            }
         }
     }
 
-    if !args.ramdisk_only {
+    if !args.ramdisk_only && !args.empty_system_disk {
         if args.use_sparse_fvm {
             ensure!(args.sparse_fvm.is_some(), "Missing --sparse-fvm");
             dependencies.push(args.sparse_fvm.as_ref().unwrap());
@@ -2647,5 +2766,606 @@ mod tests {
                 "expected --resize output to preserve sparse holes (resized_alloc={resized_alloc}, existing_alloc={existing_alloc})"
             );
         }
+    }
+
+    #[test]
+    fn test_recovery_only_empty_system_disk_layout_abr_and_sparse_holes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let test_data_dir = test_data_dir();
+        let supports_sparse = fs_supports_sparse_holes(dir);
+
+        let bootloader = dir.join("bootloader.efi");
+        let zircon_r = dir.join("zircon_r.zbi");
+        let vbmeta_r = dir.join("vbmeta_r.vbmeta");
+        std::fs::write(&bootloader, vec![0x11u8; 4096]).unwrap();
+        std::fs::write(&zircon_r, vec![0x5Au8; 16 * 1024]).unwrap();
+        std::fs::write(&vbmeta_r, vec![0x6Bu8; 2048]).unwrap();
+
+        const EFI_BYTES: u64 = 40_000_000;
+        const ABR_BYTES: u64 = 8 * 1024 * 1024;
+        const SYSTEM_DISK_BYTES: u64 = 32 * 1024 * 1024;
+        const IMAGE_SIZE: u64 = 128 * 1024 * 1024;
+
+        let efi_str = EFI_BYTES.to_string();
+        let abr_str = ABR_BYTES.to_string();
+        let system_disk_str = SYSTEM_DISK_BYTES.to_string();
+        let image_size_str = IMAGE_SIZE.to_string();
+
+        // Sub-case 1: --vbmeta-r omitted, --system-disk-size set, --resize creates sparse image.
+        let disk_no_vbmeta = dir.join("recovery_no_vbmeta.raw");
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk_no_vbmeta.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--efi-size",
+                &efi_str,
+                "--abr-size",
+                &abr_str,
+                "--system-disk-size",
+                &system_disk_str,
+                "--resize",
+                &image_size_str,
+                "--seed",
+                "test_recovery_only",
+                "--depfile",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-r",
+                zircon_r.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("recovery-only empty-system-disk run without vbmeta-r failed");
+
+        assert_eq!(std::fs::metadata(&disk_no_vbmeta).unwrap().len(), IMAGE_SIZE);
+        let depfile = std::fs::read_to_string(format!("{disk_no_vbmeta}.d")).unwrap();
+        assert!(depfile.contains("bootloader.efi"), "depfile missing bootloader: {depfile}");
+        assert!(depfile.contains("zircon_r.zbi"), "depfile missing zircon_r: {depfile}");
+        assert!(!depfile.contains("vbmeta_r"), "depfile unexpectedly contains vbmeta_r: {depfile}");
+
+        let gpt_disk = read_disk(&disk_no_vbmeta).unwrap();
+        let lbs = *gpt_disk.logical_block_size();
+        let block_size = u64::from(lbs);
+        let find_part = |name: &str| {
+            gpt_disk
+                .partitions()
+                .values()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing partition {name}"))
+                .clone()
+        };
+
+        let expected_layout = [
+            ("bootloader", GUID_BOOTLOADER_STRING, EFI_BYTES),
+            ("zircon_a", GPT_ZIRCON_ABR_TYPE_GUID, ABR_BYTES),
+            ("vbmeta_a", GPT_VBMETA_ABR_TYPE_GUID, args::VBMETA_SIZE),
+            ("zircon_b", GPT_ZIRCON_ABR_TYPE_GUID, block_size),
+            ("vbmeta_b", GPT_VBMETA_ABR_TYPE_GUID, block_size),
+            ("zircon_r", GPT_ZIRCON_ABR_TYPE_GUID, ABR_BYTES),
+            ("vbmeta_r", GPT_VBMETA_ABR_TYPE_GUID, args::VBMETA_SIZE),
+            ("durable_boot", GPT_DURABLE_BOOT_TYPE_GUID, args::VBMETA_SIZE),
+            ("fvm", GPT_FVM_TYPE_GUID, SYSTEM_DISK_BYTES),
+        ];
+        assert_eq!(gpt_disk.partitions().len(), expected_layout.len());
+        for (name, expected_type, expected_size) in expected_layout {
+            let p = find_part(name);
+            assert_eq!(p.part_type_guid, expected_type, "wrong type GUID for {name}");
+            assert_eq!(p.bytes_len(lbs).unwrap(), expected_size, "wrong size for {name}");
+        }
+
+        let file = File::open(&disk_no_vbmeta).unwrap();
+        let mut zircon_r_actual = vec![0u8; 16 * 1024];
+        file.read_exact_at(&mut zircon_r_actual, find_part("zircon_r").bytes_start(lbs).unwrap())
+            .unwrap();
+        assert_eq!(zircon_r_actual, vec![0x5Au8; 16 * 1024]);
+
+        for unpopulated in ["zircon_a", "vbmeta_a", "zircon_b", "vbmeta_b", "vbmeta_r"] {
+            let mut sector = vec![0xFFu8; block_size as usize];
+            file.read_exact_at(&mut sector, find_part(unpopulated).bytes_start(lbs).unwrap())
+                .unwrap();
+            assert_eq!(sector, vec![0u8; block_size as usize], "{unpopulated} must start zeroed");
+        }
+
+        let mut fvm_header = vec![0xFFu8; 64 * 1024];
+        file.read_exact_at(&mut fvm_header, find_part("fvm").bytes_start(lbs).unwrap()).unwrap();
+        assert_eq!(fvm_header, vec![0u8; 64 * 1024]);
+
+        // Verify durable_boot ABR metadata marks A and B unbootable (priority 0) so R boots.
+        let mut abr_buf = [0u8; std::mem::size_of::<AbrData>() + 4];
+        file.read_exact_at(&mut abr_buf, find_part("durable_boot").bytes_start(lbs).unwrap())
+            .unwrap();
+        let (body, crc_bytes) = abr_buf.split_at(std::mem::size_of::<AbrData>());
+        assert_eq!(&body[0..4], b"\0AB0");
+        assert_eq!(body[4], 2);
+        assert_eq!(body[5], 1);
+        assert_eq!(&body[8..11], &[0, MAX_TRIES, 0]);
+        assert_eq!(&body[12..15], &[0, MAX_TRIES, 0]);
+        let expected_crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC).checksum(body);
+        assert_eq!(u32::from_be_bytes(crc_bytes.try_into().unwrap()), expected_crc);
+
+        if supports_sparse {
+            file.sync_all().unwrap();
+            let allocated = file.metadata().unwrap().blocks() * 512;
+            assert!(
+                allocated < SYSTEM_DISK_BYTES / 2,
+                "expected sparse holes across empty partitions (allocated={allocated})"
+            );
+        }
+
+        // Sub-case 2: --vbmeta-r provided and --system-disk-size omitted claims remaining free sectors.
+        let disk_with_vbmeta = dir.join("recovery_with_vbmeta.raw");
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk_with_vbmeta.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--efi-size",
+                &efi_str,
+                "--abr-size",
+                &abr_str,
+                "--resize",
+                &image_size_str,
+                "--seed",
+                "test_recovery_only_vbmeta",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-r",
+                zircon_r.as_str(),
+                "--vbmeta-r",
+                vbmeta_r.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("recovery-only empty-system-disk run with vbmeta-r failed");
+
+        let gpt_disk2 = read_disk(&disk_with_vbmeta).unwrap();
+        let lbs2 = *gpt_disk2.logical_block_size();
+        let vbmeta_r_part2 =
+            gpt_disk2.partitions().values().find(|p| p.name == "vbmeta_r").unwrap();
+        let fvm_part2 = gpt_disk2.partitions().values().find(|p| p.name == "fvm").unwrap();
+        assert_eq!(fvm_part2.part_type_guid, GPT_FVM_TYPE_GUID);
+        assert!(fvm_part2.bytes_len(lbs2).unwrap() > SYSTEM_DISK_BYTES);
+
+        let mut vbmeta_r_actual = vec![0u8; 2048];
+        File::open(&disk_with_vbmeta)
+            .unwrap()
+            .read_exact_at(&mut vbmeta_r_actual, vbmeta_r_part2.bytes_start(lbs2).unwrap())
+            .unwrap();
+        assert_eq!(vbmeta_r_actual, vec![0x6Bu8; 2048]);
+    }
+
+    #[test]
+    fn test_recovery_only_empty_system_disk_without_resize_clears_stale_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let test_data_dir = test_data_dir();
+
+        let bootloader = dir.join("bootloader.efi");
+        let zircon_r = dir.join("zircon_r.zbi");
+        std::fs::write(&bootloader, vec![0x11u8; 4096]).unwrap();
+        std::fs::write(&zircon_r, vec![0x5Au8; 8192]).unwrap();
+
+        const EFI_BYTES: u64 = 40_000_000;
+        const ABR_BYTES: u64 = 1024 * 1024;
+        const IMAGE_SIZE: u64 = 64 * 1024 * 1024;
+
+        let efi_str = EFI_BYTES.to_string();
+        let abr_str = ABR_BYTES.to_string();
+        let image_size_str = IMAGE_SIZE.to_string();
+
+        // Discover deterministic partition offsets with an initial resized run.
+        let probe_path = dir.join("probe.raw");
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                probe_path.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--efi-size",
+                &efi_str,
+                "--abr-size",
+                &abr_str,
+                "--resize",
+                &image_size_str,
+                "--seed",
+                "test_stale_clear",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-r",
+                zircon_r.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .unwrap();
+
+        let probe_gpt = read_disk(&probe_path).unwrap();
+        let lbs = *probe_gpt.logical_block_size();
+        let block_size = u64::from(lbs);
+        let find_probe =
+            |name: &str| probe_gpt.partitions().values().find(|p| p.name == name).unwrap().clone();
+
+        const FXFS_BACKUP_OFFSET: u64 = 512 * 1024;
+        const HEADER_CLEAR_LEN: u64 = 64 * 1024;
+
+        let fvm = find_probe("fvm");
+        let fvm_start = fvm.bytes_start(lbs).unwrap();
+        let fvm_len = fvm.bytes_len(lbs).unwrap();
+        assert!(
+            fvm_len > FXFS_BACKUP_OFFSET + HEADER_CLEAR_LEN,
+            "expected default fvm partition > 576 KiB, got {fvm_len}"
+        );
+
+        // Create a pre-populated untruncated image with 0xAA bytes across every unused partition,
+        // the first 64 KiB of "fvm", and the 512 KiB Fxfs backup superblock region.
+        let existing_path = dir.join("existing.raw");
+        {
+            let f = File::create(&existing_path).unwrap();
+            f.set_len(IMAGE_SIZE).unwrap();
+            for name in ["zircon_a", "vbmeta_a", "zircon_b", "vbmeta_b", "vbmeta_r"] {
+                f.write_all_at(
+                    &vec![0xAAu8; block_size as usize],
+                    find_probe(name).bytes_start(lbs).unwrap(),
+                )
+                .unwrap();
+            }
+            f.write_all_at(&vec![0xAAu8; HEADER_CLEAR_LEN as usize], fvm_start).unwrap();
+            f.write_all_at(
+                &vec![0xAAu8; HEADER_CLEAR_LEN as usize],
+                fvm_start + FXFS_BACKUP_OFFSET,
+            )
+            .unwrap();
+        }
+
+        // Run WITHOUT --resize so untruncated header blocks must be zeroed in place.
+        run(TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                existing_path.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--efi-size",
+                &efi_str,
+                "--abr-size",
+                &abr_str,
+                "--seed",
+                "test_stale_clear",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-r",
+                zircon_r.as_str(),
+                "--mkfs-msdosfs",
+                test_data_dir.join("mkfs-msdosfs").as_str(),
+            ],
+        )
+        .unwrap())
+        .expect("run without --resize failed");
+
+        let file = File::open(&existing_path).unwrap();
+        for name in ["zircon_a", "vbmeta_a", "zircon_b", "vbmeta_b", "vbmeta_r"] {
+            let mut sector = vec![0xFFu8; block_size as usize];
+            file.read_exact_at(&mut sector, find_probe(name).bytes_start(lbs).unwrap()).unwrap();
+            assert_eq!(sector, vec![0u8; block_size as usize], "stale bytes left in {name}");
+        }
+
+        let mut fvm_header = vec![0xFFu8; HEADER_CLEAR_LEN as usize];
+        file.read_exact_at(&mut fvm_header, fvm_start).unwrap();
+        assert_eq!(
+            fvm_header,
+            vec![0u8; HEADER_CLEAR_LEN as usize],
+            "stale bytes left in fvm header"
+        );
+
+        let mut fvm_backup = vec![0xFFu8; HEADER_CLEAR_LEN as usize];
+        file.read_exact_at(&mut fvm_backup, fvm_start + FXFS_BACKUP_OFFSET).unwrap();
+        assert_eq!(
+            fvm_backup,
+            vec![0u8; HEADER_CLEAR_LEN as usize],
+            "stale bytes left in fvm backup superblock region"
+        );
+
+        // Verify bounds safety for smaller-than-512KiB (<64 KiB) and partial-backup
+        // (512 KiB..576 KiB) fvm partitions: only bytes inside fvm_part are cleared,
+        // leaving trailing sentinel bytes untouched.
+        for system_disk_size in [32 * 1024u64, FXFS_BACKUP_OFFSET + 8192] {
+            let size_str = system_disk_size.to_string();
+            let small_path = dir.join(format!("small_{system_disk_size}.raw"));
+            let sentinel_len = (FXFS_BACKUP_OFFSET + HEADER_CLEAR_LEN - system_disk_size) as usize;
+            {
+                let f = File::create(&small_path).unwrap();
+                f.set_len(IMAGE_SIZE).unwrap();
+                let init_clear = std::cmp::min(system_disk_size, HEADER_CLEAR_LEN) as usize;
+                f.write_all_at(&vec![0xAAu8; init_clear], fvm_start).unwrap();
+                if let Some(backup_len) = system_disk_size.checked_sub(FXFS_BACKUP_OFFSET) {
+                    f.write_all_at(
+                        &vec![0xAAu8; backup_len as usize],
+                        fvm_start + FXFS_BACKUP_OFFSET,
+                    )
+                    .unwrap();
+                }
+                f.write_all_at(&vec![0xBBu8; sentinel_len], fvm_start + system_disk_size).unwrap();
+            }
+
+            run(TopLevel::from_args(
+                &["make-fuchsia-vol"],
+                &[
+                    small_path.as_str(),
+                    "--recovery-only",
+                    "--empty-system-disk",
+                    "--abr-boot",
+                    "r",
+                    "--efi-size",
+                    &efi_str,
+                    "--abr-size",
+                    &abr_str,
+                    "--system-disk-size",
+                    &size_str,
+                    "--seed",
+                    "test_stale_clear",
+                    "--bootloader",
+                    bootloader.as_str(),
+                    "--zircon-r",
+                    zircon_r.as_str(),
+                    "--mkfs-msdosfs",
+                    test_data_dir.join("mkfs-msdosfs").as_str(),
+                ],
+            )
+            .unwrap())
+            .expect("bounded small fvm run without --resize failed");
+
+            let small_gpt = read_disk(&small_path).unwrap();
+            let small_fvm = small_gpt.partitions().values().find(|p| p.name == "fvm").unwrap();
+            assert_eq!(small_fvm.bytes_start(*small_gpt.logical_block_size()).unwrap(), fvm_start);
+            assert_eq!(
+                small_fvm.bytes_len(*small_gpt.logical_block_size()).unwrap(),
+                system_disk_size
+            );
+
+            let small_file = File::open(&small_path).unwrap();
+            let head_len = std::cmp::min(system_disk_size, HEADER_CLEAR_LEN) as usize;
+            let mut head = vec![0xFFu8; head_len];
+            small_file.read_exact_at(&mut head, fvm_start).unwrap();
+            assert_eq!(head, vec![0u8; head_len], "stale head bytes for size {system_disk_size}");
+
+            if let Some(backup_len) = system_disk_size.checked_sub(FXFS_BACKUP_OFFSET) {
+                let mut backup = vec![0xFFu8; backup_len as usize];
+                small_file.read_exact_at(&mut backup, fvm_start + FXFS_BACKUP_OFFSET).unwrap();
+                assert_eq!(
+                    backup,
+                    vec![0u8; backup_len as usize],
+                    "stale backup bytes for size {system_disk_size}"
+                );
+            }
+
+            let mut trailing = vec![0u8; sentinel_len];
+            small_file.read_exact_at(&mut trailing, fvm_start + system_disk_size).unwrap();
+            assert_eq!(
+                trailing,
+                vec![0xBBu8; sentinel_len],
+                "clearing overran fvm partition end for size {system_disk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_recovery_only_and_empty_system_disk_check_args_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Utf8Path::from_path(tmp.path()).unwrap();
+        let bootloader = dir.join("bootloader.efi");
+        std::fs::write(&bootloader, b"efi").unwrap();
+
+        // 1. PB with Fxfs + system_a + system_r under --recovery-only --empty-system-disk:
+        //    must ignore system_a/system_b/Fxfs, pull zircon_r/vbmeta_r from system_r, keep
+        //    ramdisk_only=false, and omit system_a/Fxfs files from --depfile.
+        let fxfs_pb_dir = dir.join("pb_fxfs");
+        std::fs::create_dir_all(&fxfs_pb_dir).unwrap();
+        write_test_v2_bundle(&fxfs_pb_dir, true);
+
+        let disk = dir.join("disk.raw");
+        let mut args = TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--depfile",
+                "--bootloader",
+                bootloader.as_str(),
+                "--product-bundle",
+                fxfs_pb_dir.as_str(),
+            ],
+        )
+        .unwrap();
+        check_args(&mut args).unwrap();
+        assert!(!args.ramdisk_only);
+        assert!(!args.use_fxfs);
+        assert!(!args.use_sparse_fvm);
+        assert!(args.zircon_a.is_none());
+        assert!(args.vbmeta_a.is_none());
+        assert!(args.zircon_b.is_none());
+        assert!(args.vbmeta_b.is_none());
+        assert!(args.zbi.is_none());
+        assert!(args.zedboot.is_none());
+        assert!(args.fxfs.is_none());
+        assert!(args.blob.is_none());
+        assert!(args.sparse_fvm.is_none());
+        assert_eq!(args.zircon_r.as_ref().unwrap().file_name(), Some("zedboot.zbi"));
+        assert_eq!(args.vbmeta_r.as_ref().unwrap().file_name(), Some("zedboot.vbmeta"));
+
+        let depfile = std::fs::read_to_string(format!("{disk}.d")).unwrap();
+        assert!(depfile.contains("zedboot.zbi"), "depfile missing zedboot.zbi: {depfile}");
+        assert!(depfile.contains("zedboot.vbmeta"), "depfile missing zedboot.vbmeta: {depfile}");
+        for excluded in ["fuchsia.zbi", "fuchsia.vbmeta", "fxfs.sparse.blk"] {
+            assert!(
+                !depfile.contains(excluded),
+                "depfile unexpectedly contains {excluded}: {depfile}"
+            );
+        }
+
+        // 2. PB without storage images (normally inferred ramdisk_only) with --empty-system-disk:
+        //    must keep args.ramdisk_only == false so the empty "fvm" partition is still created.
+        let bringup_pb_dir = dir.join("pb_bringup");
+        std::fs::create_dir_all(&bringup_pb_dir).unwrap();
+        write_test_v2_bundle(&bringup_pb_dir, false);
+        let mut empty_only_args = TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk.as_str(),
+                "--empty-system-disk",
+                "--bootloader",
+                bootloader.as_str(),
+                "--product-bundle",
+                bringup_pb_dir.as_str(),
+            ],
+        )
+        .unwrap();
+        check_args(&mut empty_only_args).unwrap();
+        assert!(!empty_only_args.ramdisk_only);
+        assert!(!empty_only_args.use_fxfs);
+        assert_eq!(empty_only_args.zircon_a.as_ref().unwrap().file_name(), Some("fuchsia.zbi"));
+
+        // 3. CLI --zedboot fallback overrides PB system_r, while CLI --zircon-r overrides --zedboot,
+        //    and --zbi is ignored under --recovery-only.
+        let cli_zedboot = dir.join("cli_zedboot.zbi");
+        let cli_zircon_r = dir.join("cli_zircon_r.zbi");
+        let cli_zbi = dir.join("cli_zbi.zbi");
+        let mut zedboot_fallback = TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--bootloader",
+                bootloader.as_str(),
+                "--product-bundle",
+                fxfs_pb_dir.as_str(),
+                "--zbi",
+                cli_zbi.as_str(),
+                "--zedboot",
+                cli_zedboot.as_str(),
+            ],
+        )
+        .unwrap();
+        check_args(&mut zedboot_fallback).unwrap();
+        assert!(zedboot_fallback.zircon_a.is_none());
+        assert!(zedboot_fallback.zircon_b.is_none());
+        assert_eq!(zedboot_fallback.zircon_r.as_ref(), Some(&cli_zedboot));
+
+        let mut zircon_r_wins = TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zedboot",
+                cli_zedboot.as_str(),
+                "--zircon-r",
+                cli_zircon_r.as_str(),
+            ],
+        )
+        .unwrap();
+        check_args(&mut zircon_r_wins).unwrap();
+        assert_eq!(zircon_r_wins.zircon_r.as_ref(), Some(&cli_zircon_r));
+
+        // 4. Incompatible flags and missing required inputs return clear errors.
+        let bad_empty_cases: &[&[&str]] = &[
+            &["--empty-system-disk", "--ramdisk-only"],
+            &["--empty-system-disk", "--blob", "blob.blk"],
+            &["--empty-system-disk", "--sparse-fvm", "fvm.sparse.blk"],
+            &["--empty-system-disk", "--use-sparse-fvm"],
+            &["--empty-system-disk", "--fxfs", "fxfs.blk"],
+            &["--empty-system-disk", "--use-fxfs"],
+        ];
+        for extra in bad_empty_cases {
+            let mut argv = vec![
+                disk.as_str(),
+                "--bootloader",
+                bootloader.as_str(),
+                "--product-bundle",
+                bringup_pb_dir.as_str(),
+            ];
+            argv.extend_from_slice(extra);
+            let mut parsed = TopLevel::from_args(&["make-fuchsia-vol"], &argv).unwrap();
+            let err = check_args(&mut parsed).unwrap_err();
+            assert!(
+                err.to_string().contains("--empty-system-disk incompatible with"),
+                "{extra:?}: {err}"
+            );
+        }
+
+        let bad_recovery_cases: &[(&[&str], &str)] = &[
+            (&["--recovery-only"], "--recovery-only is only supported with --abr-boot r"),
+            (
+                &["--recovery-only", "--abr-boot", "b"],
+                "--recovery-only is only supported with --abr-boot r",
+            ),
+            (
+                &["--recovery-only", "--abr-boot", "r", "--no-abr"],
+                "--recovery-only incompatible with --no-abr",
+            ),
+            (
+                &["--recovery-only", "--abr-boot", "r", "--no-dup-abr"],
+                "--recovery-only incompatible with --no-dup-abr",
+            ),
+            (
+                &["--recovery-only", "--no-dup-abr"],
+                "--recovery-only incompatible with --no-dup-abr",
+            ),
+        ];
+        for (extra, expected_err) in bad_recovery_cases {
+            let mut argv = vec![
+                disk.as_str(),
+                "--empty-system-disk",
+                "--bootloader",
+                bootloader.as_str(),
+                "--zircon-r",
+                cli_zircon_r.as_str(),
+            ];
+            argv.extend_from_slice(extra);
+            let mut parsed = TopLevel::from_args(&["make-fuchsia-vol"], &argv).unwrap();
+            let err = check_args(&mut parsed).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{extra:?}: {err}");
+        }
+
+        let mut missing_zircon_r = TopLevel::from_args(
+            &["make-fuchsia-vol"],
+            &[
+                disk.as_str(),
+                "--recovery-only",
+                "--empty-system-disk",
+                "--abr-boot",
+                "r",
+                "--bootloader",
+                bootloader.as_str(),
+            ],
+        )
+        .unwrap();
+        let err = check_args(&mut missing_zircon_r).unwrap_err();
+        assert!(err.to_string().contains("Missing --zircon-r"), "{err}");
     }
 }

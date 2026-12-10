@@ -84,7 +84,7 @@ void BurstInjector::EnqueueBursts(EnqueueBurstsRequest& request,
     injector_vmo_queue_.push_back(std::move(vmo));
   }
 
-  if (schedule_next_burst_) {
+  if (inject_bursts_ && !burst_injection_task_.is_pending()) {
     ScheduleNextBurstInjection();
   }
 
@@ -117,18 +117,15 @@ void BurstInjector::StopBurstInjection(StopBurstInjectionCompleter::Sync& comple
 
 void BurstInjector::FinishBurstInjection(StopBurstInjectionCompleter::Async completer) {
   inject_bursts_ = false;
+  burst_injection_task_.Cancel();
   completer.Reply(fit::success());
   parent_->StopBurstInjection();
 }
 
 void BurstInjector::OnBurstInjectionTimerExpire() {
-  if (!inject_bursts_) {
-    // We may have been scheduled to run before injection was stopped.
-    return;
-  }
+  ZX_DEBUG_ASSERT(inject_bursts_);
   if (injector_vmo_queue_.empty()) {
     // Don't continue sending bursts until we get a new VMO to inject.
-    schedule_next_burst_ = true;
     return;
   }
 
@@ -162,9 +159,8 @@ void BurstInjector::OnBurstInjectionTimerExpire() {
 void BurstInjector::ScheduleNextBurstInjection() {
   const zx::time next_burst_time =
       last_burst_timestamp_ + zx::nsec(parent_->burst_properties().period());
-  async::PostTaskForTime(
-      dispatcher_, [this]() { OnBurstInjectionTimerExpire(); }, next_burst_time);
-  schedule_next_burst_ = false;
+  const zx_status_t status = burst_injection_task_.PostForTime(dispatcher_, next_burst_time);
+  ZX_DEBUG_ASSERT(status == ZX_OK || status == ZX_ERR_BAD_STATE);
 }
 
 }  // namespace radar

@@ -29,6 +29,5 @@ host_py_test(
     name = "snapshots_test",
     srcs = ["snapshots_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/memory/tools:__pkg__"],
     deps = [":snapshots"],
 )

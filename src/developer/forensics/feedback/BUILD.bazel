@@ -62,3 +62,18 @@ fx_cc_library(
     ],
     alwayslink = True,
 )
+
+fx_cc_library(
+    name = "redactor_factory",
+    srcs = ["redactor_factory.cc"],
+    hdrs = ["redactor_factory.h"],
+    # redactor_factory.h unguardedly includes <lib/inspect/cpp/vmo/types.h> and Fuchsia-only headers.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":config",
+        ":constants",
+        "//src/developer/forensics/utils/redact",
+    ],
+    alwayslink = True,
+)

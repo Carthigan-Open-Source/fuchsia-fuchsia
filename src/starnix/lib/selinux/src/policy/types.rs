@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use std::hash::BuildHasher;
 use std::num::NonZeroU16;
 use std::ops::Index;
 
@@ -13,7 +14,6 @@ use selinux_policy_derive::{HasPolicyId, Parse, Serialize, Validate};
 use super::bitmap::IdSet;
 use super::error::{ParseError, SerializeError, ValidateError};
 use super::id_type::IdType;
-use super::indexed::hash_name;
 use super::metadata::PolicyVersion;
 use super::parser::{Array, PolicyCursor, PolicyWriter};
 use super::traits::{HasName, Parse, PolicyId, Serialize, Validate};
@@ -168,7 +168,7 @@ pub struct Types {
     /// Maps name -> index in `ordered`. Indexes all entries (`Type`, `Alias`, and `Attribute`) to
     /// enforce name uniqueness, while `get_by_name` filters out `Attribute`s.
     by_name: HashTable<U24Index>,
-    hasher: rapidhash::RapidBuildHasher,
+    hasher: rapidhash::fast::GlobalState,
 }
 
 impl Parse for Types {
@@ -186,7 +186,7 @@ impl Parse for Types {
         // Build indices
         let mut by_id = vec![None; primary_names_count as usize];
         let mut primary_count = 0u32;
-        let hasher = rapidhash::RapidBuildHasher::default();
+        let hasher = rapidhash::fast::GlobalState::default();
         let mut by_name = HashTable::with_capacity(ordered.len());
 
         for (index, item) in ordered.iter().enumerate() {
@@ -203,11 +203,11 @@ impl Parse for Types {
                 primary_count += 1;
             }
             let name = item.name.as_ref();
-            let hash = hash_name(&hasher, name);
+            let hash = hasher.hash_one(name);
             let Entry::Vacant(entry) = by_name.entry(
                 hash,
                 |&idx| ordered[usize::from(idx)].name.as_ref() == name,
-                |&idx| hash_name(&hasher, ordered[usize::from(idx)].name.as_ref()),
+                |&idx| hasher.hash_one(ordered[usize::from(idx)].name.as_ref()),
             ) else {
                 return Err(ParseError::DuplicateName { name: name.into() });
             };
@@ -221,7 +221,7 @@ impl Parse for Types {
         }
 
         by_id.shrink_to_fit();
-        by_name.shrink_to_fit(|&idx| hash_name(&hasher, ordered[usize::from(idx)].name.as_ref()));
+        by_name.shrink_to_fit(|&idx| hasher.hash_one(ordered[usize::from(idx)].name.as_ref()));
 
         Ok(Self { primary_names_count, ordered, by_id: by_id.into_boxed_slice(), by_name, hasher })
     }
@@ -306,7 +306,7 @@ impl Types {
     }
 
     fn get_entry_by_name(&self, name: &[u8]) -> Option<&Type> {
-        let hash = hash_name(&self.hasher, name);
+        let hash = self.hasher.hash_one(name);
         let idx = self.by_name.find(hash, |&idx| self.ordered[idx].name.as_ref() == name)?;
         Some(&self.ordered[*idx])
     }

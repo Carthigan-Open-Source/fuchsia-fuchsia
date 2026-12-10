@@ -13,7 +13,7 @@ rustc_library(
     edition = "2024",
     lint_config = "//src/starnix/build:kernel_library_config",
     visibility = [
-        "//src/starnix/kernel/core:__pkg__",
+        "//src/starnix/modules/perf:__pkg__",
         "//src/starnix/modules/selinuxfs:__pkg__",
     ],
     with_unit_tests = True,
@@ -28,5 +28,4 @@ rustc_library(
 fx_unittest_package(
     name = "seq_lock_tests",
     unit_tests = [":seq_lock_test"],
-    visibility = ["//src/starnix/lib:__pkg__"],
 )

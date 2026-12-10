@@ -40,7 +40,7 @@ These drivers interact directly with `usb-bus` using `UsbHci` or `Usb` protocols
 *   **Input**: `usb-hid`.
 *   **Media**: `usb-audio`, `usb_video`.
 *   **Serial**: `ftdi`, `usb-cdc-acm`.
-*   **Network**: `asix-88772b`, `asix-88179`, `rndis-host`.
+*   **Network**: `asix-88772b`, `asix-88179`.
 *   **Other Connectivity**: `bluetooth-hci-usb`.
 
 ### 2. Peripheral Stack (Related Modernization)

@@ -21,6 +21,7 @@ fx_cc_library(
     ],
     hdrs = ["devfs.h"],
     implementation_deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
         "//src/devices/lib/log",
         "//src/lib/fxl",
     ],
@@ -53,5 +54,5 @@ fx_component_manifest(
 fx_component(
     name = "component",
     compiled_manifest = ":manifest",
-    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
+    visibility = ["//:__subpackages__"],
 )

@@ -14,6 +14,8 @@
 #include <zircon/threads.h>
 #include <zircon/types.h>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 
 #include <ddktl/device.h>
@@ -27,6 +29,26 @@ namespace ge2d {
 namespace {
 
 constexpr uint32_t kGe2d = 0;
+// HscStartPhaseStep and VscStartPhaseStep phase_step fields are 29-bit (5.24 fixed-point).
+constexpr uint32_t kMaxPhaseStep = 0x1fffffff;
+
+struct RectBounds {
+  uint32_t x_start;
+  uint32_t x_end;
+  uint32_t y_start;
+  uint32_t y_end;
+};
+
+RectBounds ClampRectBounds(const rect_t& rect) {
+  return {
+      .x_start = std::min(rect.x, kMaxDimension),
+      .x_end = static_cast<uint32_t>(std::min<uint64_t>(
+          kMaxDimension, static_cast<uint64_t>(rect.x) + std::max(1u, rect.width) - 1)),
+      .y_start = std::min(rect.y, kMaxDimension),
+      .y_end = static_cast<uint32_t>(std::min<uint64_t>(
+          kMaxDimension, static_cast<uint64_t>(rect.y) + std::max(1u, rect.height) - 1)),
+  };
+}
 
 }  // namespace
 
@@ -182,7 +204,8 @@ zx_status_t Ge2dDevice::Ge2dSetOutputResolution(uint32_t task_index,
   }
 
   // Validate new image format index|.
-  if (!task_entry->second->IsOutputFormatIndexValid(new_output_image_format_index)) {
+  if (!task_entry->second->IsOutputFormatIndexValid(new_output_image_format_index) ||
+      !task_entry->second->IsOutputFormatValid(new_output_image_format_index)) {
     return ZX_ERR_INVALID_ARGS;
   }
 
@@ -213,11 +236,13 @@ zx_status_t Ge2dDevice::Ge2dSetInputAndOutputResolution(uint32_t task_index,
   }
 
   // Validate new image format index|.
-  if (!task_entry->second->IsInputFormatIndexValid(new_image_format_index)) {
+  if (!task_entry->second->IsInputFormatIndexValid(new_image_format_index) ||
+      !task_entry->second->IsInputFormatValid(new_image_format_index)) {
     return ZX_ERR_INVALID_ARGS;
   }
   if (task_entry->second->has_output_images() &&
-      !task_entry->second->IsOutputFormatIndexValid(new_image_format_index)) {
+      (!task_entry->second->IsOutputFormatIndexValid(new_image_format_index) ||
+       !task_entry->second->IsOutputFormatValid(new_image_format_index))) {
     return ZX_ERR_INVALID_ARGS;
   }
 
@@ -263,6 +288,10 @@ zx_status_t Ge2dDevice::Ge2dProcessFrame(uint32_t task_index, uint32_t input_buf
 }
 
 void Ge2dDevice::Ge2dSetCropRect(uint32_t task_index, const rect_t* crop) {
+  if (crop == nullptr) {
+    return;
+  }
+
   fbl::AutoLock al(&interface_lock_);
   // Find the entry in hashmap.
   auto task_entry = task_map_.find(task_index);
@@ -270,8 +299,15 @@ void Ge2dDevice::Ge2dSetCropRect(uint32_t task_index, const rect_t* crop) {
     return;
   }
 
-  if (task_entry->second->Ge2dTaskType() != Ge2dTask::GE2D_RESIZE)
+  if (task_entry->second->Ge2dTaskType() != Ge2dTask::GE2D_RESIZE) {
     return;
+  }
+
+  if (!Ge2dTask::IsCropRectValid(*crop, task_entry->second->input_format())) {
+    zxlogf(ERROR, "Invalid crop rect (%u, %u, %u, %u)", crop->x, crop->y, crop->width,
+           crop->height);
+    return;
+  }
 
   TaskInfo info;
   info.op = GE2D_OP_SETCROPRECT;
@@ -361,9 +397,16 @@ void Ge2dDevice::ProcessChangeResolution(TaskInfo& info) {
   return task->ResolutionChangeCallback(&f_info);
 }
 
-// Floors.
+// Floors and saturates to uint32_t to prevent float-to-uint UB on large ratios.
 static uint32_t ConvertToFixedPoint24(double input) {
-  return static_cast<uint32_t>((1 << 24) * input);
+  if (!(input > 0.0)) {
+    return 0;
+  }
+  const double scaled = input * static_cast<double>(1u << 24);
+  if (scaled >= static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  return static_cast<uint32_t>(scaled);
 }
 
 static void CalculateInitialPhase(uint32_t input_dim, uint32_t output_dim, uint32_t* phase_out,
@@ -396,6 +439,11 @@ static void CalculateInitialPhase(uint32_t input_dim, uint32_t output_dim, uint3
 
 void Ge2dDevice::InitializeScaler(uint32_t input_width, uint32_t input_height,
                                   uint32_t output_width, uint32_t output_height) {
+  input_width = std::clamp(input_width, 1u, kMaxDimension);
+  input_height = std::clamp(input_height, 1u, kMaxDimension);
+  output_width = std::clamp(output_width, 1u, kMaxDimension);
+  output_height = std::clamp(output_height, 1u, kMaxDimension);
+
   bool horizontal_scaling = (input_width != output_width);
   bool vertical_scaling = (input_height != output_height);
   InitializeScalingCoefficients();
@@ -414,14 +462,17 @@ void Ge2dDevice::InitializeScaler(uint32_t input_width, uint32_t input_height,
 
   constexpr uint32_t kFixedPoint = 24;
   uint32_t hsc_phase_step =
-      ConvertToFixedPoint24(static_cast<double>(scaler_input_width) / output_width);
+      std::clamp(ConvertToFixedPoint24(static_cast<double>(scaler_input_width) / output_width), 1u,
+                 kMaxPhaseStep);
   uint32_t vsc_phase_step =
-      ConvertToFixedPoint24(static_cast<double>(scaler_input_height) / output_height);
+      std::clamp(ConvertToFixedPoint24(static_cast<double>(scaler_input_height) / output_height),
+                 1u, kMaxPhaseStep);
 
   // Horizontal scaler dividing provides more efficiency (somehow). It seems like it allows
   // calculating phases at larger blocks.
   // The dividing length is roughly 124 * (output_width / input_width).
-  uint32_t hsc_dividing_length = ConvertToFixedPoint24(124) / hsc_phase_step;
+  uint32_t hsc_dividing_length =
+      std::min(kMaxDimension, ConvertToFixedPoint24(124) / hsc_phase_step);
   uint32_t hsc_rounded_step = hsc_dividing_length * hsc_phase_step;
   uint32_t hsc_advance_num = hsc_rounded_step >> kFixedPoint;
   uint32_t hsc_advance_phase = hsc_rounded_step & ((1 << kFixedPoint) - 1);
@@ -597,88 +648,79 @@ void Ge2dDevice::SetBlending(bool enable) {
 }
 
 void Ge2dDevice::SetInputRect(const rect_t& rect) {
-  uint32_t input_x_start = rect.x;
-  uint32_t input_x_end = rect.x + rect.width - 1;
-  uint32_t input_y_start = rect.y;
-  uint32_t input_y_end = rect.y + rect.height - 1;
+  const RectBounds bounds = ClampRectBounds(rect);
   Src1ClipXStartEnd::Get()
       .FromValue(0)
-      .set_end(input_x_end)
-      .set_start(input_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   // The linux driver does Src1XStartEnd.set_start_extra(2).set_end_extra(3) but that seems to cause
   // the first columns's chroma to be duplicated.
   Src1XStartEnd::Get()
       .FromValue(0)
-      .set_end(input_x_end)
-      .set_start(input_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   Src1ClipYStartEnd::Get()
       .FromValue(0)
-      .set_end(input_y_end)
-      .set_start(input_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .WriteTo(&ge2d_mmio_);
   // The linux driver does Src1YStartEnd.set_start_extra(2) but that seems to cause the first row's
   // chroma to be duplicated.
   Src1YStartEnd::Get()
       .FromValue(0)
-      .set_end(input_y_end)
-      .set_start(input_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .set_end_extra(3)
       .WriteTo(&ge2d_mmio_);
 }
 
 void Ge2dDevice::SetSrc2InputRect(const rect_t& rect) {
-  uint32_t input_x_start = rect.x;
-  uint32_t input_x_end = rect.x + rect.width - 1;
-  uint32_t input_y_start = rect.y;
-  uint32_t input_y_end = rect.y + rect.height - 1;
+  const RectBounds bounds = ClampRectBounds(rect);
   Src2ClipXStartEnd::Get()
       .FromValue(0)
-      .set_end(input_x_end)
-      .set_start(input_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   Src2XStartEnd::Get()
       .FromValue(0)
-      .set_end(input_x_end)
-      .set_start(input_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   Src2ClipYStartEnd::Get()
       .FromValue(0)
-      .set_end(input_y_end)
-      .set_start(input_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .WriteTo(&ge2d_mmio_);
   Src2YStartEnd::Get()
       .FromValue(0)
-      .set_end(input_y_end)
-      .set_start(input_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .WriteTo(&ge2d_mmio_);
 }
 
 void Ge2dDevice::SetOutputRect(const rect_t& rect) {
-  uint32_t output_x_start = rect.x;
-  uint32_t output_x_end = rect.x + rect.width - 1;
-  uint32_t output_y_start = rect.y;
-  uint32_t output_y_end = rect.y + rect.height - 1;
+  const RectBounds bounds = ClampRectBounds(rect);
   DstClipXStartEnd::Get()
       .FromValue(0)
-      .set_end(output_x_end)
-      .set_start(output_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   DstXStartEnd::Get()
       .FromValue(0)
-      .set_end(output_x_end)
-      .set_start(output_x_start)
+      .set_end(bounds.x_end)
+      .set_start(bounds.x_start)
       .WriteTo(&ge2d_mmio_);
   DstClipYStartEnd::Get()
       .FromValue(0)
-      .set_end(output_y_end)
-      .set_start(output_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .WriteTo(&ge2d_mmio_);
   DstYStartEnd::Get()
       .FromValue(0)
-      .set_end(output_y_end)
-      .set_start(output_y_start)
+      .set_end(bounds.y_end)
+      .set_start(bounds.y_start)
       .WriteTo(&ge2d_mmio_);
 }
 

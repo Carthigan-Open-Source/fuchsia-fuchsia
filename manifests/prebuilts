@@ -205,18 +205,18 @@
              path="prebuilt/tools/futility/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
     <package name="fuchsia/tools/buildstats/${platform}"
-             version="git_revision:b0742ac495fd607b4afbd04345eba7af758a1784"
+             version="git_revision:644e45a34b9176f9e393a7d70fa206ff9738830c"
              path="prebuilt/tools/buildstats/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
     <package name="fuchsia/tools/ninjatrace/${platform}"
-             version="git_revision:b0742ac495fd607b4afbd04345eba7af758a1784"
+             version="git_revision:644e45a34b9176f9e393a7d70fa206ff9738830c"
              path="prebuilt/tools/ninjatrace/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
 
     <!-- Perfetto trace processor -->
     <package name="perfetto/trace_processor_shell/${platform}"
-             version="git_tag:v59.1"
-             platforms="linux-amd64"
+             version="git_revision:9ae7547be039ac8d6f3091819096930682a053ee"
+             platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/perfetto/trace_processor_shell/{{.OS}}-{{.Arch}}"/>
 
     <!-- Packages for build -->
@@ -500,7 +500,7 @@
     <!-- SHAC static analysis tooling -->
     <package name="fuchsia/shac/${platform}"
              path="prebuilt/tools/shac"
-             version="git_revision:af4363d72836caa218a5f9d1412bf8eb8d253877"
+             version="git_revision:ae6bc5700b70613f2574b9c35327a61804709fae"
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- keep-sorted tool -->
@@ -518,24 +518,24 @@
     <!-- Packages in /infra/tools/ -->
     <package name="infra/tools/bb/${platform}"
              path="prebuilt/tools/buildbucket"
-             version="git_revision:637b0922479d675473053a72c31bd5032e415c0e"
+             version="git_revision:4063a37ef7602f664b6278c230b674d5e9cfcbde"
              platforms="linux-amd64,linux-arm64"/>
     <package name="infra/tools/luci/gsutil/${platform}"
              path="prebuilt/tools/gsutil"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:637b0922479d675473053a72c31bd5032e415c0e"/>
+             version="git_revision:4063a37ef7602f664b6278c230b674d5e9cfcbde"/>
     <package name="infra/tools/luci/logdog/logdog/${platform}"
              path="prebuilt/tools/logdog"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:637b0922479d675473053a72c31bd5032e415c0e"/>
+             version="git_revision:4063a37ef7602f664b6278c230b674d5e9cfcbde"/>
     <package name="infra/tools/luci/cas/${platform}"
              path="prebuilt/tools/cas"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:637b0922479d675473053a72c31bd5032e415c0e"/>
+             version="git_revision:4063a37ef7602f664b6278c230b674d5e9cfcbde"/>
     <package name="infra/tools/luci-auth/${platform}"
              path="prebuilt/tools/luci-auth"
              platforms="linux-amd64,linux-arm64"
-             version="git_revision:637b0922479d675473053a72c31bd5032e415c0e"/>
+             version="git_revision:4063a37ef7602f664b6278c230b674d5e9cfcbde"/>
     <package name="infra/tools/rdb/${platform}"
              path="prebuilt/tools/resultdb"
              platforms="linux-amd64,linux-arm64"
@@ -548,7 +548,7 @@
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/casfs-tree/${platform}"
              path="prebuilt/tools/casfs-tree"
-             version="git_revision:784764fca045b9a78e7d45176a943c4d8947e004"
+             version="git_revision:805e12438f17481e99b222f7b528ef37a83016de"
              platforms="linux-amd64,linux-arm64"/>
     <package name="fuchsia/infra/lkg/${platform}"
              path="prebuilt/tools/lkg"
@@ -581,7 +581,7 @@
     <package name="pigweed/ghish/${platform}"
              path="prebuilt/tools/ghish"
              platforms="linux-amd64"
-             version="git_revision:e8553e04e7ef5879a795fde3937f5f95c0197699"/>
+             version="git_revision:2c9895a75e954be1d4415a16cab442fa1f87ce40"/>
 
     <!-- debugger test data, the "large_test_data" is optional  -->
     <package name="fuchsia/test_data/debug/sample_core"
@@ -626,45 +626,45 @@
      <!-- Components built OOT -->
     <package name="fuchsia/prebuilt/bt-host/arm64"
              path="prebuilt/connectivity/bluetooth/bt-host/arm64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-arm64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-arm64"/>
     <package name="fuchsia/prebuilt/bt-host/x86_64"
              path="prebuilt/connectivity/bluetooth/bt-host/x64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-x86_64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-x64"/>
     <package name="fuchsia/prebuilt/bt-host/riscv64"
              path="prebuilt/connectivity/bluetooth/bt-host/riscv64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-host/debug-symbols-riscv64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-riscv64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/arm64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/arm64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-arm64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-arm64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/x86_64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/x64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-x86_64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-x64"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/riscv64"
              path="prebuilt/connectivity/bluetooth/bt-hci-virtual/riscv64"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"/>
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"/>
     <package name="fuchsia/prebuilt/bt-hci-virtual/debug-symbols-riscv64"
              path="prebuilt/.build-id"
-             version="git_revision:329a0c7d574c8ddacf85d99ff4f38f6035f007bd"
+             version="git_revision:5ca0147b95c6d849cadc9414cbcffb06d928eddd"
              attributes="debug-symbols,debug-symbols-riscv64"/>
 
      <!-- Linux iptables binary used for Starnix tests.
@@ -729,6 +729,14 @@
     <package name="fuchsia/third_party/3pp/pyrefly/${platform}"
              version="version:2@1.3.2.2"
              path="prebuilt/third_party/pyrefly/{{.OS}}-{{.Arch}}"
+             platforms="linux-amd64,linux-arm64"/>
+
+    <!-- SELinux binary policy compiler, used at build time for Starnix SELinux test policies.
+         Recipe: https://fuchsia.googlesource.com/infra/3pp/+/refs/heads/main/checkpolicy/3pp.pb
+    -->
+    <package name="fuchsia/third_party/3pp/checkpolicy/${platform}"
+             version="version:2@3.12"
+             path="prebuilt/third_party/checkpolicy/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64,linux-arm64"/>
 
     <!-- Anneal capture toolchain for formal verification, fetched on demand

@@ -134,9 +134,14 @@ zx::result<uint16_t> Ufs::TranslateUfsLunToScsiLun(uint8_t ufs_lun) {
 }
 
 zx::result<uint8_t> Ufs::TranslateScsiLunToUfsLun(uint16_t scsi_lun) {
-  // Well known logical unit
+  const uint8_t lun = static_cast<uint8_t>(scsi_lun & 0xff);
+  // Well known logical unit (UFS 4.0 section 10.8.4-10.8.6, Table 10.65).
   if ((scsi_lun & kScsiWellKnownLunIdMask) == kScsiWellKnownLunId) {
-    return zx::ok(static_cast<uint8_t>((scsi_lun & kMaxLunId) | kUfsWellKnownlunId));
+    if (lun >= kUfsWellKnownlunId) {
+      fdf::error("Invalid well-known scsi lun: 0x{:x}", scsi_lun);
+      return zx::error(ZX_ERR_INVALID_ARGS);
+    }
+    return zx::ok(static_cast<uint8_t>(lun | kUfsWellKnownlunId));
   }
 
   // Logical unit
@@ -144,10 +149,10 @@ zx::result<uint8_t> Ufs::TranslateScsiLunToUfsLun(uint16_t scsi_lun) {
     fdf::error("Invalid scsi lun: 0x{:x}", scsi_lun);
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  if ((scsi_lun & kMaxLunId) > kMaxLunIndex) {
+  if (lun > kMaxLunIndex) {
     return zx::error(ZX_ERR_OUT_OF_RANGE);
   }
-  return zx::ok(static_cast<uint8_t>(scsi_lun & kMaxLunId));
+  return zx::ok(lun);
 }
 
 void Ufs::ProcessIoSubmissions() {
@@ -428,6 +433,7 @@ zx::result<> Ufs::Isr() {
   uint32_t uecdme_val = 0;
   if (interrupt_status.uic_error()) {
     fdf::error("UFS: UIC error on ISR");
+    RecordUicError();
     InterruptStatusReg::Get().FromValue(0).set_uic_error(true).WriteTo(&mmio);
     properties_.uic_error_count.Add(1);
 
@@ -466,6 +472,7 @@ zx::result<> Ufs::Isr() {
   }
   if (interrupt_status.uic_link_lost_status()) {
     fdf::error("UFS: UIC link lost on ISR");
+    RecordFatalError(kReasonUicLinkLostFatalError, "UFS UIC link lost interrupt");
     InterruptStatusReg::Get().FromValue(0).set_uic_link_lost_status(true).WriteTo(&mmio);
     ++fatal_errors;
     dump_error_registers = true;
@@ -476,12 +483,14 @@ zx::result<> Ufs::Isr() {
   }
   if (interrupt_status.device_fatal_error_status()) {
     fdf::error("UFS: Device fatal error on ISR");
+    RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
     InterruptStatusReg::Get().FromValue(0).set_device_fatal_error_status(true).WriteTo(&mmio);
     ++fatal_errors;
     dump_error_registers = true;
   }
   if (interrupt_status.host_controller_fatal_error_status()) {
     fdf::error("UFS: Host controller fatal error on ISR");
+    RecordFatalError(kReasonControllerFatalError, "UFS host controller fatal error interrupt");
     InterruptStatusReg::Get().FromValue(0).set_host_controller_fatal_error_status(true).WriteTo(
         &mmio);
     ++fatal_errors;
@@ -489,12 +498,14 @@ zx::result<> Ufs::Isr() {
   }
   if (interrupt_status.system_bus_fatal_error_status()) {
     fdf::error("UFS: System bus fatal error on ISR");
+    RecordFatalError(kReasonBusFatalError, "UFS system bus fatal error interrupt");
     InterruptStatusReg::Get().FromValue(0).set_system_bus_fatal_error_status(true).WriteTo(&mmio);
     ++fatal_errors;
     dump_error_registers = true;
   }
   if (interrupt_status.crypto_engine_fatal_error_status()) {
     fdf::error("UFS: Crypto engine fatal error on ISR");
+    RecordFatalError(kReasonCryptoFatalError, "UFS crypto engine fatal error interrupt");
     InterruptStatusReg::Get().FromValue(0).set_crypto_engine_fatal_error_status(true).WriteTo(
         &mmio);
     ++fatal_errors;
@@ -1569,6 +1580,7 @@ zx::result<> Ufs::ReinitAfterPowerDown() {
   }
 
   ClearLinkStartupUicErrors();
+  ClearControllerFaults();
   InterruptEnableReg::Get()
       .FromValue(0)
       .set_crypto_engine_fatal_error_enable(true)
@@ -2279,7 +2291,7 @@ zx::result<> Ufs::ConfigurePowerManagement() {
 // swallowed by fdf_power::Suspendable (first_activation_occurred_) and never reaches Suspend(), so
 // the hardware initialized by Init() stays active until the first "on" has been observed.
 void Ufs::Resume(fdf_power::ResumeCompleter completer) {
-  if (stopping_) {
+  if (stopping_.load(std::memory_order_acquire)) {
     completer();
     return;
   }
@@ -2298,6 +2310,7 @@ void Ufs::Resume(fdf_power::ResumeCompleter completer) {
                result, resume_retry_delay_.to_msecs());
     properties_.resume_failures.Add(1);
     pending_resume_completer_.emplace(std::move(completer));
+    RecordResumeFailure();
     ScheduleResumeRetry();
     return;
   }
@@ -2305,6 +2318,7 @@ void Ufs::Resume(fdf_power::ResumeCompleter completer) {
 
   // Communicate to Power Broker that the hardware power level has been raised.
   completer();
+  ClearResumeFailed();
   TriggerIoWork();
 }
 
@@ -2314,7 +2328,7 @@ void Ufs::Suspend(fdf_power::SuspendCompleter completer) {
   // Power Broker does not issue a new SetLevel() while one is unanswered, so no resume can still be
   // pending here; answer it anyway rather than leave it dangling if that ever changes.
   CompletePendingResume();
-  if (stopping_) {
+  if (stopping_.load(std::memory_order_acquire)) {
     completer();
     return;
   }
@@ -2333,6 +2347,10 @@ void Ufs::Suspend(fdf_power::SuspendCompleter completer) {
     // element for good (see above). The failure is counted in inspect.
     fdf::error("Failed to suspend power: {}", result);
     properties_.suspend_failures.Add(1);
+    {
+      std::scoped_lock lock(health_lock_);
+      health_state_.suspend_failure_count++;
+    }
   }
 
   // Communicate to Power Broker that the hardware power level has been lowered.
@@ -2367,6 +2385,10 @@ void Ufs::RetryResume(async_dispatcher_t* dispatcher, async::TaskBase* task, zx_
     fdf::error("Resume retry failed after {} us: {}; retrying in {} ms", duration.to_usecs(),
                result, resume_retry_delay_.to_msecs());
     properties_.resume_failures.Add(1);
+    {
+      std::scoped_lock lock(health_lock_);
+      health_state_.resume_failure_count++;
+    }
     ScheduleResumeRetry();
     return;
   }
@@ -2375,6 +2397,7 @@ void Ufs::RetryResume(async_dispatcher_t* dispatcher, async::TaskBase* task, zx_
   resume_retry_delay_ = kResumeRetryInitialDelay;
   // Now that the device is actually back, tell Power Broker the level was reached.
   CompletePendingResume();
+  ClearResumeFailed();
   TriggerIoWork();
 }
 
@@ -2682,7 +2705,7 @@ void Ufs::Stop(fdf::StopCompleter completer) {
   // start a full ResumePower()/re-initialization against dispatchers that are shutting down. The
   // ElementRunner binding is owned by fdf_power::Suspendable and stays open until the driver is
   // destroyed, so Suspend()/Resume() check stopping_ and just acknowledge the level.
-  stopping_ = true;
+  stopping_.store(true, std::memory_order_release);
   resume_retry_task_.Cancel();
   power_level_on_required_ = false;
   // A resume that was still being retried will never complete now; answer Power Broker so the
@@ -2750,6 +2773,238 @@ void Ufs::Stop(fdf::StopCompleter completer) {
       }
     });
   }
+}
+
+void Ufs::RecordIoTimeout() {
+  std::scoped_lock lock(health_lock_);
+  ++health_state_.io_timeout_count;
+  has_active_io_timeout_.store(true, std::memory_order_release);
+  health_latch_.RaiseDegraded(kReasonIoSlotTimeout, "UFS transfer request slot timed out");
+}
+
+void Ufs::ClearIoTimeout() {
+  std::scoped_lock lock(health_lock_);
+  has_active_io_timeout_.store(false, std::memory_order_release);
+  health_latch_.Clear(kReasonIoSlotTimeout);
+}
+
+void Ufs::RecordResumeFailure() {
+  std::scoped_lock lock(health_lock_);
+  ++health_state_.resume_failure_count;
+  health_latch_.RaiseUnhealthy(kReasonResumeFailed, "UFS ResumePower failed; retrying");
+}
+
+void Ufs::ClearResumeFailed() {
+  std::scoped_lock lock(health_lock_);
+  health_latch_.Clear(kReasonResumeFailed);
+}
+
+void Ufs::ClearControllerFaults() {
+  // Called during ReinitAfterPowerDown() once the host controller has been reset and link startup
+  // has succeeded, before interrupts are re-enabled. A Sleep resume only wakes the link from
+  // Hibern8 without resetting the controller, so it calls ClearResumeFailed() instead.
+  // kReasonIoSlotTimeout is managed strictly under slot_lock_ by RecordIoTimeout() /
+  // ClearIoTimeout().
+  std::scoped_lock lock(health_lock_);
+  for (std::string_view code : {
+           kReasonUicLinkLostFatalError,
+           kReasonDeviceFatalError,
+           kReasonControllerFatalError,
+           kReasonBusFatalError,
+           kReasonCryptoFatalError,
+       }) {
+    health_latch_.Clear(code);
+  }
+}
+
+void Ufs::RecordUicError() {
+  std::scoped_lock lock(health_lock_);
+  ++health_state_.uic_error_count;
+}
+
+// Called from Isr() on irq_worker_dispatcher_. fdf::HealthAlertLatch is internally mutex-guarded
+// and posts FIDL ReportHealthAlert notifications onto the driver's default dispatcher (see
+// sdk/lib/driver/component/cpp/health_alert_latch.h).
+void Ufs::RecordFatalError(std::string_view reason_code, std::string_view message) {
+  std::scoped_lock lock(health_lock_);
+  ++health_state_.fatal_error_count;
+  health_latch_.RaiseUnhealthy(reason_code, message);
+}
+
+void Ufs::HealthCheck(fuchsia_driver_framework::HealthCheckRequest request,
+                      HealthCheckCompleter completer) {
+  using fuchsia_driver_framework::HealthCheckError;
+  using fuchsia_driver_framework::HealthCheckRequest;
+  using fuchsia_driver_framework::HealthCheckResponse;
+  using fuchsia_driver_framework::HealthCondition;
+  using fuchsia_driver_framework::HealthDiagnosticItem;
+  using fuchsia_driver_framework::HealthDiagnosticValue;
+  using fuchsia_driver_framework::HealthStatus;
+
+  if (stopping_.load(std::memory_order_acquire) || device_manager_ == nullptr) {
+    completer(fit::error(HealthCheckError::kInvalidState));
+    return;
+  }
+
+  const bool powered_off = IsHardwarePoweredOff();
+  const uint32_t inflight_io = transfer_request_processor_ != nullptr
+                                   ? transfer_request_processor_->GetInflightIoCount()
+                                   : 0;
+  const uint32_t stalled_io_slots = transfer_request_processor_ != nullptr
+                                        ? transfer_request_processor_->GetStalledSlotCount()
+                                        : 0;
+  const size_t pending_cmds = GetPendingCommandsCount();
+
+  auto make_uint = [](std::string_view key, uint64_t val) {
+    return HealthDiagnosticItem(
+        {.key = std::string(key), .value = HealthDiagnosticValue::WithUintValue(val)});
+  };
+  auto make_bool = [](std::string_view key, bool val) {
+    return HealthDiagnosticItem(
+        {.key = std::string(key), .value = HealthDiagnosticValue::WithBoolValue(val)});
+  };
+  auto make_cond = [](HealthStatus status, std::string_view code, std::string_view msg,
+                      zx::time_boot observed, uint64_t count) {
+    return HealthCondition()
+        .status(status)
+        .reason_code(std::string(code))
+        .message(std::string(msg))
+        .first_observed(observed)
+        .last_observed(observed)
+        .occurrence_count(count);
+  };
+
+  const HealthState health = [&] {
+    std::scoped_lock lock(health_lock_);
+    return health_state_;
+  }();
+
+  std::unique_lock power_guard(device_manager_->power_lock(), std::try_to_lock);
+  const std::optional<bool> maybe_resumed =
+      power_guard.owns_lock() ? std::optional<bool>(device_manager_->IsResumedLocked())
+                              : std::nullopt;
+
+  std::vector<HealthDiagnosticItem> diagnostics = {
+      make_bool(kDiagHardwarePoweredOff, powered_off),
+      make_bool(kDiagIsResumed, maybe_resumed.value_or(false)),
+      make_bool(kDiagPowerLockContended, !maybe_resumed.has_value()),
+      make_uint(kDiagLogicalUnitCount, logical_unit_count_),
+      make_uint(kDiagInflightIoCount, inflight_io),
+      make_uint(kDiagStalledIoSlotCount, stalled_io_slots),
+      make_uint(kDiagPendingCommands, pending_cmds),
+      make_uint(kDiagIoTimeoutCount, health.io_timeout_count),
+      make_uint(kDiagUicErrorCount, health.uic_error_count),
+      make_uint(kDiagFatalErrorCount, health.fatal_error_count),
+      make_uint(kDiagResumeFailureCount, health.resume_failure_count),
+      make_uint(kDiagSuspendFailureCount, health.suspend_failure_count),
+      make_bool(kDiagResumeRetrying, pending_resume_completer_.has_value()),
+  };
+
+  if (request == HealthCheckRequest::kPing) {
+    if (power_guard.owns_lock()) {
+      power_guard.unlock();
+    }
+    HealthCheckResponse response;
+    response.diagnostics(std::move(diagnostics));
+    health_latch_.MergeInto(response);
+    completer(fit::ok(std::move(response)));
+    return;
+  }
+  if (request == HealthCheckRequest::kFast) {
+    // The registers cannot be probed right now (power transition in progress, driver parked in
+    // Sleep/PowerDown or link-idle, UIC command in progress, or UFSHCI powered off). UNAVAILABLE
+    // means "no information", so only answer that way when nothing is latched; otherwise report
+    // the latched fault so that a failed resume or a fatal error interrupt is not hidden (and not
+    // overwritten in Inspect) for as long as the hardware stays unreachable. Must be called after
+    // releasing power_lock_ / uic_lock_ / ah8_lock_.
+    auto reply_unprobed = [&](std::vector<HealthDiagnosticItem> diag) {
+      HealthCheckResponse response;
+      health_latch_.MergeInto(response);
+      if (!response.conditions().has_value() || response.conditions()->empty()) {
+        completer(fit::error(HealthCheckError::kUnavailable));
+        return;
+      }
+      response.diagnostics(std::move(diag));
+      completer(fit::ok(std::move(response)));
+    };
+
+    if (!power_guard.owns_lock() || !*maybe_resumed) {
+      if (power_guard.owns_lock()) {
+        power_guard.unlock();
+      }
+      reply_unprobed(std::move(diagnostics));
+      return;
+    }
+
+    // Acquire uic_lock_ and ah8_lock_ in the established lock order (power_lock_ -> uic_lock_ ->
+    // ah8_lock_) so HandleLinkIdleTimer() / EnterRuntimeSleep() cannot transition the PHY into
+    // LINK_IDLE or HIBERNATE_SLEEP while we read UFSHCI MMIO registers.
+    std::unique_lock uic_guard(uic_lock_, std::try_to_lock);
+    if (!uic_guard.owns_lock()) {
+      power_guard.unlock();
+      reply_unprobed(std::move(diagnostics));
+      return;
+    }
+    std::unique_lock ah8_guard(ah8_lock_, std::try_to_lock);
+    if (!ah8_guard.owns_lock()) {
+      uic_guard.unlock();
+      power_guard.unlock();
+      reply_unprobed(std::move(diagnostics));
+      return;
+    }
+
+    const bool locked_powered_off = IsHardwarePoweredOff();
+    diagnostics[0] = make_bool(kDiagHardwarePoweredOff, locked_powered_off);
+    if (locked_powered_off || link_idle_ || !mmio_.has_value()) {
+      if (link_idle_) {
+        diagnostics.push_back(make_bool(kDiagLinkIdle, true));
+      }
+      ah8_guard.unlock();
+      uic_guard.unlock();
+      power_guard.unlock();
+      reply_unprobed(std::move(diagnostics));
+      return;
+    }
+
+    const fdf::MmioBuffer& mmio = mmio_.value();
+    const auto hce = HostControllerEnableReg::Get().ReadFrom(&mmio);
+    const auto hcs = HostControllerStatusReg::Get().ReadFrom(&mmio);
+    const auto ahit = AutoHibernateIdleTimerReg::Get().ReadFrom(&mmio);
+    const auto doorbell = UtrListDoorBellReg::Get().ReadFrom(&mmio);
+    const bool ah8_enabled = ahit.timer_value() != 0;
+    const bool link_idle =
+        ah8_enabled && (!hcs.device_present() || !hcs.utp_transfer_request_list_ready());
+
+    ah8_guard.unlock();
+    uic_guard.unlock();
+    power_guard.unlock();
+
+    diagnostics.push_back(make_bool(kDiagHostControllerEnabled, hce.host_controller_enable()));
+    diagnostics.push_back(make_bool(kDiagDevicePresent, hcs.device_present()));
+    diagnostics.push_back(make_bool(kDiagUtrListReady, hcs.utp_transfer_request_list_ready()));
+    diagnostics.push_back(make_bool(kDiagAh8Enabled, ah8_enabled));
+    diagnostics.push_back(make_bool(kDiagLinkIdle, link_idle));
+    diagnostics.push_back(make_uint(kDiagUtrDoorbellMask, doorbell.door_bell()));
+
+    std::vector<HealthCondition> conditions;
+    // Only check HCE here: when the link is parked in Auto-Hibern8, this controller clears
+    // HCS.DP and HCS.UTRLRDY while HCE remains set and IsResumed() is true.
+    if (!hce.host_controller_enable()) {
+      conditions.push_back(make_cond(HealthStatus::kUnhealthy, kReasonControllerNotReady,
+                                     "UFSHCI HCE cleared while resumed", zx::clock::get_boot(), 1));
+    }
+
+    HealthCheckResponse response;
+    response.diagnostics(std::move(diagnostics));
+    response.conditions(std::move(conditions));
+    health_latch_.MergeInto(response);
+    completer(fit::ok(std::move(response)));
+    return;
+  }
+  if (power_guard.owns_lock()) {
+    power_guard.unlock();
+  }
+  completer(fit::error(HealthCheckError::kNotSupported));
 }
 
 void Ufs::Serve(fidl::ServerEnd<fuchsia_hardware_ufs::Ufs> server_end) {

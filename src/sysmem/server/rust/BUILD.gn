@@ -38,6 +38,7 @@ rustc_library("sysmem_server") {
     "src/table_diff.rs",
     "src/usage_pixel_format_cost.rs",
     "src/utils.rs",
+    "src/vmo_zeroing_pool.rs",
   ]
 
   deps = [
@@ -57,12 +58,15 @@ rustc_library("sysmem_server") {
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-runtime",
+    "//src/lib/fuchsia-sync",
     "//src/lib/trace/rust:trace",
     "//src/lib/trace/rust:trace-observer",
     "//src/sysmem/bind/fuchsia.sysmem.heap:fuchsia.sysmem.heap_rust",
     "//src/sysmem/metrics:metrics_rustlib",
     "//src/sysmem/server:config_rust_lib",
     "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+    "//src/sysmem/server/rust/protected_ranges:sysmem-protected-ranges-core",
+    "//src/sysmem/server/rust/region_bookkeeper:sysmem-region-bookkeeper-core",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
     "//zircon/system/ulib/image-format/rust/fidl",

@@ -47,7 +47,6 @@ host_rustc_test(
     crate = ":ffx_repository_packages",
     # Required at runtime by `fuchsia_repo::test_utils::make_pm_repo_dir_with_type` in `setup_repo`.
     test_data = ["//src/developer/ffx/lib/pkg:empty-repo-keys"],
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/developer/ffx/lib/timeout:lib",
         "//src/developer/ffx/plugins/package/archive:lib",

@@ -80,9 +80,5 @@ if (is_host) {
       "src/optional.rs",
     ]
     edition = "2024"
-    visibility = [
-      ":*",
-      "//src/lib:*",
-    ]
   }
 }

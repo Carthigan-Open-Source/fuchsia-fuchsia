@@ -95,9 +95,5 @@ if (is_host) {
              "//src/lib/fuchsia-async",
              "//third_party/rust_crates:tempfile",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

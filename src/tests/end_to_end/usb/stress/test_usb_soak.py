@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import time
 import uuid
@@ -38,6 +39,74 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 
 _ADB_PAYLOAD_SIZE_BYTES: int = 256 * 1024
 _DEFAULT_RECONNECT_TIMEOUT_SEC: float = 60.0
+_DEFAULT_ENABLE_PROCESS_LEAK_GATE: bool = False
+_DEFAULT_LEAK_WARMUP_EPOCHS: int = 2
+_DEFAULT_MAX_PROJECTED_24H_LEAK_BYTES: int = 1536 * 1024 * 1024  # 1.5 GiB
+_DEFAULT_MAX_PROJECTED_24H_LEAK_HANDLES: int = 5000
+_DEFAULT_MIN_LEAK_R2: float = 0.85
+_DEFAULT_MIN_LEAK_POS_FRAC: float = 0.75
+_WATCHED_DAEMONS: tuple[str, ...] = (
+    "component_manager",
+    "netstack",
+    "sshd-host",
+    "adbd",
+)
+_DAEMON_ALIASES: dict[str, tuple[str, ...]] = {
+    "netstack": ("netstack", "netstack3"),
+}
+_SKIP_HANDLE_SAMPLING_DAEMONS: frozenset[str] = frozenset({"adbd"})
+_PS_PROCESS_RE: re.Pattern[str] = re.compile(
+    r"^\s*p:\s*(\d+)\s+(\d+)B\s+(\d+)B\s+(\d+)B\s+(.+?)\s*$"
+)
+_HANDLE_LINE_RE: re.Pattern[str] = re.compile(
+    r"^\s*0x[0-9a-fA-F]+:.*\s+(\S+)\s*$"
+)
+
+
+def _parse_ps_processes(raw: str) -> dict[str, list[tuple[int, int]]]:
+    """Parses `ps --units=B` output into `name -> [(pid, private_bytes)]`."""
+    processes: dict[str, list[tuple[int, int]]] = {}
+    for line in raw.splitlines():
+        match = _PS_PROCESS_RE.match(line)
+        if not match:
+            continue
+        pid = int(match.group(1))
+        private_bytes = int(match.group(3))
+        name = match.group(5)
+        processes.setdefault(name, []).append((pid, private_bytes))
+    return processes
+
+
+def _parse_handles_total(raw: str) -> int:
+    """Counts `0x...:` handle entries in `handles <pid>` output."""
+    return sum(1 for line in raw.splitlines() if _HANDLE_LINE_RE.match(line))
+
+
+def _compute_linear_slope(
+    points: list[tuple[float, float]],
+) -> tuple[float, float, float]:
+    """Computes OLS `(slope, r_squared, positive_delta_fraction)`."""
+    n = len(points)
+    if n < 2:
+        return 0.0, 0.0, 0.0
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx <= 0.0:
+        return 0.0, 0.0, 0.0
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in points)
+    slope = sxy / sxx
+    intercept = mean_y - slope * mean_x
+    ss_tot = sum((y - mean_y) ** 2 for y in ys)
+    ss_res = sum((y - (slope * x + intercept)) ** 2 for x, y in points)
+    r_squared = (
+        max(0.0, min(1.0, 1.0 - (ss_res / ss_tot))) if ss_tot > 0.0 else 0.0
+    )
+    deltas = [ys[i] - ys[i - 1] for i in range(1, n)]
+    pos_frac = sum(1 for d in deltas if d > 0.0) / len(deltas)
+    return slope, r_squared, pos_frac
 
 
 class _HoneydewRingBuffer(logging.Handler):
@@ -141,6 +210,23 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         max_dispatcher_request_rate_hz (float, optional): Maximum allowed
             driver dispatcher request rate in Hz for the IRQ storm check.
             Defaults to 20000.0.
+        enable_process_leak_gate (bool, optional): Whether to sample watched
+            daemon memory/handles and check post-warmup OLS leak slopes.
+            Defaults to False.
+        leak_warmup_epochs (int, optional): Initial epochs excluded from the
+            per-process leak regression fit. Defaults to 2.
+        max_projected_24h_leak_bytes (int, optional): Maximum allowed projected
+            24h private memory growth in bytes (projected via
+            `epochs_per_day = 86400.0 / max(epoch_duration_sec, 1.0)` using
+            nominal `epoch_duration_sec`). Defaults to 1536 MiB.
+        max_projected_24h_leak_handles (int, optional): Maximum allowed
+            projected 24h handle growth (projected via `epochs_per_day` using
+            nominal `epoch_duration_sec`). Defaults to 5000.
+        min_leak_r2 (float, optional): Minimum OLS R^2 required to classify a
+            growth trend as a linear leak. Defaults to 0.85.
+        min_leak_pos_frac (float, optional): Minimum fraction of positive
+            epoch-to-epoch deltas required to trigger a leak failure.
+            Defaults to 0.75.
 
         GN targets only need to specify parameters that override these
         defaults (e.g. calibration for smoke vs. multi-hour soak profiles).
@@ -155,6 +241,8 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
     _is_ip_target: bool = True
     _epoch_history: list[dict[str, Any]] = []
     _epoch_failures: list[tuple[int, str]] = []
+    _process_mem_history: dict[str, list[tuple[float, float]]] = {}
+    _process_handle_history: dict[str, list[tuple[float, float]]] = {}
 
     async def setup_class(self) -> None:
         """Called once before running tests in the class."""
@@ -182,6 +270,8 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         self._consecutive_failures = 0
         self._epoch_history = []
         self._epoch_failures = []
+        self._process_mem_history = {}
+        self._process_handle_history = {}
         await super().setup_test()
 
     async def teardown_test(self) -> None:
@@ -361,6 +451,137 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         _extract(parsed)
         return stats
 
+    async def _sample_watched_daemons(self, epoch: int) -> None:
+        """Samples private memory and handle counts for watched daemons."""
+        try:
+            # Telemetry must never fail the soak.
+            ps_raw = await asyncio.to_thread(
+                self.dut.ffx.run_shell_cmd, "ps --units=B", timeout=30.0
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            _LOGGER.warning("Epoch %d: ps --units=B failed: %s", epoch, err)
+            return
+
+        processes = _parse_ps_processes(ps_raw)
+        summary_parts: list[str] = []
+        for daemon in _WATCHED_DAEMONS:
+            matches = [
+                (name, entries)
+                for name, entries in processes.items()
+                if daemon in name
+            ]
+            if not matches:
+                continue
+            aliases = _DAEMON_ALIASES.get(daemon, (daemon,))
+            preferred_names = {
+                variant
+                for alias in aliases
+                for variant in (alias, f"bin/{alias}", f"{alias}.cm")
+            }
+            preferred = [m for m in matches if m[0] in preferred_names]
+            chosen_list = preferred if preferred else matches
+            total_private = sum(
+                priv for _, entries in chosen_list for _, priv in entries
+            )
+            self._process_mem_history.setdefault(daemon, []).append(
+                (float(epoch), float(total_private))
+            )
+
+            handles_label = "skipped"
+            if daemon not in _SKIP_HANDLE_SAMPLING_DAEMONS:
+                # Starnix processes share a single Zircon HandleTable via
+                # zx_process_create_shared, so `handles <pid>` is neither
+                # adbd-specific nor additive across adbd PIDs.
+                pids = [
+                    (proc_name, pid)
+                    for proc_name, entries in chosen_list
+                    for pid, _ in entries
+                ]
+                try:
+                    # Telemetry must never fail the soak.
+                    acc = 0
+                    for _, pid in pids:
+                        h_raw = await asyncio.to_thread(
+                            self.dut.ffx.run_shell_cmd,
+                            f"handles {pid}",
+                            timeout=30.0,
+                        )
+                        acc += _parse_handles_total(h_raw)
+                    self._process_handle_history.setdefault(daemon, []).append(
+                        (float(epoch), float(acc))
+                    )
+                    handles_label = str(acc)
+                except Exception as err:  # pylint: disable=broad-except
+                    _LOGGER.warning(
+                        "Epoch %d: handles %s failed: %s",
+                        epoch,
+                        ",".join(f"{pid}({name})" for name, pid in pids),
+                        err,
+                    )
+                    handles_label = "err"
+
+            summary_parts.append(
+                f"{daemon}: priv={total_private / (1024 * 1024):.2f}MiB "
+                f"handles={handles_label}"
+            )
+
+        if summary_parts:
+            _LOGGER.info(
+                "Epoch %d daemon stats: %s", epoch, ", ".join(summary_parts)
+            )
+
+    def _check_daemon_leak_slopes(
+        self,
+        epoch: int,
+        epoch_duration_sec: float,
+        leak_warmup_epochs: int,
+        max_projected_24h_leak_bytes: int,
+        max_projected_24h_leak_handles: int,
+        min_leak_r2: float,
+        min_leak_pos_frac: float,
+    ) -> None:
+        """Checks post-warmup OLS slopes and fails on sustained leak."""
+        if epoch < leak_warmup_epochs + 4:
+            return
+        # Project using nominal epoch_duration_sec rather than actual
+        # wall-clock interval between samples.
+        epochs_per_day = 86400.0 / max(epoch_duration_sec, 1.0)
+        for daemon, points in self._process_mem_history.items():
+            post_warmup = [p for p in points if p[0] > leak_warmup_epochs]
+            if len(post_warmup) < 4:
+                continue
+            slope, r2, pos_frac = _compute_linear_slope(post_warmup)
+            projected_24h_bytes = slope * epochs_per_day
+            if (
+                projected_24h_bytes > max_projected_24h_leak_bytes
+                and r2 >= min_leak_r2
+                and pos_frac >= min_leak_pos_frac
+            ):
+                asserts.fail(
+                    f"Daemon '{daemon}' memory leak detected at epoch {epoch}: "
+                    f"slope={slope / (1024 * 1024):.3f} MiB/epoch, "
+                    f"projected_24h={projected_24h_bytes / (1024**3):.2f} GiB, "
+                    f"R^2={r2:.3f}, pos_frac={pos_frac:.2f}"
+                )
+
+        for daemon, points in self._process_handle_history.items():
+            post_warmup = [p for p in points if p[0] > leak_warmup_epochs]
+            if len(post_warmup) < 4:
+                continue
+            slope, r2, pos_frac = _compute_linear_slope(post_warmup)
+            projected_24h_handles = slope * epochs_per_day
+            if (
+                projected_24h_handles > max_projected_24h_leak_handles
+                and r2 >= min_leak_r2
+                and pos_frac >= min_leak_pos_frac
+            ):
+                asserts.fail(
+                    f"Daemon '{daemon}' handle leak detected at epoch {epoch}: "
+                    f"slope={slope:.2f} handles/epoch, "
+                    f"projected_24h={projected_24h_handles:.0f} handles, "
+                    f"R^2={r2:.3f}, pos_frac={pos_frac:.2f}"
+                )
+
     async def _perform_controlled_disconnect(
         self,
         disconnect_duration: float,
@@ -449,6 +670,36 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
         # (see b/585317021).
         max_dispatcher_request_rate_hz = float(
             self.user_params.get("max_dispatcher_request_rate_hz", 20000.0)
+        )
+        enable_process_leak_gate = bool(
+            self.user_params.get(
+                "enable_process_leak_gate", _DEFAULT_ENABLE_PROCESS_LEAK_GATE
+            )
+        )
+        leak_warmup_epochs = int(
+            self.user_params.get(
+                "leak_warmup_epochs", _DEFAULT_LEAK_WARMUP_EPOCHS
+            )
+        )
+        max_projected_24h_leak_bytes = int(
+            self.user_params.get(
+                "max_projected_24h_leak_bytes",
+                _DEFAULT_MAX_PROJECTED_24H_LEAK_BYTES,
+            )
+        )
+        max_projected_24h_leak_handles = int(
+            self.user_params.get(
+                "max_projected_24h_leak_handles",
+                _DEFAULT_MAX_PROJECTED_24H_LEAK_HANDLES,
+            )
+        )
+        min_leak_r2 = float(
+            self.user_params.get("min_leak_r2", _DEFAULT_MIN_LEAK_R2)
+        )
+        min_leak_pos_frac = float(
+            self.user_params.get(
+                "min_leak_pos_frac", _DEFAULT_MIN_LEAK_POS_FRAC
+            )
         )
 
         _FATAL_ERRORS = (errors.FuchsiaDeviceError,)
@@ -582,6 +833,21 @@ class UsbSoakTest(usb_lib.UsbPowerHubBaseTest):
                     total_adb_bytes,
                 )
 
+                if enable_process_leak_gate:
+                    await self._sample_watched_daemons(epoch)
+                    self._check_daemon_leak_slopes(
+                        epoch=epoch,
+                        epoch_duration_sec=epoch_duration_sec,
+                        leak_warmup_epochs=leak_warmup_epochs,
+                        max_projected_24h_leak_bytes=(
+                            max_projected_24h_leak_bytes
+                        ),
+                        max_projected_24h_leak_handles=(
+                            max_projected_24h_leak_handles
+                        ),
+                        min_leak_r2=min_leak_r2,
+                        min_leak_pos_frac=min_leak_pos_frac,
+                    )
                 self._epoch_history.append(
                     {
                         "epoch": epoch,

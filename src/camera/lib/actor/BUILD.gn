@@ -71,8 +71,4 @@ fuchsia_unittest_package("actor_base_unittest") {
   package_name = "actor_base_unittest-gn"
   component_name = "actor_base_unittest"
   deps = [ ":actor_base_unittest_bin" ]
-  visibility = [
-    ":*",
-    "//src/camera:*",
-  ]
 }

@@ -47,7 +47,7 @@ sdk_shared_library("vfs_internal") {
 
   # In the toolchain that matches Bazel's build configuration, use the
   # Bazel-built library. See //build/bazel/bazel_shared_library.gni.
-  bazel_target = ":vfs_internal_gn_outputs"
+  bazel_target = ":vfs_internal.gn_outputs"
 
   #  ________  _________  ________  ________
   # |\   ____\|\___   ___\\   __  \|\   __  \

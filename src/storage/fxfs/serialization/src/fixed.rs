@@ -13,6 +13,7 @@
 //! faster when values frequently have upper bits set (such as checksums, nanosecond timestamps, or
 //! hashes) or when bulk-copying fixed-size integer arrays.
 
+use crate::SerializedSizeBounds;
 use crate::error::{DeserializeError, SerializeError};
 use crate::reader::Reader;
 use crate::writer::Writer;
@@ -77,6 +78,11 @@ impl<T: Fixed, const N: usize> Fixed for [T; N] {
     fn inner_fingerprint() -> String {
         format!("[{};{N}]", T::inner_fingerprint())
     }
+}
+
+/// Returns the fixed serialized size bounds (`size_of::<T>()`) for a `with = "fixed"` field.
+pub const fn serialized_size_bounds<T: Fixed>() -> SerializedSizeBounds {
+    SerializedSizeBounds::fixed(std::mem::size_of::<T>())
 }
 
 /// Serializes `value` as fixed-width little-endian bytes (`size_of::<T>()` bytes with no length
@@ -151,6 +157,10 @@ mod tests {
         expected_bytes: &[u8],
         expected_fp: &str,
     ) {
+        assert_eq!(
+            serialized_size_bounds::<T>(),
+            SerializedSizeBounds::fixed(expected_bytes.len())
+        );
         let mut buf = Vec::new();
         serialize_into(&val, &mut buf).unwrap();
         assert_eq!(buf, expected_bytes);

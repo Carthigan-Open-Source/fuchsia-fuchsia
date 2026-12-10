@@ -23,6 +23,7 @@
 #include <fbl/ref_ptr.h>
 #include <safemath/checked_math.h>
 
+#include "src/storage/f2fs/layout.h"
 #include "src/storage/lib/vfs/cpp/fuchsia_vfs.h"
 #include "src/storage/lib/vfs/cpp/paged_vfs.h"
 
@@ -53,37 +54,12 @@ using FuchsiaDispatcher = async_dispatcher_t *;
 // Prefer using the appropriate vfs when the function is only used for one or the other.
 using PlatformVfs = fs::PagedVfs;
 
-#if BYTE_ORDER == BIG_ENDIAN
-inline uint16_t LeToCpu(uint16_t x) { return SWAP_16(x); }
-inline uint32_t LeToCpu(uint32_t x) { return SWAP_32(x); }
-inline uint64_t LeToCpu(uint64_t x) { return SWAP_64(x); }
-inline uint16_t CpuToLe(uint16_t x) { return SWAP_16(x); }
-inline uint32_t CpuToLe(uint32_t x) { return SWAP_32(x); }
-inline uint64_t CpuToLe(uint64_t x) { return SWAP_64(x); }
-#else
-inline uint16_t LeToCpu(uint16_t x) { return x; }
-inline uint32_t LeToCpu(uint32_t x) { return x; }
-inline uint64_t LeToCpu(uint64_t x) { return x; }
-inline uint16_t CpuToLe(uint16_t x) { return x; }
-inline uint32_t CpuToLe(uint32_t x) { return x; }
-inline uint64_t CpuToLe(uint64_t x) { return x; }
-#endif
-
 constexpr size_t kNumCheckpointHeaderBlocks = 2;
-constexpr uint32_t kBitsPerByte = 8;
-constexpr uint32_t kShiftForBitSize = 3;
 constexpr uint32_t kF2fsSuperMagic = 0xF2F52010;
 constexpr uint32_t kCrcPolyLe = 0xedb88320;
-constexpr size_t kWriteTimeOut = 60;   // in seconds
-constexpr uint32_t kBlockSize = 4096;  // F2fs block size in byte
+constexpr size_t kWriteTimeOut = 60;  // in seconds
 constexpr block_t kNullAddr = 0x0U;
 constexpr block_t kNewAddr = -1U;
-// For INODE and NODE manager
-constexpr int kXattrNodeOffset = -1;
-// store xattrs to one node block per
-// file keeping -1 as its node offset to
-// distinguish from index node blocks.
-constexpr int kLinkMax = 32000;  // maximum link count per file
 
 // For readahead
 constexpr block_t kMaxReadaheadSize = 128;

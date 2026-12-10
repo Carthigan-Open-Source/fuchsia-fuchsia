@@ -937,6 +937,19 @@ determined using the following scheme:
   )
   ```
 
+- `//build/bazel/config:bazel_default_configs_json` generates
+  `bazel_default_configs/{fuchsia,host}.json`, which contain the base default
+  GN config labels evaluated in non-variant toolchains.
+- During workspace generation, `workspace_utils.py` (via `bazel_build_flags.py`)
+  reads those files and generates `@fuchsia_build_info//default_build_flags/BUILD.bazel`
+  containing the toolchain instances.
+- Variant flags and executable link dependencies are exported via:
+  - `//build/config:default_variant_build_flags`: Appended to default flags to supply
+    build flags (such as Rust variant flags and LTO flags) for active variants.
+  - `//build/config:default_variant_executable_deps`: Supplies executable link
+    dependencies (e.g., sanitizer default-options libraries and heapdump's
+    `autobind`) for executable targets.
+
 - The `_generate_final_build_flags()` rule, implemented in `build_flags.bzl`,
   depends on it, as an *optional* `toolchains` value. If available, it
   computes the default list of build flags for the current `target_type`
@@ -1041,7 +1054,7 @@ with `LINT` checks to ensure consistency with the GN definitions, however
 tooling will be introduced later to make this process much easier (exact
 details not discussed in the current document).
 
-## Feature Flags
+## Variant Build Flags and Feature Flags
 
 - **`feature_flag()`** (`@fuchsia_rules_common//build_flags:feature_flag.bzl`):
   Declares a cycle-free build setting reflecting whether a toolchain feature

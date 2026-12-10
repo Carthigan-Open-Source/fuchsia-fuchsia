@@ -97,6 +97,5 @@ host_go_test(
     embed = [":symbolize_lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     test_data = [":testdata"],
-    visibility = ["//tools:__pkg__"],
     deps = ["//third_party/golibs:github.com/google/go-cmp/cmp"],
 )

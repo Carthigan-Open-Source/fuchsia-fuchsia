@@ -29,7 +29,7 @@ Include the necessary library dependencies in your `BUILD.gn` file:
   specific ICU4C headers:
 
   ```gn
-  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/wisdom/rust/client/BUILD.gn" region_tag="icu_library" adjust_indentation="auto" %}
+  {% includecode gerrit_repo="fuchsia/fuchsia" gerrit_path="examples/intl/wisdom/rust/client/BUILD.bazel" region_tag="icu_library" adjust_indentation="auto" %}
   ```
 
 ## Import ICU headers

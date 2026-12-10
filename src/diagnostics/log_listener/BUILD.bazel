@@ -21,7 +21,10 @@ package(default_applicable_licenses = ["//:license"])
 
 rustc_binary(
     name = "bin",
-    srcs = ["src/main.rs"],
+    srcs = [
+        "src/logcat.rs",
+        "src/main.rs",
+    ],
     binary_name = "log_listener",
     build_flags = ["//build/config/rust:bootfs"],
     edition = "2024",
@@ -38,12 +41,14 @@ rustc_binary(
         "//sdk/rust/zx",
         "//src/developer/lib/writer:lib",
         "//src/diagnostics/lib/log-command",
+        "//src/lib/diagnostics/data/rust",
         "//src/lib/fdomain/client:flex_fidl",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
         "//src/lib/fuchsia-runtime",
         "//third_party/rust_crates/vendor:anyhow",
         "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:chrono",
     ],
 )
 

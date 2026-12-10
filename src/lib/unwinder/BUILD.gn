@@ -86,6 +86,11 @@ static_library("headers") {
   } else if (is_linux) {
     public += [ "linux.h" ]
   }
+  visibility = [
+    ":*",
+    "//src/developer/debug/debug_agent:*",
+    "//src/developer/debug/zxdb/client:*",
+  ]
   public_deps = [ "//sdk/lib/fit" ]
 }
 

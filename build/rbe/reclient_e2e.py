@@ -69,10 +69,16 @@ def _print_error(message: str) -> None:
 def _build_reproxy_env(
     base_env: Mapping[str, str],
     profile: rbe_profile.RbeProfile,
+    *,
+    fuchsia_dir: pathlib.Path,
 ) -> dict[str, str]:
+    cleaned = rbe_profile.strip_env(base_env)
     merged = {
-        k: v for k, v in base_env.items() if k not in _UNSET_ENV_VARS
-    } | profile.to_env_dict()
+        k: v for k, v in cleaned.items() if k not in _UNSET_ENV_VARS
+    } | profile.to_env_dict(fuchsia_dir=fuchsia_dir)
+    if profile.auth_type == auth_env.AuthType.NONE.value:
+        merged[auth_env.ENV_RBE_AUTH_TYPE] = auth_env.AuthType.NONE.value
+        merged.pop(auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, None)
     merged["FX_REMOTE_BUILD_METRICS"] = "0"
     return merged
 
@@ -213,13 +219,21 @@ def run_reclient_e2e(
             worker's working directory mismatched `profile.remote_exec_root`.
         ReclientE2eError: If remote execution or re-authentication failed.
     """
-    print(
-        "Testing a small remote-enabled reclient remote action end-to-end.\n"
-        "If the first attempt fails, follow the authentication prompts.\n"
-        "It will retry twice before reporting failure."
-    )
     profile = rbe_profile.load(fuchsia_dir, env)
     active_env: dict[str, str] = dict(env)
+    auth_disabled = profile.auth_type == auth_env.AuthType.NONE.value
+    max_attempts = 1 if auth_disabled else _MAX_ATTEMPTS
+
+    if auth_disabled:
+        print(
+            "Testing a small remote-enabled reclient remote action end-to-end."
+        )
+    else:
+        print(
+            "Testing a small remote-enabled reclient remote action end-to-end.\n"
+            "If the first attempt fails, follow the authentication prompts.\n"
+            "It will retry twice before reporting failure."
+        )
 
     reproxy_wrap = str(fuchsia_dir / _REPROXY_WRAP_RELPATH)
     wrap_prefix: tuple[str, ...] = (
@@ -243,12 +257,14 @@ def run_reclient_e2e(
         # Coerce the working directory to match the exec-root (fuchsia_dir), so
         # the remote environment does not try to run in a nonexistent subdir
         # (b/376105913).
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
+        for attempt in range(1, max_attempts + 1):
             print(
-                f"\n=== Attempt {attempt}/{_MAX_ATTEMPTS} ====================="
+                f"\n=== Attempt {attempt}/{max_attempts} ====================="
             )
             probe_output.unlink(missing_ok=True)
-            reproxy_env = _build_reproxy_env(active_env, profile)
+            reproxy_env = _build_reproxy_env(
+                active_env, profile, fuchsia_dir=fuchsia_dir
+            )
             completed = subprocess.run(
                 probe_cmd,
                 cwd=fuchsia_dir,
@@ -265,7 +281,7 @@ def run_reclient_e2e(
                     )
                 )
                 return probes
-            if attempt < _MAX_ATTEMPTS:
+            if attempt < max_attempts and not auth_disabled:
                 _refresh_auth(
                     fuchsia_dir,
                     active_env,
@@ -273,8 +289,12 @@ def run_reclient_e2e(
                     gcloud_args=gcloud_args,
                 )
 
+    if auth_disabled:
+        raise ReclientE2eError(
+            f"Failed to execute reclient RBE probe against '{profile.rbe_service}'!"
+        )
     raise ReclientE2eError(
-        f"Failed to use reclient RBE after {_MAX_ATTEMPTS} attempts! "
+        f"Failed to use reclient RBE after {max_attempts} attempts! "
         "Please contact fuchsia-build-team@ !"
     )
 

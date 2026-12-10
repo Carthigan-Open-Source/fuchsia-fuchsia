@@ -1210,18 +1210,18 @@ func TestSelectVariantFeatures(t *testing.T) {
 		wantGN string
 	}{
 		{
-			name: "pure tag variant features true false and shorthands",
+			name: "pure tag variant features true and false",
 			bazel: `load("@rules_cc//cc:defs.bzl", "cc_library")
 
 cc_library(
 	name = "variant_tags",
 	deps = select({
-		"//build/bazel/config/variant_features/instrumented:true": [":inst_true"],
-		"//build/bazel/config/variant_features/instrumented:false": [":inst_false"],
+		"//build/bazel/config/variant_features:instrumented_true": [":inst_true"],
+		"//build/bazel/config/variant_features:instrumented_false": [":inst_false"],
 		"//conditions:default": [],
 	}) + select({
-		"//build/bazel/config/variant_features/hwasan": [":hwasan_pkg"],
-		"//build/bazel/config/variant_features/ubsan:ubsan": [":ubsan_alias"],
+		"//build/bazel/config/variant_features:hwasan_true": [":hwasan_pkg"],
+		"//build/bazel/config/variant_features:ubsan_true": [":ubsan_alias"],
 		"//conditions:default": [],
 	}),
 )`,
@@ -1254,8 +1254,8 @@ cc_library(
 cc_library(
 	name = "asan_select",
 	deps = select({
-		"//build/bazel/config/variant_features/asan:true": [":asan_only"],
-		"//build/bazel/config/variant_features/asan:false": [":not_asan"],
+		"//build/bazel/config/variant_features:asan_true": [":asan_only"],
+		"//build/bazel/config/variant_features:asan_false": [":not_asan"],
 		"//conditions:default": [],
 	}),
 )`,
@@ -1281,10 +1281,10 @@ cc_library(
 cc_library(
 	name = "config_features",
 	deps = select({
-		"//build/bazel/config/variant_features/thinlto:true": [":thinlto"],
-		"//build/bazel/config/variant_features/coverage:true": [":cov"],
-		"//build/bazel/config/variant_features/coverage-rust:true": [":cov_rust"],
-		"//build/bazel/config/variant_features/profile-rust:true": [":prof_rust"],
+		"//build/bazel/config/variant_features:thinlto_true": [":thinlto"],
+		"//build/bazel/config/variant_features:coverage_true": [":cov"],
+		"//build/bazel/config/variant_features:coverage-rust_true": [":cov_rust"],
+		"//build/bazel/config/variant_features:profile-rust_true": [":prof_rust"],
 		"//conditions:default": [],
 	}),
 )`,

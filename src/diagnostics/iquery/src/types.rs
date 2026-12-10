@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use safe_string::TermSafe;
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -110,7 +111,7 @@ impl std::iter::FromIterator<String> for FuzzyMatchErrorWrapper {
 impl std::fmt::Display for FuzzyMatchErrorWrapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         for component in &self.0 {
-            writeln!(f, "{component}")?;
+            writeln!(f, "{}", TermSafe::from_str_escaped(component))?;
         }
 
         Ok(())

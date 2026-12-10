@@ -20,12 +20,6 @@ skill distills the [.bzl files style guide][bazel-bzl] and complements
 [fuchsia-bazel-rules-and-macros-guidelines](/build/bazel/rules/.agents/skills/fuchsia-bazel-rules-and-macros-guidelines/SKILL.md)
 (defining rules, macros, providers, and functions).
 
-> [!IMPORTANT]
-> **`vendor/google/` new-files-only scope (temporary):** For files under
-> `vendor/google/`, apply these guidelines only to **new** `*.bzl` files. Do
-> **not** flag or enforce these conventions when editing pre-existing
-> `vendor/google/` files.
-
 - Files under `//build/bazel_sdk/` follow separate SDK conventions covered by
   [fuchsia-bazel-sdk-guidelines](/build/bazel_sdk/.agents/skills/fuchsia-bazel-sdk-guidelines/SKILL.md).
 

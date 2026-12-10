@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//build/testing/formal_verification:rust_lean_verification_test.bzl",
+    "rust_lean_verification_test",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+rust_lean_verification_test(
+    name = "region_bookkeeper_verification_test",
+    timeout = "moderate",
+    assumptions_lean = "spec/Assumptions.lean",
+    contract_lean = "spec/Contract.lean",
+    contract_lean_target = "RegionBookkeeperContract",
+    crate_name = "sysmem_region_bookkeeper_core",
+    crate_srcs = [
+        "//src/sysmem/server/rust/region_bookkeeper:core/src/lib.rs",
+    ],
+    lakefile = "lakefile.lean",
+    proof_lean = [
+        "proof/Proof.lean",
+    ],
+    spec_lean = "spec/Spec.lean",
+    timeout_secs = None,
+    visibility = ["//src/sysmem:__subpackages__"],
+)

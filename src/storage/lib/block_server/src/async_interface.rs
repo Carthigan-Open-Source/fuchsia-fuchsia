@@ -15,6 +15,7 @@ use fidl_fuchsia_storage_block as fblock;
 use fidl_fuchsia_storage_block::DeviceFlag;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
+use futures::channel::oneshot;
 use futures::future::{Fuse, FusedFuture, join};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt, select_biased};
@@ -93,17 +94,23 @@ pub trait Interface: Send + Sync + Unpin + 'static {
                 .max(page_size().into()),
             buffer_source,
         ));
-        let scope = fasync::Scope::new();
-        let service: Arc<dyn BlockService> = Arc::new(AsyncBlockService::new_with_allocator(
+        let read_scope = fasync::Scope::new();
+        let (service, service_dropped) = AsyncBlockService::new_with_allocator(
             session_manager.interface.clone(),
             block_size,
             allocator,
-            scope.to_handle(),
-        ));
-        let interface = session_manager.interface.clone();
+            read_scope.to_handle(),
+        )
+        .with_drop_signal();
+        let service = Arc::new(service);
+        // Capture `service` (rather than `session_manager.interface` directly) so every `Arc<I>`
+        // held inside `serve_mapper_session` (including `handler` clones captured by child
+        // sessions) is gated by `AsyncBlockService`'s refcount and guaranteed to drop before
+        // `service_dropped` resolves.
+        let service_for_handler = service.clone();
         let session_fut = serve_mapper_session(
             Arc::new(move |mapping_vmo: &zx::Vmo, dq: zx::Vmo| {
-                interface.on_open_mapper_session(mapping_vmo, dq)
+                service_for_handler.interface().on_open_mapper_session(mapping_vmo, dq)
             }),
             service,
             session,
@@ -112,9 +119,10 @@ pub trait Interface: Send + Sync + Unpin + 'static {
             delivery_queue,
         )?;
         Ok(async move {
-            // Hold an active guard on the session scope so cancelling it does not drop `scope`
-            // (which would abort in-flight reads bypassing their active guards) before
-            // `scope.cancel().await` and `on_detach_vmo` complete.
+            // Hold an active guard on the caller's scope so cancelling it does not drop
+            // `read_scope` (which would abort in-flight reads bypassing their active guards) or
+            // leave detached worker threads holding `interface` after `read_scope.cancel().await`
+            // and `on_detach_vmo` complete.
             let Some(guard) = fasync::Scope::current().active_guard() else {
                 return Ok(());
             };
@@ -122,11 +130,36 @@ pub trait Interface: Send + Sync + Unpin + 'static {
             scopeguard::defer! {
                 session_manager.interface.on_detach_vmo(&vmo);
             }
-            let res = futures::select! {
-                res = session_fut.fuse() => res,
+            // Poll `guard.on_cancel()` first so if the outer scope is already cancelled (e.g.
+            // during `on_attach_vmo`), `session_fut` is never polled and never spawns detached
+            // worker threads.
+            //
+            // IMPORTANT: `session_fut` is moved into `select_biased!` and dropped when it returns,
+            // releasing `service`, `service_for_handler`, the worker thread guards (signaling
+            // detached threads to exit), and any child-session tasks. Do not hoist `session_fut`
+            // above `select_biased!`, or `service` will stay alive and deadlock
+            // `service_dropped.await`.
+            let res = select_biased! {
                 _ = guard.on_cancel().fuse() => Ok(()),
+                res = session_fut.fuse() => res,
             };
-            scope.cancel().await;
+            // Cooperatively cancel in-flight `Interface::read` tasks (respecting any active guards
+            // they hold while using `vmo`) and close `read_scope` *before* awaiting
+            // `service_dropped`: stalled reads can hold `BufferAllocator` buffers or `Arc<Files>`
+            // (metadata read callbacks) that keep detached threads or `AsyncBlockService` alive,
+            // so awaiting `service_dropped` first would deadlock.
+            read_scope.cancel().await;
+            // Wait for all detached parent and child worker threads to drop the last
+            // `Arc<AsyncBlockService>` before returning. If we didn't wait here:
+            // - A detached thread could still hold `Arc<I>` after `scope.cancel().await` returns.
+            //   If `I` owns executor-bound resources (e.g. a forwarding `fasync::Channel` or FIDL
+            //   proxy) and the caller shuts down a `LocalExecutor` right after cancelling,
+            //   dropping `Arc<I>` from the detached thread panics ("receivers must not outlive
+            //   their executor"). Callers also rely on `Interface` being released before teardown
+            //   returns.
+            // - Detached threads could still hold `allocator` / `OwnedBuffer`s backed by `vmo`
+            //   after `on_detach_vmo(&vmo)` runs.
+            service_dropped.await;
             res
         })
     }
@@ -921,6 +954,10 @@ pub struct AsyncBlockService<I: Interface + ?Sized> {
     block_size: u32,
     max_transfer_bytes: usize,
     scope: fasync::ScopeHandle,
+    // Must remain the last field (Rust drops struct fields in declaration order) so `interface`
+    // (which may own executor-bound async channels) and `allocator` are dropped before
+    // `with_drop_signal` wakes any teardown waiter.
+    _drop_signal: Option<oneshot::Sender<()>>,
 }
 
 impl<I: Interface + ?Sized> AsyncBlockService<I> {
@@ -958,7 +995,16 @@ impl<I: Interface + ?Sized> AsyncBlockService<I> {
                 )
             })
             .unwrap_or(MAX_READ_BUFFER_SIZE);
-        Self { interface, allocator, block_size, max_transfer_bytes, scope }
+        Self { interface, allocator, block_size, max_transfer_bytes, scope, _drop_signal: None }
+    }
+
+    /// Returns `self` paired with a future that resolves once `self` is dropped (after
+    /// `interface` and `allocator` have already been dropped).
+    fn with_drop_signal(mut self) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let (tx, rx) = oneshot::channel();
+        self._drop_signal = Some(tx);
+        // Dropping `tx` without sending closes the channel (`Err(Canceled)`), waking `rx`.
+        (self, rx.map(|_| ()))
     }
 
     pub fn interface(&self) -> &Arc<I> {
@@ -1040,10 +1086,13 @@ impl Drop for OnComplete {
 mod tests {
     use super::*;
     use crate::BlockServer;
+    use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fuchsia_async as fasync;
-    use mapping::Extents;
     use mapping::reader::read_aligned_range;
+    use mapping::{Extent, Extents, MappingCommand, PENDING_COMMANDS_CAPACITY, RawMappingCommand};
+    use std::future::pending;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use vmo_fifo::{Alignment, SyncSender};
 
     struct FakeInterface {
         data: Vec<u8>,
@@ -1430,5 +1479,391 @@ mod tests {
 
         root_session_proxy.close().await.unwrap().expect("Close parent session failed");
         child_session_proxy.on_closed().await.unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_async_interface_mapper_defers_reads_until_on_attach_vmo_completes() {
+        use std::collections::HashSet;
+
+        struct DelayedAttachInterface {
+            attached_vmos: Mutex<HashSet<usize>>,
+            attach_started: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+            attach_release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+            read_completed: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        }
+
+        impl Interface for DelayedAttachInterface {
+            async fn on_attach_vmo(&self, vmo: &zx::Vmo) -> Result<(), zx::Status> {
+                if let Some(tx) = self.attach_started.lock().take() {
+                    let _ = tx.send(());
+                }
+                let rx = self.attach_release.lock().take();
+                if let Some(rx) = rx {
+                    let _ = rx.await;
+                }
+                self.attached_vmos.lock().insert(std::ptr::from_ref(vmo) as usize);
+                Ok(())
+            }
+
+            fn on_detach_vmo(&self, vmo: &zx::Vmo) {
+                self.attached_vmos.lock().remove(&(std::ptr::from_ref(vmo) as usize));
+            }
+
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Block(crate::BlockInfo {
+                    block_count: 16,
+                    max_transfer_blocks: None,
+                    device_flags: fblock::DeviceFlag::empty(),
+                }))
+            }
+
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                assert!(
+                    self.attached_vmos
+                        .lock()
+                        .contains(&(std::ptr::from_ref(vmo.as_ref()) as usize)),
+                    "read called before on_attach_vmo completed"
+                );
+                if let Some(tx) = self.read_completed.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            }
+
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+        }
+
+        let (attach_started_tx, attach_started_rx) = futures::channel::oneshot::channel();
+        let (attach_release_tx, attach_release_rx) = futures::channel::oneshot::channel();
+        let (read_completed_tx, read_completed_rx) = futures::channel::oneshot::channel();
+        let interface = Arc::new(DelayedAttachInterface {
+            attached_vmos: Mutex::new(HashSet::new()),
+            attach_started: Mutex::new(Some(attach_started_tx)),
+            attach_release: Mutex::new(Some(attach_release_rx)),
+            read_completed: Mutex::new(Some(read_completed_tx)),
+        });
+        let block_server = BlockServer::new(512, interface);
+
+        let (mapper_proxy, mapper_stream) =
+            fidl::endpoints::create_proxy_and_stream::<fblock::MapperMarker>();
+        let scope = fasync::Scope::new();
+        scope.spawn(async move {
+            let _ = block_server.handle_mapper_requests(mapper_stream).await;
+        });
+
+        // Pre-populate a `Mappings` command with a metadata extent so `MapperVmoThread` issues a
+        // `BlockService::read_blocks` call as soon as it starts.
+        let mapping_vmo = zx::Vmo::create(65536).unwrap();
+        let data_extents =
+            mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(0))], 0).unwrap();
+        let meta_extents =
+            mapping::Extents::try_new([mapping::Extent::new(0..4096, Some(4096))], 0).unwrap();
+        let encoded: Vec<u64> = mapping::Extents::encode_extents(&data_extents)
+            .chain(mapping::Extents::encode_extents(&meta_extents))
+            .collect();
+        let mut payload_bytes = Vec::new();
+        for w in &encoded {
+            payload_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut sender = vmo_fifo::SyncSender::<mapping::RawMappingCommand>::new(
+            mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+            vmo_fifo::Alignment::SIZE_8B,
+            mapping::PENDING_COMMANDS_CAPACITY,
+        )
+        .unwrap();
+        let mut payload_buf = sender.reserve_payload(payload_bytes.len()).unwrap();
+        payload_buf.data().copy_from_slice(&payload_bytes);
+        let cmd = mapping::RawMappingCommand {
+            opcode: mapping::MAPPINGS_COMMAND,
+            offset: payload_buf.offset(),
+            key: 1,
+            stored_size: 4096,
+            uncompressed_size: 4096,
+            device_offset: 0,
+            metadata_count: 1,
+            extent_count: 1,
+        };
+        payload_buf.commit(cmd).unwrap();
+
+        let (session_proxy, session_server) =
+            fidl::endpoints::create_proxy::<fblock::MapperSessionMarker>();
+        mapper_proxy.open_session(session_server, mapping_vmo, None, None).await.unwrap().unwrap();
+
+        // Wait until `on_attach_vmo` has started and give any prematurely spawned worker thread
+        // time to trigger a read before releasing `on_attach_vmo`.
+        attach_started_rx.await.unwrap();
+        fasync::Timer::new(std::time::Duration::from_millis(50)).await;
+        attach_release_tx.send(()).unwrap();
+
+        // Once `on_attach_vmo` completes, the deferred worker thread should start and perform the
+        // metadata read against the attached VMO.
+        read_completed_rx.await.unwrap();
+        session_proxy.close().await.unwrap().unwrap();
+        drop(mapper_proxy);
+        scope.cancel().await;
+    }
+
+    #[fuchsia::test]
+    fn test_async_interface_mapper_cancel_drops_interface_before_executor_exit() {
+        // Mirrors a forwarding `async_interface::Interface` (such as a partition driver holding a
+        // FIDL proxy / async channel to its backing block device): cancelling the server's scope
+        // while a mapper session is open must release `Arc<I>` (and any `fuchsia_async` receivers
+        // it owns) before `scope.cancel().await` returns and the executor exits.
+        struct ChannelBackedInterface {
+            _backing_channel: fasync::Channel,
+        }
+
+        impl Interface for ChannelBackedInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Block(crate::BlockInfo {
+                    block_count: 16,
+                    max_transfer_blocks: None,
+                    device_flags: fblock::DeviceFlag::empty(),
+                }))
+            }
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+        }
+
+        // Exercise cancelling both before and after the session loop has spawned its detached
+        // worker threads, and with proxies still open vs. dropped just before cancel (repeating
+        // 10x to catch teardown timing races).
+        for (issue_create_vmo, drop_proxies_before_cancel) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            for _ in 0..10 {
+                let mut executor = fasync::LocalExecutor::default();
+                executor.run_singlethreaded(async {
+                    let (c1, _c2) = zx::Channel::create();
+                    let interface = Arc::new(ChannelBackedInterface {
+                        _backing_channel: fasync::Channel::from_channel(c1),
+                    });
+                    let block_server = BlockServer::new(512, interface);
+
+                    let (mapper_proxy, mapper_stream) =
+                        create_proxy_and_stream::<fblock::MapperMarker>();
+                    let scope = fasync::Scope::new();
+                    scope.spawn(async move {
+                        let _ = block_server.handle_mapper_requests(mapper_stream).await;
+                    });
+
+                    let (session_proxy, session_server) =
+                        create_proxy::<fblock::MapperSessionMarker>();
+                    let mapping_vmo = zx::Vmo::create(65536).unwrap();
+                    mapper_proxy
+                        .open_session(session_server, mapping_vmo, None, None)
+                        .await
+                        .unwrap()
+                        .unwrap();
+
+                    if issue_create_vmo {
+                        let _ = session_proxy
+                            .create_vmo(4096, fblock::CreateVmoOptions::empty())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                    }
+                    if drop_proxies_before_cancel {
+                        drop(session_proxy);
+                        drop(mapper_proxy);
+                    }
+
+                    scope.cancel().await;
+                });
+                // `LocalExecutor` drops here; if any detached thread still holds `interface` (and
+                // its `fasync::Channel`), this panics with "receivers must not outlive their
+                // executor".
+            }
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_async_interface_mapper_cancel_aborts_stalled_read_before_waiting_for_threads() {
+        // Cancelling the server's scope while a metadata `Interface::read` future is stalled
+        // (whose completion callback retains `Arc<Files>` -> `Arc<AsyncBlockService>`) must abort
+        // the read *before* waiting for `AsyncBlockService` to drop; reversing those two steps
+        // would deadlock, and skipping the wait would panic when `LocalExecutor` drops while a
+        // detached worker thread still holds `_backing_channel`.
+        struct StalledReadInterface {
+            _backing_channel: fasync::Channel,
+            read_started: Mutex<Option<oneshot::Sender<()>>>,
+        }
+
+        impl Interface for StalledReadInterface {
+            fn get_info(&self) -> Cow<'_, DeviceInfo> {
+                Cow::Owned(DeviceInfo::Block(crate::BlockInfo {
+                    block_count: 16,
+                    max_transfer_blocks: None,
+                    device_flags: fblock::DeviceFlag::empty(),
+                }))
+            }
+            async fn read(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: ReadOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                if let Some(tx) = self.read_started.lock().take() {
+                    let _ = tx.send(());
+                }
+                pending().await
+            }
+            async fn write(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _vmo: &Arc<zx::Vmo>,
+                _vmo_offset: u64,
+                _opts: WriteOptions,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn flush(&self, _trace_flow_id: TraceFlowId) -> Result<(), zx::Status> {
+                Ok(())
+            }
+            async fn trim(
+                &self,
+                _device_block_offset: u64,
+                _block_count: u32,
+                _trace_flow_id: TraceFlowId,
+            ) -> Result<(), zx::Status> {
+                Ok(())
+            }
+        }
+
+        let mut executor = fasync::LocalExecutor::default();
+        executor.run_singlethreaded(async {
+            let (c1, _c2) = zx::Channel::create();
+            let (read_started_tx, read_started_rx) = oneshot::channel();
+            let interface = Arc::new(StalledReadInterface {
+                _backing_channel: fasync::Channel::from_channel(c1),
+                read_started: Mutex::new(Some(read_started_tx)),
+            });
+            let block_server = BlockServer::new(512, interface);
+
+            let (mapper_proxy, mapper_stream) = create_proxy_and_stream::<fblock::MapperMarker>();
+            let scope = fasync::Scope::new();
+            scope.spawn(async move {
+                let _ = block_server.handle_mapper_requests(mapper_stream).await;
+            });
+
+            let mapping_vmo = zx::Vmo::create(65536).unwrap();
+            let mut sender = SyncSender::<RawMappingCommand>::new(
+                mapping_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                Alignment::SIZE_8B,
+                PENDING_COMMANDS_CAPACITY,
+            )
+            .unwrap();
+            let (session_proxy, session_server) = create_proxy::<fblock::MapperSessionMarker>();
+            mapper_proxy
+                .open_session(session_server, mapping_vmo, None, None)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let (key, _paged_vmo) = session_proxy
+                .create_vmo(4096, fblock::CreateVmoOptions::empty())
+                .await
+                .unwrap()
+                .unwrap();
+            // Submit a `Mappings` command with `metadata_count: 1` so `MapperVmoThread` starts an
+            // async metadata read whose `on_complete` closure retains `Arc<Files>` (and therefore
+            // `Arc<AsyncBlockService>`).
+            let data_extents =
+                Extents::try_new([Extent::try_new(0..4096, Some(0)).unwrap()], 0).unwrap();
+            let meta_extents =
+                Extents::try_new([Extent::try_new(0..4096, Some(4096)).unwrap()], 0).unwrap();
+            let encoded: Vec<u64> = Extents::encode_extents(&data_extents)
+                .chain(Extents::encode_extents(&meta_extents))
+                .collect();
+            let mut payload =
+                sender.reserve_payload(encoded.len() * std::mem::size_of::<u64>()).unwrap();
+            for (mut chunk, val) in payload.data().chunks_mut(8).zip(encoded.iter()) {
+                chunk.copy_from_slice(&val.to_le_bytes());
+            }
+            let cmd = MappingCommand::Mappings {
+                key,
+                offset: payload.offset() as u32,
+                stored_size: 4096,
+                uncompressed_size: 4096,
+                device_offset: 0,
+                metadata_count: 1,
+                extent_count: 1,
+                encrypted: false,
+            };
+            payload.commit(cmd.into()).unwrap();
+
+            read_started_rx.await.unwrap();
+
+            scope.cancel().await;
+            drop(session_proxy);
+            drop(mapper_proxy);
+        });
     }
 }

@@ -2,11 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::fuchsia::file::FxFile;
 use crate::fuchsia::node::{FxNode, OpenedNode};
-use crate::fuchsia::pager::PagerBacked;
 use crate::fuchsia::volume::FxVolume;
-use anyhow::{Context as _, Error, anyhow, ensure};
+use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
 use fuchsia_async as fasync;
 use futures::future::{self, BoxFuture, join_all};
@@ -289,7 +287,7 @@ impl FileVolume {
         Self { volume }
     }
 
-    async fn open(&self, id: u64) -> Result<OpenedNode<FxFile>, Error> {
+    async fn open(&self, id: u64) -> Result<OpenedNode<dyn FxNode>, Error> {
         self.volume.open_file_by_id(id).await
     }
 
@@ -315,7 +313,7 @@ impl FileVolume {
         &self,
         handle: Box<dyn ReadObjectHandle>,
         sender: &async_channel::Sender<Request>,
-        local_cache: &mut BTreeMap<u64, Option<OpenedNode<FxFile>>>,
+        local_cache: &mut BTreeMap<u64, Option<OpenedNode<dyn FxNode>>>,
     ) -> Result<(), Error> {
         let mut io_buf = handle.allocate_buffer(IO_SIZE).await;
         let block_size = handle.block_size().get() as usize;
@@ -476,11 +474,8 @@ impl RecorderImpl {
 
 impl Recorder for RecorderImpl {
     fn record(&mut self, node: Arc<dyn FxNode>, offset: u64) -> Result<(), Error> {
-        let file = node
-            .into_any()
-            .downcast::<FxFile>()
-            .map_err(|_| anyhow!("Cannot record non-file entry"))?;
-        self.buffer.push(FileMessage { id: file.object_id(), offset });
+        ensure!(node.backing_vmo().is_some(), "Cannot record non-file entry");
+        self.buffer.push(FileMessage { id: node.object_id(), offset });
         if self.buffer.len() >= MESSAGE_CHUNK_SIZE {
             // try_send to avoid async await, we use an unbounded channel anyways so any failure
             // here should only be if the channel is closed, which is permanent anyways.
@@ -509,7 +504,7 @@ impl Drop for RecorderImpl {
 }
 
 struct Request {
-    file: Arc<FxFile>,
+    file: Arc<dyn FxNode>,
     offset: u64,
 }
 
@@ -552,7 +547,7 @@ impl ReplayState {
                             // Hold the items in cache until replay is stopped. Optional as None
                             // indicates that the file could not be opened, and we want to cache that
                             // failure.
-                            let mut local_cache: BTreeMap<u64, Option<OpenedNode<FxFile>>> =
+                            let mut local_cache: BTreeMap<u64, Option<OpenedNode<dyn FxNode>>> =
                                 BTreeMap::new();
 
                             let volume_id = volume.id();
@@ -592,9 +587,11 @@ impl ReplayState {
     fn page_in_thread(queue: async_channel::Receiver<Request>) {
         let page_size = page_size().get();
         while let Ok(request) = queue.recv_blocking() {
-            let res = request.file.vmo().op_range(zx::VmoOp::PREFETCH, request.offset, page_size);
-            if let Err(e) = res {
-                warn!("Failed to prefetch page: {:?}", e);
+            if let Some(vmo) = request.file.backing_vmo() {
+                let res = vmo.op_range(zx::VmoOp::PREFETCH, request.offset, page_size);
+                if let Err(e) = res {
+                    warn!("Failed to prefetch page: {:?}", e);
+                }
             }
             // If the volume is shutdown, the sender will be dropped.
             if queue.sender_count() == 0 {
@@ -1077,7 +1074,7 @@ mod tests {
 
         assert_eq!(get_test_profile_contents(volume).await.len(), BLOCK_SIZE * 2);
 
-        let mut local_cache: BTreeMap<u64, Option<OpenedNode<FxFile>>> = BTreeMap::new();
+        let mut local_cache: BTreeMap<u64, Option<OpenedNode<dyn FxNode>>> = BTreeMap::new();
         let (sender, receiver) = async_channel::unbounded::<Request>();
 
         let volume = fixture.volume().volume().clone();
@@ -1126,7 +1123,7 @@ mod tests {
             state.wait_for_recording_to_finish().await;
             assert_eq!(get_test_profile_contents(volume).await.len(), IO_SIZE + BLOCK_SIZE);
 
-            let mut local_cache: BTreeMap<u64, Option<OpenedNode<FxFile>>> = BTreeMap::new();
+            let mut local_cache: BTreeMap<u64, Option<OpenedNode<dyn FxNode>>> = BTreeMap::new();
             let (sender, receiver) = async_channel::unbounded::<Request>();
 
             let volume = volume.clone();

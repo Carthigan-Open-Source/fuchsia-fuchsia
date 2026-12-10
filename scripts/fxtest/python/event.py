@@ -12,17 +12,21 @@ server, or any other operation that is desired.
 """
 
 import asyncio
+import dataclasses
 import datetime
 import enum
+import math
 import os
+import string
 import time
 import typing
-from dataclasses import dataclass, fields
+from collections.abc import AsyncIterator, Mapping, Sequence, Set
+from typing import Any, Callable, Self
 
+import dataparse
 import environment
 import selection_types
 import tests_json_file
-from dataparse import dataparse
 
 # Events may have a unique Id, represented as a monotonically increasing integer.
 Id = typing.NewType("Id", int)
@@ -31,8 +35,8 @@ Id = typing.NewType("Id", int)
 GLOBAL_RUN_ID: Id = Id(0)
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class FileParsingPayload:
     """Payload for a file parsing event."""
 
@@ -43,6 +47,7 @@ class FileParsingPayload:
     path: str
 
 
+@enum.unique
 class MessageLevel(enum.Enum):
     """Valid user message types.
 
@@ -60,8 +65,8 @@ class MessageLevel(enum.Enum):
     VERBATIM = "VERBATIM"
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class Message:
     """Display this value to a user."""
 
@@ -70,12 +75,12 @@ class Message:
 
     # The level of the message to display. Different levels of messages
     # may have different styling applied.
-    # See above for levels.
+    # See MessageLevel before this class for levels.
     level: MessageLevel
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class TestsJsonFilePayload:
     """The result of loading a tests.json file."""
 
@@ -88,8 +93,8 @@ class TestsJsonFilePayload:
     file_path: str
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class ProgramExecutionPayload:
     """Details about a program execution."""
 
@@ -127,6 +132,7 @@ class ProgramExecutionPayload:
         )
 
 
+@enum.unique
 class ProgramOutputStream(enum.Enum):
     """Details about the source of program output."""
 
@@ -137,8 +143,8 @@ class ProgramOutputStream(enum.Enum):
     STDERR = "STDERR"
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class ProgramOutputPayload:
     """Payload for output bytes from a program."""
 
@@ -153,8 +159,8 @@ class ProgramOutputPayload:
     print_verbatim: bool = False
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class ProgramTerminationPayload:
     """Payload for a program terminating."""
 
@@ -163,8 +169,8 @@ class ProgramTerminationPayload:
     return_code: int
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class TestSelectionPayload:
     """Payload for test selection events.
 
@@ -185,8 +191,8 @@ class TestSelectionPayload:
     fuzzy_distance_threshold: int
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class EventGroupPayload:
     """Represents a group of events that may have their own children."""
 
@@ -207,7 +213,7 @@ class TestGroupPayload(EventGroupPayload):
     They are stored separately to support more detailed output to users.
     """
 
-    def __init__(self, tests_to_run: int):
+    def __init__(self, tests_to_run: int) -> None:
         """Initialize a new test group.
 
         Args:
@@ -220,16 +226,20 @@ class TestGroupPayload(EventGroupPayload):
         )
 
     @classmethod
-    def from_dict(cls, dict: dict[str, typing.Any]) -> typing.Self:
-        s: EventGroupPayload = super().from_dict(dict)  # type:ignore
-        ret: typing.Self = cls(0)
-        ret.name = s.name
-        ret.queued_events = s.queued_events
-        return ret
+    def from_dict(cls, input_dict: Mapping[str, Any]) -> Self:
+        base_parser: Callable[[Mapping[str, Any]], EventGroupPayload] = getattr(
+            EventGroupPayload, "from_dict"
+        )
+        base_group = base_parser(input_dict)
+        group = cls(0)
+        group.name = base_group.name
+        group.queued_events = base_group.queued_events
+        group.hide_children = base_group.hide_children
+        return group
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class TestSuiteStartedPayload:
     """A test suite started."""
 
@@ -243,6 +253,7 @@ class TestSuiteStartedPayload:
     is_host: bool | None = False
 
 
+@enum.unique
 class TestSuiteStatus(enum.Enum):
     """Result status for a test suite's execution."""
 
@@ -266,20 +277,20 @@ class TestSuiteStatus(enum.Enum):
     FAILED_TO_START = "FAILED_TO_START"
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class TestSuiteEndedPayload:
     """A test suite finished executing."""
 
-    # The status message from above representing the result of this test suite.
+    # The TestSuiteStatus value representing the result of this test suite.
     status: TestSuiteStatus
 
     # Optionally, a message describing what happened.
     message: str | None = None
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class EnumerateTestCasesPayload:
     """A test suite's cases were enumerated."""
 
@@ -293,19 +304,34 @@ class EnumerateTestCasesPayload:
     # Should contain {test_case} placeholder.
     command_template: str | None = None
 
-    # format a command for running a specific test case.
+    # Format a command for running a specific test case.
     def maybe_format_command(
         self, test_name: str, test_case: str
     ) -> str | None:
         if self.command_template is None:
+            return None
+        try:
+            for (
+                _literal_text,
+                field_name,
+                format_spec,
+                conversion,
+            ) in string.Formatter().parse(self.command_template):
+                if field_name is not None and (
+                    field_name not in ("test_name", "test_case")
+                    or format_spec
+                    or conversion is not None
+                ):
+                    return None
+        except (ValueError, TypeError):
             return None
         return self.command_template.format(
             test_name=test_name, test_case=test_case
         )
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class LoadConfigPayload:
     """A configuration file was loaded with flag defaults."""
 
@@ -313,33 +339,33 @@ class LoadConfigPayload:
     path: str
 
     # The flag defaults parsed from the config file.
-    flags: dict[str, typing.Any]
+    flags: dict[str, Any]
 
     # The command line provided in the config file.
     command_line: list[str]
 
 
-@dataparse
-@dataclass
+@dataparse.dataparse
+@dataclasses.dataclass
 class EventPayloadUnion:
     """Payload for event types.
 
-    At most one of the below fields may be set.
+    Exactly one field must be set on each instance.
 
-    Rather than using derived classes, we use the following at-most-one-set
-    union class for better compatibility with the @dataparse wrapper. This
-    union implements an "externally tagged" enum, which could be replaced
-    with a different form of tagging in the future.
+    Rather than using derived classes, we use an externally tagged union class
+    for compatibility with the @dataparse.dataparse wrapper.
     """
 
     def __post_init__(self) -> None:
-        fields_present: typing.Set[str] = set(
-            [f.name for f in fields(self) if getattr(self, f.name) is not None]
-        )
+        fields_present = {
+            f.name
+            for f in dataclasses.fields(self)
+            if getattr(self, f.name) is not None
+        }
         if len(fields_present) != 1:
             raise ValueError(
                 "Only one field may be set on EventPayloadUnion. The following were found: "
-                + str(fields_present)
+                + str(sorted(fields_present))
             )
 
     def __str__(self) -> str:
@@ -351,6 +377,11 @@ class EventPayloadUnion:
             return "Parsed flags: " + str(self.parse_flags)
         elif self.process_env is not None:
             return "Processed environment: " + str(self.process_env)
+        elif self.artifact_directory_path is not None:
+            return (
+                "Artifact directory path: "
+                f"{self.artifact_directory_path or '<none>'}"
+            )
         elif self.user_message is not None:
             # Include the user message, except for VERBATIM payloads. In that
             # case, simply print the number of characters. This avoids duplication
@@ -411,7 +442,7 @@ class EventPayloadUnion:
     # This event denotes parsing command line flags.
     #
     # The parsed command line flags are included in the value.
-    parse_flags: dict[str, typing.Any] | None = None
+    parse_flags: dict[str, Any] | None = None
 
     # This event denotes processing the execution environment.
     #
@@ -484,14 +515,31 @@ class EventPayloadUnion:
     # The value provides result information.
     test_suite_ended: TestSuiteEndedPayload | None = None
 
-    # This event denotes the numeration of cases within a test suite.
+    # This event denotes the enumeration of cases within a test suite.
     #
     # The value provides details on the cases that were found.
     enumerate_test_cases: EnumerateTestCasesPayload | None = None
 
 
-@dataparse
-@dataclass
+_raw_payload_from_dict: Callable[
+    [Mapping[str, Any]], EventPayloadUnion
+] = getattr(EventPayloadUnion, "from_dict")
+
+
+def _parse_payload_from_dict(
+    _cls: type[EventPayloadUnion], input_dict: Mapping[str, Any]
+) -> EventPayloadUnion:
+    try:
+        return _raw_payload_from_dict(input_dict)
+    except ValueError as e:
+        raise dataparse.DataParseError(str(e)) from e
+
+
+setattr(EventPayloadUnion, "from_dict", classmethod(_parse_payload_from_dict))
+
+
+@dataparse.dataparse
+@dataclasses.dataclass
 class Event:
     # Unique Id for the event. If not set, this event is not
     # associated with a known duration.
@@ -504,10 +552,10 @@ class Event:
     # the implicit parent
     parent: Id | None = None
 
-    # If set, a new duration is starting with the above Id.
+    # If set, a new duration is starting with this event's Id.
     starting: bool | None = None
 
-    # If set, a duration with the above Id has ended.
+    # If set, a duration with this event's Id has ended.
     ending: bool | None = None
 
     # If set, the duration ended with an error. The human-readable
@@ -519,6 +567,33 @@ class Event:
     payload: EventPayloadUnion | None = None
 
 
+def serialize_payload(payload: EventPayloadUnion) -> Mapping[str, Any]:
+    """Serialize an EventPayloadUnion to a JSON-compatible dictionary."""
+    serializer: Callable[[], dict[str, Any]] = getattr(payload, "to_dict")
+    return serializer()
+
+
+def parse_payload(data: Mapping[str, Any]) -> EventPayloadUnion:
+    """Deserialize an EventPayloadUnion from a dictionary."""
+    parser: Callable[[Mapping[str, Any]], EventPayloadUnion] = getattr(
+        EventPayloadUnion, "from_dict"
+    )
+    return parser(data)
+
+
+def serialize_event(evt: Event) -> Mapping[str, Any]:
+    """Serialize an Event to a JSON-compatible dictionary."""
+    serializer: Callable[[], dict[str, Any]] = getattr(evt, "to_dict")
+    return serializer()
+
+
+def parse_event(data: Mapping[str, Any]) -> Event:
+    """Deserialize an Event from a dictionary."""
+    parser: Callable[[Mapping[str, Any]], Event] = getattr(Event, "from_dict")
+    return parser(data)
+
+
+@enum.unique
 class EventStatCategory(enum.Enum):
     BUILDING = "Building"
     PARSING = "Parsing"
@@ -528,7 +603,50 @@ class EventStatCategory(enum.Enum):
     IGNORE = "Ignore"
 
 
-@dataclass
+def _skip_global_flags(
+    cmd_args: Sequence[str], value_flags: Set[str]
+) -> Sequence[str]:
+    """Return command arguments starting at the first non-flag subcommand token."""
+    i = 0
+    while i < len(cmd_args):
+        arg = cmd_args[i]
+        if arg == "--":
+            return cmd_args[i + 1 :]
+        if not arg.startswith("-") or arg == "-":
+            return cmd_args[i:]
+        key, eq, _ = arg.partition("=")
+        if key in value_flags and not eq:
+            i += 2
+        else:
+            i += 1
+    return ()
+
+
+def _extract_fx_and_ffx_subcommands(
+    prog: ProgramExecutionPayload,
+) -> tuple[str | None, Sequence[str]]:
+    """Extract (fx_subcmd, ffx_subcommand_tail) accounting for global fx/ffx flags."""
+    cmd_base = os.path.basename(prog.command)
+    if cmd_base == "fx":
+        fx_tail = _skip_global_flags(
+            prog.flags, environment.FX_GLOBAL_VALUE_FLAGS
+        )
+        fx_subcmd = fx_tail[0] if fx_tail else None
+        ffx_tail = (
+            _skip_global_flags(fx_tail[1:], environment.FFX_GLOBAL_VALUE_FLAGS)
+            if fx_subcmd == "ffx"
+            else ()
+        )
+        return (fx_subcmd, ffx_tail)
+    if cmd_base == "ffx":
+        return (
+            None,
+            _skip_global_flags(prog.flags, environment.FFX_GLOBAL_VALUE_FLAGS),
+        )
+    return (None, ())
+
+
+@dataclasses.dataclass
 class EventSpan:
     start_time: float
     start_event: Event
@@ -545,12 +663,14 @@ class EventSpan:
         # by their children.
         if payload.test_group is not None or payload.event_group is not None:
             return True
-        if payload.program_execution is not None:
-            # fx serve is a long-running background process that runs throughout
-            # the entire test execution.
+        if (prog := payload.program_execution) is not None:
+            # Package server processes run in the background throughout test execution.
+            fx_subcmd, ffx_tail = _extract_fx_and_ffx_subcommands(prog)
+            if fx_subcmd in ("serve", "serve-updates"):
+                return True
             if (
-                payload.program_execution.command == "fx"
-                and "serve" in payload.program_execution.flags
+                tuple(ffx_tail[:3]) == ("repository", "server", "start")
+                and "--foreground" in ffx_tail[3:]
             ):
                 return True
         return False
@@ -564,19 +684,28 @@ class EventSpan:
         payload = self.start_event.payload
         if payload is None:
             return EventStatCategory.OTHERS
-        elif self.should_ignore_for_stats(payload):
+        if self.should_ignore_for_stats(payload):
             return EventStatCategory.IGNORE
-        elif payload.parsing_file is not None:
+        if payload.parsing_file is not None:
             return EventStatCategory.PARSING
-        elif (
-            payload.program_execution is not None
-            and "dldist" in payload.program_execution.flags
-        ):
-            return EventStatCategory.SEARCHING
-        elif payload.test_suite_started is not None:
+        if payload.test_suite_started is not None:
             return EventStatCategory.TESTING
-        elif payload.build_targets is not None:
+        if payload.build_targets is not None:
             return EventStatCategory.BUILDING
+        if (prog := payload.program_execution) is not None:
+            cmd_base = os.path.basename(prog.command)
+            fx_subcmd, ffx_tail = _extract_fx_and_ffx_subcommands(prog)
+            if cmd_base in ("dldist", "search-tests") or fx_subcmd in (
+                "dldist",
+                "search-tests",
+            ):
+                return EventStatCategory.SEARCHING
+            if fx_subcmd == "build":
+                return EventStatCategory.BUILDING
+            if tuple(ffx_tail[:2]) == ("test", "run"):
+                return EventStatCategory.TESTING
+            if "dldist" in prog.flags:
+                return EventStatCategory.SEARCHING
         return EventStatCategory.OTHERS
 
 
@@ -593,12 +722,11 @@ class EventRecorder:
     ) -> None:
         """Initialize a new EventRecorder"""
 
-        # Keep track of the system time corresponding to the below monotonic
-        # time. This represents the beginning of this EventRecorder's execution.
+        # Keep track of the system time corresponding to _monotonic_time_start.
+        # This represents the beginning of this EventRecorder's execution.
         self._system_time_start: float = time.time()
 
-        # Keep track of the monotonic time corresponding to the above
-        # system time.
+        # Keep track of the monotonic time corresponding to _system_time_start.
         self._monotonic_time_start: float = time.monotonic()
 
         # Keep track of all events that were emitted as part of execution.
@@ -627,9 +755,9 @@ class EventRecorder:
         Returns:
             Id: A unique Id.
         """
-        ret = self._next_id
+        next_id = self._next_id
         self._next_id = Id(self._next_id + 1)
-        return ret
+        return next_id
 
     def _local_time_for_monotonic(self, monotonic: float) -> datetime.datetime:
         """Return the local datetime for a given monotonic value.
@@ -643,8 +771,21 @@ class EventRecorder:
         Returns:
             datetime.datetime: The system time represented by the monotonic time.
         """
-        diff = monotonic - self._monotonic_time_start
-        return datetime.datetime.fromtimestamp(self._system_time_start + diff)
+        if not isinstance(monotonic, bool):
+            try:
+                monotonic_val = float(monotonic)
+                if math.isfinite(monotonic_val):
+                    target_ts = self._system_time_start + (
+                        monotonic_val - self._monotonic_time_start
+                    )
+                    if math.isfinite(target_ts):
+                        return datetime.datetime.fromtimestamp(target_ts)
+            except (OverflowError, OSError, ValueError, TypeError):
+                pass
+        try:
+            return datetime.datetime.fromtimestamp(self._system_time_start)
+        except (OverflowError, OSError, ValueError, TypeError):
+            return datetime.datetime.fromtimestamp(0)
 
     def _emit(self, event: Event) -> None:
         """Helper to emit an event to all listeners.
@@ -664,15 +805,11 @@ class EventRecorder:
             queue.put_nowait(None)
         self._done.set()
 
-    def iter(self) -> typing.AsyncIterable[Event]:
+    def iter(self) -> AsyncIterator[Event]:
         """Create an iterator over the events of this recorder.
 
-        Raises:
-            StopAsyncIteration: Raised when iteration should end.
-                Used internally by __anext__.
-
         Returns:
-            typing.AsyncIterable[Event]: Async iterator over the events.
+            AsyncIterator[Event]: Async iterator over the events.
 
         Warning:
             All returned iterators must be read to completion. Failure to do so
@@ -690,7 +827,7 @@ class EventRecorder:
         parent = self
 
         class Iter:
-            def __aiter__(self) -> typing.Self:
+            def __init__(self) -> None:
                 self._queue: asyncio.Queue[Event | None] = asyncio.Queue()
                 initial_count = len(parent._events)
                 if not parent._done.is_set():
@@ -700,23 +837,29 @@ class EventRecorder:
                     self._queue.put_nowait(None)
                 self._init_items: list[Event] = parent._events[:initial_count]
                 self._init_index: int = 0
+                self._exhausted: bool = False
+
+            def __aiter__(self) -> Self:
                 return self
 
             async def __anext__(self) -> Event:
+                if self._exhausted:
+                    raise StopAsyncIteration()
                 if self._init_index < len(self._init_items):
                     item = self._init_items[self._init_index]
                     self._init_index += 1
                     return item
 
-                next = await self._queue.get()
+                next_event = await self._queue.get()
 
-                if not next:
+                if next_event is None:
+                    self._exhausted = True
                     try:
                         parent._queues.remove(self._queue)
                     except ValueError:
                         pass
                     raise StopAsyncIteration()
-                return next
+                return next_event
 
             def __del__(self) -> None:
                 if hasattr(self, "_queue"):
@@ -795,29 +938,29 @@ class EventRecorder:
             id (Id | None): If set, end this
                 event instead of the global run. Defaults to None.
         """
-        id = id or GLOBAL_RUN_ID
+        target_id = GLOBAL_RUN_ID if id is None else id
         self._emit(
             Event(
-                id or GLOBAL_RUN_ID,
+                target_id,
                 self._get_timestamp(),
                 ending=True,
                 error=error,
             )
         )
-        if id == GLOBAL_RUN_ID:
+        if target_id == GLOBAL_RUN_ID:
             self.end()
 
     def emit_load_config(
         self,
         path: str,
-        flags: dict[str, typing.Any],
+        flags: dict[str, Any],
         command_line: list[str],
     ) -> None:
         """Emit a load_config event with details on the config.
 
         Args:
             path (str): The path to the loaded config file.
-            flags (dict[str, typing.Any]): The flags passed to this invocation.
+            flags (dict[str, Any]): The flags passed to this invocation.
             command_line (list[str]): The command line parsed from the config file.
         """
         self._emit(
@@ -830,11 +973,11 @@ class EventRecorder:
             )
         )
 
-    def emit_parse_flags(self, flags: dict[str, typing.Any]) -> None:
+    def emit_parse_flags(self, flags: dict[str, Any]) -> None:
         """Emit a parse_flags event with details on the flags.
 
         Args:
-            flags (dict[str, typing.Any]): The flags passed to this invocation.
+            flags (dict[str, Any]): The flags passed to this invocation.
         """
         self._emit(
             Event(
@@ -865,7 +1008,7 @@ class EventRecorder:
 
         Args:
             message (str): Message to show.
-            level (str, optional): Message level for display. Defaults to MESSAGE_LEVEL_INFO.
+            level (MessageLevel): Message level for display. Defaults to MessageLevel.INFO.
         """
         self._emit(
             Event(
@@ -940,10 +1083,10 @@ class EventRecorder:
         Returns:
             Id: New Id for the parsing event, which must be ended explicitly.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 parent=parent,
                 starting=True,
@@ -952,7 +1095,7 @@ class EventRecorder:
                 ),
             )
         )
-        return id
+        return new_id
 
     def emit_program_start(
         self,
@@ -969,22 +1112,21 @@ class EventRecorder:
 
         Args:
             command (str): The command being executed.
-            args (listsed to the command.
+            args (list[str]): Arguments passed to the command.
             environment (dict[str, str] | None):
-                The environment passed to the command.  Defaults to None.
-            parent (Id, | None): Parent for this event. Defaults
+                The environment passed to the command. Defaults to None.
+            parent (Id | None): Parent for this event. Defaults
                 to the global run.
             quiet_mode (bool): If set, instruct viewers to not display this command in output.
                 Defaults to False.
 
-
         Returns:
             Id: New Id for the program event, which must be ended explicitly.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 parent=parent,
                 starting=True,
@@ -992,13 +1134,13 @@ class EventRecorder:
                     program_execution=ProgramExecutionPayload(
                         command,
                         args,
-                        environment or dict(),
+                        {} if environment is None else environment,
                         quiet_mode,
                     )
                 ),
             )
         )
-        return id
+        return new_id
 
     def emit_program_output(
         self,
@@ -1012,8 +1154,8 @@ class EventRecorder:
         Args:
             id (Id): An Id returned by emit_program_start.
             content (str): The string content of the output.
-            stream (str): The stream that produced the content.
-            print_verbatim (bool, optional): True only if the user
+            stream (ProgramOutputStream): The stream that produced the content.
+            print_verbatim (bool): True only if the user
                 requested that this command output be printed verbatim
                 back to the console. Defaults to False.
         """
@@ -1079,21 +1221,22 @@ class EventRecorder:
         """Event with details of test selection.
 
         Args:
-            selections (selection.TestSelections): The processed selections.
-            threshold (float): The score threshold used for selection.
+            selections (selection_types.TestSelections): The processed selections.
         """
         selected_scores = {
-            item.name(): selections.best_score[item.name()]
+            item.name(): selections.best_score.get(item.name(), 0)
             for item in selections.selected
         }
         selected_but_not_run_scores = {
-            item.name(): selections.best_score[item.name()]
+            item.name(): selections.best_score.get(item.name(), 0)
             for item in selections.selected_but_not_run
+            if item.name() not in selected_scores
         }
         not_selected_scores = {
             name: score
             for name, score in selections.best_score.items()
             if name not in selected_scores
+            and name not in selected_but_not_run_scores
         }
         self._emit(
             Event(
@@ -1127,14 +1270,15 @@ class EventRecorder:
             queued_events (int | None): If set, expect this number
                 of events to call this group their parent. Defaults to
                 None.
+            hide_children (bool): If true, hide child durations from console status.
 
         Returns:
             Id: New Id for the created group.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 parent=parent,
                 starting=True,
@@ -1145,7 +1289,7 @@ class EventRecorder:
                 ),
             )
         )
-        return id
+        return new_id
 
     def emit_build_start(self, targets: list[str]) -> Id:
         """A build process is starting.
@@ -1158,16 +1302,16 @@ class EventRecorder:
         Returns:
             Id: New Id for the build event.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 starting=True,
                 payload=EventPayloadUnion(build_targets=targets),
             )
         )
-        return id
+        return new_id
 
     def emit_test_group(self, test_count: int) -> Id:
         """A group of tests will be executed.
@@ -1180,10 +1324,10 @@ class EventRecorder:
         Returns:
             Id: New Id for the test group.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 starting=True,
                 payload=EventPayloadUnion(
@@ -1191,7 +1335,7 @@ class EventRecorder:
                 ),
             )
         )
-        return id
+        return new_id
 
     def emit_test_suite_started(
         self,
@@ -1208,16 +1352,16 @@ class EventRecorder:
         Args:
             name (str): The name of the test suite.
             hermetic (bool): True only if this suite is executed hermetically.
-            parent (Id | None ): Parent event. Defaults to global run.
+            parent (Id | None): Parent event. Defaults to global run.
             is_host (bool): True only if this suite is a host test. Defaults to False.
 
         Returns:
-            Id: _description_
+            Id: New Id for the started test suite.
         """
-        id = self._new_id()
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 starting=True,
                 parent=parent,
@@ -1228,7 +1372,7 @@ class EventRecorder:
                 ),
             )
         )
-        return id
+        return new_id
 
     def emit_test_suite_ended(
         self, id: Id, status: TestSuiteStatus, message: str | None
@@ -1236,8 +1380,8 @@ class EventRecorder:
         """A test suite has finished executing.
 
         Args:
-            id (Id): The Id of the
-            status (str): Status string for the test suite.
+            id (Id): The Id of the test suite returned by emit_test_suite_started.
+            status (TestSuiteStatus): Final status for the test suite.
             message (str | None): Optional message
                 describing the outcome of this suite.
         """
@@ -1258,10 +1402,18 @@ class EventRecorder:
         test_case_names: list[str],
         command_template: str | None = None,
     ) -> None:
-        id = self._new_id()
+        """Emit an event recording enumerated test cases for a suite.
+
+        Args:
+            test_name (str): Name of the test suite being enumerated.
+            test_case_names (list[str]): Discovered test case names.
+            command_template (str | None): Optional command template containing
+                a {test_case} placeholder. Defaults to None.
+        """
+        new_id = self._new_id()
         self._emit(
             Event(
-                id,
+                new_id,
                 self._get_timestamp(),
                 payload=EventPayloadUnion(
                     enumerate_test_cases=EnumerateTestCasesPayload(

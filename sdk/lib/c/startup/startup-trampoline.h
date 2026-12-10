@@ -52,9 +52,9 @@ using MainFunction =  //
 extern "C" [[noreturn]] void __libc_start_main(
     // The first two arguments are passed by zx_process_start.
     zx_handle_t bootstrap_client_end, const void* vdso,
-    // The third is only passed (nonzero) by the dynamic linker.
-    zx_handle_t svc_server_end,
-    // The fourth is always set in the _start code's call directly.
+    // The third and fourth are only passed (nonzero) by the dynamic linker.
+    zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end,
+    // The fifth is always set in the _start code's call directly.
     MainFunction*);
 
 // StartCompilerAbi returns this.  The trampoline assembly code expects it as

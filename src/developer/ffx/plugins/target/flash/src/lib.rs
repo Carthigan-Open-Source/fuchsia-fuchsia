@@ -70,6 +70,8 @@ pub enum FlashProgress {
     Unlock,
     RebootToBootloaderStarted,
     RebootToBootloaderFinished,
+    RebootToFastbootStarted,
+    RebootToFastbootFinished,
     GotVariable,
     OemCommand { oem_command: String },
     UploadStarted,
@@ -773,7 +775,10 @@ async fn handle_event_text(
                     Event::RebootStarted => {
                         writeln!(writer, "Rebooting to bootloader... ")?;
                     }
-                    Event::Rebooted(delta) => {
+                    Event::RebootFastbootStarted => {
+                        writeln!(writer, "Rebooting to userspace fastboot... ")?;
+                    }
+                    Event::Rebooted(delta) | Event::RebootFastbootFinished(delta) => {
                         writeln!(writer, "{} {}", done(), time(delta))?;
                     }
                     Event::Variable(variable) => {
@@ -866,6 +871,14 @@ async fn handle_event_machine(
                 }
                 Event::RebootStarted => {
                     let output = FlashMessage::Progress(FlashProgress::RebootToBootloaderStarted);
+                    writer.machine(&output)?;
+                }
+                Event::RebootFastbootStarted => {
+                    let output = FlashMessage::Progress(FlashProgress::RebootToFastbootStarted);
+                    writer.machine(&output)?;
+                }
+                Event::RebootFastbootFinished(_) => {
+                    let output = FlashMessage::Progress(FlashProgress::RebootToFastbootFinished);
                     writer.machine(&output)?;
                 }
                 Event::Rebooted(_) => {
@@ -1423,6 +1436,8 @@ mod test {
             FlashMessage::Progress(FlashProgress::Unlock),
             FlashMessage::Progress(FlashProgress::RebootToBootloaderStarted),
             FlashMessage::Progress(FlashProgress::RebootToBootloaderFinished),
+            FlashMessage::Progress(FlashProgress::RebootToFastbootStarted),
+            FlashMessage::Progress(FlashProgress::RebootToFastbootFinished),
             FlashMessage::Progress(FlashProgress::GotVariable),
             FlashMessage::Progress(FlashProgress::OemCommand {
                 oem_command: "oem-cmd".to_string(),
@@ -1460,5 +1475,46 @@ mod test {
         );
 
         assert!(handle_fidl_connection_err(Error::InvalidHeader).is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_handle_reboot_fastboot_events() {
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Event::RebootFastbootStarted).await.unwrap();
+        tx.send(Event::RebootFastbootFinished(Duration::seconds(1))).await.unwrap();
+        drop(tx);
+        let buffers = TestBuffers::default();
+        let mut writer = VerifiedMachineWriter::<FlashMessage>::new_test(None, &buffers);
+        handle_event_text(&mut writer, rx).await.unwrap();
+        let text = buffers.into_stdout_str();
+        assert!(text.contains("Rebooting to userspace fastboot... "));
+        assert!(text.contains("Done"));
+
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(Event::RebootFastbootStarted).await.unwrap();
+        tx.send(Event::RebootFastbootFinished(Duration::seconds(1))).await.unwrap();
+        drop(tx);
+        let buffers = TestBuffers::default();
+        let mut writer =
+            VerifiedMachineWriter::<FlashMessage>::new_test(Some(Format::Json), &buffers);
+        handle_event_machine(&mut writer, rx).await.unwrap();
+        let values: Vec<serde_json::Value> = buffers
+            .into_stdout_str()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid json"))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                serde_json::to_value(FlashMessage::Progress(
+                    FlashProgress::RebootToFastbootStarted
+                ))
+                .unwrap(),
+                serde_json::to_value(FlashMessage::Progress(
+                    FlashProgress::RebootToFastbootFinished
+                ))
+                .unwrap(),
+            ]
+        );
     }
 }

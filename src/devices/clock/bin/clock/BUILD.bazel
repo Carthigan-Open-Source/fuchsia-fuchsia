@@ -3,8 +3,25 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "clock_debug",
+    srcs = ["clock_debug.cc"],
+    hdrs = ["clock_debug.h"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.scheduler:fuchsia.scheduler_cpp",
+        "//sdk/lib/component/incoming/cpp",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
+        "//zircon/system/ulib/zx",
+    ],
+)
 
 fx_cc_binary(
     name = "clock",
@@ -18,15 +35,30 @@ fx_cc_binary(
 
 fx_cc_binary(
     name = "clkctl",
-    srcs = [
-        "clkctl.cc",
-        "clock_debug.cc",
-        "clock_debug.h",
-    ],
+    srcs = ["clkctl.cc"],
     deps = [
+        ":clock_debug",
         "//sdk/fidl/fuchsia.hardware.clock:fuchsia.hardware.clock_cpp",
         "//sdk/fidl/fuchsia.hardware.clock.measure:fuchsia.hardware.clock.measure_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//src/lib/files",
     ],
+)
+
+fx_cc_test_binary(
+    name = "clkctl-test-bin",
+    srcs = ["clock_debug_test.cc"],
+    tags = ["manual"],
+    deps = [
+        ":clock_debug",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//src/lib/fxl/test:gtest_main",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "clkctl-test",
+    unit_tests = [":clkctl-test-bin"],
 )

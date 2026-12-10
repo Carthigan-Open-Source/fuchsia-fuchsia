@@ -11,6 +11,21 @@ use fidl_fuchsia_driver_test as fdt;
 use fuchsia_component_test::RealmBuilder;
 use fuchsia_driver_test::{DriverTestRealmBuilder2, DriverTestRealmInstance2, Options2};
 
+async fn get_driver_info(service: &fdd::ManagerProxy) -> Result<Vec<fdf::DriverInfo>> {
+    let (iterator, server) = fidl::endpoints::create_proxy::<fdd::DriverInfoIteratorMarker>();
+    service.get_driver_info(&[], server)?;
+    let mut infos = Vec::new();
+    loop {
+        let mut batch = iterator.get_next().await?;
+        if batch.is_empty() {
+            break;
+        }
+        infos.append(&mut batch);
+    }
+    infos.sort_by(|a, b| a.url.cmp(&b.url));
+    Ok(infos)
+}
+
 #[fuchsia::test]
 async fn test_index_stop_on_idle() -> Result<()> {
     let mut event_stream = EventStream::open().await?;
@@ -23,73 +38,27 @@ async fn test_index_stop_on_idle() -> Result<()> {
     let realm = builder.build().await?;
     realm.wait_for_bootup().await?;
 
-    // Add some composite node specs to the index.
-    {
-        let composite_manager: fdf::CompositeNodeManagerProxy =
-            realm.root.connect_to_protocol_at_exposed_dir()?;
-        composite_manager
-            .add_spec(&fdf::CompositeNodeSpec {
-                name: Some("composite_spec_name_unmatched".to_owned()),
-                parents2: Some(vec![fdf::ParentSpec2 {
-                    bind_rules: vec![fdf::BindRule2 {
-                        key: "somekey".to_owned(),
-                        condition: fdf::Condition::Accept,
-                        values: vec![fdf::NodePropertyValue::StringValue("somevalue".to_owned())],
-                    }],
-                    properties: vec![fdf::NodeProperty2 {
-                        key: "somekey".to_owned(),
-                        value: fdf::NodePropertyValue::StringValue("somevalue".to_owned()),
-                    }],
-                }]),
-                ..Default::default()
-            })
-            .await?
-            .map_err(|e| anyhow::anyhow!("{:?}", e))?;
-
-        composite_manager
-            .add_spec(&fdf::CompositeNodeSpec {
-                name: Some("composite_spec_name_matched".to_owned()),
-                parents2: Some(vec![
-                    fdf::ParentSpec2 {
-                        bind_rules: vec![fdf::BindRule2 {
-                            key: "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY".to_owned(),
-                            condition: fdf::Condition::Accept,
-                            values: vec![fdf::NodePropertyValue::EnumValue(
-                                "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_LEFT"
-                                    .to_owned(),
-                            )],
-                        }],
-                        properties: vec![fdf::NodeProperty2 {
-                            key: "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY".to_owned(),
-                            value: fdf::NodePropertyValue::EnumValue(
-                                "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_LEFT"
-                                    .to_owned(),
-                            ),
-                        }],
-                    },
-                    fdf::ParentSpec2 {
-                        bind_rules: vec![fdf::BindRule2 {
-                            key: "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY".to_owned(),
-                            condition: fdf::Condition::Accept,
-                            values: vec![fdf::NodePropertyValue::EnumValue(
-                                "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_RIGHT"
-                                    .to_owned(),
-                            )],
-                        }],
-                        properties: vec![fdf::NodeProperty2 {
-                            key: "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY".to_owned(),
-                            value: fdf::NodePropertyValue::EnumValue(
-                                "fuchsia.nodegroupbind.test.TEST_BIND_PROPERTY.DRIVER_RIGHT"
-                                    .to_owned(),
-                            ),
-                        }],
-                    },
-                ]),
-                ..Default::default()
-            })
-            .await?
-            .map_err(|e| anyhow::anyhow!("{:?}", e))?;
-    }
+    // Disable a driver so driver-index has mutable state to escrow across stop/restart.
+    let target_url: String;
+    let all_drivers_before =
+        {
+            let driver_dev: fdd::ManagerProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
+            let initial_drivers = get_driver_info(&driver_dev).await?;
+            target_url = initial_drivers
+                .first()
+                .and_then(|d| d.url.clone())
+                .ok_or_else(|| anyhow::anyhow!("Expected at least one driver in driver-index"))?;
+            driver_dev
+                .disable_driver(&target_url, None)
+                .await?
+                .map_err(|s| anyhow::anyhow!("Failed to disable driver {}: {}", target_url, s))?;
+            let drivers = get_driver_info(&driver_dev).await?;
+            assert!(
+                drivers.iter().any(|d| d.url.as_deref() == Some(target_url.as_str())
+                    && d.is_disabled == Some(true))
+            );
+            drivers
+        };
 
     // Make sure index is started.
     let _started = EventMatcher::ok()
@@ -97,23 +66,6 @@ async fn test_index_stop_on_idle() -> Result<()> {
         .wait::<Started>(&mut event_stream)
         .await
         .unwrap();
-
-    // Collect the composite node specs we added for comparison later.
-    let mut all_specs = Vec::new();
-    {
-        let driver_dev: fdd::ManagerProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
-
-        let (node_spec, server) = fidl::endpoints::create_proxy();
-        driver_dev.get_composite_node_specs(None, server)?;
-        loop {
-            let mut specs = node_spec.get_next().await?;
-            if specs.is_empty() {
-                break;
-            }
-
-            all_specs.append(&mut specs);
-        }
-    }
 
     // Index is now idle and will stop itself after the timeout is reached...
 
@@ -124,40 +76,19 @@ async fn test_index_stop_on_idle() -> Result<()> {
         .await
         .unwrap();
 
-    // Re-connect to the driver index which will cause it to start back up and resume from its
-    // saved state. We will query the composite node specs to compare them with before.
-    let mut all_specs_after = Vec::new();
-    {
+    // Re-connect to the driver index via GetDriverInfo, which will cause it to start back up
+    // and resume from its escrowed state. Verify disabled state persists.
+    let all_drivers_after = {
         let driver_dev: fdd::ManagerProxy = realm.root.connect_to_protocol_at_exposed_dir()?;
+        get_driver_info(&driver_dev).await?
+    };
 
-        let (node_spec, server) = fidl::endpoints::create_proxy();
-        driver_dev.get_composite_node_specs(None, server)?;
-
-        loop {
-            let mut specs = node_spec.get_next().await?;
-            if specs.is_empty() {
-                break;
-            }
-
-            all_specs_after.append(&mut specs);
-        }
-    }
-
-    // Sort them by name since on the index these are stored in a hashmap which is unordered,
-    // but they get returned as a vector here where ordering is important to equality.
-    all_specs.sort_by(|a, b| {
-        let a_name = a.spec.as_ref().and_then(|s| s.name.as_ref());
-        let b_name = b.spec.as_ref().and_then(|s| s.name.as_ref());
-        a_name.cmp(&b_name)
-    });
-    all_specs_after.sort_by(|a, b| {
-        let a_name = a.spec.as_ref().and_then(|s| s.name.as_ref());
-        let b_name = b.spec.as_ref().and_then(|s| s.name.as_ref());
-        a_name.cmp(&b_name)
-    });
-
-    // Should be the same.
-    assert_eq!(all_specs, all_specs_after);
+    assert!(
+        all_drivers_after
+            .iter()
+            .any(|d| d.url.as_deref() == Some(target_url.as_str()) && d.is_disabled == Some(true))
+    );
+    assert_eq!(all_drivers_before, all_drivers_after);
 
     // Catch the start event (for when we called into it again earlier).
     let _started = EventMatcher::ok()

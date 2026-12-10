@@ -4,7 +4,11 @@
 
 #include "src/devices/clock/bin/clock/clock_debug.h"
 
+#include <fidl/fuchsia.scheduler/cpp/fidl.h>
+#include <lib/component/incoming/cpp/protocol.h>
 #include <lib/component/incoming/cpp/service_member_watcher.h>
+#include <lib/zx/clock.h>
+#include <lib/zx/thread.h>
 
 #include <algorithm>
 #include <print>
@@ -203,6 +207,145 @@ void ClockSetInput(const Clock& clock, uint32_t index) {
   } else {
     std::println("Failed to set input: {}", result.error_value().FormatDescription());
   }
+}
+
+zx::result<BenchSummary> SummarizeLatencies(std::vector<zx::duration> samples) {
+  if (samples.empty()) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  std::ranges::sort(samples);
+
+  __int128 total_ns = 0;
+  size_t over_1ms = 0;
+  size_t over_10ms = 0;
+  for (zx::duration d : samples) {
+    total_ns += d.to_nsecs();
+    if (d >= zx::msec(1)) {
+      over_1ms++;
+    }
+    if (d >= zx::msec(10)) {
+      over_10ms++;
+    }
+  }
+
+  auto percentile = [&samples](uint64_t pct) -> zx::duration {
+    // Nearest-rank index: ceil(n * pct / 100) - 1.
+    size_t idx =
+        static_cast<size_t>(((static_cast<uint64_t>(samples.size()) * pct) + 99) / 100) - 1;
+    return samples[idx];
+  };
+
+  return zx::ok(BenchSummary{
+      .count = samples.size(),
+      .min = samples.front(),
+      .avg = zx::nsec(static_cast<int64_t>(total_ns / static_cast<__int128>(samples.size()))),
+      .p50 = percentile(50),
+      .p90 = percentile(90),
+      .p99 = percentile(99),
+      .max = samples.back(),
+      .over_1ms = over_1ms,
+      .over_10ms = over_10ms,
+  });
+}
+
+zx_status_t SetThreadRole(std::string_view role) {
+  if (role.empty()) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+
+  zx::result role_manager = component::Connect<fuchsia_scheduler::RoleManager>();
+  if (role_manager.is_error()) {
+    return role_manager.status_value();
+  }
+
+  zx::thread thread_dup;
+  zx_status_t status = zx::thread::self()->duplicate(
+      ZX_RIGHT_TRANSFER | ZX_RIGHT_MANAGE_THREAD | ZX_RIGHT_INSPECT, &thread_dup);
+  if (status != ZX_OK) {
+    return status;
+  }
+
+  fuchsia_scheduler::RoleManagerSetRoleRequest request;
+  request.target(fuchsia_scheduler::RoleTarget::WithThread(std::move(thread_dup)));
+  request.role(fuchsia_scheduler::RoleName{{.role = std::string(role)}});
+
+  fidl::Result result = fidl::Call(*role_manager)->SetRole(std::move(request));
+  if (result.is_error()) {
+    if (result.error_value().is_domain_error()) {
+      return result.error_value().domain_error();
+    }
+    return result.error_value().framework_error().status();
+  }
+  return ZX_OK;
+}
+
+zx::result<BenchSummary> BenchClock(const Clock& clock, const BenchOptions& options) {
+  if (!clock.clock_client.is_valid() || options.iterations == 0) {
+    return zx::error(ZX_ERR_INVALID_ARGS);
+  }
+
+  auto invoke_once = [&] -> zx_status_t {
+    switch (options.op) {
+      case BenchOp::kIsEnabled: {
+        fidl::Result result = fidl::Call(clock.clock_client)->IsEnabled();
+        if (result.is_error()) {
+          if (result.error_value().is_domain_error()) {
+            return result.error_value().domain_error();
+          }
+          return result.error_value().framework_error().status();
+        }
+        return ZX_OK;
+      }
+      case BenchOp::kGetProperties: {
+        fidl::Result result = fidl::Call(clock.clock_client)->GetProperties();
+        if (result.is_error()) {
+          return result.error_value().status();
+        }
+        return ZX_OK;
+      }
+    }
+  };
+
+  for (uint32_t i = 0; i < options.warmup; ++i) {
+    if (zx_status_t status = invoke_once(); status != ZX_OK) {
+      return zx::error(status);
+    }
+  }
+
+  std::vector<zx::duration> samples;
+  samples.reserve(options.iterations);
+  for (uint32_t i = 0; i < options.iterations; ++i) {
+    zx::time start = zx::clock::get_monotonic();
+    if (zx_status_t status = invoke_once(); status != ZX_OK) {
+      return zx::error(status);
+    }
+    samples.push_back(zx::clock::get_monotonic() - start);
+  }
+
+  return SummarizeLatencies(std::move(samples));
+}
+
+void PrintBenchSummary(const Clock& clock, const BenchOptions& options,
+                       const BenchSummary& summary) {
+  auto format_us = [](zx::duration d) {
+    return std::format("{:.1f} us", static_cast<double>(d.to_nsecs()) / 1000.0);
+  };
+  const char* op_name = options.op == BenchOp::kIsEnabled ? "is-enabled" : "get-properties";
+
+  std::println("{:<15}| {}", "Clock ID", clock.id);
+  std::println("{:<15}| {}", "Name", clock.name);
+  std::println("{:<15}| {}", "Op", op_name);
+  std::println("{:<15}| {}", "Role", options.role.empty() ? "(none)" : options.role);
+  std::println("{:<15}| {} (warmup {})", "Iterations", summary.count, options.warmup);
+  std::println("{:<15}| {}", "Min", format_us(summary.min));
+  std::println("{:<15}| {}", "Avg", format_us(summary.avg));
+  std::println("{:<15}| {}", "P50", format_us(summary.p50));
+  std::println("{:<15}| {}", "P90", format_us(summary.p90));
+  std::println("{:<15}| {}", "P99", format_us(summary.p99));
+  std::println("{:<15}| {}", "Max", format_us(summary.max));
+  std::println("{:<15}| {}", ">=1 ms", summary.over_1ms);
+  std::println("{:<15}| {}", ">=10 ms", summary.over_10ms);
 }
 
 }  // namespace clock_debug

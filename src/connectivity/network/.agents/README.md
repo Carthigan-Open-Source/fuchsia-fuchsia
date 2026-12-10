@@ -15,6 +15,7 @@ a reviewer on a Gerrit change.
 | Security | `netstack-review-security` | Reads the change as an attacker on the wire, on the link, or in a local client would. Looks for panics reachable from untrusted input and per-peer state with no cap. |
 | Performance | `netstack-review-performance` | Weighs runtime cost against how hot the code path is. Looks for new allocations, copies, locks, or logging on per-packet paths. |
 | Rust | `netstack-review-rust` | Holds Rust code to netstack-specific rules beyond Fuchsia's `rust_best_practices` reviewer. Looks for exhaustive matching and destructuring, typed result discards, `netstack3_core::sync` locks, and netstack import, logging, and test conventions. |
+| Linux conformance | `netstack-review-linux-conformance` | Compares application-visible behavior against the Linux kernel. Looks for errno, socket option, and netlink divergences that Starnix programs would notice. |
 | Tests | `netstack-review-tests` | Judges whether the change has a handful of high-value, maintainable, non-flaky tests at the right tier, while avoiding duplicate coverage and overly complex tests. |
 
 All roles apply to `//src/connectivity/network/` (excluding

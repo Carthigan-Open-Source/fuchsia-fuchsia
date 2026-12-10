@@ -9,14 +9,27 @@ summary JSON of test execution (including both host and device tests),
 as well as tracking per-test and build log artifact paths.
 """
 
+import dataclasses
 import json
+import math
 import os
 import re
-import typing
-from dataclasses import dataclass, field
+from typing import Any
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_SUGGESTION_SUFFIX_RE = re.compile(r"\A(\d+(?:\.\d+)?)%\s*similar\)\Z")
 
 
-@dataclass
+def _is_finite_float(value: float) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError):
+        return False
+
+
+@dataclasses.dataclass
 class Suggestion:
     """Represents a structured suggestion when a test target was not found."""
 
@@ -25,17 +38,17 @@ class Suggestion:
     build_includes: str | None = None
     add_test_command: str | None = None
 
-    def to_dict(self) -> dict[str, typing.Any]:
-        d: dict[str, typing.Any] = {
-            "name": str(self.name),
+    def to_dict(self) -> dict[str, Any]:
+        serialized: dict[str, Any] = {
+            "name": self.name,
         }
-        if self.similarity is not None:
-            d["similarity"] = float(self.similarity)
+        if self.similarity is not None and _is_finite_float(self.similarity):
+            serialized["similarity"] = float(self.similarity)
         if self.build_includes is not None:
-            d["build_includes"] = str(self.build_includes)
+            serialized["build_includes"] = self.build_includes
         if self.add_test_command is not None:
-            d["add_test_command"] = str(self.add_test_command)
-        return d
+            serialized["add_test_command"] = self.add_test_command
+        return serialized
 
 
 def parse_suggestions_from_output(raw_output: str) -> list[Suggestion]:
@@ -44,22 +57,25 @@ def parse_suggestions_from_output(raw_output: str) -> list[Suggestion]:
     current_suggestion: Suggestion | None = None
 
     for line in raw_output.splitlines():
-        line_str = line.strip()
-        if (
-            not line_str
-            or line_str.startswith("(")
-            and line_str.endswith("matches not shown)")
+        line_str = _ANSI_ESCAPE_RE.sub("", line).strip()
+        if not line_str or (
+            line_str.startswith("(") and line_str.endswith("matches not shown)")
         ):
             continue
 
-        similarity_match = re.match(
-            r"^(.+?)\s*\(([0-9.]+)%\s*similar\)", line_str
-        )
-        if similarity_match:
+        raw_name, sep, suffix = line_str.rpartition("(")
+        if (
+            sep
+            and (name := raw_name.strip())
+            and (similarity_match := _SUGGESTION_SUFFIX_RE.match(suffix))
+            is not None
+        ):
             if current_suggestion is not None:
                 suggestions.append(current_suggestion)
-            name = similarity_match.group(1).strip()
-            similarity = float(similarity_match.group(2)) / 100.0
+            raw_similarity = float(similarity_match.group(1)) / 100.0
+            similarity = (
+                raw_similarity if math.isfinite(raw_similarity) else None
+            )
             current_suggestion = Suggestion(name=name, similarity=similarity)
         elif current_suggestion is not None:
             if line_str.startswith("Build includes:"):
@@ -84,7 +100,7 @@ def parse_suggestions_from_output(raw_output: str) -> list[Suggestion]:
     return suggestions
 
 
-@dataclass
+@dataclasses.dataclass
 class BuildResult:
     """Represents the outcome of the build phase before test execution."""
 
@@ -93,20 +109,20 @@ class BuildResult:
     log_path: str | None = None
     error: str | None = None
 
-    def to_dict(self) -> dict[str, typing.Any]:
-        d: dict[str, typing.Any] = {
-            "status": str(self.status),
+    def to_dict(self) -> dict[str, Any]:
+        serialized: dict[str, Any] = {
+            "status": self.status,
         }
         if self.exit_code is not None:
-            d["exit_code"] = int(self.exit_code)
-        if self.log_path is not None and isinstance(self.log_path, str):
-            d["log_path"] = self.log_path
-        if self.error is not None and isinstance(self.error, str):
-            d["error"] = self.error
-        return d
+            serialized["exit_code"] = self.exit_code
+        if self.log_path is not None:
+            serialized["log_path"] = self.log_path
+        if self.error is not None:
+            serialized["error"] = self.error
+        return serialized
 
 
-@dataclass
+@dataclasses.dataclass
 class TestResult:
     """Represents the execution outcome of an individual test suite."""
 
@@ -120,38 +136,30 @@ class TestResult:
     duration_seconds: float | None = None
     message: str | None = None
 
-    def to_dict(self) -> dict[str, typing.Any]:
-        d: dict[str, typing.Any] = {
-            "name": str(self.name),
-            "type": str(self.type),
-            "outcome": str(self.outcome),
+    def to_dict(self) -> dict[str, Any]:
+        serialized: dict[str, Any] = {
+            "name": self.name,
+            "type": self.type,
+            "outcome": self.outcome,
         }
         if self.exit_code is not None:
-            d["exit_code"] = int(self.exit_code)
-        if self.log_path is not None and isinstance(self.log_path, str):
-            d["log_path"] = self.log_path
-        if self.stdout_log_path is not None and isinstance(
-            self.stdout_log_path, str
+            serialized["exit_code"] = self.exit_code
+        if self.log_path is not None:
+            serialized["log_path"] = self.log_path
+        if self.stdout_log_path is not None:
+            serialized["stdout_log_path"] = self.stdout_log_path
+        if self.stderr_log_path is not None:
+            serialized["stderr_log_path"] = self.stderr_log_path
+        if self.duration_seconds is not None and _is_finite_float(
+            self.duration_seconds
         ):
-            d["stdout_log_path"] = self.stdout_log_path
-        if self.stderr_log_path is not None and isinstance(
-            self.stderr_log_path, str
-        ):
-            d["stderr_log_path"] = self.stderr_log_path
-        if self.duration_seconds is not None:
-            if isinstance(self.duration_seconds, (int, float)):
-                d["duration_seconds"] = float(self.duration_seconds)
-            else:
-                try:
-                    d["duration_seconds"] = float(str(self.duration_seconds))
-                except (ValueError, TypeError):
-                    pass
-        if self.message is not None and isinstance(self.message, str):
-            d["message"] = self.message
-        return d
+            serialized["duration_seconds"] = float(self.duration_seconds)
+        if self.message is not None:
+            serialized["message"] = self.message
+        return serialized
 
 
-@dataclass
+@dataclasses.dataclass
 class RunSummary:
     """Unified summary of an fx test run."""
 
@@ -162,9 +170,9 @@ class RunSummary:
     total_failed: int = 0
     total_skipped: int = 0
     build: BuildResult | None = None
-    tests: list[TestResult] = field(default_factory=list)
-    suggestions: list[Suggestion] = field(default_factory=list)
-    hints: list[str] = field(default_factory=list)
+    tests: list[TestResult] = dataclasses.field(default_factory=list)
+    suggestions: list[Suggestion] = dataclasses.field(default_factory=list)
+    hints: list[str] = dataclasses.field(default_factory=list)
 
     def add_test(self, test: TestResult) -> None:
         """Add a test result and update counters."""
@@ -176,23 +184,38 @@ class RunSummary:
         else:
             self.total_failed += 1
 
+    def _compute_outcome(self) -> str:
+        """Compute the run outcome without mutating summary fields."""
+        if self.build is not None and self.build.status == "FAILED":
+            return "BUILD_FAILED"
+        if self.total_failed > 0:
+            return "FAILED"
+        if self.error is not None:
+            return "ERROR"
+        return "PASSED"
+
     def to_markdown(self) -> str:
-        """Returns a Markdown string representation of the test suite."""
+        """Returns a pure Markdown string representation of the test run."""
+        if self.build is not None and self.build.status == "FAILED":
+            display_outcome = "BUILD_FAILED"
+        elif self.outcome != "PASSED":
+            display_outcome = self.outcome
+        else:
+            display_outcome = self._compute_outcome()
 
-        # Determine overall outcome, factoring in build failures
-        if self.build and getattr(self.build, "status", "PASSED") != "PASSED":
-            self.outcome = "BUILD_FAILED"
+        lines = [f"# Test Run: {display_outcome}"]
 
-        lines = [f"# Test Run: {self.outcome}"]
+        if self.error is not None:
+            lines.append(f"- **Error**: {self.error}")
 
         # Build Status
-        if self.build:
+        if self.build is not None:
             lines.append(f"- **Build**: {self.build.status}")
-            if getattr(self.build, "exit_code", None) is not None:
+            if self.build.exit_code is not None:
                 lines.append(f"  - exit code: {self.build.exit_code}")
-            if getattr(self.build, "log_path", None) is not None:
+            if self.build.log_path is not None:
                 lines.append(f"  - logs: `{self.build.log_path}`")
-            if getattr(self.build, "error", None) is not None:
+            if self.build.error is not None:
                 lines.append(f"  - error: {self.build.error}")
 
         # Add basic stats
@@ -212,6 +235,7 @@ class RunSummary:
                 duration_str = (
                     f"{t.duration_seconds:.2f}s"
                     if t.duration_seconds is not None
+                    and _is_finite_float(t.duration_seconds)
                     else "0.00s"
                 )
                 lines.append(f"- [{t.outcome}] `{t.name}` ({duration_str})")
@@ -231,8 +255,12 @@ class RunSummary:
             lines.append("")
             lines.append("## Suggestions")
             for s in self.suggestions:
-                if s.similarity is not None:
-                    sim_pct = int(s.similarity * 100)
+                if (
+                    s.similarity is not None
+                    and _is_finite_float(s.similarity)
+                    and math.isfinite(scaled_pct := float(s.similarity) * 100.0)
+                ):
+                    sim_pct = int(scaled_pct)
                     lines.append(f"- **{s.name}** ({sim_pct}% match)")
                 else:
                     lines.append(f"- **{s.name}**")
@@ -248,41 +276,29 @@ class RunSummary:
         return "\n".join(lines)
 
     def finalize(self, error: str | None = None) -> None:
-        """Compute the final overall outcome if not already explicitly set."""
+        """Compute the final overall outcome."""
         if error is not None:
-            self.error = str(error)
+            self.error = error
+        self.outcome = self._compute_outcome()
 
-        if self.build is not None and self.build.status == "FAILED":
-            self.outcome = "BUILD_FAILED"
-        elif (
-            self.error is not None
-            and not self.tests
-            and (self.build is None or self.build.status != "FAILED")
-        ):
-            self.outcome = "ERROR"
-        elif self.total_failed > 0:
-            self.outcome = "FAILED"
-        else:
-            self.outcome = "PASSED"
-
-    def to_dict(self) -> dict[str, typing.Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert the summary to a JSON-serializable dictionary."""
-        data: dict[str, typing.Any] = {
-            "outcome": str(self.outcome),
+        data: dict[str, Any] = {
+            "outcome": self.outcome,
             "total_passed": self.total_passed,
             "total_failed": self.total_failed,
             "total_skipped": self.total_skipped,
         }
-        if self.summary_path is not None and isinstance(self.summary_path, str):
+        if self.summary_path is not None:
             data["summary_path"] = self.summary_path
-        if self.error is not None and isinstance(self.error, str):
+        if self.error is not None:
             data["error"] = self.error
         if self.build is not None:
             data["build"] = self.build.to_dict()
         if self.suggestions:
             data["suggestions"] = [s.to_dict() for s in self.suggestions]
         if self.hints:
-            data["hints"] = [str(h) for h in self.hints]
+            data["hints"] = list(self.hints)
         data["tests"] = [t.to_dict() for t in self.tests]
         return data
 
@@ -310,7 +326,7 @@ def get_logs_dir(
             os.path.dirname(os.path.abspath(summary_json)),
             "logs",
         )
-    elif artifact_output_directory:
+    if artifact_output_directory:
         return os.path.join(
             os.path.abspath(artifact_output_directory),
             "logs",

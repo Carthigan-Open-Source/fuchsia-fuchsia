@@ -46,5 +46,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fake_bti_test_package",
     unit_tests = [":fake_bti_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

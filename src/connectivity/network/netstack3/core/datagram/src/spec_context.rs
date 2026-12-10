@@ -13,7 +13,8 @@
 
 use netstack3_base::socket::MaybeDualStack;
 use netstack3_base::{AnyDevice, CoreTxMetadataContext, DeviceIdContext};
-use netstack3_ip::{MulticastMembershipHandler, TransportIpContext};
+use netstack3_ip::socket::IpSocketCreator;
+use netstack3_ip::{BaseTransportIpContext, MulticastMembershipHandler, TransportIpContext};
 
 use crate::internal::datagram::{
     BoundSocketsFromSpec, DatagramBindingsTypes, DatagramBoundStateContext,
@@ -155,7 +156,11 @@ pub trait DatagramSpecBoundStateContext<
     BC: DatagramBindingsTypes,
 >: DatagramSocketSpec
 {
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = CC::DeviceId, WeakDeviceId = CC::WeakDeviceId>;
+
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + CoreTxMetadataContext<TxMetadata<I, CC::WeakDeviceId, Self>, BC>
         + MulticastMembershipHandler<I, BC>
         + DeviceIdContext<AnyDevice, DeviceId = CC::DeviceId, WeakDeviceId = CC::WeakDeviceId>;
@@ -200,7 +205,7 @@ pub trait DatagramSpecBoundStateContext<
         core_ctx: &mut CC,
     ) -> MaybeDualStack<&mut Self::DualStackContext, &mut Self::NonDualStackContext>;
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut CC,
         cb: F,
     ) -> O;
@@ -214,6 +219,7 @@ where
     S: DatagramSpecBoundStateContext<I, CC, BC>,
 {
     type IpSocketsCtx<'a> = S::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = S::TransportCtx<'a>;
     type DualStackContext = S::DualStackContext;
     type NonDualStackContext = S::NonDualStackContext;
 
@@ -249,7 +255,7 @@ where
         S::dual_stack_context_mut(self)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O {
@@ -273,7 +279,13 @@ pub trait DualStackDatagramSpecBoundStateContext<
     BC: DatagramBindingsTypes,
 >: DatagramSocketSpec
 {
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = CC::DeviceId, WeakDeviceId = CC::WeakDeviceId>
+        + BaseTransportIpContext<I::OtherVersion, BC>
+        + IpSocketCreator<I::OtherVersion, BC>;
+
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + CoreTxMetadataContext<TxMetadata<I, CC::WeakDeviceId, Self>, BC>
         + DeviceIdContext<AnyDevice, DeviceId = CC::DeviceId, WeakDeviceId = CC::WeakDeviceId>
         + TransportIpContext<I::OtherVersion, BC>
@@ -321,7 +333,7 @@ pub trait DualStackDatagramSpecBoundStateContext<
         cb: F,
     ) -> O;
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut CC,
         cb: F,
     ) -> O;
@@ -335,6 +347,7 @@ where
     S: DualStackDatagramSpecBoundStateContext<I, CC, BC>,
 {
     type IpSocketsCtx<'a> = S::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = S::TransportCtx<'a>;
 
     fn dual_stack_enabled(&self, ip_options: &IpOptions<I, Self::WeakDeviceId, S>) -> bool {
         S::dual_stack_enabled(self, ip_options)
@@ -389,7 +402,7 @@ where
         S::with_other_bound_sockets_mut(self, cb)
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O {

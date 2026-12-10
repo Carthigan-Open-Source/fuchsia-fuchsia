@@ -15,8 +15,6 @@ _SCANNED_DIRECTORIES = frozenset(
     {
         "src/connectivity/wlan/tests",
         "src/testing/end_to_end/mobly_base_tests/fuchsia_wlan_base_test",
-        "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy/tests",
-        "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy_ap/tests",
     }
 )
 

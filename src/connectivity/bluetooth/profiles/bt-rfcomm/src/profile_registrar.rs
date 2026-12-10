@@ -5,18 +5,19 @@
 use anyhow::{Error, format_err};
 use async_utils::stream::{StreamItem, StreamWithEpitaph, Tagged, WithEpitaph, WithTag};
 use bt_rfcomm::ServerChannel;
+use bt_rfcomm::frame::mux_commands::RlsError;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use fidl::endpoints::{RequestStream, create_request_stream};
 use fidl_fuchsia_bluetooth::{self as fidl_bt, ErrorCode};
 use fidl_fuchsia_bluetooth_bredr as bredr;
+use fidl_fuchsia_bluetooth_rfcomm_test::{self as rfcomm_test, RfcommTestRequest};
 use fuchsia_async as fasync;
 use fuchsia_bluetooth::profile::{
     ChannelParameters, ProtocolDescriptor, Psm, ServiceDefinition,
     l2cap_connect_parameters_with_security, psm_from_protocol,
 };
-use fuchsia_bluetooth::types::PeerId;
-use fuchsia_inspect_derive::Inspect;
+use fuchsia_bluetooth::types::{Channel, PeerId};
 use futures::channel::mpsc;
 use futures::select;
 use futures::stream::{BoxStream, FusedStream, Stream, StreamExt};
@@ -26,7 +27,7 @@ use std::ops::RangeFrom;
 
 use crate::fidl_service::Service;
 use crate::profile::*;
-use crate::rfcomm::RfcommServer;
+use crate::rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer};
 use crate::types::{
     ClientReceiverEvent, ConnectionReceiverClient, ServiceGroup, ServiceGroupHandle, Services,
 };
@@ -121,6 +122,16 @@ fn advertise_response(services: Vec<bredr::ServiceDefinition>) -> bredr::Profile
     bredr::ProfileAdvertiseResponse { services: Some(services), ..Default::default() }
 }
 
+/// Converts a FIDL `RfcommTest.Status` into `None` when there is no error or `Some(RlsError)`.
+fn status_to_rls_error(status: rfcomm_test::Status) -> Option<RlsError> {
+    match status {
+        rfcomm_test::Status::Ok => None,
+        rfcomm_test::Status::OverrunError => Some(RlsError::Overrun),
+        rfcomm_test::Status::ParityError => Some(RlsError::Parity),
+        rfcomm_test::Status::FramingError => Some(RlsError::Framing),
+    }
+}
+
 /// The ProfileRegistrar handles requests over the `fidl.fuchsia.bluetooth.bredr.Profile` service.
 /// Clients can advertise, search, and connect to services.
 /// The ProfileRegistrar can be thought of as a relay for clients using Profile. Clients not
@@ -131,7 +142,6 @@ fn advertise_response(services: Vec<bredr::ServiceDefinition>) -> bredr::Profile
 /// together all the services, and re-register.
 /// The ProfileRegistrar also manages the `RfcommServer` - which is responsible for handling
 /// connections over the RFCOMM PSM.
-#[derive(Inspect)]
 pub struct ProfileRegistrar {
     /// A connection to the upstream provider of the `bredr.Profile` service. Typically bt-host.
     profile_upstream: bredr::ProfileProxy,
@@ -147,8 +157,7 @@ pub struct ProfileRegistrar {
     registered_services: Services,
     /// The server that handles allocating RFCOMM server channels, incoming/outgoing connections,
     /// and multiplexing client channels over the RFCOMM L2CAP PSM.
-    #[inspect(forward)]
-    rfcomm_server: RfcommServer,
+    rfcomm_server: RfcommServer<Channel, fuchsia_inspect::Node>,
     /// Scope owning the background driver tasks for active RFCOMM sessions so dropping the
     /// registrar cancels them.
     session_tasks: fasync::Scope,
@@ -164,6 +173,11 @@ impl ProfileRegistrar {
             rfcomm_server: RfcommServer::new(),
             session_tasks: fasync::Scope::new(),
         }
+    }
+
+    /// Records the state of the RFCOMM server under `parent` as `name`.
+    pub fn attach_inspect(&mut self, parent: &fuchsia_inspect::Node, name: &str) {
+        self.rfcomm_server.attach_inspect(parent, name);
     }
 
     /// Creates and returns a Task representing the running server. The returned task will process
@@ -228,9 +242,13 @@ impl ProfileRegistrar {
         match psm_from_protocol(&local).ok_or_else(|| format_err!("No PSM provided"))? {
             Psm::RFCOMM => {
                 let session_fut = self.rfcomm_server.new_l2cap_connection(
-                    peer_id,
+                    bt_common::PeerId(peer_id.0),
                     channel.try_into()?,
-                    self.registered_services.security_requirements(),
+                    self.registered_services
+                        .security_requirements()
+                        .as_ref()
+                        .map(Into::into)
+                        .unwrap_or_default(),
                 )?;
                 let _ = self.session_tasks.spawn(session_fut);
                 Ok(())
@@ -247,7 +265,7 @@ impl ProfileRegistrar {
     /// Validates that there is an active connection with the peer specified by `peer_id`. If not,
     /// creates and delivers the L2CAP connection to the RFCOMM server.
     async fn ensure_service_connection(&mut self, peer_id: PeerId) -> Result<(), ErrorCode> {
-        if self.rfcomm_server.is_active_session(&peer_id) {
+        if self.rfcomm_server.is_active_session(&bt_common::PeerId(peer_id.0)) {
             return Ok(());
         }
 
@@ -270,7 +288,11 @@ impl ProfileRegistrar {
             };
         let session_fut = self
             .rfcomm_server
-            .new_l2cap_connection(peer_id, l2cap_channel, security_requirements)
+            .new_l2cap_connection(
+                bt_common::PeerId(peer_id.0),
+                l2cap_channel,
+                security_requirements.as_ref().map(Into::into).unwrap_or_default(),
+            )
             .map_err(|_| ErrorCode::Failed)?;
         let _ = self.session_tasks.spawn(session_fut);
         Ok(())
@@ -311,7 +333,24 @@ impl ProfileRegistrar {
                     return Ok(());
                 }
                 // Open the specific RFCOMM channel.
-                self.rfcomm_server.open_rfcomm_channel(peer_id, server_channel, responder).await?;
+                let outbound_channel_fn: OutboundChannelFn<Channel> = Box::new(move |channel| {
+                    let channel = match channel {
+                        Ok(c) => bredr::Channel::try_from(c).map_err(|e| {
+                            warn!("Failed to convert RFCOMM channel to FIDL: {e:?}");
+                            ErrorCode::Failed
+                        }),
+                        Err(RfcommError::Canceled) => Err(ErrorCode::Canceled),
+                        Err(_) => Err(ErrorCode::Failed),
+                    };
+                    responder.send(channel).map_err(|e| RfcommError::from(format_err!("{e:?}")))
+                });
+                self.rfcomm_server
+                    .open_rfcomm_channel(
+                        bt_common::PeerId(peer_id.0),
+                        server_channel,
+                        outbound_channel_fn,
+                    )
+                    .await?;
             }
         }
         Ok(())
@@ -407,7 +446,10 @@ impl ProfileRegistrar {
         for mut service in services.iter_mut().filter(|def| is_rfcomm_service_definition(def)) {
             let server_channel = self
                 .rfcomm_server
-                .allocate_server_channel(receiver.clone(), parameters.security_requirements.clone())
+                .allocate_server_channel(
+                    receiver.inbound_channel_fn(),
+                    parameters.security_requirements.as_ref().map(Into::into).unwrap_or_default(),
+                )
                 .await
                 .expect("just checked");
             update_svc_def_with_server_channel(&mut service, server_channel)?;
@@ -670,11 +712,43 @@ impl ProfileRegistrar {
                 }
                 request = test_requests.select_next_some() => {
                     match request {
-                        Ok(req) => self.rfcomm_server.handle_test_request(req).await,
+                        Ok(req) => self.handle_test_request(req).await,
                         Err(e) => warn!("Handling `RfcommTest` request error: {e:?}"),
                     }
                 }
                 complete => break,
+            }
+        }
+    }
+
+    /// Handles a `RfcommTest` FIDL request.
+    async fn handle_test_request(&self, request: RfcommTestRequest) {
+        info!("Received RFCOMM Test request: {:?}", request);
+        match request {
+            RfcommTestRequest::Disconnect { id, .. } => {
+                let peer_id = bt_common::PeerId(id.value);
+                if let Err(e) = self.rfcomm_server.disconnect_session(peer_id).await {
+                    warn!(peer_id:%; "Failed to disconnect RFCOMM session: {e:?}");
+                }
+            }
+            RfcommTestRequest::RemoteLineStatus { id, channel_number, status, .. } => {
+                let server_channel = match ServerChannel::try_from(channel_number) {
+                    Ok(sc) => sc,
+                    Err(e) => {
+                        warn!(
+                            "RemoteLineStatus FIDL request with invalid ServerChannel number: {e:?}"
+                        );
+                        return;
+                    }
+                };
+                let peer_id = bt_common::PeerId(id.value);
+                if let Err(e) = self
+                    .rfcomm_server
+                    .send_remote_line_status(peer_id, server_channel, status_to_rls_error(status))
+                    .await
+                {
+                    warn!(peer_id:%, server_channel:%; "Failed to send remote line status: {e:?}");
+                }
             }
         }
     }
@@ -695,13 +769,19 @@ mod tests {
         expect_stream_item, expect_stream_pending, expect_stream_terminated, run_while,
     };
     use async_utils::PollExt;
-    use bt_rfcomm::frame::{Frame, FrameData};
+    use bt_channel_test_support::{Transport, create_test_channels_with_max_tx};
+    use bt_rfcomm::frame::mux_commands::{
+        CreditBasedFlowHandshake, MuxCommand, MuxCommandParams, ParameterNegotiationParams,
+        RemoteLineStatusParams,
+    };
+    use bt_rfcomm::frame::{CommandResponse, Frame, FrameData, UIHData};
     use bt_rfcomm::{DLCI, Role};
     use fidl::endpoints::{create_proxy, create_proxy_and_stream};
     use fuchsia_bluetooth::profile::{DataElement, l2cap_connect_parameters};
     use fuchsia_bluetooth::types::Channel;
     use futures::{Future, FutureExt, SinkExt};
     use std::pin::pin;
+    use test_case::test_case;
 
     /// Returns true if the provided `service` has an assigned Server Channel.
     fn service_def_has_assigned_server_channel(service: &bredr::ServiceDefinition) -> bool {
@@ -2035,5 +2115,382 @@ mod tests {
         assert_eq!(sc1_resp.data, FrameData::UnnumberedAcknowledgement);
         let event1 = expect_stream_item(&mut exec, &mut connection_stream1);
         assert_matches!(event1, Ok(bredr::ConnectionReceiver2Request::Connected { .. }));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn outbound_rfcomm_connection_relays_channel_to_fidl_client(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let client = new_client(&mut exec, service_sender, &mut handler_fut);
+        let peer_id = PeerId(77);
+        let server_channel = ServerChannel::try_from(9).unwrap();
+        let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+
+        let mut connect_fut = pin!(client.connect(
+            &peer_id.into(),
+            &bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
+                channel: Some(server_channel.into()),
+                ..Default::default()
+            }),
+        ));
+        exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for connect");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Upstream L2CAP connect succeeds with the requested transport.
+        let local_max_packet_size: u16 = 700;
+        let (local_l2cap, mut remote_l2cap) =
+            create_test_channels_with_max_tx(transport, local_max_packet_size.into());
+        match expect_stream_item(&mut exec, &mut upstream_requests) {
+            Ok(bredr::ProfileRequest::Connect { responder, .. }) => {
+                let _ = responder.send(Ok(bredr::Channel::try_from(local_l2cap).unwrap()));
+            }
+            x => panic!("Expected upstream L2CAP connect request, got: {x:?}"),
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Complete mux startup: SABM(0) -> UA(0).
+        let mux_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(mux_sabm.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(mux_sabm.data, FrameData::SetAsynchronousBalancedMode);
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Complete parameter negotiation: PN -> PN response.
+        let _pn_cmd = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        let pn_resp = Frame::make_mux_command(
+            Role::Responder,
+            MuxCommand {
+                params: MuxCommandParams::ParameterNegotiation(ParameterNegotiationParams {
+                    dlci: expected_dlci,
+                    credit_based_flow_handshake: CreditBasedFlowHandshake::SupportedResponse,
+                    priority: 12,
+                    max_frame_size: 900,
+                    initial_credits: 1,
+                }),
+                command_response: CommandResponse::Response,
+            },
+        );
+        send_peer_frame(&mut exec, &mut remote_l2cap, pn_resp);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Complete user DLC open: SABM(dlci) -> UA(dlci).
+        let user_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(user_sabm.dlci, expected_dlci);
+        assert_eq!(user_sabm.data, FrameData::SetAsynchronousBalancedMode);
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_ua_response(Role::Responder, expected_dlci),
+        );
+
+        let (res, _handler_fut) = run_while(&mut exec, &mut handler_fut, &mut connect_fut);
+        let fidl_channel = res.expect("FIDL call ok").expect("RFCOMM connect ok");
+        assert_eq!(fidl_channel.max_tx_sdu_size, Some(local_max_packet_size - 6));
+        match transport {
+            Transport::Socket => assert!(fidl_channel.socket.is_some()),
+            Transport::Fidl => assert!(fidl_channel.connection.is_some()),
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn outbound_rfcomm_connection_client_dropped_before_ua_closes_dlc(transport: Transport) {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let client = new_client(&mut exec, service_sender.clone(), &mut handler_fut);
+        let peer_id = PeerId(78);
+        let server_channel = ServerChannel::try_from(9).unwrap();
+        let expected_dlci = server_channel.to_dlci(Role::Responder).unwrap();
+
+        let mut connect_fut = Box::pin(client.connect(
+            &peer_id.into(),
+            &bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
+                channel: Some(server_channel.into()),
+                ..Default::default()
+            }),
+        ));
+        exec.run_until_stalled(&mut connect_fut).expect_pending("waiting for connect");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Upstream L2CAP connect succeeds.
+        let (local_l2cap, mut remote_l2cap) = create_test_channels_with_max_tx(transport, 700);
+        match expect_stream_item(&mut exec, &mut upstream_requests) {
+            Ok(bredr::ProfileRequest::Connect { responder, .. }) => {
+                let _ = responder.send(Ok(bredr::Channel::try_from(local_l2cap).unwrap()));
+            }
+            x => panic!("Expected upstream L2CAP connect request, got: {x:?}"),
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Complete mux startup: SABM(0) -> UA(0).
+        let mux_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(mux_sabm.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(mux_sabm.data, FrameData::SetAsynchronousBalancedMode);
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_ua_response(Role::Unassigned, DLCI::MUX_CONTROL_DLCI),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Complete parameter negotiation: PN -> PN response.
+        let _pn_cmd = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        let pn_resp = Frame::make_mux_command(
+            Role::Responder,
+            MuxCommand {
+                params: MuxCommandParams::ParameterNegotiation(ParameterNegotiationParams {
+                    dlci: expected_dlci,
+                    credit_based_flow_handshake: CreditBasedFlowHandshake::SupportedResponse,
+                    priority: 12,
+                    max_frame_size: 900,
+                    initial_credits: 1,
+                }),
+                command_response: CommandResponse::Response,
+            },
+        );
+        send_peer_frame(&mut exec, &mut remote_l2cap, pn_resp);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // User DLC SABM is sent to the peer.
+        let user_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(user_sabm.dlci, expected_dlci);
+        assert_eq!(user_sabm.data, FrameData::SetAsynchronousBalancedMode);
+
+        // Drop the FIDL client before the peer responds with UA.
+        drop(connect_fut);
+        drop(client);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        // Peer responds with UA. `responder.send` ignores PEER_CLOSED and drops the channel, so
+        // the session sends MSC(0) and the channel runner observes the closed local channel and
+        // sends DISC(dlci) to tear down the DLC.
+        send_peer_frame(
+            &mut exec,
+            &mut remote_l2cap,
+            Frame::make_ua_response(Role::Responder, expected_dlci),
+        );
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let msc_frame = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(msc_frame.dlci, DLCI::MUX_CONTROL_DLCI);
+        let disc_frame = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(disc_frame.dlci, expected_dlci);
+        assert_eq!(disc_frame.data, FrameData::Disconnect);
+    }
+
+    #[fuchsia::test]
+    fn outbound_rfcomm_connection_maps_rfcomm_errors_to_fidl_error_code() {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let client = new_client(&mut exec, service_sender, &mut handler_fut);
+        let peer_id = PeerId(42);
+        let rfcomm_params = bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
+            channel: Some(1),
+            ..Default::default()
+        });
+
+        // 1. First outbound RFCOMM connection request triggers L2CAP connect and mux SABM.
+        let mut connect_fut1 = pin!(client.connect(&peer_id.into(), &rfcomm_params));
+        exec.run_until_stalled(&mut connect_fut1).expect_pending("waiting for connect 1");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (local_l2cap, mut remote_l2cap) = Channel::create_socket_pair();
+        match expect_stream_item(&mut exec, &mut upstream_requests) {
+            Ok(bredr::ProfileRequest::Connect { responder, .. }) => {
+                let _ = responder.send(Ok(bredr::Channel::try_from(local_l2cap).unwrap()));
+            }
+            x => panic!("Expected upstream L2CAP connect request, got: {x:?}"),
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+        let mux_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(mux_sabm.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(mux_sabm.data, FrameData::SetAsynchronousBalancedMode);
+
+        // 2. A duplicate request for the same channel while the first is in progress fails with
+        // RfcommError::Failed, which ProfileRegistrar maps to ErrorCode::Failed.
+        let mut connect_fut2 = pin!(client.connect(&peer_id.into(), &rfcomm_params));
+        let (res2, mut handler_fut) = run_while(&mut exec, &mut handler_fut, &mut connect_fut2);
+        assert_matches!(res2, Ok(Err(ErrorCode::Failed)));
+
+        // 3. Peer disconnects L2CAP, cancelling the first pending request with
+        // RfcommError::Canceled, which ProfileRegistrar maps to ErrorCode::Canceled.
+        drop(remote_l2cap);
+        let (res1, _handler_fut) = run_while(&mut exec, &mut handler_fut, &mut connect_fut1);
+        assert_matches!(res1, Ok(Err(ErrorCode::Canceled)));
+    }
+
+    #[track_caller]
+    fn new_rfcomm_test_client(
+        exec: &mut fasync::TestExecutor,
+        mut service_sender: mpsc::Sender<Service>,
+        server_fut: &mut (impl Future<Output = ()> + Unpin),
+    ) -> rfcomm_test::RfcommTestProxy {
+        let (test_client, test_server) = create_proxy_and_stream::<rfcomm_test::RfcommTestMarker>();
+        let send_fut = service_sender.send(Service::RfcommTest(test_server));
+        let mut send_fut = pin!(send_fut);
+        let (send_result, _server_fut) = run_while(exec, server_fut, &mut send_fut);
+        assert!(send_result.is_ok());
+        test_client
+    }
+
+    /// Advertises a single RFCOMM service, accepts an incoming L2CAP connection for `peer_id`,
+    /// starts the RFCOMM multiplexer, and opens the advertised user DLC.
+    fn setup_active_rfcomm_dlc(
+        exec: &mut fasync::TestExecutor,
+        service_sender: mpsc::Sender<Service>,
+        upstream_requests: &mut bredr::ProfileRequestStream,
+        handler_fut: &mut (impl Future<Output = ()> + Unpin),
+        peer_id: PeerId,
+    ) -> (ServerChannel, DLCI, Channel, bredr::Channel, bredr::ConnectionReceiver2RequestStream)
+    {
+        let client = new_client(exec, service_sender, handler_fut);
+        let services =
+            vec![bredr::ServiceDefinition::try_from(&rfcomm_service_definition(None)).unwrap()];
+        let (mut connection_stream, adv_fut) = make_advertise_request(&client, services);
+        let mut adv_fut = pin!(adv_fut);
+        exec.run_until_stalled(&mut adv_fut).expect_pending("waiting for advertise response");
+        exec.run_until_stalled(handler_fut).expect_pending("server active");
+
+        let receiver = expect_advertise_request(exec, upstream_requests);
+        let (adv_res, handler_fut) = run_while(exec, handler_fut, &mut adv_fut);
+        let advertised = ServiceDefinition::try_from_fidl(&adv_res.expect("advertise ok")).unwrap();
+        let sc = *server_channels_from_service_definitions(&advertised).iter().next().unwrap();
+
+        // Deliver incoming L2CAP connection and establish multiplexer.
+        let (local_l2cap, mut remote_l2cap) = Channel::create_socket_pair();
+        let _ = receiver
+            .connected(bredr::ConnectionReceiver2ConnectedRequest {
+                peer_id: Some(peer_id.into()),
+                channel: Some(bredr::Channel::try_from(local_l2cap).unwrap()),
+                protocol: Some(l2cap_protocol(Psm::RFCOMM)),
+                ..Default::default()
+            })
+            .check()
+            .expect("valid FIDL connected");
+        exec.run_until_stalled(handler_fut).expect_pending("server active");
+
+        let mux_sabm = Frame::make_sabm_command(Role::Unassigned, DLCI::MUX_CONTROL_DLCI);
+        send_peer_frame(exec, &mut remote_l2cap, mux_sabm);
+        exec.run_until_stalled(handler_fut).expect_pending("server active");
+        let mux_ua = expect_peer_frame(exec, &mut remote_l2cap);
+        assert_eq!(mux_ua.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(mux_ua.data, FrameData::UnnumberedAcknowledgement);
+
+        // Open the user DLC on the allocated server channel.
+        let user_dlci = sc.to_dlci(Role::Responder).unwrap();
+        let user_sabm = Frame::make_sabm_command(Role::Initiator, user_dlci);
+        send_peer_frame(exec, &mut remote_l2cap, user_sabm);
+        exec.run_until_stalled(handler_fut).expect_pending("server active");
+        let user_ua = expect_peer_frame(exec, &mut remote_l2cap);
+        assert_eq!(user_ua.dlci, user_dlci);
+        assert_eq!(user_ua.data, FrameData::UnnumberedAcknowledgement);
+        // Drain the ModemStatus command sent after establishing the DLC.
+        let msc = expect_peer_frame(exec, &mut remote_l2cap);
+        assert_matches!(
+            msc.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::ModemStatus(_),
+                ..
+            }))
+        );
+        // Keep the delivered client channel alive so the DLC stays established.
+        let client_channel = match expect_stream_item(exec, &mut connection_stream) {
+            Ok(bredr::ConnectionReceiver2Request::Connected { payload, responder }) => {
+                responder.send().expect("can respond");
+                payload.channel.expect("channel present")
+            }
+            x => panic!("Expected Connected request, got: {x:?}"),
+        };
+
+        (sc, user_dlci, remote_l2cap, client_channel, connection_stream)
+    }
+
+    #[fuchsia::test]
+    fn rfcomm_test_disconnect_sends_disc_command() {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let peer_id = PeerId(42);
+        let (_sc, _user_dlci, mut remote_l2cap, _client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                peer_id,
+            );
+
+        let test_client = new_rfcomm_test_client(&mut exec, service_sender, &mut handler_fut);
+        test_client.disconnect(&peer_id.into()).expect("valid FIDL disconnect");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let disc = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(disc.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(disc.data, FrameData::Disconnect);
+    }
+
+    #[fuchsia::test]
+    fn rfcomm_test_remote_line_status() {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let peer_id = PeerId(42);
+        let (sc, user_dlci, mut remote_l2cap, _client_channel, _connection_stream) =
+            setup_active_rfcomm_dlc(
+                &mut exec,
+                service_sender.clone(),
+                &mut upstream_requests,
+                &mut handler_fut,
+                peer_id,
+            );
+
+        let test_client = new_rfcomm_test_client(&mut exec, service_sender, &mut handler_fut);
+
+        // An invalid ServerChannel number (0 is out of range 1..=30) is handled gracefully
+        // without sending any frame to the peer.
+        test_client
+            .remote_line_status(&peer_id.into(), 0, rfcomm_test::Status::FramingError)
+            .expect("valid FIDL request");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+        expect_stream_pending(&mut exec, &mut remote_l2cap);
+
+        // A valid ServerChannel sends an RLS mux command on DLCI(0) with the expected error status.
+        test_client
+            .remote_line_status(&peer_id.into(), sc.into(), rfcomm_test::Status::FramingError)
+            .expect("valid FIDL request");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let rls_frame = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(rls_frame.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(
+            rls_frame.data,
+            FrameData::UnnumberedInfoHeaderCheck(UIHData::Mux(MuxCommand {
+                params: MuxCommandParams::RemoteLineStatus(RemoteLineStatusParams::new(
+                    user_dlci,
+                    Some(RlsError::Framing),
+                )),
+                command_response: CommandResponse::Command,
+            }))
+        );
     }
 }

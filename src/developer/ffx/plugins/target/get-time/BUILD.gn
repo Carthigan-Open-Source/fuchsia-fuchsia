@@ -73,9 +73,5 @@ if (is_host) {
              "//src/lib/fidl/rust/fidl",
              "//src/lib/fuchsia",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

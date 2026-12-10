@@ -42,10 +42,6 @@ if (is_host) {
   go_test("owners_tests") {
     sources = [ "owners_test.go" ]
     embed = [ ":owners" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

@@ -7,12 +7,15 @@
 
 #include <lib/stdcompat/span.h>
 
+#include <string_view>
+
 #include "src/devices/bin/driver_manager/composite/composite_node_spec.h"
 
 namespace driver_manager {
-using AddToIndexCallback = fit::callback<void(zx::result<>)>;
+using MatchCompositeSpecCallback =
+    fit::callback<void(zx::result<std::optional<fuchsia_driver_framework::CompositeDriverMatch>>)>;
 
-// Bridge class for the a driver manager to handle the composite nodes.
+// Bridge class for the driver manager to handle the composite nodes.
 class CompositeManagerBridge {
  public:
   virtual ~CompositeManagerBridge() = default;
@@ -26,14 +29,11 @@ class CompositeManagerBridge {
     BindNodesForCompositeNodeSpec();
   }
 
-  virtual void AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec spec,
-                                    AddToIndexCallback callback) = 0;
+  virtual void PreCreateColocatedDriverHost(std::string_view driver_host_name) {}
 
-  virtual void RequestRebindFromDriverIndex(std::string spec,
-                                            std::optional<std::string> driver_url_suffix,
-                                            fit::callback<void(zx::result<>)> callback) {
-    callback(zx::error(ZX_ERR_NOT_SUPPORTED));
-  }
+  virtual void MatchCompositeNodeSpec(
+      std::string name, cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents,
+      std::optional<std::string> driver_url_suffix, MatchCompositeSpecCallback callback) = 0;
 };
 }  // namespace driver_manager
 

@@ -1096,7 +1096,7 @@ func indexGNBinariesWithConfig(f *syntax.File, cfg *Config) (map[string]gnBinary
 					allowRenamed: true,
 				}
 			}
-		case "fx_cc_shared_library":
+		case "fx_cc_shared_library", "fx_cc_shared_library_zx":
 			soFile := fxCcSharedLibraryFileName(name, call, rawOut, hasRawOut)
 			outputs[name] = gnBinaryOutput{
 				outFile:      soFile,

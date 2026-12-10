@@ -5,7 +5,6 @@
 #include "src/devices/block/drivers/ufs/rpmb.h"
 
 #include <fidl/fuchsia.hardware.rpmb/cpp/wire.h>
-#include <lib/fidl/cpp/wire/channel.h>
 #include <lib/fzl/owned-vmo-mapper.h>
 #include <lib/scsi/controller.h>
 #include <zircon/errors.h>
@@ -141,12 +140,11 @@ TEST_F(RpmbTest, RequestWriteAndReadSuccess) {
             .size = kFrameSize,
         };
         auto request = fuchsia_hardware_rpmb::wire::Request{
-            .tx_frames =
-                {
-                    .vmo = std::move(tx_vmo_dup),
-                    .offset = 0,
-                    .size = kFrameSize,
-                },
+            .tx_frames = {
+                .vmo = std::move(tx_vmo_dup),
+                .offset = 0,
+                .size = kFrameSize,
+            },
             .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_range),
         };
 
@@ -174,12 +172,11 @@ TEST_F(RpmbTest, RequestValidationFailures) {
           zx::vmo tx_vmo_dup;
           ASSERT_OK(tx_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &tx_vmo_dup));
           auto request = fuchsia_hardware_rpmb::wire::Request{
-              .tx_frames =
-                  {
-                      .vmo = std::move(tx_vmo_dup),
-                      .offset = 0,
-                      .size = kFrameSize + 1,
-                  },
+              .tx_frames = {
+                  .vmo = std::move(tx_vmo_dup),
+                  .offset = 0,
+                  .size = kFrameSize + 1,
+              },
               .rx_frames = nullptr,
           };
           auto response = fidl::WireCall(client_end)->Request(std::move(request));
@@ -198,12 +195,11 @@ TEST_F(RpmbTest, RequestValidationFailures) {
           zx::vmo tx_vmo_dup;
           ASSERT_OK(tx_vmo.duplicate(ZX_RIGHT_SAME_RIGHTS, &tx_vmo_dup));
           auto request = fuchsia_hardware_rpmb::wire::Request{
-              .tx_frames =
-                  {
-                      .vmo = std::move(tx_vmo_dup),
-                      .offset = 0,
-                      .size = UfsRpmbDevice::kMaxRpmbTransferSize + 512,
-                  },
+              .tx_frames = {
+                  .vmo = std::move(tx_vmo_dup),
+                  .offset = 0,
+                  .size = UfsRpmbDevice::kMaxRpmbTransferSize + 512,
+              },
               .rx_frames = nullptr,
           };
           auto response = fidl::WireCall(client_end)->Request(std::move(request));
@@ -229,12 +225,11 @@ TEST_F(RpmbTest, RequestValidationFailures) {
               .size = kFrameSize + 1,
           };
           auto request = fuchsia_hardware_rpmb::wire::Request{
-              .tx_frames =
-                  {
-                      .vmo = std::move(tx_vmo_dup),
-                      .offset = 0,
-                      .size = kFrameSize,
-                  },
+              .tx_frames = {
+                  .vmo = std::move(tx_vmo_dup),
+                  .offset = 0,
+                  .size = kFrameSize,
+              },
               .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_range),
           };
           auto response = fidl::WireCall(client_end)->Request(std::move(request));
@@ -260,12 +255,11 @@ TEST_F(RpmbTest, RequestValidationFailures) {
               .size = UfsRpmbDevice::kMaxRpmbTransferSize + 512,
           };
           auto request = fuchsia_hardware_rpmb::wire::Request{
-              .tx_frames =
-                  {
-                      .vmo = std::move(tx_vmo_dup),
-                      .offset = 0,
-                      .size = kFrameSize,
-                  },
+              .tx_frames = {
+                  .vmo = std::move(tx_vmo_dup),
+                  .offset = 0,
+                  .size = kFrameSize,
+              },
               .rx_frames = fidl::ObjectView<fuchsia_mem::wire::Range>::FromExternal(&rx_range),
           };
           auto response = fidl::WireCall(client_end)->Request(std::move(request));

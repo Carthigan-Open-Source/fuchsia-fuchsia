@@ -116,6 +116,7 @@ TEST_F(Vim3DmlTest, DmlEnumeration) {
       "sys/platform/pwm-ffd1b000",
       "sys/platform/register-controller-1000",
       "sys/platform/register-controller-ff63c000",
+      "sys/platform/register-controller-ff800000",
       "sys/platform/suspend",
       "sys/platform/temperature-sensor-ff634800",
       "sys/platform/temperature-sensor-ff634c00",

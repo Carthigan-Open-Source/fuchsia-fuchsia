@@ -93,9 +93,5 @@ if (is_host) {
       "//third_party/rust_crates:serde",
     ]
     output_name = "ffx_package_archive_utils_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

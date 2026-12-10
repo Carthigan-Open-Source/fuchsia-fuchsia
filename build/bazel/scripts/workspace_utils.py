@@ -10,6 +10,7 @@ import os
 import shlex
 import stat
 import typing as T
+from collections.abc import Sequence, Set
 from pathlib import Path
 from textwrap import dedent
 
@@ -803,6 +804,86 @@ def generate_fuchsia_workspace(
     return input_files | generated.input_files
 
 
+def _rebase_gn_profile_list_lines(
+    text: str, fuchsia_dir: Path, build_dir: Path
+) -> Sequence[str]:
+    """Rebase GN root_build_dir-relative `-fprofile-list` lines for Bazel's execroot."""
+    rel_fuchsia = os.path.relpath(fuchsia_dir, build_dir)
+    source_prefixes: list[str] = []
+    if rel_fuchsia and rel_fuchsia != ".":
+        source_prefixes.append(f"{rel_fuchsia}/")
+    if "../../" not in source_prefixes:
+        source_prefixes.append("../../")
+    source_prefixes.append("//")
+
+    rebased: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        bang = "!" if line.startswith("!") else ""
+        rest = line[len(bang) :]
+        kind, colon, rhs = rest.partition(":")
+        if not colon or kind not in ("source", "src"):
+            rebased.append(line)
+            continue
+        glob_part, eq, category = rhs.partition("=")
+        prefix = f"{bang}{kind}:"
+        suffix = f"{eq}{category}" if eq else ""
+
+        matched_subpath: str | None = None
+        for src_prefix in source_prefixes:
+            if glob_part.startswith(src_prefix):
+                matched_subpath = glob_part[len(src_prefix) :]
+                break
+
+        if matched_subpath is not None:
+            rebased.append(f"{prefix}{matched_subpath}{suffix}")
+            rebased.append(f"{prefix}./{matched_subpath}{suffix}")
+            rebased.append(f"{prefix}bazel-out/*/bin/{matched_subpath}{suffix}")
+            if matched_subpath == "sdk/*":
+                rebased.extend(
+                    (
+                        f"{prefix}external/*fuchsia_sdk/pkg/*{suffix}",
+                        f"{prefix}bazel-out/*/bin/external/*fuchsia_sdk/pkg/*{suffix}",
+                        f"{prefix}external/fuchsia_in_tree_idk+/pkg/*{suffix}",
+                        f"{prefix}bazel-out/*/bin/external/fuchsia_in_tree_idk+/pkg/*{suffix}",
+                    )
+                )
+        elif glob_part == "fidling/*":
+            rebased.extend(
+                f"{prefix}{pat}{suffix}"
+                for pat in (
+                    "bazel-out/*/bin/*bindings/cpp/*",
+                    "bazel-out/*/bin/*bindings/hlcpp/*",
+                    "bazel-out/*/bin/*/_virtual_includes/*_cpp/*",
+                    "bazel-out/*/bin/*/_virtual_includes/*_hlcpp/*",
+                    "bazel-out/*/bin/*_banjo_gen/*",
+                    "bazel-out/*/bin/*/_virtual_includes/*_banjo_*/*",
+                    "bazel-out/*/bin/external/*fuchsia_sdk/fidl/*",
+                    "bazel-out/*/genfiles/external/*fuchsia_sdk/fidl/*",
+                    "bazel-out/*/bin/external/fuchsia_in_tree_idk+/fidl/*",
+                    "fuchsia_build_generated/fidling/*",
+                )
+            )
+        elif glob_part.startswith("fidling/"):
+            fidl_rest = glob_part.removeprefix("fidling/")
+            fidl_sub = fidl_rest.removeprefix("gen/")
+            rebased.append(f"{prefix}bazel-out/*/bin/{fidl_sub}{suffix}")
+            rebased.append(
+                f"{prefix}fuchsia_build_generated/fidling/{fidl_rest}{suffix}"
+            )
+        elif glob_part.startswith("gen/"):
+            gen_rest = glob_part.removeprefix("gen/")
+            rebased.append(f"{prefix}bazel-out/*/bin/{gen_rest}{suffix}")
+            rebased.append(
+                f"{prefix}fuchsia_build_generated/gen/{gen_rest}{suffix}"
+            )
+        else:
+            rebased.append(line)
+    return tuple(rebased)
+
+
 class GnBuildArgs(object):
     """A class to handle `gn_build_variables_for_bazel.json` input files.
 
@@ -1047,7 +1128,10 @@ bazel_dep(name = "fuchsia_rules_common", version = "0.0")
 """,
         )
 
-        generated.record_file_content("BUILD.bazel", "")
+        generated.record_file_content(
+            "BUILD.bazel",
+            'exports_files(["pgo.profdata", "profile-cts.list", "profile-source-files.list"])\n',
+        )
 
         # Generate BUILD.bazel which contains the definitions of toolchains
         # for default build_flags().
@@ -1080,7 +1164,131 @@ bazel_dep(name = "fuchsia_rules_common", version = "0.0")
                 args_bzl_filename = f"vendor_{vendor_name}_args.bzl"
             else:
                 args_bzl_filename = "args.bzl"
+                profile_source_files: list[str] = []
+                dont_profile_source_files: list[str] = []
+                profile_source_files_list_files: list[str] = []
+                pgo_profile_path = ""
+                for entry in gn_args_json:
+                    entry_name = entry.get("name")
+                    entry_val = entry.get("value")
+                    if entry_name == "profile_source_files" and isinstance(
+                        entry_val, list
+                    ):
+                        profile_source_files = entry_val
+                    elif (
+                        entry_name == "dont_profile_source_files"
+                        and isinstance(entry_val, list)
+                    ):
+                        dont_profile_source_files = entry_val
+                    elif (
+                        entry_name == "profile_source_files_list_files"
+                        and isinstance(entry_val, list)
+                    ):
+                        profile_source_files_list_files = entry_val
+                    elif entry_name == "pgo_profile_path" and isinstance(
+                        entry_val, str
+                    ):
+                        pgo_profile_path = entry_val
+
+                # Generate profile-source-files.list.
+                # Match GN precedence (//build/config/profile/BUILD.gn):
+                # 1) user-provided `profile_source_files_list_files` first,
+                # 2) `default:skip` (if selective coverage),
+                # 3) `profile_source_files` (with execroot guards for `//*` and
+                #    `./` + `bazel-out/*/bin/` expansions for selective paths),
+                # 4) `dont_profile_source_files` (`=skip`).
+                profile_list_lines: list[str] = []
+                for rel_list_file in profile_source_files_list_files:
+                    list_file_path = fuchsia_dir / rel_list_file
+                    if not list_file_path.exists():
+                        raise FileNotFoundError(
+                            f"Configured profile_source_files_list_files entry does not exist: {list_file_path}"
+                        )
+                    profile_list_lines.extend(
+                        _rebase_gn_profile_list_lines(
+                            generated.read_text_file(list_file_path),
+                            fuchsia_dir,
+                            build_dir,
+                        )
+                    )
+                if profile_source_files and profile_source_files != ["//*"]:
+                    profile_list_lines.append("default:skip")
+                for entries, suffix in (
+                    (profile_source_files, ""),
+                    (dont_profile_source_files, "=skip"),
+                ):
+                    for entry_str in entries:
+                        is_source_relative = entry_str.startswith("//")
+                        # Clang parses `source:` entries with llvm::GlobPattern,
+                        # so escape braces so template filenames match literally.
+                        pattern = (
+                            entry_str.removeprefix("//")
+                            .replace("{", r"\{")
+                            .replace("}", r"\}")
+                        )
+                        if is_source_relative and pattern == "*" and not suffix:
+                            profile_list_lines.extend(
+                                (
+                                    "source:*",
+                                    "source:bazel-out/*=skip",
+                                    "source:./bazel-out/*=skip",
+                                    "source:external/*=skip",
+                                    "source:./external/*=skip",
+                                    "source:fuchsia_build_generated/*=skip",
+                                    "source:./fuchsia_build_generated/*=skip",
+                                )
+                            )
+                        elif is_source_relative:
+                            profile_list_lines.extend(
+                                (
+                                    f"source:{pattern}{suffix}",
+                                    f"source:./{pattern}{suffix}",
+                                    f"source:bazel-out/*/bin/{pattern}{suffix}",
+                                )
+                            )
+                        else:
+                            profile_list_lines.append(
+                                f"source:{pattern}{suffix}"
+                            )
+                profile_list_content = (
+                    "\n".join(profile_list_lines) + "\n"
+                    if profile_list_lines
+                    else ""
+                )
+                generated.record_file_content(
+                    "profile-source-files.list", profile_list_content
+                )
+
+                # Generate pgo.profdata.
+                if pgo_profile_path:
+                    pgo_resolved = Path(pgo_profile_path)
+                    if not pgo_resolved.is_absolute():
+                        pgo_resolved = (build_dir / pgo_resolved).resolve()
+                    if not pgo_resolved.exists():
+                        raise FileNotFoundError(
+                            f"Configured pgo_profile_path does not exist: {pgo_resolved}"
+                        )
+                    generated.record_symlink("pgo.profdata", pgo_resolved)
+                else:
+                    generated.record_file_content("pgo.profdata", "")
+
             generated.record_file_content(args_bzl_filename, args_bzl_content)
+
+        # Generate @fuchsia_build_info//:profile-cts.list rebased for Bazel.
+        cts_list_path = fuchsia_dir / "build/config/profile/profile-cts.list"
+        cts_lines = (
+            _rebase_gn_profile_list_lines(
+                generated.read_text_file(cts_list_path),
+                fuchsia_dir,
+                build_dir,
+            )
+            if cts_list_path.exists()
+            else ()
+        )
+        generated.record_file_content(
+            "profile-cts.list",
+            "\n".join(cts_lines) + "\n" if cts_lines else "",
+        )
 
         # Generate @fuchsia_build_info//:platform_flags.bzl
         platforms_flags_content = GnBuildArgs.generate_platforms_flags_bzl(
@@ -1093,7 +1301,7 @@ bazel_dep(name = "fuchsia_rules_common", version = "0.0")
     @staticmethod
     def generate_fuchsia_build_info(
         fuchsia_dir: Path, build_dir: Path, repository_dir: Path
-    ) -> None:
+    ) -> Set[Path]:
         generated = GeneratedWorkspaceFiles()
         GnBuildArgs.record_fuchsia_build_info_dir(
             fuchsia_dir, build_dir, generated
@@ -1102,6 +1310,7 @@ bazel_dep(name = "fuchsia_rules_common", version = "0.0")
         generated.update_if_needed(
             repository_dir, Path(f"{repository_dir}.generated-info.json")
         )
+        return generated.input_files
 
 
 @dataclasses.dataclass
@@ -1226,6 +1435,8 @@ def record_gn_targets_dir_from_entries(
     build_dir: Path,
     manifest_entries_package_map: BazelPackageAndTargetToGnInputsEntriesMap,
     all_licenses_spdx_path: Path,
+    *,
+    empty_output_directories: bool = False,
 ) -> None:
     # Ensure build_dir is absolute. Most symlink targets must be absolute for Bazel
     # to work properly.
@@ -1369,15 +1580,27 @@ def record_gn_targets_dir_from_entries(
                     f"{files_subdir}/{dir_link}", target_dir
                 )
 
-                # NOTE: allow_empty is necessary when performing queries
-                # before building anything. The glob() might return an empty
-                # list in this case since there is nothing built from Ninja yet.
+                if empty_output_directories:
+                    # Leave output_directory filegroups empty to match a clean
+                    # build before Ninja has populated these directories.
+                    # Otherwise incremental builds see stale outputs on disk
+                    # and hide analysis errors that only fail on clean builds.
+                    dir_srcs = "[]"
+                else:
+                    # NOTE: allow_empty is necessary when performing queries
+                    # before building anything. The glob() might return an empty
+                    # list in this case since there is nothing built from Ninja yet.
+                    dir_srcs = (
+                        f'glob(["{files_subdir}/{dir_link}/**"], '
+                        "exclude_directories=1, allow_empty=True)"
+                    )
+
                 content += dedent(
                     """\
                     filegroup(
                         name = "{name}",
                         applicable_licenses = [":{license_target_name}"],
-                        srcs = glob(["{ninja_path}/**"], exclude_directories=1, allow_empty=True),
+                        srcs = {dir_srcs},
                     )
                     alias(
                         name = "{name}.directory",
@@ -1387,6 +1610,7 @@ def record_gn_targets_dir_from_entries(
                 ).format(
                     name=bazel_name,
                     license_target_name=license_target_name,
+                    dir_srcs=dir_srcs,
                     ninja_path=f"{files_subdir}/{dir_link}",
                 )
 
@@ -1609,29 +1833,20 @@ _BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
         "asan-sancov",
         "asan-ubsan",
         "coverage",
+        "coverage-cts",
         "coverage-rust",
         "heapdump",
         "hwasan",
         "hwasan-ubsan",
         "profile",
         "profile-rust",
+        "profile-use",
+        "profile-use-rust",
         "ubsan",
         "ubsan-sancov",
     }
 )
-# LINT.ThenChange(//build/bazel/toolchains/clang/BUILD.bazel:sysroot_variants)
-
-# Temporarily skip the remaining sysroot variants added in
-# //sdk/lib/c/sysroot_entries.gni whose
-# `@@//build/bazel/toolchains/clang:<variant>_variant` aliases are wired in a
-# follow-up commit; this special case will be removed by that commit.
-_PENDING_BAZEL_CLANG_SYSROOT_VARIANTS = frozenset(
-    {
-        "coverage-cts",
-        "profile-use",
-        "profile-use-rust",
-    }
-)
+# LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl:sysroot_variants)
 
 
 def _generate_sysroot_dist_targets(
@@ -1660,8 +1875,6 @@ def _generate_sysroot_dist_targets(
         if variant not in debug_files:
             continue
         if variant and variant not in _BAZEL_CLANG_SYSROOT_VARIANTS:
-            if variant in _PENDING_BAZEL_CLANG_SYSROOT_VARIANTS:
-                continue
             raise ValueError(
                 f"Unmapped sysroot variant {variant!r}; add it to "
                 f"_BAZEL_CLANG_SYSROOT_VARIANTS and "
@@ -1697,7 +1910,7 @@ def _generate_sysroot_dist_targets(
         select_entries[
             "@@//build/bazel/toolchains/clang:novariant"
         ] = ":sysroot_library_dist.novariant"
-    # LINT.ThenChange(//build/bazel/toolchains/clang/BUILD.bazel:sysroot_variants)
+    # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl:sysroot_variants)
 
     if select_entries:
         select_dict_lines = "".join(

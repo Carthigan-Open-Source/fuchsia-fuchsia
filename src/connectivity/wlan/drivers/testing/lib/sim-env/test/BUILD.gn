@@ -130,8 +130,4 @@ fuchsia_test_package("wlan-sim-env-test") {
     ":wlan-sim-env-test.rx_tests.component",
     ":wlan-sim-env-test.trans_time_tests.component",
   ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

@@ -282,6 +282,8 @@ impl WatcherOptions {
                  addr: _,
                  valid_until,
                  preferred_lifetime_info,
+                 valid_until_boot,
+                 preferred_lifetime_info_boot,
                  __source_breaking: fidl::marker::SourceBreaking,
              }| {
                 // Clear all fields that the watcher has no interest in.
@@ -289,11 +291,13 @@ impl WatcherOptions {
                     .contains(finterfaces::AddressPropertiesInterest::VALID_UNTIL)
                 {
                     *valid_until = None;
+                    *valid_until_boot = None;
                 }
                 if !address_properties_interest
                     .contains(finterfaces::AddressPropertiesInterest::PREFERRED_LIFETIME_INFO)
                 {
                     *preferred_lifetime_info = None;
+                    *preferred_lifetime_info_boot = None;
                 }
 
                 match assignment_state.expect("required field") {

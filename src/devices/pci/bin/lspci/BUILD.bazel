@@ -77,5 +77,4 @@ fx_unittest_package(
     name = "lspci-tests",
     resources = [":database"],
     unit_tests = [":lib_test"],
-    visibility = ["//src/devices:__pkg__"],
 )

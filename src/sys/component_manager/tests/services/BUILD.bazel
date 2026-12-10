@@ -284,5 +284,4 @@ fx_package(
 fx_test(
     name = "component-manager-services-tests",
     package = ":component-manager-services-tests-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

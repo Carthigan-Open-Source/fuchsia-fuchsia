@@ -15,9 +15,9 @@ fx_cc_static_library_zx(
     implementation_deps = [
         "//sdk/lib/fdio",
         "//sdk/lib/stdcompat",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zircon-internal",
-        "//zircon/system/ulib/zx",
     ],
     includes = ["include"],
     target_compatible_with = ["@platforms//os:fuchsia"],
@@ -35,6 +35,8 @@ fx_cc_static_library_zx(
         # This will become moot when both libraries are migrated to that
         # build.
         "//src/devices/testing/fake-object",
+        "//zircon/system/ulib/zx",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
     ],
     # Force-link fake-msi so its zx_msi_* syscall overrides win over libzircon.so
     # from the Bazel C++ toolchain's default flags.

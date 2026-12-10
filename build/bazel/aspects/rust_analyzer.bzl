@@ -52,9 +52,8 @@ generate_rust_analyzer_manifest = aspect(
     doc = """Generate a manifest file describing Rust analyzer outputs.""",
     implementation = _generate_rust_analyzer_manifest_impl,
     # This aspect does not traverse, so no attr_aspects definition here.
-    # Ensure that rust_analyze_aspect is run first.
+    # Ensure that rust_analyzer_aspect is run first.
     requires = [rust_analyzer_aspect],
-    # Ensure that the result of rust_analyzer_aspect is available.
     required_aspect_providers = [[RustAnalyzerInfo], [RustAnalyzerGroupInfo]],
     provides = [OutputGroupInfo],
 )

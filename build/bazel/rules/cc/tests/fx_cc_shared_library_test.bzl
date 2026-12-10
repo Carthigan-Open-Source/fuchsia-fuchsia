@@ -49,6 +49,18 @@ def _fx_cc_shared_library_link_actions_test_impl(ctx):
         "Expected at least one `CppLink` action on shared library target.",
     )
     all_args = [arg for argv in info.link_argvs for arg in argv]
+    for expected_flag in ctx.attr.expected_link_flags:
+        asserts.true(
+            env,
+            expected_flag in all_args,
+            "Expected link flag `%s` in CppLink argv: %s" % (expected_flag, all_args),
+        )
+    for unexpected_flag in ctx.attr.unexpected_link_flags:
+        asserts.false(
+            env,
+            unexpected_flag in all_args,
+            "Did not expect link flag `%s` in CppLink argv: %s" % (unexpected_flag, all_args),
+        )
     for expected_flag in ctx.attr.expected_link_flag_substrings:
         asserts.true(
             env,
@@ -62,18 +74,30 @@ def _fx_cc_shared_library_link_actions_test_impl(ctx):
             "Expected linker input `%s` in CppLink inputs: %s" % (expected_input, info.link_input_basenames),
         )
 
+    if env.failures:
+        # Call fail explicitly so it fails on `bazel build`, which is needed to
+        # execute these tests as build-time tests in our GN/Bazel setup today.
+        fail("\n".join(env.failures))
     return analysistest.end(env)
 
 fx_cc_shared_library_link_actions_test = analysistest.make(
     _fx_cc_shared_library_link_actions_test_impl,
-    doc = "Verifies `user_link_flags` and `additional_linker_inputs` reach the `CppLink` action of an `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()` target.",
+    doc = "Verifies linker flags and `additional_linker_inputs` on the `CppLink` action of an `fx_cc_shared_library()` or `fx_cc_shared_library_no_import()` target.",
     attrs = {
+        "expected_link_flags": attr.string_list(
+            doc = "Exact flags that must appear in `CppLink` argv.",
+            default = [],
+        ),
         "expected_link_flag_substrings": attr.string_list(
             doc = "Substrings that must appear in at least one `CppLink` argv element.",
             default = [],
         ),
         "expected_linker_input_basenames": attr.string_list(
             doc = "Input file basenames that must appear in `CppLink` action inputs.",
+            default = [],
+        ),
+        "unexpected_link_flags": attr.string_list(
+            doc = "Exact flags that must not appear in `CppLink` argv.",
             default = [],
         ),
     },

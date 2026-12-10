@@ -84,10 +84,6 @@ static const std::vector<fpbus::Mmio> usb_phy_mmios{
         .base = S905D3_USBPHY21_BASE,
         .length = S905D3_USBPHY21_LENGTH,
     }},
-    {{
-        .base = S905D3_SLEEP_BASE,
-        .length = S905D3_SLEEP_LENGTH,
-    }},
 };
 
 static const std::vector<fpbus::Irq> usb_phy_irqs{
@@ -131,10 +127,9 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
       .irq = usb_phy_irqs,
       .bti = usb_btis,
       .metadata = usb_phy_metadata,
-      .properties =
-          std::vector{
-              fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-usb-phy"),
-          },
+      .properties = std::vector{
+          fdf::MakeProperty2(bind_fuchsia::COMPATIBLE, "amlogic,g12a-usb-phy"),
+      },
   }};
 
   const std::vector<fuchsia_driver_framework::BindRule2> kResetRegisterRules = std::vector{
@@ -157,9 +152,20 @@ zx_status_t AddUsbPhyComposite(fdf::WireSyncClient<fpbus::PlatformBus>& pbus,
       fdf::MakeProperty2(bind_fuchsia::NAME, "register-power"),
   };
 
+  const std::vector<fuchsia_driver_framework::BindRule2> kAoRtiRegisterRules = std::vector{
+      fdf::MakeAcceptBindRule(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeAcceptBindRule(bind_fuchsia::NAME, aml_registers::REGISTER_USB_PHY_AO_RTI),
+  };
+
+  const std::vector<fuchsia_driver_framework::NodeProperty2> kAoRtiRegisterProperties = std::vector{
+      fdf::MakeProperty2(bind_fuchsia::SERVICE, "fuchsia.hardware.registers.Service"),
+      fdf::MakeProperty2(bind_fuchsia::NAME, "register-ao-rti"),
+  };
+
   std::vector<fuchsia_driver_framework::ParentSpec2> parents{
       {kResetRegisterRules, kResetRegisterProperties},
       {kPowerRegisterRules, kPowerRegisterProperties},
+      {kAoRtiRegisterRules, kAoRtiRegisterProperties},
   };
   auto result = pbus.buffer(arena)->AddCompositeNodeSpec(
       fidl::ToWire(fidl_arena, usb_phy_dev),

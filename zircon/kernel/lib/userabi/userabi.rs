@@ -6,7 +6,6 @@
 
 pub mod elf;
 pub mod resource;
-pub mod userabi_ffi;
 pub mod vdso;
 
 pub use elf::{HandoffEnd, HandoffEndElf};
@@ -32,6 +31,7 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 use boot_options::BootOptions;
 use core::cmp::min;
 use core::ffi::{c_char, c_int, c_void};
+use core::fmt::{self, Write as _};
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::from_mut;
@@ -43,7 +43,6 @@ use elf::{initial_stack_pointer, map_handoff_elf};
 use fbl::{RefPtr, Vector};
 use page::SIZE as PAGE_SIZE;
 use resource::get_resource_handle;
-use userabi_ffi::boot_options_show;
 use zr::{defer, slice_from_raw_parts_mut};
 use zx_status::Status;
 #[cfg(target_arch = "x86_64")]
@@ -110,6 +109,12 @@ impl VmoBuffer {
 
     fn stream_size(&self) -> usize {
         self.offset
+    }
+}
+
+impl fmt::Write for VmoBuffer {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.write(s.as_bytes()) < 0 { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -246,10 +251,10 @@ impl Userboot {
             .dispatcher()
             .map(
                 PAGE_SIZE,
-                VmObjectPaged::into_vm_object(stack_vmo.clone()),
                 0,
                 stack_size,
                 ZX_VM_PERM_READ | ZX_VM_PERM_WRITE | ZX_VM_SPECIFIC,
+                || Ok((VmObjectPaged::into_vm_object(stack_vmo.clone()), 0)),
             )?
             .base;
         let sp = initial_stack_pointer(stack_base, stack_size);
@@ -367,8 +372,10 @@ fn bootstrap_vmos(
     // Boot options
     {
         let mut boot_options = VmoBuffer::new()?;
-        let boot_options_file = File::new(&mut boot_options);
-        boot_options_show(/*defaults=*/ false, &boot_options_file);
+        BootOptions::get().for_each_option(&mut |name, value, _default| {
+            // A failure to write is of no consequence.
+            let _ = writeln!(boot_options, "{name}={value}");
+        });
         let _ = boot_options.vmo().set_name(BOOT_OPTIONS_VMO_NAME);
         let boot_options_handle =
             get_vmo_handle(Some(boot_options.vmo()), false, boot_options.stream_size() as u64)?;
@@ -392,24 +399,25 @@ fn bootstrap_vmos(
     }
 
     // kcounters names table
+    let (data, size) = CounterDesc.vmo_data();
     // SAFETY: `userboot_init` runs once at boot; `CounterDesc.vmo_data()` is the static,
     // page-aligned wired boot-image region `[k_counter_desc_vmo_begin, k_counter_desc_vmo_end)`
-    // not previously wrapped in a VMO, and no kernel code dereferences those pages once unmapped
+    // not previously wrapped in a VMO. No Rust reference into it exists, as `vmo_data()` returns
+    // a raw pointer, and no kernel code dereferences those pages once unmapped
     // (`vmo_stream_size()` only subtracts linker-symbol addresses).
-    let kcountdesc_vmo =
-        unsafe { VmObjectPaged::create_from_wired_pages(CounterDesc.vmo_data(), true) }?;
+    let kcountdesc_vmo = unsafe { VmObjectPaged::create_from_wired_pages_raw(data, size, true) }?;
     let _ = kcountdesc_vmo.vmo().set_name(DESCRIPTOR_VMO_NAME);
     let kcountdesc_handle =
         get_vmo_handle(Some(kcountdesc_vmo.vmo()), true, CounterDesc.vmo_stream_size() as u64)?;
     push_handle(kcountdesc_handle);
 
     // kcounters live data
+    let (data, size) = CounterArena.vmo_data();
     // SAFETY: `userboot_init` runs once at boot; `CounterArena.vmo_data()` is the static,
     // page-aligned wired boot-image region `[kcounters_arena, kcounters_arena_page_end)` not
     // previously wrapped in a VMO. `exclusive` is false so the kernel mapping remains valid, and
     // we leak a `RefPtr` below so the VMO is never dropped and its pages are never freed.
-    let kcounters_vmo =
-        unsafe { VmObjectPaged::create_from_wired_pages(CounterArena.vmo_data(), false) }?;
+    let kcounters_vmo = unsafe { VmObjectPaged::create_from_wired_pages_raw(data, size, false) }?;
     // Leak a reference to the kcounters VMO so that the kcounters memory always
     // remains valid, even if userspace closes the last handle.
     mem::forget(kcounters_vmo.clone());

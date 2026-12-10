@@ -4704,7 +4704,8 @@ INSTANTIATE_TEST_SUITE_P(
                     AttachFilterSocketParam{AF_INET6, SOCK_DGRAM, 0, false, "IPv6_UDP"}),
     PrintAttachFilterSocketParam);
 
-void SendFdMsg(int sock_fd, int fd_to_send, const void* payload, size_t payload_len) {
+ssize_t SendFdMsgRaw(int sock_fd, int fd_to_send, const void* payload, size_t payload_len,
+                     int flags = 0) {
   struct iovec iov = {.iov_base = const_cast<void*>(payload), .iov_len = payload_len};
   alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
   struct msghdr msg = {};
@@ -4716,14 +4717,28 @@ void SendFdMsg(int sock_fd, int fd_to_send, const void* payload, size_t payload_
   msg.msg_controllen = sizeof(control);
 
   struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-  ASSERT_NE(cmsg, nullptr);
   cmsg->cmsg_level = SOL_SOCKET;
   cmsg->cmsg_type = SCM_RIGHTS;
   cmsg->cmsg_len = CMSG_LEN(sizeof(int));
   memcpy(CMSG_DATA(cmsg), &fd_to_send, sizeof(int));
 
-  ASSERT_THAT(HANDLE_EINTR(sendmsg(sock_fd, &msg, 0)),
+  return HANDLE_EINTR(sendmsg(sock_fd, &msg, flags));
+}
+
+void SendFdMsg(int sock_fd, int fd_to_send, const void* payload, size_t payload_len) {
+  ASSERT_THAT(SendFdMsgRaw(sock_fd, fd_to_send, payload, payload_len),
               SyscallSucceedsWithValue(static_cast<ssize_t>(payload_len)));
+}
+
+void ExpectZeroLengthFdDiscarded(int sock_fd) {
+  test_helper::ScopedPipe pipe(O_NONBLOCK | O_CLOEXEC);
+  ASSERT_TRUE(pipe.ReadSide().is_valid());
+  ASSERT_NO_FATAL_FAILURE(SendFdMsg(sock_fd, pipe.WriteSide().get(), nullptr, 0));
+  pipe.WriteSide().reset();
+
+  char c = 0;
+  EXPECT_THAT(HANDLE_EINTR(read(pipe.ReadSide().get(), &c, sizeof(c))),
+              SyscallSucceedsWithValue(0));
 }
 
 void ExpectScmRightsReleasedOnClose(int sender_fd, fbl::unique_fd& close_fd) {
@@ -4883,6 +4898,243 @@ TEST(UnixSocket, ZeroLengthNonStreamSendWithFdWakesPollAndDeliversFd) {
                 SyscallSucceedsWithValue(1));
     EXPECT_EQ(received, sent);
   }
+}
+
+TEST(UnixSocket, StreamZeroLengthSendDiscardsFd) {
+  test_helper::ScopedSocketPair sockets(SOCK_STREAM);
+  ASSERT_TRUE(sockets);
+
+  // Zero-length sendmsg with SCM_RIGHTS on SOCK_STREAM must succeed returning 0, immediately
+  // release the passed file description, leave the receiver unreadable, and not spoof EOF.
+  ASSERT_NO_FATAL_FAILURE(ExpectZeroLengthFdDiscarded(sockets[0].get()));
+
+  struct pollfd pfd = {.fd = sockets[1].get(), .events = POLLIN, .revents = 0};
+  EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(0));
+
+  char buf[16] = {};
+  struct iovec riov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  alignas(struct cmsghdr) char recv_control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr recv_msg = {};
+  recv_msg.msg_iov = &riov;
+  recv_msg.msg_iovlen = 1;
+  recv_msg.msg_control = recv_control;
+  recv_msg.msg_controllen = sizeof(recv_control);
+  EXPECT_THAT(HANDLE_EINTR(recvmsg(sockets[1].get(), &recv_msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  // Closing the receiver after a zero-length SCM_RIGHTS send must produce clean EOF rather than
+  // ECONNRESET because no unread message was queued.
+  sockets[1].reset();
+  char c = 0;
+  EXPECT_THAT(HANDLE_EINTR(recv(sockets[0].get(), &c, sizeof(c), 0)), SyscallSucceedsWithValue(0));
+}
+
+TEST(UnixSocket, StreamZeroLengthSendPreservesCoalescing) {
+  test_helper::ScopedSocketPair sockets(SOCK_STREAM);
+  ASSERT_TRUE(sockets);
+
+  // Interleaving a zero-length SCM_RIGHTS send between payload writes must discard the FD
+  // immediately and allow the surrounding stream bytes to coalesce without delivering any cmsg.
+  ASSERT_THAT(HANDLE_EINTR(write(sockets[0].get(), "a", 1)), SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(ExpectZeroLengthFdDiscarded(sockets[0].get()));
+  ASSERT_THAT(HANDLE_EINTR(write(sockets[0].get(), "b", 1)), SyscallSucceedsWithValue(1));
+
+  char buf[16] = {};
+  struct iovec riov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  alignas(struct cmsghdr) char recv_control[CMSG_SPACE(sizeof(int))] = {};
+  struct msghdr recv_msg = {};
+  recv_msg.msg_iov = &riov;
+  recv_msg.msg_iovlen = 1;
+  recv_msg.msg_control = recv_control;
+  recv_msg.msg_controllen = sizeof(recv_control);
+  ASSERT_THAT(HANDLE_EINTR(recvmsg(sockets[1].get(), &recv_msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(std::string_view(buf, 2), "ab");
+  EXPECT_EQ(CMSG_FIRSTHDR(&recv_msg), nullptr);
+}
+
+TEST(UnixSocket, StreamZeroLengthSendSucceedsWhenBufferFull) {
+  test_helper::ScopedSocketPair sockets(SOCK_STREAM);
+  ASSERT_TRUE(sockets);
+
+  int sndbuf = 4096;
+  ASSERT_THAT(setsockopt(sockets[0].get(), SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)),
+              SyscallSucceeds());
+  std::vector<char> chunk(4096, 'z');
+  size_t filled = 0;
+  while (true) {
+    ssize_t n = HANDLE_EINTR(send(sockets[0].get(), chunk.data(), chunk.size(), MSG_DONTWAIT));
+    if (n > 0) {
+      filled += static_cast<size_t>(n);
+    } else {
+      ASSERT_THAT(n, SyscallFailsWithErrno(EAGAIN));
+      break;
+    }
+  }
+  ASSERT_GT(filled, 0u);
+
+  // Even when SO_SNDBUF is completely full, zero-length sendmsg with SCM_RIGHTS must succeed
+  // immediately without blocking and discard the passed FD.
+  ASSERT_NO_FATAL_FAILURE(ExpectZeroLengthFdDiscarded(sockets[0].get()));
+}
+
+TEST(UnixSocket, StreamZeroLengthSendDiscardsCredentials) {
+  test_helper::ScopedSocketPair sockets(SOCK_STREAM);
+  ASSERT_TRUE(sockets);
+
+  int one = 1;
+  ASSERT_THAT(setsockopt(sockets[0].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(sockets[1].get(), SOL_SOCKET, SO_PASSCRED, &one, sizeof(one)),
+              SyscallSucceeds());
+
+  // Plain zero-length write and explicit zero-length SCM_CREDENTIALS must enqueue nothing.
+  ASSERT_THAT(HANDLE_EINTR(write(sockets[0].get(), "", 0)), SyscallSucceedsWithValue(0));
+
+  alignas(struct cmsghdr) char cred_control[CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct msghdr cred_msg = {};
+  cred_msg.msg_control = cred_control;
+  cred_msg.msg_controllen = sizeof(cred_control);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&cred_msg);
+  ASSERT_NE(cmsg, nullptr);
+  cmsg->cmsg_level = SOL_SOCKET;
+  cmsg->cmsg_type = SCM_CREDENTIALS;
+  cmsg->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+  struct ucred my_creds = {.pid = getpid(), .uid = geteuid(), .gid = getegid()};
+  memcpy(CMSG_DATA(cmsg), &my_creds, sizeof(my_creds));
+  ASSERT_THAT(HANDLE_EINTR(sendmsg(sockets[0].get(), &cred_msg, 0)), SyscallSucceedsWithValue(0));
+
+  struct pollfd pfd = {.fd = sockets[1].get(), .events = POLLIN, .revents = 0};
+  EXPECT_THAT(HANDLE_EINTR(poll(&pfd, 1, 0)), SyscallSucceedsWithValue(0));
+
+  char buf[16] = {};
+  struct iovec riov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  alignas(struct cmsghdr) char
+      recv_control[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))] = {};
+  struct msghdr recv_msg = {};
+  recv_msg.msg_iov = &riov;
+  recv_msg.msg_iovlen = 1;
+  recv_msg.msg_control = recv_control;
+  recv_msg.msg_controllen = sizeof(recv_control);
+  EXPECT_THAT(HANDLE_EINTR(recvmsg(sockets[1].get(), &recv_msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  // A forked child's zero-length sendmsg (with SCM_RIGHTS + SCM_CREDENTIALS) interleaved between
+  // parent's writes must discard the FD and must not break credential coalescing of "ab".
+  test_helper::ScopedPipe pipe(O_NONBLOCK | O_CLOEXEC);
+  ASSERT_TRUE(pipe.ReadSide().is_valid());
+  ASSERT_THAT(HANDLE_EINTR(write(sockets[0].get(), "a", 1)), SyscallSucceedsWithValue(1));
+  {
+    test_helper::ForkHelper helper;
+    helper.RunInForkedProcess([&] {
+      alignas(struct cmsghdr) char
+          child_ctrl[CMSG_SPACE(sizeof(int)) + CMSG_SPACE(sizeof(struct ucred))] = {};
+      struct msghdr child_msg = {};
+      child_msg.msg_control = child_ctrl;
+      child_msg.msg_controllen = sizeof(child_ctrl);
+
+      struct cmsghdr* c = CMSG_FIRSTHDR(&child_msg);
+      ASSERT_NE(c, nullptr);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_RIGHTS;
+      c->cmsg_len = CMSG_LEN(sizeof(int));
+      int fd_to_send = pipe.WriteSide().get();
+      memcpy(CMSG_DATA(c), &fd_to_send, sizeof(int));
+
+      c = CMSG_NXTHDR(&child_msg, c);
+      ASSERT_NE(c, nullptr);
+      c->cmsg_level = SOL_SOCKET;
+      c->cmsg_type = SCM_CREDENTIALS;
+      c->cmsg_len = CMSG_LEN(sizeof(struct ucred));
+      struct ucred child_creds = {.pid = getpid(), .uid = geteuid(), .gid = getegid()};
+      memcpy(CMSG_DATA(c), &child_creds, sizeof(child_creds));
+
+      EXPECT_THAT(HANDLE_EINTR(sendmsg(sockets[0].get(), &child_msg, 0)),
+                  SyscallSucceedsWithValue(0));
+    });
+    ASSERT_TRUE(helper.WaitForChildren());
+  }
+  pipe.WriteSide().reset();
+  char c = 0;
+  EXPECT_THAT(HANDLE_EINTR(read(pipe.ReadSide().get(), &c, sizeof(c))),
+              SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(HANDLE_EINTR(write(sockets[0].get(), "b", 1)), SyscallSucceedsWithValue(1));
+  recv_msg.msg_controllen = sizeof(recv_control);
+  ASSERT_THAT(HANDLE_EINTR(recvmsg(sockets[1].get(), &recv_msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(std::string_view(buf, 2), "ab");
+  std::optional<struct ucred> received_cred;
+  for (struct cmsghdr* hdr = CMSG_FIRSTHDR(&recv_msg); hdr; hdr = CMSG_NXTHDR(&recv_msg, hdr)) {
+    ASSERT_EQ(hdr->cmsg_level, SOL_SOCKET);
+    EXPECT_NE(hdr->cmsg_type, SCM_RIGHTS);
+    if (hdr->cmsg_type == SCM_CREDENTIALS) {
+      ASSERT_EQ(hdr->cmsg_len, CMSG_LEN(sizeof(struct ucred)));
+      struct ucred cred = {};
+      memcpy(&cred, CMSG_DATA(hdr), sizeof(cred));
+      received_cred = cred;
+    }
+  }
+  ASSERT_TRUE(received_cred.has_value());
+  EXPECT_EQ(received_cred->pid, getpid());
+}
+
+TEST(UnixSocket, StreamZeroLengthBoundClientBeforeAndAfterAccept) {
+  // Bound SOCK_STREAM client writing zero bytes (with or without SCM_RIGHTS) before and after
+  // accept() must discard passed FDs and must not enqueue empty messages carrying the sender's
+  // address or pre-accept credentials.
+  fbl::unique_fd listener(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_THAT(listener.get(), SyscallSucceeds());
+  struct sockaddr_un srv_addr = {};
+  socklen_t srv_len =
+      MakeAbstractUnixAddr(fxl::StringPrintf("starnix_zerolen_srv_%d", getpid()), &srv_addr);
+  ASSERT_THAT(bind(listener.get(), reinterpret_cast<struct sockaddr*>(&srv_addr), srv_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 4), SyscallSucceeds());
+
+  fbl::unique_fd client(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_THAT(client.get(), SyscallSucceeds());
+  struct sockaddr_un cli_addr = {};
+  socklen_t cli_len =
+      MakeAbstractUnixAddr(fxl::StringPrintf("starnix_zerolen_cli_%d", getpid()), &cli_addr);
+  ASSERT_THAT(bind(client.get(), reinterpret_cast<struct sockaddr*>(&cli_addr), cli_len),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(client.get(), reinterpret_cast<struct sockaddr*>(&srv_addr), srv_len),
+              SyscallSucceeds());
+
+  ASSERT_THAT(HANDLE_EINTR(write(client.get(), "", 0)), SyscallSucceedsWithValue(0));
+  ASSERT_NO_FATAL_FAILURE(ExpectZeroLengthFdDiscarded(client.get()));
+
+  fbl::unique_fd accepted(HANDLE_EINTR(accept(listener.get(), nullptr, nullptr)));
+  ASSERT_THAT(accepted.get(), SyscallSucceeds());
+  ASSERT_THAT(HANDLE_EINTR(write(client.get(), "", 0)), SyscallSucceedsWithValue(0));
+  ASSERT_NO_FATAL_FAILURE(ExpectZeroLengthFdDiscarded(client.get()));
+
+  struct pollfd acc_pfd = {.fd = accepted.get(), .events = POLLIN, .revents = 0};
+  EXPECT_THAT(HANDLE_EINTR(poll(&acc_pfd, 1, 0)), SyscallSucceedsWithValue(0));
+  char buf[16] = {};
+  EXPECT_THAT(HANDLE_EINTR(recv(accepted.get(), buf, sizeof(buf), MSG_DONTWAIT)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST(UnixSocket, StreamZeroLengthSendValidatesErrors) {
+  // Invalid FD in SCM_RIGHTS must still fail with EBADF on a zero-length send.
+  test_helper::ScopedSocketPair sockets(SOCK_STREAM);
+  ASSERT_TRUE(sockets);
+  EXPECT_THAT(SendFdMsgRaw(sockets[0].get(), -1, nullptr, 0), SyscallFailsWithErrno(EBADF));
+
+  // Unconnected SOCK_STREAM must fail with ENOTCONN on a zero-length send with SCM_RIGHTS.
+  fbl::unique_fd unconnected(socket(AF_UNIX, SOCK_STREAM, 0));
+  ASSERT_THAT(unconnected.get(), SyscallSucceeds());
+  test_helper::ScopedPipe pipe(O_NONBLOCK | O_CLOEXEC);
+  ASSERT_TRUE(pipe.ReadSide().is_valid());
+  EXPECT_THAT(SendFdMsgRaw(unconnected.get(), pipe.WriteSide().get(), nullptr, 0),
+              SyscallFailsWithErrno(ENOTCONN));
+
+  // Closed peer must fail with EPIPE on a zero-length send with SCM_RIGHTS.
+  sockets[1].reset();
+  EXPECT_THAT(SendFdMsgRaw(sockets[0].get(), pipe.WriteSide().get(), nullptr, 0, MSG_NOSIGNAL),
+              SyscallFailsWithErrno(EPIPE));
 }
 
 }  // namespace

@@ -143,46 +143,49 @@ class Socket(BaseHandle):
         else:
             self._socket = handle
 
+    def _require_socket(self) -> fuchsia_controller_internal.InternalHandle:
+        if (sock := self._socket) is None:
+            raise ValueError("Socket is already closed")
+        return sock
+
     def write(self, buffer: Buffer) -> None:
         """Writes data to the socket.
 
-        Args:
-            data: The buffer to write to the socket.
-                  Will write all data to the socket at once.
+        Blocks on the FDomain socket write in a worker thread when an asyncio
+        event loop is running. Snapshots the underlying handle before
+        submitting the write so a concurrent `close()` from another thread
+        raises `ValueError` instead of passing `None` into the C extension;
+        note that an in-flight write keeps its handle alive until the write
+        completes.
 
-        Returns: None
+        Args:
+            buffer: The buffer to write to the socket.
+                    Will write all data to the socket at once.
 
         Raises:
-            TypeError: If data is not the correct type.
+            TypeError: If `buffer` is not a valid buffer object.
+            ValueError: If this `Socket` has already been closed.
+            FcTransportStatus: If writing to the remote socket fails.
         """
-        if self._socket is None:
-            raise ValueError("Socket is already closed")
-        _run_in_executor(
-            fuchsia_controller_internal.socket_write, self._socket, buffer
-        )
+        sock = self._require_socket()
+        _run_in_executor(fuchsia_controller_internal.socket_write, sock, buffer)
 
     def read(self) -> bytes:
         """Reads data from the socket."""
-        if self._socket is None:
-            raise ValueError("Socket is already closed")
-        return fuchsia_controller_internal.socket_read(self._socket)
+        sock = self._require_socket()
+        return fuchsia_controller_internal.socket_read(sock)
 
     def as_int(self) -> int:
-        if self._socket is None:
-            raise ValueError("Socket is already closed")
-        return fuchsia_controller_internal.socket_as_int(self._socket)
+        sock = self._require_socket()
+        return fuchsia_controller_internal.socket_as_int(sock)
 
     def take(self) -> int:
-        if self._socket is None:
-            raise ValueError("Socket is already closed")
-        return fuchsia_controller_internal.socket_take(self._socket)
+        sock = self._require_socket()
+        return fuchsia_controller_internal.socket_take(sock)
 
     def koid(self) -> int:
-        if self._socket is None:
-            raise ValueError("Socket is already closed")
-        return _run_in_executor(
-            fuchsia_controller_internal.socket_koid, self._socket
-        )
+        sock = self._require_socket()
+        return _run_in_executor(fuchsia_controller_internal.socket_koid, sock)
 
     def close(self) -> None:
         self._socket = None

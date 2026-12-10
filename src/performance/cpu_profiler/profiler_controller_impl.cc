@@ -411,7 +411,7 @@ void profiler::ProfilerControllerImpl::Start(StartRequest& request,
       if (sampler_) {
         if (auto name = sampler_->GetProcessName(sample.pid); name.has_value()) {
           fxt::WriteKernelObjectRecord(
-              writer_.get(), fxt::Koid(sample.pid), ZX_OBJ_TYPE_PROCESS,
+              writer_.get(), sample.timestamp.get(), fxt::Koid(sample.pid), ZX_OBJ_TYPE_PROCESS,
               fxt::StringRef<fxt::RefType::kInline>(name->data(), name->size()));
         }
       }
@@ -420,7 +420,7 @@ void profiler::ProfilerControllerImpl::Start(StartRequest& request,
       if (sampler_) {
         if (auto name = sampler_->GetThreadName(sample.tid); name.has_value()) {
           fxt::WriteKernelObjectRecord(
-              writer_.get(), fxt::Koid(sample.tid), ZX_OBJ_TYPE_THREAD,
+              writer_.get(), sample.timestamp.get(), fxt::Koid(sample.tid), ZX_OBJ_TYPE_THREAD,
               fxt::StringRef<fxt::RefType::kInline>(name->data(), name->size()));
         }
       }

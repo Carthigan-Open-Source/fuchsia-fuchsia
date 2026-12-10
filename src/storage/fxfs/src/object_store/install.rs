@@ -352,10 +352,9 @@ async fn create_metadata_ownership_layer(
     if extents.is_empty() {
         return Err(FxfsError::Inconsistent).context("store has no backing extents");
     }
-    // Create an in in-memory layer containing a file to be deleted that contains all the other
+    // Create an in-memory layer containing a file to be deleted that contains all the other
     // extents we don't need.
-    // TODO(https://fxbug.dev/415300916): Calculate the exact amount of items we need.
-    let layer = SkipListLayer::new(1000);
+    let layer = SkipListLayer::new();
 
     // NOTE: Backing extents are assumed to be sorted by logical offset, so the last extent's end
     // offset should be equal to the size of the backing file.

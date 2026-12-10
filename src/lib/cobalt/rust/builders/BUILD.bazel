@@ -44,5 +44,4 @@ fx_unittest_package(
     name = "fuchsia_cobalt_builders_lib_test",
     max_log_severity = "FATAL",
     unit_tests = [":builders_test"],
-    visibility = ["//visibility:public"],
 )

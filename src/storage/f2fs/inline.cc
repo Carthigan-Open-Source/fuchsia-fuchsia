@@ -204,9 +204,6 @@ zx_status_t Dir::ConvertInlineDir() {
   }
 
   SetDirty();
-#if 0  // porting needed
-  // stat_dec_inline_inode(dir);
-#endif
   return ZX_OK;
 }
 

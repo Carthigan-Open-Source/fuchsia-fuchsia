@@ -19,16 +19,15 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    Array, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount,
-    Recyclable, RefPtr, is_sentinel_ptr, ref_counted,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
+    RefPtr, is_sentinel_ptr, ref_counted,
 };
 use kalloc::AllocError;
 use ksync::{BrwLockPi, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
 use zx_status::Status;
 use zx_types::{
-    ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_handle_t, zx_info_handle_extended_t,
-    zx_koid_t, zx_rights_t,
+    ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_handle_t, zx_koid_t, zx_rights_t,
 };
 
 /// Maps a Handle's base value and mixer to a user-visible handle value.
@@ -52,16 +51,6 @@ fn map_value_to_handle(value: zx_handle_t, mixer: u32) -> Option<NonNull<Handle>
     }
     let handle_id = (value ^ mixer) >> HANDLE_RESERVED_BITS;
     Handle::from_u32(handle_id)
-}
-
-/// Drops a [`RefPtr<Dispatcher>`] out-of-line on cold handle-lookup error paths.
-///
-/// Passing `disp` by value keeps it in a register instead of forcing a stack slot on the hot
-/// lookup path.
-#[cold]
-#[inline(never)]
-fn drop_dispatcher(disp: RefPtr<Dispatcher>) {
-    drop(disp);
 }
 
 /// `HandleCursor` is used to reduce lock duration while iterating over a handle table.
@@ -633,34 +622,37 @@ impl HandleTable {
     /// WRONG_TYPE is returned before ACCESS_DENIED, because if the
     /// wrong handle was passed, evaluating its rights does not have
     /// much meaning and also this aids in debugging.
+    ///
+    /// The type and rights checks are performed on the borrowed dispatcher while the lock is
+    /// held, and the `RefPtr` is only cloned once both succeed, so error paths never touch the
+    /// dispatcher's reference count.
     pub fn get_dispatcher_and_rights_opt<T: DispatcherOps + HasRefCount + Recyclable>(
         &self,
         caller: Option<&ProcessDispatcher>,
         handle_value: zx_handle_t,
         desired_rights: Option<zx_rights_t>,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status> {
-        let (generic_disp, rights, has_desired_rights) = {
+        let (generic_disp, rights) = {
             // Scope utilized to reduce lock duration.
             ksync::lock!(let guard = self.read_lock());
             let handle_ref = self
                 .get_handle_locked_internal(caller, handle_value, guard.token())
                 .ok_or(Status::BAD_HANDLE)?;
-            let has_desired_rights = desired_rights.is_none_or(|r| handle_ref.has_rights(r));
-            (handle_ref.dispatcher(), handle_ref.rights(), has_desired_rights)
+
+            // Wrong type takes precedence over access denied.
+            if !handle_ref.dispatcher_ref().is::<T>() {
+                return Err(Status::WRONG_TYPE);
+            }
+
+            if !desired_rights.is_none_or(|r| handle_ref.has_rights(r)) {
+                return Err(Status::ACCESS_DENIED);
+            }
+
+            (handle_ref.dispatcher(), handle_ref.rights())
         };
 
-        // Wrong type takes precedence over access denied.
-        if !generic_disp.is::<T>() {
-            drop_dispatcher(generic_disp);
-            return Err(Status::WRONG_TYPE);
-        }
-
-        if !has_desired_rights {
-            drop_dispatcher(generic_disp);
-            return Err(Status::ACCESS_DENIED);
-        }
-
-        // SAFETY: By `DispatcherOps`'s safety contract and `generic_disp.is::<T>()`, `T` is a
+        // SAFETY: By `DispatcherOps`'s safety contract and the `is::<T>()` check above on this same
+        // dispatcher (`generic_disp` was cloned from `handle_ref` under the lock), `T` is a
         // zero-sized `#[repr(C)]` facade layout-compatible with `Dispatcher` that describes this
         // dispatcher (`Dispatcher` itself when `T::TYPE` is `None`, or a facade matching its object
         // type).
@@ -788,42 +780,6 @@ impl HandleTable {
         }
 
         Ok(())
-    }
-
-    /// Populates extended handle information into a newly allocated buffer.
-    pub fn get_handle_info(&self) -> Result<Array<zx_info_handle_extended_t>, Status> {
-        loop {
-            let count = self.handle_count() as usize;
-            // TODO: Bug 45685. This memory allocation should come from a different pool since it
-            // can be larger than one page.
-            let mut slice = Array::<zx_info_handle_extended_t>::try_new_zeroed_slice(count)
-                .map_err(|_| Status::NO_MEMORY)?;
-
-            {
-                ksync::lock!(let guard = self.read_lock());
-                if count != *guard.count() as usize {
-                    continue;
-                }
-
-                let mut index = 0;
-                let read_guard = guard.as_token_guard();
-                self.for_each_handle_locked(&read_guard, |handle, rights, disp| {
-                    debug_assert!(index < slice.len());
-                    slice[index] = zx_info_handle_extended_t {
-                        type_: disp.get_type(),
-                        handle_value: handle,
-                        rights,
-                        reserved: 0,
-                        koid: disp.get_koid(),
-                        related_koid: disp.get_related_koid(),
-                        peer_owner_koid: 0,
-                    };
-                    index += 1;
-                    Ok(())
-                })?;
-            }
-            return Ok(slice);
-        }
     }
 
     /// Cleans up all handles in the handle table when all associated processes terminate.

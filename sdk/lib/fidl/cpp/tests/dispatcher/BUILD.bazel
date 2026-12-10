@@ -24,7 +24,6 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_dispatcher_tests",
     unit_tests = [":fidl_cpp_dispatcher_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 # Tests the public API of the unified messaging layer, along with any generated
@@ -42,5 +41,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_messaging_public_api_tests",
     unit_tests = [":fidl_cpp_messaging_public_api_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

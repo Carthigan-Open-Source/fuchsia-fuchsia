@@ -53,7 +53,6 @@ ffx_tool(
 host_rustc_test(
     name = "ffx_sdk_test",
     crate = ":ffx_sdk",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:regex",

@@ -36,12 +36,12 @@
 pub use crate::inspect::{BlockIoOp, BlockIoStats};
 
 use crate::constants::{
-    ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DWORD_ALIGN_MASK, INLINE_DATA_OFFSET,
-    INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT, OCS_OFFSET,
-    OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY, SDB_SLOTS,
-    SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM, SENSE_FILEMARK,
-    SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI, SENSE_RESPONSE_CODE_MASK,
-    SMALL_TRANSFER_PAGES,
+    ADMIN_SLOT, COMMAND_TIMEOUT, COMMAND_TYPE_UFS_STORAGE, DRAIN_POLL_INTERVAL, DWORD_ALIGN_MASK,
+    INLINE_DATA_OFFSET, INLINE_DATA_SIZE, MAX_PRDT_ENTRIES, MAX_REQUEST_LIST_SIZE, NOP_OUT_TIMEOUT,
+    OCS_OFFSET, OCS_RETRIES, QUERY_TIMEOUT, REGISTER_POLL_INTERVAL, SCSI_RETRIES, SCSI_RETRY_DELAY,
+    SDB_SLOTS, SENSE_DESCRIPTOR_FORMAT_CURRENT, SENSE_DESCRIPTOR_FORMAT_DEFERRED, SENSE_EOM,
+    SENSE_FILEMARK, SENSE_FIXED_FORMAT_CURRENT, SENSE_FIXED_FORMAT_DEFERRED, SENSE_ILI,
+    SENSE_RESPONSE_CODE_MASK, SMALL_TRANSFER_PAGES,
 };
 use crate::controller::UfsController;
 use crate::dma_buffer::ContiguousDmaBuffer;
@@ -55,10 +55,10 @@ use crate::registers::{
     UtrListBaseAddressReg, UtrListBaseAddressUpperReg, UtrListDoorBellReg, UtrListRunStopReg,
 };
 use crate::request_list::{
-    self, DataDirection, OverallCommandStatus, RequestList, SlotCompletion, SlotState,
-    TransferRequestDescriptor,
+    self, DataDirection, OverallCommandStatus, RequestList, RequestSlot, SlotCacheOp,
+    SlotCompletion, SlotState, TransferRequestDescriptor,
 };
-use crate::scsi::{ScsiOpcode, ScsiStatus, SenseKey};
+use crate::scsi::{self, InquiryData, ScsiOpcode, ScsiStatus, SenseKey};
 use crate::transfer::{self, CommandDescriptorLayout, PrdtEntry};
 use crate::upiu::{
     CommandUpiu, NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode,
@@ -77,7 +77,7 @@ use std::fmt;
 use std::future::poll_fn;
 use std::hint::spin_loop;
 use std::pin::pin;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
@@ -139,6 +139,9 @@ impl TransferDirection {
 enum TransferBuffer<'a> {
     Vmo(Arc<zx::Vmo>),
     Inline(&'a [u8]),
+    /// Reads up to [`INLINE_DATA_SIZE`] bytes into the slot's uncached UCD tail at
+    /// [`INLINE_DATA_OFFSET`]. Callers must hold `admin_lock` while reading the payload back.
+    InlineRead(usize),
 }
 
 /// Non-empty data phase of a UTP command (`Arc<zx::Vmo>` DMA or inline UCD parameter bytes).
@@ -152,6 +155,16 @@ pub struct DataTransfer<'a> {
 }
 
 impl DataTransfer<'static> {
+    fn inline_read(len: usize) -> Self {
+        Self {
+            buffer: TransferBuffer::InlineRead(len),
+            offset: 0,
+            length: u32::try_from(len).expect("inline read length exceeds u32::MAX"),
+            logical_bytes: len as u64,
+            direction: TransferDirection::Read,
+        }
+    }
+
     pub fn read(vmo: Arc<zx::Vmo>, offset: u64, length: u32) -> Self {
         Self {
             buffer: TransferBuffer::Vmo(vmo),
@@ -212,6 +225,9 @@ impl ReadBack {
         if self.length == 0 {
             return Ok(());
         }
+        // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache clean-invalidate when
+        // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
+        // page-aligned).
         self.vmo.op_range(zx::VmoOp::CACHE_CLEAN_INVALIDATE, self.offset, u64::from(self.length))
     }
 }
@@ -409,16 +425,26 @@ struct AdminSlotGuard<'a, M: Mmio> {
 }
 
 /// Guarantees a multi-command client sequence (such as RPMB `SECURITY PROTOCOL OUT`/`IN`) stays
-/// counted in `active_client_transactions` so [`TransferRequestProcessor::drain_inflight`] waits
-/// before suspending. Created by [`TransferRequestProcessor::begin_client_transaction`] once
-/// admission passes. Dropping it releases its inner [`CountGuard`], decrementing the count.
+/// counted in `active_client_transactions` so [`TransferRequestProcessor::wait_for_inflight_drain`]
+/// and [`TransferRequestProcessor::drain_inflight`] wait before suspending or stopping. Created by
+/// [`TransferRequestProcessor::begin_client_transaction`] once admission passes. Dropping it
+/// releases its inner [`CountGuard`], decrementing the count.
 ///
 /// Client queries and SCSI commands are sent through this guard, so a client path cannot send
 /// one without waiting for admission.
 #[must_use = "dropping the guard ends the active client transaction"]
 pub struct ClientTransactionGuard<'a, M: Mmio> {
     processor: &'a TransferRequestProcessor<M>,
-    _count: CountGuard<'a>,
+    count: Option<CountGuard<'a>>,
+}
+
+impl<M: Mmio> Drop for ClientTransactionGuard<'_, M> {
+    fn drop(&mut self) {
+        // Decrement `active_client_transactions` before waking `drain_waker` so a woken
+        // `wait_for_inflight_drain()` observes the updated count.
+        drop(self.count.take());
+        self.processor.drain_waker.wake();
+    }
 }
 
 impl<M: Mmio> ClientTransactionGuard<'_, M> {
@@ -465,6 +491,32 @@ pub struct Activity {
     pub generation: u64,
     /// Current activity state at [`Self::generation`].
     pub state: ActivityState,
+}
+
+/// Volatile write-cache classification for a transfer before its doorbell is rung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheIntent {
+    None,
+    DirtyWrite(u8),
+    FullFlush(u8),
+}
+
+/// Classifies `cdb` for the volatile write-cache state of regular LU `lun`.
+///
+/// `UNMAP` is not a `DirtyWrite`. If a reset drops a cached `UNMAP`, the blocks keep their old
+/// content, and a client must not depend on what trimmed blocks hold, so no completed write is
+/// lost. Counting it would make the driver refuse a reset after any trim until the next flush.
+fn cache_intent(lun: u8, cdb: &[u8; 16]) -> CacheIntent {
+    if !scsi::is_regular_lun(lun) {
+        return CacheIntent::None;
+    }
+    if scsi::is_non_fua_write_cdb(cdb) {
+        CacheIntent::DirtyWrite(lun)
+    } else if scsi::is_full_lu_sync_cache_cdb(cdb) {
+        CacheIntent::FullFlush(lun)
+    } else {
+        CacheIntent::None
+    }
 }
 
 /// Guarantees exclusive access to [`RequestList`] and its waiter and transaction counts under
@@ -516,6 +568,16 @@ impl<M: Mmio> Requests<'_, M> {
             || self.processor.active_client_transactions.load(Ordering::Acquire) != 0
     }
 
+    /// Returns a bitmask of regular LUs (`0..32`) that may hold unflushed writes.
+    pub fn dirty_volatile_cache_mask(&self) -> u32 {
+        self.list.dirty_volatile_cache_mask()
+    }
+
+    /// Returns the current volatile write-cache dirty generation for regular LU `lun`.
+    pub fn dirty_gen(&self, lun: u8) -> u64 {
+        self.list.dirty_gen(lun)
+    }
+
     /// Returns the number of synchronous submitters waiting for a free IO slot.
     pub fn blocked_reservers(&self) -> usize {
         self.processor.blocked_reservers.load(Ordering::Acquire)
@@ -540,13 +602,23 @@ impl<M: Mmio> Requests<'_, M> {
     pub fn inflight_io(&self) -> u32 {
         self.list.controller_owned_mask().count_ones()
     }
+
+    /// Returns whether client submissions are closed or the processor is stopped.
+    pub fn is_closing_or_stopped(&self) -> bool {
+        self.list.is_closing_or_stopped()
+    }
+}
+
+enum InlineTransfer<'a> {
+    Write(&'a [u8]),
+    Read(usize),
 }
 
 struct PreparedTransfer<'p, 'a> {
     pmt: Option<zx::Pmt>,
     read_back: Option<ReadBack>,
     prdt: &'p [PrdtEntry],
-    inline_data: Option<&'a [u8]>,
+    inline_data: Option<InlineTransfer<'a>>,
     direction: DataDirection,
 }
 
@@ -589,6 +661,12 @@ pub struct TransferRequestProcessor<M: Mmio> {
     activity_generation: AtomicU64,
     /// Wakes [`Self::wait_for_activity_change`] when `activity_generation` advances.
     activity_waker: AtomicWaker,
+    /// Wakes [`Self::wait_for_inflight_drain`] on slot completions, client transaction drops, and
+    /// [`Self::request_stop`].
+    drain_waker: AtomicWaker,
+    /// Set by driver teardown so [`Self::wait_for_inflight_drain`] abandons an unbounded suspend
+    /// drain and hands control back to `stop()`'s bounded drain and `quiesce()`.
+    stop_requested: AtomicBool,
 }
 
 impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
@@ -602,14 +680,33 @@ impl<M: Mmio> fmt::Debug for TransferRequestProcessor<M> {
 }
 
 impl<M: Mmio> TransferRequestProcessor<M> {
-    /// Creates a processor with [`SDB_SLOTS`] UCD slots; [`ADMIN_SLOT`] is reserved as the admin
-    /// slot.
+    /// Creates a processor with [`SDB_SLOTS`] uncached UCD slots; [`ADMIN_SLOT`] is reserved as
+    /// the admin slot.
     ///
     /// # Errors
     ///
     /// Returns the DMA allocation or handle duplication error.
+    #[cfg(test)]
     pub fn new(bti: &zx::Bti, controller: Arc<UfsController<M>>) -> Result<Self, zx::Status> {
-        let request_list = RequestList::new(bti, SDB_SLOTS as u8)?;
+        Self::new_with_cache_policy(bti, controller, zx::CachePolicy::UnCached)
+    }
+
+    /// Creates a processor with [`SDB_SLOTS`] UCD slots mapped with `descriptor_cache_policy`;
+    /// [`ADMIN_SLOT`] is reserved as the admin slot.
+    ///
+    /// [`zx::CachePolicy::Cached`] must only be passed when host-controller DMA is
+    /// hardware-coherent with CPU caches.
+    ///
+    /// # Errors
+    ///
+    /// Returns the DMA allocation or handle duplication error.
+    pub fn new_with_cache_policy(
+        bti: &zx::Bti,
+        controller: Arc<UfsController<M>>,
+        descriptor_cache_policy: zx::CachePolicy,
+    ) -> Result<Self, zx::Status> {
+        let request_list =
+            RequestList::new_with_cache_policy(bti, SDB_SLOTS as u8, descriptor_cache_policy)?;
 
         Ok(Self {
             bti: bti.duplicate_handle(zx::Rights::SAME_RIGHTS)?,
@@ -630,6 +727,8 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             active_client_transactions: AtomicUsize::new(0),
             activity_generation: AtomicU64::new(0),
             activity_waker: AtomicWaker::new(),
+            drain_waker: AtomicWaker::new(),
+            stop_requested: AtomicBool::new(false),
         })
     }
 
@@ -779,6 +878,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         ((!list.free_mask()) & ALL_SLOTS_MASK).count_ones() as usize
     }
 
+    /// Writes `bytes` into `slot`'s pending `DeviceToHost` transfer buffer to simulate read DMA.
+    #[cfg(test)]
+    pub fn write_slot_read_buffer(&self, slot: u8, bytes: &[u8]) {
+        let list = self.request_list.lock();
+        let read_back =
+            list.slot(slot).unwrap().read_back.as_ref().expect("slot has no pending read buffer");
+        assert_eq!(bytes.len(), read_back.length as usize);
+        read_back.vmo.write(bytes, read_back.offset).unwrap();
+    }
+
     /// Waits up to `timeout` for all live transfer slots and multi-command client transactions to
     /// finish (ignoring a timed-out admin slot; see [`Requests::has_inflight_work`]).
     pub async fn drain_inflight(&self, timeout: zx::MonotonicDuration) -> Result<(), UfsError> {
@@ -791,6 +900,70 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             let _ = self.process_slots(ALL_SLOTS_MASK);
         }
         res
+    }
+
+    /// Marks driver teardown in progress so [`Self::wait_for_inflight_drain`] stops waiting.
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        self.drain_waker.wake();
+    }
+
+    /// Returns whether [`Self::request_stop`] has been called for driver teardown.
+    pub fn is_stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::Acquire)
+    }
+
+    /// Waits until all live transfer slots and multi-command client transactions finish (ignoring
+    /// a timed-out admin slot; see [`Requests::has_inflight_work`]).
+    ///
+    /// Data-path requests cannot be aborted while the controller owns their DMA buffers, so system
+    /// suspend waits for in-flight IO to complete rather than giving up on a software timer. Logs
+    /// a warning every [`COMMAND_TIMEOUT`] while blocked so a wedged drain is visible in syslog.
+    ///
+    /// # Errors
+    ///
+    /// Returns `IoError` if [`Self::request_stop`] is called while waiting, so driver teardown can
+    /// run its bounded drain and `quiesce()`.
+    pub async fn wait_for_inflight_drain(&self) -> Result<(), UfsError> {
+        let start = fasync::MonotonicInstant::now().into_zx();
+        let mut next_warn = start + COMMAND_TIMEOUT;
+        loop {
+            if self.is_stop_requested() {
+                info!("Driver stop abandoned suspend IO drain; hardware state unchanged");
+                return Err(UfsError::IoError);
+            }
+            let _ = self.process_slots(ALL_SLOTS_MASK);
+            if !self.requests().has_inflight_work() {
+                return Ok(());
+            }
+            let now = fasync::MonotonicInstant::now().into_zx();
+            if now >= next_warn {
+                let busy_slots = {
+                    let list = self.request_list.lock();
+                    ((!list.free_mask()) & ALL_SLOTS_MASK).count_ones()
+                };
+                let active_transactions = self.active_client_transactions.load(Ordering::Acquire);
+                warn!(
+                    elapsed_ms = (now - start).into_millis(),
+                    busy_slots,
+                    active_transactions;
+                    "Suspend IO drain still waiting for in-flight work"
+                );
+                next_warn = now + COMMAND_TIMEOUT;
+            }
+            let woken = poll_fn(|cx| {
+                self.drain_waker.register(cx.waker());
+                if self.is_stop_requested() || !self.requests().has_inflight_work() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            select_biased! {
+                () = woken.fuse() => {}
+                () = fasync::Timer::new(DRAIN_POLL_INTERVAL).fuse() => {}
+            }
+        }
     }
 
     /// Installs the sink for [`IoCompletion::Request`] outcomes. Must be called before the first
@@ -875,8 +1048,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             self.slot_available.notify_all();
         }
         list.wake_all_slot_wakers();
+        list.wake_all_admission_wakers();
+        self.drain_waker.wake();
     }
 
+    /// Wakes the reservers waiting for one of the slots in `released_mask`.
+    ///
+    /// Tasks parked on client IO admission are not woken: a released slot does not open
+    /// admission, and [`Self::wake_all_slot_waiters`] wakes them when it does.
     fn wake_slot_waiters_for_mask(&self, list: &mut RequestList, released_mask: u64) {
         if (released_mask & IO_SLOT_MASK) != 0 && self.blocked_reservers.load(Ordering::Acquire) > 0
         {
@@ -884,6 +1063,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
         if (released_mask & ALL_SLOTS_MASK) != 0 {
             list.wake_all_slot_wakers();
+            self.drain_waker.wake();
         }
     }
 
@@ -969,31 +1149,51 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         .await
     }
 
-    /// Waits for client IO admission and starts a multi-command client transaction.
-    ///
-    /// Holds [`Self::drain_inflight`] open until the returned guard drops so system suspend cannot
-    /// split a multi-command sequence.
-    pub async fn begin_client_transaction(
+    async fn begin_transaction(
         &self,
-    ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
+        fail_on_system_suspend: bool,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
         let mut waiting: Option<CountGuard<'_>> = None;
         poll_fn(|cx| {
             let mut list = self.request_list.lock();
-            if let Err(err) = list.check_open() {
-                return Poll::Ready(Err(err));
+            if list.is_closing_or_stopped() {
+                return Poll::Ready(Err(zx::Status::BAD_STATE));
             }
-            if list.power().allows_client_io() {
-                let _count = CountGuard::new(&self.active_client_transactions);
+            let power = list.power();
+            if power.allows_client_io() {
+                let count = Some(CountGuard::new(&self.active_client_transactions));
                 self.on_activity_start(&list);
-                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, _count }));
+                return Poll::Ready(Ok(ClientTransactionGuard { processor: self, count }));
+            }
+            if fail_on_system_suspend && power.is_system_suspended() {
+                return Poll::Ready(Err(zx::Status::UNAVAILABLE));
             }
             if waiting.is_none() {
                 waiting = Some(self.park_on_admission(&list));
             }
-            list.register_slot_waker(cx.waker());
+            list.register_admission_waker(cx.waker());
             Poll::Pending
         })
         .await
+    }
+
+    /// Waits for client IO admission and starts a multi-command client transaction.
+    ///
+    /// Holds [`Self::wait_for_inflight_drain`] and [`Self::drain_inflight`] open until the
+    /// returned guard drops so system suspend or stop cannot split a multi-command sequence.
+    pub async fn begin_client_transaction(
+        &self,
+    ) -> Result<ClientTransactionGuard<'_, M>, UfsError> {
+        self.begin_transaction(false).await.map_err(|_| UfsError::IoError)
+    }
+
+    /// Starts a `fuchsia.hardware.bootslot` transaction, waking the device from `LinkIdle` or
+    /// `RuntimeSleep` when needed. Fails immediately with `BAD_STATE` if the driver is stopping or
+    /// `UNAVAILABLE` if the controller is system-suspended.
+    pub async fn begin_bootslot_transaction(
+        &self,
+    ) -> Result<ClientTransactionGuard<'_, M>, zx::Status> {
+        self.begin_transaction(true).await
     }
 
     /// Serializes on `admin_lock` and waits for the admin slot to become free.
@@ -1059,6 +1259,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 }
                 Ok(None)
             }
+            TransferBuffer::InlineRead(len) => {
+                if *len == 0 || *len > INLINE_DATA_SIZE || !len.is_multiple_of(4) {
+                    return Err(UfsError::InvalidParameter);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1072,7 +1278,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         let page_size = self.page_size;
         let pin_range = transfer.as_ref().map(|t| self.validate_transfer(t)).transpose()?.flatten();
         let inline_data = match &transfer {
-            Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => Some(*bytes),
+            Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => {
+                Some(InlineTransfer::Write(*bytes))
+            }
+            Some(DataTransfer { buffer: TransferBuffer::InlineRead(len), .. }) => {
+                Some(InlineTransfer::Read(*len))
+            }
             _ => None,
         };
         let page_count = pin_range.map_or(0, |(_, length)| (length / page_size) as usize);
@@ -1128,6 +1339,9 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     return Err(e);
                 }
             }
+            // TODO(https://fxbug.dev/595324786): Skip client data-VMO cache maintenance when
+            // `io_coherent_dma` is enabled (safe to keep for now since client data VMOs are
+            // page-aligned).
             let cache_op = match data.direction {
                 TransferDirection::Read => zx::VmoOp::CACHE_CLEAN_INVALIDATE,
                 TransferDirection::Write => zx::VmoOp::CACHE_CLEAN,
@@ -1143,8 +1357,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 read_back = Some(ReadBack { vmo, offset: data.offset, length: data.length });
             }
             pmt = Some(pinned);
-        } else if inline_data.is_some() {
-            direction = DataDirection::HostToDevice;
+        } else if let Some(ref inline) = inline_data {
+            direction = match inline {
+                InlineTransfer::Write(_) => DataDirection::HostToDevice,
+                InlineTransfer::Read(_) => DataDirection::DeviceToHost,
+            };
         }
 
         let mut prepared = PreparedTransfer {
@@ -1174,6 +1391,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         prepared: &mut PreparedTransfer<'_, '_>,
         completion: &mut Option<SlotCompletion>,
         timeout: zx::MonotonicDuration,
+        cache_intent: CacheIntent,
     ) -> Result<(), UfsError> {
         if request.len() != layout.request_length() {
             return Err(UfsError::InvalidParameter);
@@ -1196,13 +1414,21 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         // Every layout's response length is a multiple of 8, so `zero` uses 64-bit stores.
         ucd.zero(layout.response_offset(), layout.response_length()).map_err(io_error)?;
         let ucd_address = ucd.phys_address();
-        let prdt_len = if let Some(inline_bytes) = prepared.inline_data {
-            ucd.write(INLINE_DATA_OFFSET, inline_bytes).map_err(io_error)?;
+        let prdt_len = if let Some(ref inline) = prepared.inline_data {
+            let inline_len = match inline {
+                InlineTransfer::Write(bytes) => {
+                    ucd.write(INLINE_DATA_OFFSET, bytes).map_err(io_error)?;
+                    bytes.len()
+                }
+                InlineTransfer::Read(len) => {
+                    // Zero the inline tail so a short DMA transfer cannot expose stale bytes.
+                    ucd.zero(INLINE_DATA_OFFSET, *len).map_err(io_error)?;
+                    *len
+                }
+            };
             let mut inline_prdt = PrdtEntry::default();
-            inline_prdt.set_dma_address(
-                ucd_address + INLINE_DATA_OFFSET as u64,
-                inline_bytes.len() as u32,
-            )?;
+            inline_prdt
+                .set_dma_address(ucd_address + INLINE_DATA_OFFSET as u64, inline_len as u32)?;
             ucd.write_struct(layout.prdt_offset(), &inline_prdt).map_err(io_error)?;
             1u16
         } else {
@@ -1231,6 +1457,23 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         io_buffer
             .write_struct(slot as usize * size_of::<TransferRequestDescriptor>(), &descriptor)
             .map_err(io_error)?;
+        // Update the per-LU cache generations here, with the `request_list` lock held: after the
+        // last descriptor write that can fail and before the doorbell write. Submissions and
+        // completions then update the generations in one order.
+        //
+        // The finish and sweep paths skip the cache update for `ADMIN_SLOT`, so a write counted
+        // here on that slot would stay in flight forever.
+        debug_assert!(slot != ADMIN_SLOT || cache_intent == CacheIntent::None);
+        let slot_cache_op = match cache_intent {
+            CacheIntent::None => SlotCacheOp::None,
+            CacheIntent::DirtyWrite(lun) => {
+                list.begin_dirty_write(lun);
+                SlotCacheOp::DirtyWrite { lun }
+            }
+            CacheIntent::FullFlush(lun) => {
+                SlotCacheOp::FullFlush { lun, start_gen: list.dirty_gen(lun) }
+            }
+        };
         self.controller.with_mmio(|mmio| {
             // Order the descriptor stores before the doorbell store.
             mmio.write_barrier();
@@ -1241,12 +1484,14 @@ impl<M: Mmio> TransferRequestProcessor<M> {
 
         let now = zx::MonotonicInstant::get();
         let deadline = now + timeout;
+        let request_slot = list.slot_mut(slot).expect("reserved slot out of range");
         request_slot.pmt = prepared.pmt.take();
         request_slot.read_back = prepared.read_back.take();
         request_slot.completion = completion.take();
         request_slot.scsi_opcode = scsi_opcode;
         request_slot.deadline = Some(deadline);
         request_slot.timeout = timeout;
+        request_slot.cache_op = slot_cache_op;
         list.set_slot_state(slot, SlotState::Scheduled);
         self.io_stats.on_request_submitted(now);
         if list.armed_deadline().is_none_or(|armed| deadline < armed) {
@@ -1270,6 +1515,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         data: Option<DataTransfer<'_>>,
         completion: SlotCompletion,
         timeout: zx::MonotonicDuration,
+        cache_intent: CacheIntent,
     ) {
         let slot = reserved.slot();
         let mut completion = Some(completion);
@@ -1284,6 +1530,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 prepared,
                 &mut completion,
                 timeout,
+                cache_intent,
             );
             if scheduled.is_ok() {
                 reserved.disarm();
@@ -1311,10 +1558,20 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         request: &[u8],
         data: Option<DataTransfer<'_>>,
         timeout: zx::MonotonicDuration,
+        cache_intent: CacheIntent,
     ) -> ScsiOutcome {
         let (tx, rx) = oneshot::channel();
         let completion = SlotCompletion { lun, completion: IoCompletion::Oneshot(tx), io_op: None };
-        self.schedule_slot(reserved, scsi_opcode, layout, request, data, completion, timeout);
+        self.schedule_slot(
+            reserved,
+            scsi_opcode,
+            layout,
+            request,
+            data,
+            completion,
+            timeout,
+            cache_intent,
+        );
         rx.await.unwrap_or(ScsiOutcome::Fail(UfsError::IoError))
     }
 
@@ -1398,6 +1655,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             data,
             completion,
             self.command_timeout(),
+            cache_intent(lun, &cdb),
         );
     }
 
@@ -1560,9 +1818,17 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
         debug_assert!(matches!(request_slot.state, SlotState::Scheduled | SlotState::Timeout));
+        let cache_op = request_slot.cache_op;
         let mut completion = request_slot.completion.take();
         if clear_io_op && let Some(ref mut c) = completion {
             c.io_op = None;
+        }
+        if slot != ADMIN_SLOT
+            && let SlotCacheOp::DirtyWrite { lun } = cache_op
+        {
+            // Conservatively mark dirty: the doorbell was already rung before controller stop, so
+            // the device may have accepted writes into its volatile cache.
+            list.finish_dirty_write(lun);
         }
         let (_read_back, pmt) = self.release_slot_locked(list, slot);
         if completion.is_some() || pmt.is_some() {
@@ -1638,7 +1904,16 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         let AdminSlotGuard { slot: reserved, _lock: admin_lock } = admin;
         let slot = reserved.slot();
         match self
-            .submit(reserved, 0, 0, layout, request, None, self.effective_admin_timeout(timeout))
+            .submit(
+                reserved,
+                0,
+                0,
+                layout,
+                request,
+                None,
+                self.effective_admin_timeout(timeout),
+                CacheIntent::None,
+            )
             .await
         {
             ScsiOutcome::Good => {}
@@ -1660,9 +1935,15 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         Ok(response)
     }
 
-    /// Reads the transfer doorbell register (`UTRLDBR`).
+    /// Reads the transfer doorbell register (`UTRLDBR`), issuing a read barrier so subsequent
+    /// descriptor loads cannot be ordered ahead of the doorbell read.
     fn read_doorbell(&self) -> u32 {
-        self.controller.with_mmio(|mmio| UtrListDoorBellReg::read(mmio).door_bell())
+        self.controller.with_mmio(|mmio| {
+            let doorbell = UtrListDoorBellReg::read(mmio).door_bell();
+            // Ensure the MMIO status read completes before reading host memory descriptors.
+            mmio.read_barrier();
+            doorbell
+        })
     }
 
     /// Reads a slot's `OCS`, re-reading while it is still `Invalid` in case the controller's
@@ -1679,6 +1960,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 break;
             }
             spin_loop();
+            self.controller.with_mmio(|mmio| mmio.read_barrier());
             ocs = read();
         }
         ocs
@@ -1715,6 +1997,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
     ) {
         let request_slot = list.slot_mut(slot).expect("slot index out of range");
         let scsi_opcode = request_slot.scsi_opcode;
+        let cache_op = request_slot.cache_op;
         let completion =
             request_slot.completion.take().expect("Scheduled slot must have a completion");
         let outcome = match result {
@@ -1722,6 +2005,24 @@ impl<M: Mmio> TransferRequestProcessor<M> {
             Ok(()) => Self::decode_io_response(list, slot, completion.lun, scsi_opcode),
             Err(err) => ScsiOutcome::Fail(err),
         };
+        // Skip `ADMIN_SLOT`: for the admin slot `Good` only means OCS success; the caller decodes
+        // the SCSI status.
+        if slot != ADMIN_SLOT {
+            match cache_op {
+                SlotCacheOp::None => {}
+                SlotCacheOp::DirtyWrite { lun } => {
+                    // Advance `dirty_gen` on completion regardless of outcome. A write that
+                    // overlaps a `SYNCHRONIZE CACHE` and finishes after it may have changed cached
+                    // blocks even if it returns an error, so the LU must stay dirty.
+                    list.finish_dirty_write(lun);
+                }
+                SlotCacheOp::FullFlush { lun, start_gen } => {
+                    if matches!(outcome, ScsiOutcome::Good) {
+                        list.advance_clean_gen(lun, start_gen);
+                    }
+                }
+            }
+        }
         let (read_back, pmt) = self.release_slot_locked(list, slot);
         let read_back = read_back.filter(|_| result.is_ok());
         deferred.push(read_back, pmt, Some(completion), outcome);
@@ -1886,22 +2187,19 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         Ok(())
     }
 
-    /// Sends a SCSI command on the admin slot, bypassing client IO admission.
-    ///
-    /// Power transitions use the admin slot rather than data slots `0..30` so they never compete
-    /// with client IO, and so a hung device command times out after `COMMAND_TIMEOUT`. In this case
-    /// the admin slot is quarantined until the slot completes on its own, or the host controller is
-    /// disabled. Retries up to [`SCSI_RETRIES`] times on transient SCSI statuses (e.g.
-    /// `UNIT ATTENTION`, `NOT READY`, `BUSY`, `TASK SET FULL`).
-    ///
-    /// Unlike the IO path, this will return early on a timeout so we don't wedge the power worker.
-    pub async fn send_admin_scsi_command(&self, lun: u8, cdb: [u8; 16]) -> Result<(), UfsError> {
+    async fn send_admin_scsi_command_with<T>(
+        &self,
+        lun: u8,
+        cdb: [u8; 16],
+        data: Option<DataTransfer<'_>>,
+        mut on_good: impl FnMut(&RequestSlot) -> Result<T, UfsError>,
+    ) -> Result<T, UfsError> {
         let mut retries = 0;
         loop {
             let AdminSlotGuard { slot: reserved, _lock: admin_lock } =
                 self.reserve_admin_slot().await?;
             let slot = reserved.slot();
-            let command = self.build_command_upiu(lun, slot, cdb, None);
+            let command = self.build_command_upiu(lun, slot, cdb, data.as_ref());
             let submit_outcome = self
                 .submit(
                     reserved,
@@ -1909,23 +2207,36 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     cdb[0],
                     CommandDescriptorLayout::SCSI_COMMAND,
                     command.as_bytes(),
-                    None,
+                    data.clone(),
                     self.command_timeout(),
+                    CacheIntent::None,
                 )
                 .await;
+            let mut payload = None;
             let outcome = match submit_outcome {
                 ScsiOutcome::Good => {
                     let list = self.request_list.lock();
                     if list.is_stopped() {
                         return Err(UfsError::IoError);
                     }
-                    Self::decode_io_response(&list, slot, lun, cdb[0])
+                    let decoded = Self::decode_io_response(&list, slot, lun, cdb[0]);
+                    if matches!(decoded, ScsiOutcome::Good) {
+                        match list.slot(slot).and_then(&mut on_good) {
+                            Ok(value) => {
+                                payload = Some(value);
+                                ScsiOutcome::Good
+                            }
+                            Err(err) => ScsiOutcome::Fail(err),
+                        }
+                    } else {
+                        decoded
+                    }
                 }
                 other => other,
             };
             drop(admin_lock);
             match outcome {
-                ScsiOutcome::Good => return Ok(()),
+                ScsiOutcome::Good => return payload.ok_or(UfsError::IoError),
                 ScsiOutcome::Retry { error: _, delay } if retries < SCSI_RETRIES => {
                     retries += 1;
                     if delay {
@@ -1938,10 +2249,57 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
     }
 
+    /// Sends a SCSI command on the admin slot, bypassing client IO admission.
+    ///
+    /// Power transitions use the admin slot rather than data slots `0..30` so they never compete
+    /// with client IO, and so a hung device command times out after `COMMAND_TIMEOUT`. In this case
+    /// the admin slot is quarantined until the slot completes on its own, or the host controller is
+    /// disabled. Retries up to [`SCSI_RETRIES`] times on transient SCSI statuses (e.g.
+    /// `UNIT ATTENTION`, `NOT READY`, `BUSY`, `TASK SET FULL`).
+    ///
+    /// Unlike the IO path, this will return early on a timeout so we don't wedge the power worker.
+    pub async fn send_admin_scsi_command(&self, lun: u8, cdb: [u8; 16]) -> Result<(), UfsError> {
+        self.send_admin_scsi_command_with(lun, cdb, None, |_| Ok(())).await
+    }
+
     /// Sends `TEST UNIT READY` on the admin slot; `send_admin_scsi_command` already retries
     /// transient `UNIT ATTENTION` and `NOT READY` statuses.
     pub async fn send_admin_test_unit_ready(&self, lun: u8) -> Result<(), UfsError> {
         self.send_admin_scsi_command(lun, ScsiOpcode::build_test_unit_ready_cdb()).await
+    }
+
+    /// Sends standard SCSI `INQUIRY` (36 bytes) on the admin slot using `ADMIN_SLOT`'s inline UCD
+    /// buffer, retrying transient SCSI statuses identically to [`Self::send_admin_scsi_command`].
+    ///
+    /// Returns [`UfsError::IoError`] if the response underflows the entire allocation length so an
+    /// empty transfer cannot be mistaken for a direct-access block device (`0x00`).
+    pub async fn send_admin_inquiry(&self, lun: u8) -> Result<InquiryData, UfsError> {
+        const LEN: usize = size_of::<InquiryData>();
+        const {
+            assert!(LEN <= INLINE_DATA_SIZE && LEN.is_multiple_of(4));
+        }
+        let cdb = ScsiOpcode::build_inquiry_cdb(LEN as u16);
+        self.send_admin_scsi_command_with(
+            lun,
+            cdb,
+            Some(DataTransfer::inline_read(LEN)),
+            |request_slot| {
+                let (response, _) = read_scsi_response(
+                    &request_slot.command_descriptor_io,
+                    CommandDescriptorLayout::SCSI_COMMAND.response_offset(),
+                )?;
+                let residual = response.residual_transfer_count.get();
+                if residual >= LEN as u32 {
+                    warn!(lun, residual; "INQUIRY returned no data");
+                    return Err(UfsError::IoError);
+                }
+                request_slot
+                    .command_descriptor_io
+                    .read_struct::<InquiryData>(INLINE_DATA_OFFSET)
+                    .map_err(|_| UfsError::IoError)
+            },
+        )
+        .await
     }
 
     /// Sends a SCSI command to `lun` and awaits its completion, transferring `data` (if any) to or
@@ -1970,6 +2328,7 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     command.as_bytes(),
                     data.clone(),
                     self.command_timeout(),
+                    cache_intent(lun, &cdb),
                 )
                 .await
             {
@@ -2005,6 +2364,8 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         list.set_power(next);
         if !prev.allows_client_io() && next.allows_client_io() {
             processor.wake_all_slot_waiters(&mut list);
+        } else if !prev.is_system_suspended() && next.is_system_suspended() {
+            list.wake_all_admission_wakers();
         } else if !had_wake && processor.needs_wake_locked(&list) {
             processor.on_activity_start(&list);
         }
@@ -2090,6 +2451,11 @@ impl<M: Mmio, H: PowerHooks> PowerGuard<'_, M, H> {
         self.processor().init()?;
         self.enable_interrupts();
         Ok(())
+    }
+
+    /// Advances `clean_gen` for regular LU `lun` after a confirmed admin flush.
+    pub fn advance_clean_gen(&mut self, lun: u8, start_gen: u64) {
+        self.processor().request_list.lock().advance_clean_gen(lun, start_gen);
     }
 
     /// Stops the controller so it can no longer access any buffer, fails outstanding requests
@@ -2294,7 +2660,7 @@ fn check_scsi_status(lun: u8, scsi_opcode: u8, response: &ResponseUpiu) -> ScsiO
         }
         ScsiStatus::Busy | ScsiStatus::TaskSetFull => {
             warn!(lun, status = status.as_u8(); "Transient SCSI status");
-            ScsiOutcome::Retry { error: UfsError::IoError, delay: true }
+            ScsiOutcome::Retry { error: UfsError::Busy, delay: true }
         }
     };
     if matches!(outcome, ScsiOutcome::Good) {
@@ -2307,13 +2673,14 @@ fn check_scsi_status(lun: u8, scsi_opcode: u8, response: &ResponseUpiu) -> ScsiO
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::{CDB_SYNC_CACHE_IMMED_BIT, RPMB_LUN};
     use crate::controller::RegisterAccess;
     use crate::device_manager::DeviceManager;
     use crate::power::{PowerControl, PowerState};
     use crate::query::{Flag, QueryOpcode};
     use crate::quirks::HostQuirks;
     use crate::registers::HostControllerEnableReg;
-    use crate::scsi::{InquiryData, ScsiOpcode};
+    use crate::scsi::{Direction, Fua, InquiryData, ScsiOpcode};
     use crate::testing::fake_ufs::{FakeMmio, FakeUfs, FakeUtp, wait_until};
     use crate::testing::{
         ADMIN_SLOT, IoOutcomeReceiver, OCS_SUCCESS, PAGE_SIZE, check_condition,
@@ -2334,6 +2701,8 @@ mod tests {
 
     /// UCD byte offset of a NOP IN response.
     const NOP_RESPONSE_OFFSET: usize = CommandDescriptorLayout::NOP.response_offset();
+    /// UPIU LUN of the Boot well-known LU (UFS 4.0 section 10.8.5, Table 10.64).
+    const BOOT_WELL_KNOWN_LUN: u8 = 0xB0;
 
     fn error_counts<M: Mmio>(processor: &TransferRequestProcessor<M>) -> (u64, u64, u64, u64) {
         let stats = processor.io_stats();
@@ -2703,13 +3072,20 @@ mod tests {
         let mut utp = fake_utp(&mmio_vmo, &processor);
 
         let hardware = thread::spawn(move || {
-            // Recover after `UNIT ATTENTION` and `NOT READY` on `ADMIN_SLOT`.
+            // Recover after `UNIT ATTENTION`, `NOT READY`, and `BUSY` on `ADMIN_SLOT`.
             for sense_key in [SenseKey::UnitAttention, SenseKey::NotReady] {
                 let slot = wait_for_any_doorbell(&utp);
                 assert_eq!(slot, ADMIN_SLOT);
                 let response = check_condition(slot, sense_key.as_u8());
                 utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
             }
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            utp.complete(
+                slot,
+                scsi_response(slot, ScsiStatus::Busy.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
             let slot = wait_for_any_doorbell(&utp);
             assert_eq!(slot, ADMIN_SLOT);
             utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
@@ -2721,15 +3097,234 @@ mod tests {
                 let response = check_condition(slot, SenseKey::NotReady.as_u8());
                 utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
             }
+
+            // Exhaust `SCSI_RETRIES + 1` consecutive `BUSY`, then `TASK SET FULL`, responses.
+            for status in [ScsiStatus::Busy, ScsiStatus::TaskSetFull] {
+                for _ in 0..(SCSI_RETRIES + 1) {
+                    let slot = wait_for_any_doorbell(&utp);
+                    assert_eq!(slot, ADMIN_SLOT);
+                    let response = scsi_response(slot, status.as_u8());
+                    utp.complete(slot, response.as_bytes(), OCS_SUCCESS);
+                }
+            }
         });
 
         let start = zx::MonotonicInstant::get();
         assert_eq!(processor.send_admin_test_unit_ready(0).await, Ok(()));
-        assert!(zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY);
+        assert!(zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY * 2);
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
 
         assert_eq!(processor.send_admin_test_unit_ready(0).await, Err(UfsError::CheckCondition));
         assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        for _ in 0..2 {
+            let start = zx::MonotonicInstant::get();
+            assert_eq!(processor.send_admin_test_unit_ready(0).await, Err(UfsError::Busy));
+            assert!(
+                zx::MonotonicInstant::get() - start >= SCSI_RETRY_DELAY * i64::from(SCSI_RETRIES)
+            );
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        }
+        hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_send_admin_inquiry_reads_inline_data_and_retries_transient_status() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let expected = InquiryData {
+            peripheral_device_type: 0x14,
+            vendor_id: *b"FUCHSIA ",
+            product_id: *b"UFS MOCK DEVICE ",
+            ..Default::default()
+        };
+        // Seed stale bytes in ADMIN_SLOT's inline tail to confirm schedule_slot_locked clears them.
+        utp.write_ucd(ADMIN_SLOT, INLINE_DATA_OFFSET, &[0xFF; size_of::<InquiryData>()]);
+
+        let hardware = thread::spawn(move || {
+            // 1. First attempt checks descriptor setup and returns retryable UNIT ATTENTION.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let utrd = utp.utrd(slot);
+            assert_eq!(utrd.data_direction(), DataDirection::DeviceToHost as u32);
+            assert_eq!((utrd.prdt_offset(), utrd.prdt_length()), (22, 1));
+            let ucd_phys = u64::from(utrd.command_descriptor_base_addr)
+                | (u64::from(utrd.command_descriptor_base_addr_upper) << 32);
+            let prdt_offset = CommandDescriptorLayout::SCSI_COMMAND.prdt_offset();
+            let prdt = PrdtEntry::read_from_bytes(&utp.read_ucd(
+                slot,
+                prdt_offset,
+                size_of::<PrdtEntry>(),
+            ))
+            .unwrap();
+            assert_eq!(prdt.dma_address(), ucd_phys + INLINE_DATA_OFFSET as u64);
+            assert_eq!(prdt.byte_count(), size_of::<InquiryData>() as u32);
+            assert_eq!(
+                utp.read_ucd(slot, INLINE_DATA_OFFSET, size_of::<InquiryData>()),
+                vec![0u8; size_of::<InquiryData>()]
+            );
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.header.lun, 2);
+            assert_eq!(cmd.header.flags, CommandUpiu::FLAG_READ);
+            assert_eq!(cmd.expected_data_transfer_length.get(), size_of::<InquiryData>() as u32);
+            assert_eq!(cmd.cdb, ScsiOpcode::build_inquiry_cdb(size_of::<InquiryData>() as u16));
+            utp.complete(
+                slot,
+                check_condition(slot, SenseKey::UnitAttention.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+
+            // 2. Retry succeeds with InquiryData placed in ADMIN_SLOT's inline tail.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            utp.write_ucd(slot, INLINE_DATA_OFFSET, expected.as_bytes());
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+            // 3. Full residual underflow (0 bytes transferred) is rejected as IoError.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let mut empty_resp = scsi_response(slot, 0);
+            empty_resp.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            empty_resp.residual_transfer_count =
+                zerocopy::byteorder::big_endian::U32::new(size_of::<InquiryData>() as u32);
+            utp.complete(slot, empty_resp.as_bytes(), OCS_SUCCESS);
+        });
+
+        let inquiry = processor.send_admin_inquiry(2).await.unwrap();
+        assert_eq!(inquiry, expected);
+        assert_eq!(inquiry.peripheral_device_type, scsi::PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED);
+        assert!(!inquiry.is_direct_access());
+        assert!(!slot_pinned(&processor, ADMIN_SLOT));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        assert_eq!(processor.send_admin_inquiry(2).await, Err(UfsError::IoError));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        hardware.join().unwrap();
+
+        // 4. Timeout quarantines ADMIN_SLOT without holding a client PMT.
+        processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+        let mut fut = pin!(processor.send_admin_inquiry(2));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        expire_deadline(&processor, ADMIN_SLOT);
+        processor.handle_expired_slots().await;
+        assert_eq!(fut.await, Err(UfsError::Timeout));
+        assert!(!slot_pinned(&processor, ADMIN_SLOT));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+    }
+
+    #[fuchsia::test]
+    async fn test_cached_transfer_descriptors_admin_and_io() {
+        let (_default_mmio, default_processor) = create_test_processor();
+        assert_eq!(
+            default_processor.request_list().lock().io_buffer().cache_policy(),
+            zx::CachePolicy::UnCached
+        );
+
+        let bti = fake_bti::FakeBti::create().expect("Failed to create fake bti");
+        let mmio_vmo = zx::Vmo::create(crate::testing::MMIO_SIZE as u64).unwrap();
+        mmio_vmo
+            .write(
+                &crate::testing::fake_ufs::HCS_ACTIVE_LINK.to_le_bytes(),
+                HostControllerStatusReg::OFFSET as u64,
+            )
+            .unwrap();
+        let controller =
+            Arc::new(UfsController::new(FakeMmio::new(&mmio_vmo, crate::testing::MMIO_SIZE)));
+        let processor = Arc::new(
+            TransferRequestProcessor::new_with_cache_policy(
+                &bti,
+                controller,
+                zx::CachePolicy::Cached,
+            )
+            .expect("Failed to create cached TransferRequestProcessor"),
+        );
+        processor.init().unwrap();
+        {
+            let list = processor.request_list().lock();
+            assert_eq!(list.io_buffer().cache_policy(), zx::CachePolicy::Cached);
+            assert_eq!(
+                list.slot(0).unwrap().command_descriptor_io.cache_policy(),
+                zx::CachePolicy::Cached
+            );
+            assert_eq!(
+                list.slot(ADMIN_SLOT).unwrap().command_descriptor_io.cache_policy(),
+                zx::CachePolicy::Cached
+            );
+        }
+
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let expected_inquiry = InquiryData {
+            peripheral_device_type: scsi::PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS,
+            vendor_id: *b"FUCHSIA ",
+            product_id: *b"UFS MOCK DEVICE ",
+            ..Default::default()
+        };
+        let unmap_payload = [0x55u8; 24];
+
+        let hardware = thread::spawn(move || {
+            // 1. Admin Query on ADMIN_SLOT.
+            crate::testing::answer_admin_query_val(&mut utp, QueryOpcode::ReadAttribute, 1, 0x42);
+
+            // 2. Admin INQUIRY (inline DeviceToHost read tail) on ADMIN_SLOT.
+            assert!(utp.wait_for_doorbell(ADMIN_SLOT));
+            let inq_cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+            assert_eq!(inq_cmd.cdb[0], ScsiOpcode::Inquiry as u8);
+            utp.write_ucd(ADMIN_SLOT, INLINE_DATA_OFFSET, expected_inquiry.as_bytes());
+            utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+
+            // 3. Inline HostToDevice write (UNMAP).
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(utp.read_ucd(slot, INLINE_DATA_OFFSET, unmap_payload.len()), unmap_payload);
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+            // 4. Concurrent READ(10) and WRITE(10) on adjacent UTRD slots (sharing a 64-byte line).
+            assert!(wait_until(|| utp.doorbell().count_ones() == 2));
+            let mask = utp.doorbell();
+            for s in 0..2u8 {
+                assert_ne!(mask & (1 << s), 0);
+                let cmd: CommandUpiu = utp.request(s);
+                assert!(
+                    cmd.cdb[0] == ScsiOpcode::Read10 as u8
+                        || cmd.cdb[0] == ScsiOpcode::Write10 as u8
+                );
+                utp.complete(s, scsi_response(s, 0).as_bytes(), OCS_SUCCESS);
+            }
+        });
+
+        let query_resp = processor
+            .send_query_upiu(&QueryUpiu::new(QueryOpcode::ReadAttribute, 1, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(query_resp.value.get(), 0x42);
+
+        assert_eq!(processor.send_admin_inquiry(0).await.unwrap(), expected_inquiry);
+
+        let (unmap_cb, unmap_rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_unmap_cdb(unmap_payload.len() as u16),
+            Some(DataTransfer::inline_write(&unmap_payload)),
+            unmap_cb,
+        );
+        assert_eq!(unmap_rx.await.unwrap().io_status(), Ok(()));
+
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let (read_cb, read_rx) = io_callback();
+        let (write_cb, write_rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_read_10_cdb(0, 1),
+            Some(DataTransfer::read(Arc::clone(&data_vmo), 0, PAGE_SIZE as u32)),
+            read_cb,
+        );
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(1, 1),
+            Some(DataTransfer::write(data_vmo, 0, PAGE_SIZE as u32)),
+            write_cb,
+        );
+        assert_eq!(read_rx.await.unwrap().io_status(), Ok(()));
+        assert_eq!(write_rx.await.unwrap().io_status(), Ok(()));
         hardware.join().unwrap();
     }
 
@@ -3409,6 +4004,7 @@ mod tests {
             None,
             SlotCompletion { lun: 0, completion, io_op: None },
             COMMAND_TIMEOUT,
+            CacheIntent::None,
         );
         assert_eq!(utp.doorbell(), 1u32 << slot);
         assert!(poll!(&mut drain).is_pending());
@@ -4767,5 +5363,218 @@ mod tests {
         assert_eq!(processor.request_list.lock().slot(ADMIN_SLOT).unwrap().timeout, lowered);
         utp.complete(ADMIN_SLOT, nop_in(ADMIN_SLOT).as_bytes(), OCS_SUCCESS);
         assert_eq!(nop.await, Ok(()));
+    }
+
+    #[fuchsia::test]
+    fn test_wait_for_inflight_drain_wakes_without_timer_and_uses_fallback() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+
+        // 1. Normal slot completion wakes drain immediately with no timer advance.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut rx), Ok(()));
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 2. Dropping a `ClientTransactionGuard` wakes drain immediately with no timer advance.
+        let Poll::Ready(Ok(txn)) =
+            exec.run_until_stalled(&mut pin!(processor.begin_client_transaction()))
+        else {
+            panic!("begin_client_transaction should succeed when idle");
+        };
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        drop(txn);
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+
+        // 3. Missed completion interrupt is caught by the `DRAIN_POLL_INTERVAL` fallback timer.
+        let mut rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        utp.write_completion(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        exec.set_fake_time(fasync::MonotonicInstant::now() + DRAIN_POLL_INTERVAL.into());
+        assert!(exec.wake_expired_timers());
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Ok(())));
+        assert_eq!(delivered(&mut rx), Ok(()));
+
+        // 4. `request_stop()` wakes a stuck drain immediately without advancing fake time.
+        let _rx = submit_tur(&processor, 0);
+        let mut drain = pin!(processor.wait_for_inflight_drain());
+        assert!(exec.run_until_stalled(&mut drain).is_pending());
+        processor.request_stop();
+        assert_eq!(exec.run_until_stalled(&mut drain), Poll::Ready(Err(UfsError::IoError)));
+    }
+
+    #[fuchsia::test]
+    async fn test_concurrent_non_fua_write_during_flush_stays_dirty() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let write_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+        let submit_write = |lun: u8| {
+            let (completion, rx) = io_callback();
+            processor.submit_io(
+                lun,
+                ScsiOpcode::build_write_10_cdb(0, 1),
+                Some(DataTransfer::write(Arc::clone(&write_vmo), 0, PAGE_SIZE as u32)),
+                completion,
+            );
+            rx
+        };
+        let submit_sync = |lun: u8, cdb: [u8; 16]| {
+            let (completion, rx) = io_callback();
+            processor.submit_io(lun, cdb, None, completion);
+            rx
+        };
+
+        // Ordering A: write starts and completes while a flush is already in flight.
+        let mut w0 = submit_write(0);
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut w0), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        let mut f0 = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        let mut w1 = submit_write(0);
+        utp.complete(1, scsi_response(1, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut w1), Ok(()));
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f0), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        // Clean LUN 0 with a drained flush, then verify Ordering B: write dispatches before flush
+        // and completes after flush (SIMPLE-tag reordering).
+        let mut clean = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut clean), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0);
+
+        let mut w2 = submit_write(0);
+        let mut f1 = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(1, scsi_response(1, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f1), Ok(()));
+        // LUN 0 must stay dirty while `w2` is still in flight after `f1` finishes.
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut w2), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        // Ordering C: failed flush (`CHECK CONDITION`) does not clear dirty state.
+        let mut f_fail = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(
+            0,
+            check_condition(0, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+            OCS_SUCCESS,
+        );
+        assert_eq!(delivered(&mut f_fail), Err(zx::Status::IO_REFUSED));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        // Ordering D: `IMMED = 1` or partial-range `SYNCHRONIZE CACHE (10)` does not clear dirty.
+        let mut immed_cdb = ScsiOpcode::build_synchronize_cache_10_cdb();
+        immed_cdb[1] = CDB_SYNC_CACHE_IMMED_BIT;
+        let mut f_immed = submit_sync(0, immed_cdb);
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_immed), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        let mut partial_cdb = ScsiOpcode::build_synchronize_cache_10_cdb();
+        partial_cdb[8] = 1;
+        let mut f_partial = submit_sync(0, partial_cdb);
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_partial), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        // Cross-LU isolation: flushing LUN 1 leaves LUN 0 dirty; flushing LUN 0 clears it.
+        let mut f_lun1 = submit_sync(1, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_lun1), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+
+        let mut f_lun0 = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_lun0), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0);
+
+        // Sweeping an in-flight non-FUA write after a concurrent flush completes keeps LUN 0 dirty.
+        let mut w_swept = submit_write(0);
+        let mut f_before_sweep = submit_sync(0, ScsiOpcode::build_synchronize_cache_10_cdb());
+        utp.complete(1, scsi_response(1, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_before_sweep), Ok(()));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+        let power = test_power(&processor);
+        let mut guard = power.lock().await;
+        assert_eq!(guard.quiesce().await, Ok(()));
+        assert_eq!(delivered(&mut w_swept), Err(zx::Status::IO));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+    }
+
+    #[fuchsia::test]
+    async fn test_failed_write_completing_after_overlapping_flush_stays_dirty() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let write_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+        let (w_cb, mut w_rx) = io_callback();
+        processor.submit_io(
+            0,
+            ScsiOpcode::build_write_10_cdb(0, 1),
+            Some(DataTransfer::write(write_vmo, 0, PAGE_SIZE as u32)),
+            w_cb,
+        );
+        let (f_cb, mut f_rx) = io_callback();
+        processor.submit_io(0, ScsiOpcode::build_synchronize_cache_10_cdb(), None, f_cb);
+
+        // The overlapping flush completes `GOOD` first, then the write fails with
+        // `CHECK CONDITION`. The write may have modified cached blocks after the flush, so LUN 0
+        // must remain dirty.
+        utp.complete(1, scsi_response(1, 0).as_bytes(), OCS_SUCCESS);
+        assert_eq!(delivered(&mut f_rx), Ok(()));
+        utp.complete(
+            0,
+            check_condition(0, SenseKey::IllegalRequest.as_u8()).as_bytes(),
+            OCS_SUCCESS,
+        );
+        assert_eq!(delivered(&mut w_rx), Err(zx::Status::IO_REFUSED));
+        assert_eq!(processor.requests().dirty_volatile_cache_mask(), 0b01);
+    }
+
+    #[fuchsia::test]
+    async fn test_fua_write_boot_and_rpmb_do_not_mark_volatile_cache_dirty() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let data_vmo = Arc::new(zx::Vmo::create(PAGE_SIZE).unwrap());
+
+        let cases = [
+            // WRITE (10) with FUA = 1 on regular LUN 0.
+            (0u8, ScsiOpcode::build_rw_cdb(Direction::Write { fua: Fua::On }, 0, 1)),
+            // WRITE (16) with FUA = 1 on regular LUN 0 (LBA > u32::MAX forces 16-byte CDB).
+            (0u8, ScsiOpcode::build_rw_cdb(Direction::Write { fua: Fua::On }, 1u64 << 32, 1)),
+            // Non-FUA WRITE (10) to Boot well-known LUN (`0xB0`).
+            (BOOT_WELL_KNOWN_LUN, ScsiOpcode::build_write_10_cdb(0, 1)),
+            // SECURITY PROTOCOL OUT to RPMB well-known LUN (`0xC4`).
+            (RPMB_LUN, ScsiOpcode::build_security_protocol_cdb(DataDirection::HostToDevice, 512)),
+            // READ (10) on regular LUN 0.
+            (0u8, ScsiOpcode::build_read_10_cdb(0, 1)),
+        ];
+        for (lun, cdb) in cases {
+            let (completion, mut rx) = io_callback();
+            let transfer = if cdb[0] == ScsiOpcode::Read10 as u8 {
+                DataTransfer::read(Arc::clone(&data_vmo), 0, 512)
+            } else {
+                DataTransfer::write(Arc::clone(&data_vmo), 0, 512)
+            };
+            processor.submit_io(lun, cdb, Some(transfer), completion);
+            utp.complete(0, scsi_response(0, 0).as_bytes(), OCS_SUCCESS);
+            assert_eq!(delivered(&mut rx), Ok(()));
+            assert_eq!(
+                processor.requests().dirty_volatile_cache_mask(),
+                0,
+                "lun={lun:#x} opcode={:#x} must not mark volatile cache dirty",
+                cdb[0]
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@
 
 assert(is_fuchsia, "These targets are only compiled in the fuchsia toolchain.")
 
-import("//build/components.gni")
+import("//build/bazel/bazel_fuchsia_package.gni")
 
 group("components-routing-example") {
   testonly = true
@@ -15,20 +15,14 @@ group("components-routing-example") {
   ]
 }
 
-fuchsia_package("components-routing-example-rust") {
-  deps = [
-    ":echo_realm",
-    "rust/echo_client:echo_client_cmp",
-    "rust/echo_server:echo_server_cmp",
-  ]
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-example-rust") {
+  bazel_config = "fuchsia_platform"
 }
 
-fuchsia_package("components-routing-example-cpp") {
-  deps = [
-    ":echo_realm",
-    "cpp/echo_client:echo_client_cmp",
-    "cpp/echo_server:echo_server_cmp",
-  ]
+# Kept for //examples/components:components in GN.
+bazel_fuchsia_package("components-routing-example-cpp") {
+  bazel_config = "fuchsia_platform"
 }
 
 # Intentionally empty: //examples/components:hermetic_tests still references

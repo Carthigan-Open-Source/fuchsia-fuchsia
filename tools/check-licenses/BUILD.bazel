@@ -6,6 +6,7 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library")
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "go_binary_host_tool")
 load("//build/bazel/rules/host_tests:host_go_test.bzl", "host_go_test")
+load("//build/bazel/rules/host_tests:host_test_data.bzl", "host_test_data_map")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -230,6 +231,7 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":pipeline",
+        "//tools/check-licenses/metrics",
         "//tools/readme_fuchsia:readme_fuchsia_lib",
     ],
 )
@@ -302,6 +304,7 @@ host_go_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
         ":pipeline",
+        "//tools/check-licenses/metrics",
     ],
 )
 
@@ -317,4 +320,33 @@ host_go_test(
         "//tools/check-licenses/metrics",
         "//tools/readme_fuchsia:readme_fuchsia_lib",
     ],
+)
+
+host_test_data_map(
+    name = "docs_contract_test_data",
+    testonly = True,
+    files_map = {
+        "docs_contract_test_data/AGENTS.md": "AGENTS.md",
+        "docs_contract_test_data/README.md": "README.md",
+        "docs_contract_test_data/build/README.md": "build/README.md",
+        "docs_contract_test_data/cmd/README.md": "//tools/check-licenses/cmd:README.md",
+        "docs_contract_test_data/config/README.md": "config/README.md",
+        "docs_contract_test_data/docs/architecture.md": "docs/architecture.md",
+        "docs_contract_test_data/docs/designs/0000_prd.md": "docs/designs/0000_prd.md",
+        "docs_contract_test_data/docs/designs/README.md": "docs/designs/README.md",
+        "docs_contract_test_data/docs/extending/ecosystems_and_stages.md": "docs/extending/ecosystems_and_stages.md",
+        "docs_contract_test_data/docs/extending/index.md": "docs/extending/index.md",
+        "docs_contract_test_data/docs/extending/overlays.md": "docs/extending/overlays.md",
+        "docs_contract_test_data/docs/extending/patterns_and_policies.md": "docs/extending/patterns_and_policies.md",
+        "docs_contract_test_data/docs/ontology.md": "docs/ontology.md",
+        "docs_contract_test_data/docs/users/cli.md": "docs/users/cli.md",
+        "docs_contract_test_data/docs/users/overview.md": "docs/users/overview.md",
+        "docs_contract_test_data/metrics/README.md": "//tools/check-licenses/metrics:README.md",
+        "docs_contract_test_data/pipeline/README.md": "pipeline/README.md",
+        "docs_contract_test_data/readme/README.md": "readme/README.md",
+        "docs_contract_test_data/stages/README.md": "stages/README.md",
+        "docs_contract_test_data/util/README.md": "//tools/check-licenses/util:README.md",
+    },
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//tools/check-licenses/cmd:__pkg__"],
 )

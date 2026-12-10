@@ -24,6 +24,8 @@ pub mod test {
     use std::sync::{Arc, Mutex};
     use tokio::sync::mpsc::Sender;
 
+    const IS_USERSPACE_VAR: &str = "is-userspace";
+
     #[derive(Default, Debug)]
     pub struct FakeServiceCommands {
         pub staged_files: Vec<String>,
@@ -35,6 +37,7 @@ pub mod test {
         /// OEM commands configured to return `FastbootError::OemCommandFailed`.
         failing_oem_commands: HashMap<String, String>,
         pub bootloader_reboots: usize,
+        pub fastboot_reboots: usize,
         pub boots: usize,
         pub continue_boots: usize,
         pub set_actives: Vec<String>,
@@ -246,6 +249,19 @@ pub mod test {
                 listener.send(RebootEvent::OnReboot).await.unwrap();
                 let mut state = self.state.lock().unwrap();
                 state.bootloader_reboots += 1;
+                Ok(())
+            })
+        }
+
+        fn reboot_fastboot(
+            &mut self,
+            listener: Sender<RebootEvent>,
+        ) -> BoxFuture<'_, Result<(), FastbootError>> {
+            Box::pin(async move {
+                listener.send(RebootEvent::OnReboot).await.unwrap();
+                let mut state = self.state.lock().unwrap();
+                state.fastboot_reboots += 1;
+                state.set_var(IS_USERSPACE_VAR.to_string(), "yes".to_string());
                 Ok(())
             })
         }

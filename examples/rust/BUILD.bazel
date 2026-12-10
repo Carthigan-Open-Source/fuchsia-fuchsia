@@ -35,5 +35,4 @@ fx_package(
 fx_test(
     name = "rust-examples_test",
     package = ":rust-examples",
-    visibility = ["//examples:__pkg__"],
 )

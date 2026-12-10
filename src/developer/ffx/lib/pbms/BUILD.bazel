@@ -57,7 +57,6 @@ host_rustc_test(
     name = "pbms_lib_test",
     crate = ":lib",
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
         "//third_party/rust_crates/vendor:tempfile",

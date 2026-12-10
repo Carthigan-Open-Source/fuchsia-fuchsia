@@ -822,8 +822,8 @@ async fn test_charger_disconnect_fallback() -> Result<()> {
     Ok(())
 }
 
-/// Verifies that plugging in or unplugging the charger refreshes the battery current from
-/// `Battery.GetStatus`.
+/// Verifies that `GetBatteryInfo` reads the battery current from `Battery.GetStatus`, and that
+/// plugging in or unplugging the charger refreshes it for watchers.
 #[fuchsia::test]
 async fn test_charger_update_refreshes_battery_status() -> Result<()> {
     // Start with the charger offline.
@@ -900,11 +900,11 @@ async fn test_charger_update_refreshes_battery_status() -> Result<()> {
         })
         .await?;
 
-    let cached_before_plug = battery_mgr.get_battery_info().await?;
-    assert_eq!(
-        cached_before_plug.present_charging_current_ua,
-        Some(ftest_battery::DEFAULT_CHARGING_CURRENT_UA)
-    );
+    // `GetBatteryInfo` reads the battery driver for the telemetry it returns, so it reports the
+    // new current. The read is not stored: watchers are sent the new current once the charger
+    // update below refreshes it.
+    let read_before_plug = battery_mgr.get_battery_info().await?;
+    assert_eq!(read_before_plug.present_charging_current_ua, Some(REFRESHED_CHARGING_CURRENT_UA));
 
     // Trigger a charger online transition; battery_manager should proactively poll
     // `Battery::GetStatus` and publish the refreshed battery current alongside the charger state.
@@ -1809,6 +1809,19 @@ async fn expect_sample_lease_released(lease_events: &mut mpsc::UnboundedReceiver
     assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(SAMPLE_LEASE_NAME.to_string())));
 }
 
+/// Returns the battery info that battery-manager holds, which is the one it sends to a new
+/// watcher. `GetBatteryInfo` does not show it, as it reads the battery driver for the telemetry
+/// it returns.
+async fn cached_battery_info(
+    battery_mgr: &fpower::BatteryManagerProxy,
+) -> Result<fpower::BatteryInfo> {
+    let (watcher_client, mut watcher_stream) =
+        fidl::endpoints::create_request_stream::<fpower::BatteryInfoWatcherMarker>();
+    battery_mgr.watch(watcher_client)?;
+    let (info, _) = wait_for_matching_battery_info(&mut watcher_stream, |_| true).await?;
+    Ok(info)
+}
+
 /// Verifies that battery-manager polls `Battery::GetStatus` with a 47-second non-waking software
 /// timer while awake, holding a `"battery_manager_sample"` wake lease for each poll. A poll that
 /// changes nothing user-visible updates cached telemetry and releases the lease, and one that
@@ -1913,7 +1926,10 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
     expect_sample_lease_released(&mut lease_events).await;
-    assert_eq!(battery_mgr.get_battery_info().await?.present_voltage_mv, Some(SAMPLED_VOLTAGE_MV));
+    assert_eq!(
+        cached_battery_info(&battery_mgr).await?.present_voltage_mv,
+        Some(SAMPLED_VOLTAGE_MV)
+    );
 
     // Update `current_ua` to 0 (also not in `supported_options.interest`, while changing inferred
     // `charge_status` to `NotCharging`) and advance another 47s so the software timer notifies
@@ -1962,7 +1978,7 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
         .await?
         .map_err(|e| anyhow::anyhow!("failed to advance fake clock: {e:?}"))?;
     assert_eq!(
-        battery_mgr.get_battery_info().await?.present_voltage_mv,
+        cached_battery_info(&battery_mgr).await?.present_voltage_mv,
         Some(SAMPLED_VOLTAGE_MV),
         "Software timer must remain paused while suspended"
     );
@@ -1976,7 +1992,10 @@ async fn test_periodic_software_timer_and_resume_poll() -> Result<()> {
         Some(LeaseEvent::Acquired(RESUME_LEASE_NAME.to_string()))
     );
     assert_eq!(lease_events.next().await, Some(LeaseEvent::Dropped(RESUME_LEASE_NAME.to_string())));
-    assert_eq!(battery_mgr.get_battery_info().await?.present_voltage_mv, Some(RESUMED_VOLTAGE_MV));
+    assert_eq!(
+        cached_battery_info(&battery_mgr).await?.present_voltage_mv,
+        Some(RESUMED_VOLTAGE_MV)
+    );
 
     // 5. Suspend and resume again after a user-visible change (`current_ua` negative ->
     //    `ChargeStatus::Discharging`): battery-manager polls on resume and forwards the

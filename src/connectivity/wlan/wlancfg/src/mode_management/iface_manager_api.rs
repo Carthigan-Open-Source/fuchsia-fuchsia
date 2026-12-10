@@ -15,6 +15,7 @@ use fuchsia_async::TimeoutExt;
 use futures::channel::{mpsc, oneshot};
 use futures::{TryFutureExt, TryStreamExt};
 use log::{info, warn};
+use wlan_power_manager::WakeLease;
 use wlan_telemetry::TimeoutSource;
 
 // A long amount of time that a scan should be able to finish within. If a scan takes longer than
@@ -318,8 +319,10 @@ impl SmeForClientStateMachine {
     pub async fn connect(
         &self,
         req: &fidl_sme::ConnectRequest,
-    ) -> Result<(fidl_sme::ConnectResult, fidl_sme::ConnectTransactionEventStream), anyhow::Error>
-    {
+    ) -> Result<
+        (fidl_sme::ConnectResult, Option<WakeLease>, fidl_sme::ConnectTransactionEventStream),
+        anyhow::Error,
+    > {
         let (connect_txn, remote) = create_proxy();
 
         self.proxy
@@ -327,7 +330,7 @@ impl SmeForClientStateMachine {
             .map_err(|e| format_err!("Failed to send command to wlanstack: {:?}", e))?;
 
         let mut stream = connect_txn.take_event_stream();
-        let result = wait_for_connect_result(&mut stream)
+        let (result, wake_lease) = wait_for_connect_result(&mut stream)
             .on_timeout(CONNECT_TIMEOUT, || {
                 self.report_defect(Defect::Iface(IfaceFailure::Timeout {
                     iface_id: self.iface_id,
@@ -337,7 +340,7 @@ impl SmeForClientStateMachine {
             })
             .await?;
 
-        Ok((result, stream))
+        Ok((result, wake_lease, stream))
     }
 
     pub async fn disconnect(&self, reason: fidl_sme::UserDisconnectReason) -> Result<(), Error> {
@@ -380,15 +383,15 @@ impl DefectReporter for SmeForClientStateMachine {
 /// Wait until stream returns an OnConnectResult event or None. Ignore other event types.
 async fn wait_for_connect_result(
     stream: &mut fidl_sme::ConnectTransactionEventStream,
-) -> Result<fidl_sme::ConnectResult, Error> {
+) -> Result<(fidl_sme::ConnectResult, Option<WakeLease>), Error> {
     loop {
         let stream_fut = stream.try_next();
         match stream_fut
             .await
             .map_err(|e| format_err!("Failed to receive connect result from sme: {:?}", e))?
         {
-            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
-                return Ok(result);
+            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, wake_lease }) => {
+                return Ok((result, wake_lease.map(WakeLease::from_token)));
             }
             Some(other) => {
                 info!(
@@ -1785,7 +1788,7 @@ mod tests {
 
         // Expect a successful result.
         match exec.run_until_stalled(&mut fut) {
-            Poll::Ready(Ok((result, txn))) => {
+            Poll::Ready(Ok((result, wake_lease, txn))) => {
                 assert_eq!(
                     result,
                     fidl_sme::ConnectResult {
@@ -1794,6 +1797,7 @@ mod tests {
                         is_reconnect: false,
                     }
                 );
+                assert!(wake_lease.is_none());
                 // This is required or else the test panics on exit with
                 // "receivers must not outlive their executor".
                 drop(txn)
@@ -1847,7 +1851,7 @@ mod tests {
 
         // Expect a successful result.
         match exec.run_until_stalled(&mut fut) {
-            Poll::Ready(Ok((result, txn))) => {
+            Poll::Ready(Ok((result, wake_lease, txn))) => {
                 assert_eq!(
                     result,
                     fidl_sme::ConnectResult {
@@ -1856,6 +1860,7 @@ mod tests {
                         is_reconnect: false,
                     }
                 );
+                assert!(wake_lease.is_none());
                 // This is required or else the test panics on exit with
                 // "receivers must not outlive their executor".
                 drop(txn)
@@ -1968,9 +1973,11 @@ mod tests {
             is_credential_rejected: false,
             is_reconnect: false,
         };
-        request_handle.send_on_connect_result(&sme_result, None).unwrap();
-        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok(response)) => {
+        let (lease, _lease_peer) = zx::EventPair::create();
+        request_handle.send_on_connect_result(&sme_result, Some(lease)).unwrap();
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Ready(Ok((response, wake_lease))) => {
             assert_eq!(sme_result, response);
+            assert!(wake_lease.is_some());
         });
     }
 

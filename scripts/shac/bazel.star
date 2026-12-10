@@ -4,7 +4,7 @@
 
 """Defines SHAC checks for Bazel files."""
 
-load("./common.star", "cipd_platform_name", "get_fuchsia_dir", "os_exec")
+load("./common.star", "cipd_platform_name", "get_fuchsia_dir", "get_subrepo_prefix", "os_exec")
 
 def _bazel_default_applicable_licenses(ctx):
     """Checks that non-third-party BUILD.bazel files have default_applicable_licenses set."""
@@ -92,6 +92,128 @@ _VALID_ENFORCEMENT_MODES = (
     _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
 )
 
+def _run_bazel_lint_check(ctx, check_name, *, applies_to_globs, enforcement = _ENFORCEMENT_ALL):
+    """Runs a Python AST Bazel lint rule on affected files in `ctx`."""
+    affected = ctx.scm.affected_files(glob = applies_to_globs + _EXCLUDED_GLOBS)
+    files = list(affected.keys())
+    if not files:
+        return
+
+    fuchsia_dir = get_fuchsia_dir(ctx)
+    subrepo_prefix = get_subrepo_prefix(ctx)
+    python_bin = "%s/prebuilt/third_party/python3/%s/bin/python3" % (
+        fuchsia_dir,
+        cipd_platform_name(ctx),
+    )
+    checker_script = "%s/scripts/shac/bazel_lint/main.py" % fuchsia_dir
+
+    # Exit code 0 means no findings; exit code 42 means lint findings were
+    # reported to stdout. Any other exit code (such as 1 from an uncaught
+    # Python exception or 2 from a CLI/runtime error) is treated by os_exec
+    # as a fatal failure before attempting to decode stdout.
+    # LINT.IfChange(exit_codes)
+    ok_retcodes = (0, 42)
+
+    # LINT.ThenChange(//scripts/shac/bazel_lint/main.py:exit_codes)
+
+    cmd = [
+        python_bin,
+        checker_script,
+        "--check",
+        check_name,
+        "--root",
+        ctx.scm.root,
+    ]
+    if subrepo_prefix:
+        cmd += [
+            "--fuchsia-dir",
+            fuchsia_dir,
+            "--subrepo-prefix",
+            subrepo_prefix,
+        ]
+    cmd += ["--json"] + files
+
+    res = os_exec(
+        ctx,
+        cmd,
+        ok_retcodes = ok_retcodes,
+    ).wait()
+
+    findings = json.decode(res.stdout)
+    if type(findings) != "list":
+        fail("Expected a list of findings from %s (exit code %d), got: %s\nstderr: %s" % (
+            checker_script,
+            res.retcode,
+            res.stdout,
+            res.stderr,
+        ))
+
+    if bool(res.retcode) != bool(findings):
+        fail("%s exited with code %d, but reported %d findings" % (
+            checker_script,
+            res.retcode,
+            len(findings),
+        ))
+
+    if not findings:
+        return
+
+    # Cache of changed line numbers per file to avoid recalculating for
+    # multiple findings in the same file. Populated on demand as values
+    # are needed.
+    changed_lines_by_file = {}
+
+    for finding in findings:
+        filepath = finding["filepath"]
+        line = finding.get("line")
+        end_line = finding.get("end_line")
+        level = finding["level"]
+
+        # In "unchanged_lines_warning_only" enforcement mode, downgrade
+        # "error" findings whose [line, end_line] span does not overlap
+        # any added or modified line in the file to "warning". File-level
+        # findings without a line number (`line == None`) apply at the
+        # check's level to any file modified in git (`meta.action != ""`,
+        # including files modified only by deletions), and are downgraded
+        # to "warning" on untouched files.
+        if enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
+            if line:
+                if filepath not in changed_lines_by_file:
+                    changed_lines_by_file[filepath] = set([
+                        num
+                        for num, _ in affected[filepath].affected_lines(changed_only = True)
+                    ])
+                file_changed_lines = changed_lines_by_file[filepath]
+                span_end = end_line if end_line else line
+                touches_changed_line = any([
+                    ln in file_changed_lines
+                    for ln in range(line, span_end + 1)
+                ])
+            else:
+                # File-level finding (no line number).
+                touches_changed_line = bool(affected[filepath].action)
+
+            if not touches_changed_line:
+                level = "warning"
+
+        kwargs = {
+            "level": level,
+            "filepath": filepath,
+        }
+        if line:
+            kwargs["line"] = line
+            if end_line:
+                kwargs["end_line"] = end_line
+        if finding.get("col"):
+            kwargs["col"] = finding["col"]
+            if finding.get("end_col"):
+                kwargs["end_col"] = finding["end_col"]
+
+        ctx.emit.finding(
+            message = finding["message"],
+            **kwargs
+        )
+
 def _make_bazel_lint_check(check_name, *, applies_to_globs, enforcement = _ENFORCEMENT_ALL):
     """Creates a shac check that runs a Python AST Bazel lint rule.
 
@@ -125,121 +247,12 @@ def _make_bazel_lint_check(check_name, *, applies_to_globs, enforcement = _ENFOR
         fail("Unsupported enforcement mode: %s" % enforcement)
 
     def _impl(ctx):
-        # Temporarily exclude repositories other than `fuchsia.git` to avoid
-        # breaking unknown use cases.
-        # TODO(https://fxbug.dev/565897544): Remove this.
-        if ctx.scm.root != get_fuchsia_dir(ctx):
-            return
-
-        affected = ctx.scm.affected_files(glob = applies_to_globs + _EXCLUDED_GLOBS)
-        files = list(affected.keys())
-        if not files:
-            return
-
-        fuchsia_dir = get_fuchsia_dir(ctx)
-        python_bin = "%s/prebuilt/third_party/python3/%s/bin/python3" % (
-            fuchsia_dir,
-            cipd_platform_name(ctx),
-        )
-        checker_script = "%s/scripts/shac/bazel_lint/main.py" % fuchsia_dir
-
-        # Exit code 0 means no findings; exit code 42 means lint findings were
-        # reported to stdout. Any other exit code (such as 1 from an uncaught
-        # Python exception or 2 from a CLI/runtime error) is treated by os_exec
-        # as a fatal failure before attempting to decode stdout.
-        # LINT.IfChange(exit_codes)
-        ok_retcodes = (0, 42)
-
-        # LINT.ThenChange(//scripts/shac/bazel_lint/main.py:exit_codes)
-
-        res = os_exec(
+        _run_bazel_lint_check(
             ctx,
-            [
-                python_bin,
-                checker_script,
-                "--check",
-                check_name,
-                "--root",
-                ctx.scm.root,
-                "--json",
-            ] + files,
-            ok_retcodes = ok_retcodes,
-        ).wait()
-
-        findings = json.decode(res.stdout)
-        if type(findings) != "list":
-            fail("Expected a list of findings from %s (exit code %d), got: %s\nstderr: %s" % (
-                checker_script,
-                res.retcode,
-                res.stdout,
-                res.stderr,
-            ))
-
-        if bool(res.retcode) != bool(findings):
-            fail("%s exited with code %d, but reported %d findings" % (
-                checker_script,
-                res.retcode,
-                len(findings),
-            ))
-
-        if not findings:
-            return
-
-        # Cache of changed line numbers per file to avoid recalculating for
-        # multiple findings in the same file. Populated on demand as values
-        # are needed.
-        changed_lines_by_file = {}
-
-        for finding in findings:
-            filepath = finding["filepath"]
-            line = finding.get("line")
-            end_line = finding.get("end_line")
-            level = finding["level"]
-
-            # In "unchanged_lines_warning_only" enforcement mode, downgrade
-            # "error" findings whose [line, end_line] span does not overlap
-            # any added or modified line in the file to "warning". File-level
-            # findings without a line number (`line == None`) apply at the
-            # check's level to any file modified in git (`meta.action != ""`,
-            # including files modified only by deletions), and are downgraded
-            # to "warning" on untouched files.
-            if enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
-                if line:
-                    if filepath not in changed_lines_by_file:
-                        changed_lines_by_file[filepath] = set([
-                            num
-                            for num, _ in affected[filepath].affected_lines(changed_only = True)
-                        ])
-                    file_changed_lines = changed_lines_by_file[filepath]
-                    span_end = end_line if end_line else line
-                    touches_changed_line = any([
-                        ln in file_changed_lines
-                        for ln in range(line, span_end + 1)
-                    ])
-                else:
-                    # File-level finding (no line number).
-                    touches_changed_line = bool(affected[filepath].action)
-
-                if not touches_changed_line:
-                    level = "warning"
-
-            kwargs = {
-                "level": level,
-                "filepath": filepath,
-            }
-            if line:
-                kwargs["line"] = line
-                if end_line:
-                    kwargs["end_line"] = end_line
-            if finding.get("col"):
-                kwargs["col"] = finding["col"]
-                if finding.get("end_col"):
-                    kwargs["end_col"] = finding["end_col"]
-
-            ctx.emit.finding(
-                message = finding["message"],
-                **kwargs
-            )
+            check_name,
+            applies_to_globs = applies_to_globs,
+            enforcement = enforcement,
+        )
 
     return shac.check(_impl, name = check_name, formatter = False)
 
@@ -511,13 +524,9 @@ _bazel_migration_bazel2gn_overwrites = _make_bazel_lint_check(
 )
 
 # Reports an error when a BUILD.bazel file defines a rollup `test_suite()`.
-# Unchanged lines only get warnings until test suites added by changes that
-# raced with this check are gone.
-# TODO(https://fxbug.dev/585649932): Switch to "all".
 _bazel_no_test_suite_rollups = _make_bazel_lint_check(
     "bazel_no_test_suite_rollups",
     applies_to_globs = _BUILD_FILES,
-    enforcement = "unchanged_lines_warning_only",
 )
 
 # Reports an error when default_visibility in package() uses broad visibility

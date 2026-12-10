@@ -133,7 +133,6 @@ source_set("sbc_encoder") {
     "src/system/embdrv/sbc/encoder/include/sbc_enc_func_declare.h",
     "src/system/embdrv/sbc/encoder/include/sbc_encoder.h",
     "src/system/embdrv/sbc/encoder/include/sbc_if.h",
-    "src/system/embdrv/sbc/encoder/include/sbc_types.h",
   ]
   configs += [
     ":sbc_warnings",

@@ -53,5 +53,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "component_testing_cpp_tests",
     unit_tests = [":service_directory_provider_test_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

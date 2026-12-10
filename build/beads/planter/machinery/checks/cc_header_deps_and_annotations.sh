@@ -1069,16 +1069,30 @@ def check_missing_or_skipped_cc_header_deps(d, rel, text):
                         skipped_line_by_norm[qn] = (q, block_start_line + idx)
 
         reached_bz = set(direct_norms)
-        reached_gn = set(direct_norms - set(skipped_line_by_norm))
-        for _ in range(3):
-            for dn in list(reached_bz):
+        frontier_bz = list(reached_bz)
+        while frontier_bz:
+            next_bz = []
+            for dn in frontier_bz:
                 dpkg = dn[2:].split(":", 1)[0]
                 _, _, _, t_deps, _ = _get_pkg_cc_info(dpkg)
-                reached_bz |= t_deps.get(dn, set())
-            for dn in list(reached_gn):
+                for nxt in t_deps.get(dn, set()):
+                    if nxt not in reached_bz:
+                        reached_bz.add(nxt)
+                        next_bz.append(nxt)
+            frontier_bz = next_bz
+
+        reached_gn = set(direct_norms - set(skipped_line_by_norm))
+        frontier_gn = list(reached_gn)
+        while frontier_gn:
+            next_gn = []
+            for dn in frontier_gn:
                 dpkg = dn[2:].split(":", 1)[0]
                 _, _, _, _, t_unskipped = _get_pkg_cc_info(dpkg)
-                reached_gn |= t_unskipped.get(dn, set())
+                for nxt in t_unskipped.get(dn, set()):
+                    if nxt not in reached_gn:
+                        reached_gn.add(nxt)
+                        next_gn.append(nxt)
+            frontier_gn = next_gn
 
         own_files = set(
             list_attr(block, "srcs")

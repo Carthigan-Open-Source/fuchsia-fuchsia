@@ -280,6 +280,10 @@ impl KeyManager {
     }
 }
 
+fn fxfs_check_options(crypt: Option<ClientEnd<CryptMarker>>) -> CheckOptions {
+    CheckOptions { crypt, repair_warnings: Some(true), ..Default::default() }
+}
+
 /// Unwraps the data volume in `fs`.  Any failures should be treated as fatal and the filesystem
 /// should be reformatted and re-initialized.  If Ok(None) is returned, it means the keybag was
 /// shredded, so a reformat is required.
@@ -290,7 +294,7 @@ pub async fn unlock_data_volume(
     policy: Policy,
 ) -> Result<Option<(CryptService, String, ServingVolume)>, Error> {
     if config.check_filesystems {
-        fs.check_volume(UNENCRYPTED_VOLUME_LABEL, CheckOptions::default())
+        fs.check_volume(UNENCRYPTED_VOLUME_LABEL, fxfs_check_options(None))
             .await
             .context(FxfsFsckError)
             .context("Failed to verify unencrypted")?;
@@ -324,7 +328,7 @@ pub async fn unlock_data_volume(
             if config.check_filesystems {
                 fs.check_volume(
                     DATA_VOLUME_LABEL,
-                    CheckOptions { crypt: Some(crypt_service.connect()), ..Default::default() },
+                    fxfs_check_options(Some(crypt_service.connect())),
                 )
                 .await
                 .context(FxfsFsckError)
@@ -526,4 +530,74 @@ pub async fn shred_key_bag(fs: &ServingMultiVolumeFilesystem) -> Result<(), Erro
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::default_test_config;
+    use fidl_fuchsia_fs_startup::{VolumeRequest, VolumeRequestStream};
+    use fuchsia_sync::Mutex;
+    use futures::TryStreamExt;
+    use std::sync::Arc;
+    use vfs::execution_scope::ExecutionScope;
+
+    #[fuchsia::test]
+    async fn unlock_data_volume_sets_repair_warnings() {
+        let received_repair_warnings = Arc::new(Mutex::new(None));
+        let received_clone = received_repair_warnings.clone();
+        let mount_scope = ExecutionScope::new();
+        let mount_scope_clone = mount_scope.clone();
+        let exposed_dir = vfs::pseudo_directory! {
+            "volumes" => vfs::pseudo_directory! {
+                UNENCRYPTED_VOLUME_LABEL => vfs::service::host(
+                    move |mut stream: VolumeRequestStream| {
+                        let received = received_clone.clone();
+                        let scope = mount_scope_clone.clone();
+                        async move {
+                            while let Ok(Some(request)) = stream.try_next().await {
+                                match request {
+                                    VolumeRequest::Check { options, responder } => {
+                                        *received.lock() = Some(options.repair_warnings);
+                                        let _ = responder.send(Ok(()));
+                                    }
+                                    VolumeRequest::Mount {
+                                        outgoing_directory,
+                                        responder,
+                                        ..
+                                    } => {
+                                        let vol_dir = vfs::pseudo_directory! {
+                                            "root" => vfs::pseudo_directory! {},
+                                        };
+                                        vfs::directory::serve_on(
+                                            vol_dir,
+                                            fio::PERM_READABLE | fio::PERM_WRITABLE,
+                                            scope.clone(),
+                                            outgoing_directory,
+                                        );
+                                        let _ = responder.send(Ok(()));
+                                    }
+                                    other => panic!("unexpected VolumeRequest: {other:?}"),
+                                }
+                            }
+                        }
+                    },
+                ),
+            },
+        };
+        let scope = ExecutionScope::new();
+        let exposed_dir_proxy = vfs::directory::serve_read_only(exposed_dir, scope.clone());
+        let mut fs = ServingMultiVolumeFilesystem::from_exposed_dir(exposed_dir_proxy);
+        let config = fshost_config::Config { check_filesystems: true, ..default_test_config() };
+
+        // No keybag directory exists in the fake unencrypted volume, so unlock_data_volume
+        // checks the volume, mounts it, and returns Ok(None).
+        let res = unlock_data_volume(&mut fs, &config, Policy::Null)
+            .await
+            .expect("unlock_data_volume failed");
+        assert!(res.is_none());
+        assert_eq!(*received_repair_warnings.lock(), Some(Some(true)));
+        mount_scope.shutdown();
+        scope.shutdown();
+    }
 }

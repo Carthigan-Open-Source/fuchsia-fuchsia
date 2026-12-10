@@ -18,11 +18,12 @@ mod inspect;
 mod port;
 mod power;
 mod runner;
+mod source;
 mod state;
 mod typec;
 
 pub use cc::{Accessory, CcPinState, CcStatus, CcTermination, PowerRole, RoleControl, RpValue};
-pub use port::{DebounceDirection, PortType, RecoveryConfig, TypecPort, TypecState};
+pub use port::{DebounceDirection, PortType, RecoveryConfig, TryRole, TypecPort, TypecState};
 pub use typec::{DisableReason, PortController, Typec, TypecExt};
 
 #[cfg(test)]

@@ -51,7 +51,7 @@
          TODO(phosek): repo/bot link about provenance
     -->
     <package name="infra/3pp/tools/go/${platform}"
-             version="version:3@1.27.4"
+             version="version:3@1.27.5"
              platforms="linux-amd64,linux-arm64"
              path="prebuilt/third_party/go/{{.OS}}-{{.Arch}}"/>
 
@@ -154,7 +154,7 @@
     <!-- Ninja from https://ninja-build.org/ -->
     <!-- TODO(phosek): link to bot/recipe/autoroller(?) -->
     <package name="fuchsia/third_party/ninja/${platform}"
-      version="git_revision:b114c5629dedbfab03be4e829b23aa863af59c52"
+      version="git_revision:a9d1c527c9c5b236395b07c302d0845417f1cff4"
              platforms="linux-amd64,linux-arm64,windows-amd64"
              path="prebuilt/third_party/ninja/{{.OS}}-{{.Arch}}"/>
 
@@ -162,7 +162,7 @@
          TODO(phosek): repo/bot link about provenance
     -->
     <package name="fuchsia/tools/breakpad/${platform}"
-             version="git_revision:52baf8cb839dc6eabd5ae859a76218f2e983ce89"
+             version="git_revision:98ef9987d967ac578462967e8de32ac7a36d7240"
              platforms="linux-amd64"
              path="prebuilt/third_party/breakpad/{{.OS}}-{{.Arch}}"/>
 
@@ -202,7 +202,7 @@
          https://fuchsia.googlesource.com/fuchsia/+/{{.git_revision}}/tools/debug/buildidtool
     -->
     <package name="fuchsia/tools/buildidtool/${platform}"
-             version="git_revision:b0742ac495fd607b4afbd04345eba7af758a1784"
+             version="git_revision:644e45a34b9176f9e393a7d70fa206ff9738830c"
              path="prebuilt/tools/buildidtool/{{.OS}}-{{.Arch}}"
              platforms="linux-amd64"/>
 

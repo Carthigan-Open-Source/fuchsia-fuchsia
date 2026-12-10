@@ -34,6 +34,10 @@ if (is_fuchsia) {
     output_name = "netstack_neighbor_fidl_test"
     edition = "2024"
     proc_macro_deps = [ "//src/connectivity/network/tests/integration/macros:netstack_testing_macros" ]
+    visibility = [
+      ":*",
+      "//src/connectivity/network/tests/fidl:*",
+    ]
     deps = [
       "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
       "//sdk/fidl/fuchsia.net.interfaces:fuchsia.net.interfaces_rust",

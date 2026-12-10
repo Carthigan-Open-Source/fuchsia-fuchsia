@@ -4,12 +4,15 @@
 
 mod discovery;
 mod execute;
+mod guards;
+mod local_scan;
 mod plan;
 mod simulate;
 #[cfg(test)]
 mod test_util;
 
 pub use execute::RevertExecutor;
+pub use guards::PlanGuards;
 pub use plan::RevertPlanner;
 
 use anyhow::{Context, Result, anyhow};
@@ -26,8 +29,11 @@ pub const DEFAULT_REASON: &str = "Reverting to unblock tree";
 pub const AUTO_SUBMIT_LABEL: &str = "Fuchsia-Auto-Submit";
 /// Default cap on the number of extra CLs pulled in by downstream conflict discovery.
 pub const DEFAULT_MAX_DISCOVERED_CLS: usize = 3;
+/// Default number of recent local commits per repository scanned for reverse `Depends-on` footers.
+pub const DEFAULT_DEPENDS_ON_SCAN_DEPTH: usize = 2000;
 
 const STATUS_MERGED: &str = "MERGED";
+const STATUS_NEW: &str = "NEW";
 
 #[derive(Debug, Clone)]
 pub struct RevertOptions {
@@ -42,6 +48,10 @@ pub struct RevertOptions {
     pub no_whole_stack: bool,
     pub include: Vec<String>,
     pub max_discovered_cls: usize,
+    pub allow_no_rollback: bool,
+    pub allow_duplicate_revert: bool,
+    pub allow_reland: bool,
+    pub depends_on_scan_depth: usize,
     pub fuchsia_dir: Option<PathBuf>,
 }
 
@@ -89,10 +99,9 @@ pub fn format_gerrit_revert_reason(
     parts.join("\n\n")
 }
 
-/// A merged descendant CL in the Gerrit relation chain (stack) that was not included in the
-/// revert plan because it does not physically conflict with the reverted changes.
+/// Reference to a Gerrit change reported in plan warnings or safety-guard findings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelatedStackChange {
+pub struct ChangeRef {
     pub host: String,
     pub project: String,
     pub change_id: String,
@@ -100,7 +109,19 @@ pub struct RelatedStackChange {
     pub subject: String,
 }
 
-impl RelatedStackChange {
+impl From<&PlannedRevert> for ChangeRef {
+    fn from(planned: &PlannedRevert) -> Self {
+        Self {
+            host: planned.host.clone(),
+            project: planned.project.clone(),
+            change_id: planned.original_change_id.clone(),
+            change_number: planned.original_change_number,
+            subject: planned.subject.clone(),
+        }
+    }
+}
+
+impl ChangeRef {
     pub fn gerrit_url(&self) -> String {
         if self.change_number != 0 {
             format!("https://{}/c/{}/+/{}", self.host, self.project, self.change_number)
@@ -119,7 +140,9 @@ pub struct RevertPlan {
     pub reverts: Vec<PlannedRevert>,
     pub waves: Vec<RevertWave>,
     /// Merged descendant CLs in the Gerrit relation chain that were excluded from `reverts`.
-    pub excluded_related_changes: Vec<RelatedStackChange>,
+    pub excluded_related_changes: Vec<ChangeRef>,
+    /// Pre-upload safety findings collected for this plan.
+    pub guards: PlanGuards,
 }
 
 /// Returns the identifier used to address `ch` in Gerrit REST calls (number preferred, since
@@ -291,24 +314,9 @@ fn print_plan_summary(plan: &RevertPlan, opts: &RevertOptions, dry_run: bool) {
             }
         }
     }
-    if !plan.excluded_related_changes.is_empty() {
-        println!("\n--------------------------------------------------------");
-        println!(
-            "WARNING: {} merged descendant CL(s) in the Gerrit relation chain (stack)\ndo not physically conflict with this revert and were NOT included:",
-            plan.excluded_related_changes.len()
-        );
-        for rel in &plan.excluded_related_changes {
-            println!("  - {} : [{}] \"{}\"", rel.gerrit_url(), rel.project, rel.subject);
-        }
-        if opts.no_whole_stack {
-            println!(
-                "\nProceeding without these stack descendants because --no-whole-stack was specified."
-            );
-        } else {
-            println!(
-                "\nInspect these CLs for semantic dependencies on the reverted change(s), then re-run with:\n  - `--whole-stack` to revert the entire stack, OR\n  - `--include <cl1>,<cl2> --no-whole-stack` to include specific stack CLs, OR\n  - `--no-whole-stack` to revert only the planned CL(s) above."
-            );
-        }
+    let warnings = guards::format_warnings(plan, opts, dry_run);
+    if !warnings.is_empty() {
+        print!("{warnings}");
     }
     if dry_run {
         println!("\nNote: This was a dry run. No revert CLs have been created on Gerrit.");

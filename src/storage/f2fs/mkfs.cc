@@ -18,7 +18,8 @@
 namespace f2fs {
 
 zx::result<std::unique_ptr<BcacheMapper>> MkfsWorker::DoMkfs() {
-  InitGlobalParameters();
+  if (zx_status_t ret = InitGlobalParameters(); ret != ZX_OK)
+    return zx::error(ret);
 
   if (zx_status_t ret = GetDeviceInfo(); ret != ZX_OK)
     return zx::error(ret);
@@ -32,8 +33,21 @@ void AsciiToUnicode(const std::string_view in_string, std::u16string &out_string
   out_string.assign(in_string.begin(), in_string.end());
 }
 
-void MkfsWorker::InitGlobalParameters() {
+zx_status_t MkfsWorker::InitGlobalParameters() {
   static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+
+  if (mkfs_options_.label.length() >= kVolumeLabelLength) {
+    FX_LOGS(ERROR) << "label length should be less than " << kVolumeLabelLength;
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (mkfs_options_.segs_per_sec == 0) {
+    FX_LOGS(ERROR) << "# of segments per section should be larger than 0";
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (mkfs_options_.secs_per_zone == 0) {
+    FX_LOGS(ERROR) << "# of sections per zone should be larger than 0";
+    return ZX_ERR_INVALID_ARGS;
+  }
 
   params_.sector_size = kDefaultSectorSize;
   params_.sectors_per_blk = kDefaultSectorsPerBlock;
@@ -44,7 +58,6 @@ void MkfsWorker::InitGlobalParameters() {
   params_.segs_per_sec = mkfs_options_.segs_per_sec;
   params_.secs_per_zone = mkfs_options_.secs_per_zone;
   if (mkfs_options_.label.length() != 0) {
-    ZX_ASSERT(mkfs_options_.label.length() + 1 <= kVolumeLabelLength);
     memcpy(params_.vol_label, mkfs_options_.label.c_str(), mkfs_options_.label.length() + 1);
   } else {
     memset(params_.vol_label, 0, sizeof(params_.vol_label));
@@ -58,6 +71,7 @@ void MkfsWorker::InitGlobalParameters() {
   params_.device_name = nullptr;
 
   params_.extension_list = mkfs_options_.extension_list;
+  return ZX_OK;
 }
 
 zx_status_t MkfsWorker::GetDeviceInfo() {
@@ -372,17 +386,21 @@ zx_status_t MkfsWorker::InitSitArea() {
 
 zx_status_t MkfsWorker::InitNatArea() {
   BlockBuffer nat_block;
-  uint32_t segment_count_nat_blocks = (1 << LeToCpu(super_block_.log_blocks_per_seg)) *
-                                      (LeToCpu(super_block_.segment_count_nat) / 2);
+  const uint32_t blocks_per_segment = 1 << LeToCpu(super_block_.log_blocks_per_seg);
+  const uint32_t segment_count = LeToCpu(super_block_.segment_count_nat) / 2;
 
+  // The NAT area keeps the NAT blocks of a segment in one of two consecutive segments. It zeroes
+  // the first one, which a new filesystem uses.
   block_t nat_segment_block_num = LeToCpu(super_block_.nat_blkaddr);
-
-  for (block_t index = 0; index < segment_count_nat_blocks; ++index) {
-    if (zx_status_t ret = WriteToDisk(nat_block.get(), nat_segment_block_num + index);
-        ret != ZX_OK) {
-      FX_LOGS(ERROR) << "failed to zero out the nat area on disk " << zx_status_get_string(ret);
-      return ret;
+  for (uint32_t segment = 0; segment < segment_count; ++segment) {
+    for (block_t index = 0; index < blocks_per_segment; ++index) {
+      if (zx_status_t ret = WriteToDisk(nat_block.get(), nat_segment_block_num + index);
+          ret != ZX_OK) {
+        FX_LOGS(ERROR) << "failed to zero out the nat area on disk " << zx_status_get_string(ret);
+        return ret;
+      }
     }
+    nat_segment_block_num += 2 * blocks_per_segment;
   }
 
   return ZX_OK;
@@ -770,22 +788,6 @@ zx_status_t MkfsWorker::FormatDevice() {
 
   // Ensure that all cached data is flushed in the underlying block device
   return bc_->Flush();
-}
-
-zx_status_t ParseOptions(const MkfsOptions &options) {
-  if (options.label.length() >= kVolumeLabelLength) {
-    FX_LOGS(ERROR) << "label length should be less than " << kVolumeLabelLength;
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (options.segs_per_sec == 0) {
-    FX_LOGS(ERROR) << "# of segments per section should be larger than 0";
-    return ZX_ERR_INVALID_ARGS;
-  }
-  if (options.secs_per_zone == 0) {
-    FX_LOGS(ERROR) << "# of sections per zone should be larger than 0";
-    return ZX_ERR_INVALID_ARGS;
-  }
-  return ZX_OK;
 }
 
 zx::result<std::unique_ptr<BcacheMapper>> Mkfs(const MkfsOptions &options,

@@ -7,6 +7,9 @@ load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# Allow dependents to #include transitive public_deps headers without direct deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library(
     name = "symbols",
     srcs = [
@@ -243,6 +246,7 @@ fx_cc_library(
     visibility = ["//src/developer/debug:__subpackages__"],
     deps = [
         ":symbols",
+        "//src/developer/debug/shared:test_support",
         "//src/developer/debug/zxdb/common:test_support",
         "//src/lib/llvm/host:LLVMDebugInfoDWARF",
     ],

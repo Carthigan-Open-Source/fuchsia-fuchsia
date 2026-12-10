@@ -57,5 +57,6 @@ rustc_library("remote_volume") {
     "//third_party/rust_crates:anyhow",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
+    "//third_party/rust_crates:scopeguard",
   ]
 }

@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/bazel/bazel_test_suite.gni")
 import("//build/drivers.gni")
 
 group("tests") {
@@ -14,7 +15,11 @@ group("tests") {
 
 group("e2e_tests") {
   testonly = true
-  deps = [ "test/e2e:tests" ]
+  deps = [ ":bazel_e2e_tests" ]
+}
+
+bazel_test_suite("bazel_e2e_tests") {
+  tests = [ "//src/devices/block/drivers/ufs/test/e2e/..." ]
 }
 
 fuchsia_driver_package("ufs-pci-package") {
@@ -135,6 +140,7 @@ source_set("ufs-common") {
     "upiu/upiu_transactions.h",
   ]
   configs += [ "//build/config:all_source" ]
+  deps = [ "//zircon/system/ulib/sync:sync-cpp" ]
   public_deps = [
     ":ufs-config",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_cpp",
@@ -162,6 +168,7 @@ source_set("ufs-common") {
     "//src/devices/lib/dma-buffer",
     "//src/devices/lib/driver:driver_runtime",
     "//zircon/kernel/lib/arch:headers",
+    "//zircon/system/public",
     "//zircon/system/ulib/fzl",
     "//zircon/system/ulib/hwreg",
     "//zircon/system/ulib/inspect",
@@ -181,7 +188,13 @@ fuchsia_cc_driver("ufs-pci-driver") {
   ]
   configs += [ "//build/config:all_source" ]
   output_name = "ufs-pci"
-  deps = [ ":ufs-common" ]
+  deps = [
+    ":ufs-common",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+  ]
+  public = []
 }
 
 fuchsia_cc_driver("ufs-pdev-driver") {
@@ -194,8 +207,18 @@ fuchsia_cc_driver("ufs-pdev-driver") {
   output_name = "ufs-pdev"
   deps = [
     ":ufs-common",
+    "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
     "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+    "//sdk/lib/async:async-cpp",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/platform-device/cpp",
+    "//zircon/system/public",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
   ]
+  public = []
 }
 
 fuchsia_driver_component("ufs-pci") {
@@ -236,6 +259,10 @@ fuchsia_driver_dml("ufs-rust-pdev-dml") {
   disable_autobind = true
   dml = "meta/ufs-rust-pdev.dml"
   driver_name = "ufs-rust-pdev"
+}
+
+fuchsia_driver_dml_rust_parser("ufs_rust_pdev_metadata") {
+  dml_label = ":ufs-rust-pdev-dml"
 }
 
 fuchsia_driver_component("ufs-rust-pdev") {
@@ -293,25 +320,49 @@ cc_test_executable("ufs-unit-tests-bin") {
   output_name = "ufs-unit-tests"
   deps = [
     ":ufs-common",
+    "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_cpp",
+    "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_cpp",
+    "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_cpp_testing",
+    "//sdk/fidl/fuchsia.hardware.rpmb:fuchsia.hardware.rpmb_cpp",
+    "//sdk/fidl/fuchsia.hardware.ufs:fuchsia.hardware.ufs_cpp",
+    "//sdk/fidl/fuchsia.hardware.ufs.phy:fuchsia.hardware.ufs.phy_cpp",
+    "//sdk/fidl/fuchsia.mem:fuchsia.mem_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
     "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
     "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/logging/cpp",
+    "//sdk/lib/driver/mmio/cpp",
+    "//sdk/lib/driver/mmio/testing/cpp",
+    "//sdk/lib/driver/platform-device/cpp",
     "//sdk/lib/driver/power/cpp/testing",
     "//sdk/lib/driver/testing/cpp",
     "//sdk/lib/fdio-caller",
     "//sdk/lib/fit",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/testing/cpp",
+    "//sdk/lib/stdcompat",
+    "//src/devices/block/lib/common",
+    "//src/devices/block/lib/scsi",
     "//src/devices/pci/testing:pci-protocol-fake",
     "//src/devices/testing/fake-mmio-reg",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/json_parser",
     "//src/lib/testing/predicates",
     "//src/storage/lib/block_client/cpp",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fzl",
+    "//zircon/system/ulib/mmio-ptr",
+    "//zircon/system/ulib/sync:sync-cpp",
+    "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
     "//zircon/third_party/ulib/safemath",
   ]
   testonly = true
   emit_tool_path = false
+  public = []
 }
 
 renamed_binary("ufs-unit-tests-packaged-bin") {
@@ -349,6 +400,7 @@ fuchsia_test_package("ufs-tests-pkg") {
 fuchsia_rust_driver("ufs_rust") {
   sources = [
     "src/block_device.rs",
+    "src/bootslot.rs",
     "src/constants.rs",
     "src/controller.rs",
     "src/descriptors.rs",
@@ -375,8 +427,10 @@ fuchsia_rust_driver("ufs_rust") {
   edition = "2024"
   deps = [
     ":ufs_rust_config",
+    ":ufs_rust_pdev_metadata",
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
     "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+    "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
     "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
     "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
     "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -396,6 +450,7 @@ fuchsia_rust_driver("ufs_rust") {
     "//src/lib/diagnostics/inspect/runtime/rust",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fidl/rust/fidl",
+    "//src/lib/fidl/rust_next/fidl_next",
     "//src/lib/fuchsia-async",
     "//src/lib/fuchsia-component",
     "//src/lib/fuchsia-runtime",
@@ -414,6 +469,7 @@ if (is_fuchsia) {
   rustc_test("ufs_rust_test") {
     sources = [
       "src/block_device.rs",
+      "src/bootslot.rs",
       "src/constants.rs",
       "src/controller.rs",
       "src/descriptors.rs",
@@ -440,8 +496,10 @@ if (is_fuchsia) {
     edition = "2024"
     deps = [
              ":ufs_rust_config",
+             ":ufs_rust_pdev_metadata",
              "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_rust",
              "//sdk/fidl/fuchsia.hardware.block.volume:fuchsia.hardware.block.volume_rust",
+             "//sdk/fidl/fuchsia.hardware.bootslot:fuchsia.hardware.bootslot_rust",
              "//sdk/fidl/fuchsia.hardware.interconnect:fuchsia.hardware.interconnect_rust",
              "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust",
              "//sdk/fidl/fuchsia.hardware.platform.device:fuchsia.hardware.platform.device_rust",
@@ -461,6 +519,7 @@ if (is_fuchsia) {
              "//src/lib/diagnostics/inspect/runtime/rust",
              "//src/lib/diagnostics/inspect/rust",
              "//src/lib/fidl/rust/fidl",
+             "//src/lib/fidl/rust_next/fidl_next",
              "//src/lib/fuchsia-async",
              "//src/lib/fuchsia-component",
              "//src/lib/fuchsia-runtime",
@@ -475,11 +534,14 @@ if (is_fuchsia) {
              "//third_party/rust_crates:zerocopy",
            ] + [
              "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
+             "//sdk/fidl/fuchsia.driver.metadata:fuchsia.driver.metadata_rust",
+             "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
              "//sdk/fidl/fuchsia.mem:fuchsia.mem_rust",
              "//sdk/lib/driver/fake-bti/rust",
              "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
-             "//src/lib/fidl/rust_next/fidl_next",
              "//src/lib/fuchsia",
+             "//src/storage/lib/mapping",
+             "//src/storage/lib/vmo-fifo",
            ]
     output_name = "ufs_rust_lib_test"
     link_deps = [ "//src/devices/bin/driver_runtime" ]

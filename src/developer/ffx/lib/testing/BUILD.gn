@@ -91,9 +91,5 @@ if (is_host) {
       "//src/lib/fuchsia-async",
     ]
     output_name = "testing_lib_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

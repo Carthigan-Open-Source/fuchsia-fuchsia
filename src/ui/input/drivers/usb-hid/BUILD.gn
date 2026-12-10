@@ -57,6 +57,7 @@ source_set("usb-hid-common") {
     "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
     "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
     "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/fit",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/usb/lib/usb:hid",
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",

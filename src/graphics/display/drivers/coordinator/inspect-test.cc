@@ -32,7 +32,8 @@ class InspectTest : public ::testing::Test {
     auto [engine_client_end, engine_server_end] =
         fdf::Endpoints<fuchsia_hardware_display_engine::Engine>::Create();
     std::unique_ptr<EngineDriverClient> engine_driver_client =
-        std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end));
+        std::make_unique<EngineDriverClientFidl>(std::move(engine_client_end),
+                                                 driver_dispatcher_->borrow());
 
     auto [coordinator_client_end, coordinator_server_end] =
         fidl::Endpoints<fuchsia_hardware_display::Coordinator>::Create();

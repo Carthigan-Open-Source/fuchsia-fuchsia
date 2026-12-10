@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use crate::blocking_executor::BlockingExecutor;
 use crate::model::actions::ActionKey;
 use crate::model::component::manager::ComponentManagerInstance;
 use crate::model::component::{ComponentInstance, StartReason};
@@ -41,6 +42,8 @@ pub struct ModelParams {
     /// The inspector instance which controls what information is exposed by component manager over
     /// inspect.
     pub inspector: Inspector,
+    /// The executor on which the model runs work that may block on storage.
+    pub blocking_executor: BlockingExecutor,
     /// The execution scope to assign to components, for dependency injection in tests.
     /// If `None`, use the default.
     #[cfg(test)]
@@ -73,6 +76,7 @@ impl Model {
             params.runtime_config,
             params.instance_registry,
             params.inspector,
+            params.blocking_executor,
             #[cfg(test)]
             params.scope_factory,
         )?);

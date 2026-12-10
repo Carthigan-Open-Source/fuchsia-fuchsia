@@ -40,12 +40,14 @@ fx_cc_library(
     ],
     implementation_deps = [
         "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+        "//zircon/system/ulib/fbl",
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.virtio.pmem:fuchsia.hardware.virtio.pmem_cpp",
         "//sdk/lib/driver/component/cpp",
         "//src/devices/bus/lib/virtio",
         "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/public",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
@@ -92,6 +94,7 @@ fx_cc_test_binary(
         ":pmem_lib",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/driver/testing/cpp:minimal_compat_environment",
         "//sdk/lib/driver/testing/cpp:scoped_global_logger",

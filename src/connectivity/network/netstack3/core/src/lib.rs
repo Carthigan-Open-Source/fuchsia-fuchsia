@@ -80,8 +80,8 @@ pub mod device {
         DeviceConfigurationUpdateError, DeviceCounters, DeviceId, DeviceIdAndNameMatcher,
         DeviceLayerEventDispatcher, DeviceLayerStateTypes, DeviceProvider, DeviceSendFrameError,
         GroBufferDestination, GroBufferStorage, GroFrameType, GroInputItem, GroIter,
-        GroOutputBuffers, GroOutputItem, MaybeContiguousBuffer, NdpConfiguration,
-        NdpConfigurationUpdate, WeakDeviceId,
+        GroOutputBuffers, GroOutputItem, GroTransportProtocolConfig, MaybeContiguousBuffer,
+        NdpConfiguration, NdpConfigurationUpdate, WeakDeviceId,
     };
 }
 
@@ -108,13 +108,14 @@ pub mod filter {
     mod integration;
 
     pub use netstack3_filter::{
-        Action, BindingsPacketMatcher, EitherIpProto, FilterApi, FilterBindingsContext,
-        FilterBindingsTypes, FilterIpExt, FilterIpPacket, FilterPacketMetadata, FrameDestination,
-        Hook, Interfaces, IpPacket, IpRoutines, LocalFrameDestination, MarkAction, NatRoutines,
-        PacketMatcher, PacketType, ProofOfEgressCheck, RejectType, Routine, Routines, Rule,
-        SocketEgressFilterResult, SocketInfo, SocketIngressFilterResult, SocketOpsFilter,
-        SocketOpsFilterBindingContext, TransparentProxy, TransportProtocolMatcher, Tuple,
-        UninstalledRoutine, ValidationError,
+        Action, BindingsPacketMatcher, DualStackSocketLookup, EitherIpProto, FilterApi,
+        FilterBindingsContext, FilterBindingsTypes, FilterIpExt, FilterIpPacket,
+        FilterPacketMetadata, FrameDestination, Hook, Interfaces, IpPacket, IpRoutines,
+        LocalFrameDestination, MarkAction, NatRoutines, PacketMatcher, PacketType,
+        ProofOfEgressCheck, RejectType, Routine, Routines, Rule, SocketEgressFilterResult,
+        SocketInfo, SocketIngressFilterResult, SocketLookup, SocketLookupInfo,
+        SocketLookupProtocol, SocketLookupTuple, SocketOpsFilter, SocketOpsFilterBindingContext,
+        TransparentProxy, TransportProtocolMatcher, Tuple, UninstalledRoutine, ValidationError,
     };
 }
 

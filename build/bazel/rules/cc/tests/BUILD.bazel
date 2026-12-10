@@ -315,6 +315,19 @@ built_cc_shared_library_import_info_test(
     target_under_test = ":test_subdir_fx_cc_shared_library",
 )
 
+built_cc_shared_library_import_info_test(
+    name = "zx_shlib_info_test",
+    expected_default_files_basenames = ["libtest_shared_library_zx.so"],
+    expected_defines = ["_ALL_SOURCE"],
+    expected_headers = ["public.h"],
+    expected_linked_shared_libs_in_topological_order = [
+        "libtest_shared_library_zx.so",
+    ],
+    expected_runfile_shared_libs = ["libtest_shared_library_zx.so"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = "//build/bazel/rules/cc/tests/src/zx_lib:test_shared_library_zx",
+)
+
 fx_cc_shared_library_no_import_info_test(
     name = "no_import_shlib_info_test",
     expected_default_files = ["libtest_no_import_shlib.so"],
@@ -335,6 +348,20 @@ fx_cc_shared_library_link_actions_test(
     expected_link_flag_substrings = ["-Wl,-z,defs"],
     target_compatible_with = ["@platforms//os:fuchsia"],
     target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "fuchsia_shlib_pic_link_flag_test",
+    expected_link_flags = ["-fPIC"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    target_under_test = ":test_no_import_shared_library",
+)
+
+fx_cc_shared_library_link_actions_test(
+    name = "linux_shlib_no_pic_link_flag_test",
+    target_compatible_with = ["@platforms//os:linux"],
+    target_under_test = ":test_no_import_shared_library",
+    unexpected_link_flags = ["-fPIC"],
 )
 
 # Tests the `dynamic_link_for_side_effects = True` opt-in, which links the raw
@@ -360,6 +387,7 @@ test_suite(
     name = "analysis_tests",
     tests = [
         ":fuchsia_only_overlap_propagation_test",
+        ":fuchsia_shlib_pic_link_flag_test",
         ":fx_shlib_info_test",
         ":fx_shlib_link_actions_test",
         ":headers_overlap_propagation_test",
@@ -375,6 +403,7 @@ test_suite(
         ":test_transitive_features_shared_library_test",
         ":top_shlib_info_test",
         ":zx_library_utils_test",
+        ":zx_shlib_info_test",
     ],
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
@@ -570,7 +599,7 @@ filegroup(
         ":test_stub_without_lib_prefix.link_stub",
         ":test_subdir_fx_cc_shared_library",
         "//build/bazel/rules/cc/tests/src/fx_shlib",
-        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib_gn_outputs",
+        "//build/bazel/rules/cc/tests/src/fx_shlib:fx_shlib.gn_outputs",
         "//build/bazel/rules/cc/tests/src/fx_shlib_consumer",
         "//build/bazel/rules/cc/tests/src/shlib_consumer",
         "//build/bazel/rules/cc/tests/src/top_shlib",
@@ -587,7 +616,10 @@ filegroup(
         ":platform_overlap_propagation_test",
         ":zx_library_utils_test",
         "//build/bazel/rules/cc/tests/src/zx_lib:targets_to_build_in_host_configurations",
-    ],
+    ] + select({
+        "@platforms//os:linux": [":linux_shlib_no_pic_link_flag_test"],
+        "//conditions:default": [],
+    }),
     target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//build/bazel/rules/tests:__pkg__"],
 )

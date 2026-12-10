@@ -68,9 +68,6 @@
                 // TODO(https://fxbug.dev/507976628): Write at most the requested size in the BPF_OBJ_GET_INFO_BY_FD command.
                 "BpfMapTest.ObjGetInfoByFdOnlyWritesRequestedSize",
 
-                // TODO(https://fxbug.dev/592118536): Remove BPF_PROG_TYPE_SCHED_CLS stub fallback when bpf:v2 is enabled.
-                "BpfTestBase.SchedClsUncheckedSkbSkAccessRejected",
-
                 // TODO(https://g-issues.fuchsia.dev/issues/318701791)
                 "MemfdFaultTest/FaultFileTest.ReadV/0",
                 "TmpfsFaultTest/FaultFileTest.ReadV/0",

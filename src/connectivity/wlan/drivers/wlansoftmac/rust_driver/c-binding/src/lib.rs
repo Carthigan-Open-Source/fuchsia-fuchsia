@@ -4,6 +4,7 @@
 
 //! C bindings for wlansoftmac-rust crate.
 #![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 use driver_diagnostics_log::PublishOptions;
 use fidl_fuchsia_wlan_softmac as fidl_softmac;
@@ -46,20 +47,31 @@ static LOGGER_ONCE: Once = Once::new();
 ///   - This function cannot guarantee `run_shutdown_completer` is thread-safe.
 ///   - This function cannot guarantee `shutdown_completer` points to a valid object when
 ///     `run_shutdown_completer` is called.
+///   - This function cannot guarantee `ethernet_rx` and `wlan_tx` contain valid, thread-safe
+///     contexts and callbacks that remain valid at least until `run_shutdown_completer` is called.
 ///   - This function cannot guarantee `wlan_softmac_bridge_client_handle` is a valid handle.
 ///   - This function cannot guarantee `activity_governor_client_handle` is a valid handle or
 ///     `ZX_HANDLE_INVALID`.
 ///
 /// By calling this function, the caller promises the following:
 ///
-///   - The `run_start_completer` function is thread-safe.
-///   - The `start_completer` pointer will point to a valid object at least until
-///     `run_start_completer` is called.
-///   - The `run_shutdown_completer` function is thread-safe.
-///   - The `shutdown_completer` pointer will point to a valid object at least until
-///     `run_shutdown_completer` is called.
-///   - The `wlan_softmac_bridge_client_handle` is a valid handle.
-///   - The `activity_governor_client_handle` is a valid handle or `ZX_HANDLE_INVALID`.
+///   - `run_start_completer` is a non-null, valid, non-unwinding, thread-safe function pointer.
+///   - `start_completer` points to a valid object safe to send to and access/destroy from any
+///     thread at least until `run_start_completer` is called (once).
+///   - `run_shutdown_completer` is a non-null, valid, non-unwinding, thread-safe function pointer.
+///   - `shutdown_completer` points to a valid object safe to send to and access/destroy from any
+///     thread at least until `run_shutdown_completer` is called (once).
+///   - `ethernet_rx` and `wlan_tx` contain non-null, valid, non-unwinding `transfer` callbacks and
+///     thread-safe `ctx` pointers valid at least until `run_shutdown_completer` is called.
+///   - The `wlan_softmac_bridge_client_handle` is a valid owned channel handle.
+///   - The `activity_governor_client_handle` is a valid owned channel handle or
+///     `ZX_HANDLE_INVALID`.
+// TODO(https://fxbug.dev/587510557): Ensure C++ `SoftmacDriver::Stop` /
+// `SoftmacIfcBridge::StopBridgedDriver` waits for the bridged driver's shutdown
+// (`run_shutdown_completer`) even on abnormal teardown so `ethernet_rx.ctx` and `wlan_tx.ctx`
+// (`SoftmacBridge*`) cannot be freed while in use.
+// SAFETY: `start_bridged_wlansoftmac` is the unique C entry point linked by `wlansoftmac` via
+// `bindings.h` and does not collide with any other symbol in the driver binary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn start_bridged_wlansoftmac(
     start_completer: *mut c_void,
@@ -93,16 +105,35 @@ pub unsafe extern "C" fn start_bridged_wlansoftmac(
         );
     });
 
-    // Safety: The provided closure is safe to send to another thread because start_completer
-    // and run_start_completer are thread-safe.
+    // Wrap both completers and handles immediately so early returns complete and drop them once.
+    // SAFETY: Per `start_bridged_wlansoftmac`'s safety contract, `run_start_completer` is a valid,
+    // non-null, non-unwinding, thread-safe function pointer and `start_completer` is safe to send
+    // to and access/destroy from any thread until invoked once; `Completer` invokes its `FnOnce`
+    // closure at most once (via `reply` or on drop).
     let start_completer = unsafe {
         Completer::new_unchecked(move |status| {
-            // Safety: This is safe because the caller of this function promised
-            // `run_start_completer` is thread-safe and `start_completer` is valid until
-            // its called.
             run_start_completer(start_completer, status);
         })
     };
+
+    // SAFETY: Per `start_bridged_wlansoftmac`'s safety contract, `run_shutdown_completer` is a
+    // valid, non-null, non-unwinding, thread-safe function pointer and `shutdown_completer` is safe
+    // to send to and access/destroy from any thread until invoked once; `Completer` invokes its
+    // `FnOnce` closure at most once (via `reply` or on drop).
+    let shutdown_completer = unsafe {
+        Completer::new_unchecked(move |status| {
+            run_shutdown_completer(shutdown_completer, status);
+        })
+    };
+
+    // SAFETY: Per `start_bridged_wlansoftmac`'s safety contract,
+    // `wlan_softmac_bridge_client_handle` is a valid owned channel handle.
+    let wlan_softmac_bridge_handle =
+        unsafe { fidl::NullableHandle::from_raw(wlan_softmac_bridge_client_handle) };
+    // SAFETY: Per `start_bridged_wlansoftmac`'s safety contract,
+    // `activity_governor_client_handle` is either `ZX_HANDLE_INVALID` or a valid owned channel
+    // handle.
+    let activity_governor_handle = unsafe { zx::Handle::from_raw(activity_governor_client_handle) };
 
     let dispatcher = match DispatcherBuilder::new()
         .name("bridged-wlansoftmac")
@@ -123,23 +154,13 @@ pub unsafe extern "C" fn start_bridged_wlansoftmac(
         Err(status) => {
             info!("Failed to create dispatcher for MLME: {}", status);
             start_completer.reply(status.into());
+            shutdown_completer.reply(status.into());
             return status.into_raw();
         }
     };
 
     let ethernet_rx = EthernetRx::new(ethernet_rx);
     let wlan_tx = WlanTx::new(wlan_tx);
-
-    // Safety: The provided closure is safe to send to another thread because shutdown_completer
-    // and run_shutdown_completer are thread-safe.
-    let shutdown_completer = unsafe {
-        Completer::new_unchecked(move |status| {
-            // Safety: This is safe because the caller of this function promised
-            // `run_shutdown_completer` is thread-safe and `shutdown_completer` is valid until
-            // its called.
-            run_shutdown_completer(shutdown_completer, status);
-        })
-    };
 
     let task = dispatcher.post_task_sync(move |status| {
         wtrace::duration!("Rust MLME dispatcher");
@@ -151,28 +172,19 @@ pub unsafe extern "C" fn start_bridged_wlansoftmac(
         let mut executor = LocalExecutor::default();
 
         let wlan_softmac_bridge_proxy = {
-            // Safety: This is safe because the caller promises `wlan_softmac_bridge_client_handle`
-            // is a valid handle.
-            let handle =
-                unsafe { fidl::NullableHandle::from_raw(wlan_softmac_bridge_client_handle) };
-            let channel = fidl::Channel::from(handle);
+            let channel = fidl::Channel::from(wlan_softmac_bridge_handle);
             let channel = fidl::AsyncChannel::from_channel(channel);
             fidl_softmac::WlanSoftmacBridgeProxy::new(channel)
         };
         let device = Device::new(wlan_softmac_bridge_proxy, ethernet_rx, wlan_tx);
-        let power_manager: std::sync::Arc<dyn wlan_power_manager::SyncPowerManager> =
-            if activity_governor_client_handle == zx::sys::ZX_HANDLE_INVALID {
-                std::sync::Arc::new(wlan_power_manager::DeviceSyncPowerManager::new(None))
-            } else {
-                // Safety: This is safe because the caller promises
-                // `activity_governor_client_handle` is a valid handle if not `ZX_HANDLE_INVALID`.
-                let handle =
-                    unsafe { fidl::NullableHandle::from_raw(activity_governor_client_handle) };
-                let channel = fidl::Channel::from(handle);
-                let proxy =
-                    fidl_fuchsia_power_system::ActivityGovernorSynchronousProxy::new(channel);
-                std::sync::Arc::new(wlan_power_manager::DeviceSyncPowerManager::new(Some(proxy)))
-            };
+        let activity_governor_proxy = activity_governor_handle.map(|handle| {
+            fidl_fuchsia_power_system::ActivityGovernorSynchronousProxy::new(fidl::Channel::from(
+                handle,
+            ))
+        });
+        let power_manager = std::sync::Arc::new(wlan_power_manager::DeviceSyncPowerManager::new(
+            activity_governor_proxy,
+        ));
 
         let result = executor.run_singlethreaded(wlansoftmac_rust::start_and_serve(
             start_completer,

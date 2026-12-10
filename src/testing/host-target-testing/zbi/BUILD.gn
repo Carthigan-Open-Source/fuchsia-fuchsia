@@ -50,9 +50,5 @@ if (is_host) {
   go_test("host-target-testing-zbi-test") {
     sources = [ "zbi_test.go" ]
     embed = [ ":zbi" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
   }
 }

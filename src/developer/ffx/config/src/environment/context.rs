@@ -1126,7 +1126,13 @@ mod test {
     }
 
     fn check_config_domain_paths(context: &EnvironmentContext, domain_root: &Utf8Path) {
-        let domain_root = domain_root.canonicalize().expect("canonicalized domain root");
+        // ConfigDomain::load_from canonicalizes fuchsia_env.toml, which follows
+        // per-file symlinks in Bazel's test runtime_dir back to the source tree.
+        let canonical_env = domain_root
+            .join("fuchsia_env.toml")
+            .canonicalize()
+            .expect("canonicalized fuchsia_env.toml");
+        let domain_root = canonical_env.parent().expect("parent of fuchsia_env.toml");
         assert_eq!(context.build_dir().unwrap(), domain_root.join("bazel-out"));
         assert_eq!(
             context.get_build_config_file().unwrap(),

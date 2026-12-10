@@ -46,18 +46,66 @@ Bazel targets to GN:
     already covers the directory; don't add a per-package
     `bazel_test_suite("bazel_tests")` in `BUILD.gn` or a package `test_suite()`.
 
-3.  **Verify:**
+3.  **Verify Sync and Lint:**
 
-    Confirm your target sync is successful by running:
+    Confirm your target sync and static lints pass by running:
 
     ```bash
     fx bazel2gn
     fx host-tool shac check --only verify_bazel2gn
+    fx lint
     ```
 
     `fx bazel2gn` with no `-d` flags re-syncs every directory whose `BUILD.gn`
-    contains the BAZEL2GN SENTINEL and should produce no diff; the shac check
-    verifies the same without modifying files.
+    contains the BAZEL2GN SENTINEL and should produce no diff; the
+    `verify_bazel2gn` shac check verifies the same without modifying files. `fx
+    lint` runs the remaining shac checks across all modified files (including
+    `BUILD.bazel` and any manual pre-sentinel edits in `BUILD.gn`).
+
+4.  **Run Tests (Including Downstream Host Tests):**
+
+    Syncing and static checks (`fx bazel2gn`, `shac`, `fx build`, or mypy
+    checkers) do not verify runtime packaging, import paths, or linking
+    behavior.
+
+    - If the migrated package defines local host tests, run them (run local
+      device tests only if a target or emulator is already active).
+    - If the migrated library package defines **no local host tests**, identify
+      downstream consumers (following Step 2 of
+      [`determining-bazel-visibility`](../determining_bazel_visibility/SKILL.md#step-2-discover-reverse-dependencies-dependers))
+      and execute **at least one downstream host consumer test** in each build
+      system that has one. Prefer a single narrow `<host_test>` target over a
+      broad `:tests` umbrella group:
+
+      ```bash
+      # GN consumer host test (exercises the bazel2gn-generated GN copy).
+      # Check --dry first; run `fx add-host-test` if the dry run fails
+      # ("No tests found" when not in `tests.json`) or omits the GN entry
+      # (e.g., host_x64/<host_test> rather than only a Bazel target in
+      # dual-build packages):
+      fx test --host --dry //path/to/consumer:<host_test>
+      # Only if the dry run failed or selected no GN host entry:
+      # fx add-host-test //path/to/consumer:<host_test>
+      fx test --host //path/to/consumer:<host_test>
+
+      # Bazel consumer host test (always pass --config=host):
+      fx bazel test --config=host //path/to/consumer:<host_test>
+      ```
+
+      If only Bazel consumer host tests exist (`fx bazel test --config=host`),
+      Ninja does not build the `bazel2gn`-synced `BUILD.gn` copy; pair it with a
+      scoped GN `fx build` (e.g., `fx build //path/to/dir:target` or a GN
+      consumer; pass `--host` for host-only GN targets).
+
+    - Scope test execution to host tests. If a target-only library (for example,
+      a Fuchsia-only driver or VFS library) has no downstream host consumer
+      tests, fall back to building the migrated Bazel target (`fx build
+      --fuchsia_platform @//path/to/dir:target`), its GN consumers (`fx build
+      //path/to/consumer:target`), and any local device test targets (`fx build
+      --fuchsia_platform @//path/to/dir:<test>` and any synced GN test copy). Do
+      not run a new cold `fx set` (such as `minimal.x64`) or start a
+      device/emulator build solely to run device tests for a `BUILD`-only
+      migration.
 
 ## Shared Lists
 

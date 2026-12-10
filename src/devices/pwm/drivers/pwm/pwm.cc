@@ -123,7 +123,6 @@ zx::result<> PwmChannel::Init(std::shared_ptr<fdf::OutgoingDirectory>& outgoing,
 
   fuchsia_driver_framework::DevfsAddArgs devfs_args({
       .connector = std::move(connector.value()),
-      .class_name{kClassName},
       .connector_supports{fuchsia_device_fs::ConnectionType::kController},
   });
 

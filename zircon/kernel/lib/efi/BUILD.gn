@@ -4,41 +4,125 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//zircon/kernel/kernel_bindgen_crate.gni")
+import("//build/components.gni")
+import("//build/rust/rustc_bindgen.gni")
+import("//build/rust/rustc_library.gni")
 import("//zircon/kernel/kernel_rust_crate.gni")
 
-kernel_bindgen_crate("efi-bindings") {
+rustc_bindgen("efi-bindings.bindgen") {
   visibility = [ ":*" ]
-  notice_year = 2026
+  output_name = "efi_bindings.rs"
+  notice_year = "2026"
   headers = [ "efi_bindgen.h" ]
-  non_rust_deps = [ ":headers" ]
-  deps = [ "//third_party/rust_crates:zerocopy" ]
+  deps = [ ":headers" ]
 
   type_allowlist = [
+    "efi_allocate_type",
+    "efi_block_io_media",
+    "efi_block_io_protocol",
     "efi_boot_services",
+    "efi_capsule_block_descriptor",
+    "efi_capsule_header",
+    "efi_capsule_result_variable_header",
+    "efi_configuration_table",
+    "efi_device_path_hw_memmap",
+    "efi_device_path_protocol",
+    "efi_device_path_to_text_protocol",
+    "efi_disk_io_protocol",
+    "efi_event",
+    "efi_event_notify",
+    "efi_file_info",
+    "efi_file_io_token",
+    "efi_file_protocol",
+    "efi_file_system_info",
+    "efi_graphics_output_blt_operation",
+    "efi_graphics_output_blt_pixel",
+    "efi_graphics_output_mode",
+    "efi_graphics_output_mode_information",
+    "efi_graphics_output_protocol",
+    "efi_graphics_pixel_format",
     "efi_guid",
+    "efi_handle",
+    "efi_hii_package_list_header",
+    "efi_hii_package_list_protocol",
+    "efi_image_entry_point",
+    "efi_input_key",
+    "efi_interface_type",
+    "efi_ip6_address_info",
+    "efi_ip6_config_data",
+    "efi_ip6_icmp_type",
+    "efi_ip6_mode_data",
+    "efi_ip6_neighbor_cache",
+    "efi_ip6_neighbor_state",
+    "efi_ip6_route_table",
+    "efi_ip_addr",
+    "efi_ipv4_addr",
+    "efi_ipv6_addr",
+    "efi_locate_search_type",
+    "efi_mac_addr",
+    "efi_managed_network_config_data",
+    "efi_managed_network_fragment_data",
+    "efi_managed_network_protocol",
+    "efi_managed_network_receive_data",
+    "efi_managed_network_sync_completion_token",
+    "efi_managed_network_transmit_data",
     "efi_memory_attributes_table_header",
     "efi_memory_descriptor",
     "efi_memory_type",
+    "efi_network_statistics",
+    "efi_open_protocol_information_entry",
+    "efi_parity_type",
+    "efi_physical_addr",
+    "efi_pixel_bitmask",
+    "efi_reset_type",
     "efi_runtime_services",
+    "efi_serial_io_protocol",
+    "efi_service_binding_protocol",
+    "efi_shell_parameters_protocol",
+    "efi_simple_file_system_protocol",
+    "efi_simple_network_mode",
+    "efi_simple_network_protocol",
+    "efi_simple_network_state",
     "efi_simple_text_input_protocol",
     "efi_simple_text_output_protocol",
     "efi_status",
+    "efi_stop_bits_type",
     "efi_system_table",
+    "efi_table_header",
+    "efi_tcp6_access_point",
+    "efi_tcp6_close_token",
+    "efi_tcp6_completion_token",
+    "efi_tcp6_config_data",
+    "efi_tcp6_connection_state",
+    "efi_tcp6_connection_token",
+    "efi_tcp6_fragment_data",
+    "efi_tcp6_io_token",
+    "efi_tcp6_listen_token",
+    "efi_tcp6_option",
+    "efi_tcp6_protocol",
+    "efi_tcp6_receive_data",
+    "efi_tcp6_transmit_data",
     "efi_time",
+    "efi_time_capabilities",
+    "efi_timer_delay",
+    "efi_tpl",
+    "efi_virtual_addr",
+    "serial_io_mode",
+    "simple_text_output_mode",
   ]
   var_allowlist = [
-    "EFI_VARIABLE_.*",
-    "ZIRCON_CRASHLOG_EFIATTR",
+    ".*Guid",
+    ".*Protocol",
+    "CAPSULE_FLAGS_.*",
+    "EFI_.*",
+    "EVT_.*",
+    "TPL_.*",
+    "ZIRCON_.*",
     "kEfi.*",
   ]
 
-  # Reachable from efi_system_table but never dereferenced by the kernel.
-  opaque_types = [
-    "efi_boot_services",
-    "efi_simple_text_input_protocol",
-    "efi_simple_text_output_protocol",
-  ]
+  layout_tests = true
+  explicit_padding = false
 
   std_derives = [
     "default",
@@ -46,40 +130,142 @@ kernel_bindgen_crate("efi-bindings") {
     "partialeq",
   ]
 
-  no_debug_types = [ "efi_runtime_services" ]
+  no_debug_types = [
+    "efi_block_io_protocol",
+    "efi_boot_services",
+    "efi_device_path_to_text_protocol",
+    "efi_disk_io_protocol",
+    "efi_file_protocol",
+    "efi_graphics_output_protocol",
+    "efi_managed_network_protocol",
+    "efi_runtime_services",
+    "efi_serial_io_protocol",
+    "efi_service_binding_protocol",
+    "efi_simple_file_system_protocol",
+    "efi_simple_network_protocol",
+    "efi_simple_text_input_protocol",
+    "efi_simple_text_output_protocol",
+    "efi_tcp6_protocol",
+  ]
+
+  replacements = [ [
+        "__BindgenOpaqueArray<\\[u32; 0usize\\]>",
+        "*const ::core::ffi::c_void",
+      ] ]
 
   additional_bindgen_flags = [
     "--with-derive-custom-struct=efi_memory_(descriptor|attributes_table_header)=zerocopy::FromBytes,zerocopy::KnownLayout,zerocopy::Immutable",
-
-    # Function pointers are not meaningfully comparable.
+    "--newtype-enum=.*",
+    "--no-default=efi_file_info",
+    "--no-default=efi_file_system_info",
+    "--no-partialeq=efi_block_io_protocol",
+    "--no-partialeq=efi_boot_services",
+    "--no-partialeq=efi_capsule_block_descriptor",
+    "--no-partialeq=efi_device_path_to_text_protocol",
+    "--no-partialeq=efi_disk_io_protocol",
+    "--no-partialeq=efi_file_info",
+    "--no-partialeq=efi_file_protocol",
+    "--no-partialeq=efi_file_system_info",
+    "--no-partialeq=efi_graphics_output_protocol",
+    "--no-partialeq=efi_ip_addr",
+    "--no-partialeq=efi_managed_network_protocol",
+    "--no-partialeq=efi_managed_network_sync_completion_token",
     "--no-partialeq=efi_runtime_services",
+    "--no-partialeq=efi_serial_io_protocol",
+    "--no-partialeq=efi_service_binding_protocol",
+    "--no-partialeq=efi_simple_file_system_protocol",
+    "--no-partialeq=efi_simple_network_protocol",
+    "--no-partialeq=efi_simple_text_input_protocol",
+    "--no-partialeq=efi_simple_text_output_protocol",
+    "--no-partialeq=efi_tcp6_io_token",
+    "--no-partialeq=efi_tcp6_protocol",
   ]
-
-  expect_lints = [
-    "non_camel_case_types",
-    "non_snake_case",
-    "non_upper_case_globals",
-  ]
-
-  raw_lines = [ "#![no_std]" ]
 }
+
+_bindgen_target = ":efi-bindings.bindgen"
+_bindgen_outputs = get_target_outputs(_bindgen_target)
 
 kernel_rust_crate("efi-rs") {
   crate_name = "efi"
-  sources = [ "src/lib.rs" ]
+  sources = [
+              "src/guids.rs",
+              "src/lib.rs",
+              "src/protocol.rs",
+              "src/string.rs",
+              "src/variable.rs",
+            ] + _bindgen_outputs
+  inputs = _bindgen_outputs
+  rustenv =
+      [ "EFI_BINDINGS_RS=" + rebase_path(_bindgen_outputs[0], root_build_dir) ]
   deps = [
-    ":efi-bindgen-c",
-    ":efi-bindings",
+    "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/bin/rustenv_path",
+    "//zircon/system/ulib/fbl/rust:fbl",
+    _bindgen_target,
   ]
+
+  if (!is_kernel) {
+    deps += [
+      ":efi",
+      ":efi-bindgen-c",
+    ]
+    with_unit_tests = true
+  }
+}
+
+if (!is_kernel) {
+  if (is_linux || is_fuchsia || is_mac) {
+    source_set("efi-stdio-shim") {
+      testonly = true
+      visibility = [ ":*" ]
+      sources = [ "src/testing/stdio_file_shim.c" ]
+    }
+  }
+
+  rustc_library("efi-testing-rs") {
+    testonly = true
+    name = "efi_testing"
+    edition = "2024"
+    source_root = "src/testing/lib.rs"
+    sources = [
+      "src/testing/fake_disk_io.rs",
+      "src/testing/fake_network.rs",
+      "src/testing/lib.rs",
+      "src/testing/mock_protocols.rs",
+      "src/testing/stub_boot_services.rs",
+      "src/testing/stub_runtime_services.rs",
+    ]
+    deps = [ ":efi-rs" ]
+    if (is_linux || is_fuchsia || is_mac) {
+      sources += [ "src/testing/stdio_file_protocol.rs" ]
+      features = [ "std_stdio" ]
+      deps += [ ":efi-stdio-shim" ]
+    }
+    with_unit_tests = true
+  }
+
+  fuchsia_unittest_package("efi-rust-test-pkg") {
+    deps = [ ":efi-rs_test" ]
+  }
+
+  fuchsia_unittest_package("efi-testing-rust-test-pkg") {
+    deps = [ ":efi-testing-rs_test" ]
+  }
 }
 
 group("tests") {
   testonly = true
-  deps = [
-    "string:tests",
-    "testing:efi_testing_test($host_toolchain)",
-    "variable:tests",
-  ]
+  deps = [ ":efi-rs" ]
+  if (!is_kernel) {
+    deps += [
+      ":efi-rs_test($host_toolchain)",
+      ":efi-rust-test-pkg",
+      ":efi-testing-rs",
+      ":efi-testing-rs($host_toolchain)",
+      ":efi-testing-rs_test($host_toolchain)",
+      ":efi-testing-rust-test-pkg",
+    ]
+  }
 }
 
 group("kernel-tests") {
@@ -123,7 +309,7 @@ static_library("efi") {
   sources = [ "guids.c" ]
   visibility = [
     ":*",
-    "//src/firmware/gigaboot/*",
+    "//src/firmware/*",
     "//src/lib/zbitl/*",
     "//zircon/kernel/*",
   ]

@@ -24,7 +24,7 @@ pub use arm64::*;
 pub use types::*;
 pub use x86::*;
 
-use core::ffi::{c_char, c_int};
+use core::{fmt, mem};
 
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
@@ -60,6 +60,14 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 ///   /// Returns a BootOptions instance with each field set to its default
 ///   /// value.
 ///   pub const fn new() -> Self {...}
+///
+///   /// Calls `f` with the name, current value, and default value of each
+///   /// option in order, the values being displayed as they would be spelled
+///   /// on the kernel command line.
+///   pub fn for_each_option(
+///       &self,
+///       f: &mut dyn FnMut(&'static str, &dyn fmt::Display, &dyn fmt::Display),
+///   ) {...}
 /// }
 ///
 /// /// Serializes as the sequence of the options in order. An option is
@@ -1513,77 +1521,192 @@ pub struct BootOptions {
     pub x86_wallclock: X86WallclockType,
 }
 
-// SAFETY: These match the declarations in <lib/boot-options/boot-options.h>,
-// where `BootOptions` has the layout of its C++ counterpart (asserted above).
-unsafe extern "C" {
-    /// Returns a pointer to the global `BootOptions` instance.
-    ///
-    /// # Safety
-    ///
-    /// This is always safe to call in the kernel proper. The returned pointer
-    /// is non-null and aligned, and the instance it points to is valid and
-    /// never modified for the lifetime of the kernel.
-    #[cfg(feature = "kernel")]
-    fn cpp_boot_options_get() -> *const BootOptions;
+// Where the global `BootOptions` instance lives is selected by `--cfg=storage`.
+//
+//  * `storage = "static"`: This crate provides the storage itself. The
+//    instance is only modified through `get_mut()` and its C++ counterpart,
+//    under the contract of the former.
+//
+//  * `storage = "handoff"`: The instance is the one that
+//    `kBootConstants.boot_options` points to. Whoever sets this is
+//    responsible for the program being entered with that pointer already
+//    set: non-null, aligned, and pointing to a fully initialized
+//    `BootOptions` that is never modified thereafter.
+//
+// With neither, there is no global instance.
 
-    /// Prints the current value and default of the option named by the `len`
-    /// bytes at `ptr`, returning zero if there is such an option and a
-    /// negative value otherwise.
-    ///
-    /// # Safety
-    ///
-    /// `opts` must point to a valid `BootOptions`, which is only read and not
-    /// retained. `ptr` must be valid for reads of `len` bytes, and is ignored
-    /// if `len` is zero; the bytes are not retained.
-    fn cpp_boot_options_show_key(opts: *const BootOptions, ptr: *const c_char, len: usize)
-    -> c_int;
+cfg_select! {
+    storage = "static" => {
+        use core::cell::UnsafeCell;
 
-    /// Prints all options and their current values.
-    ///
-    /// # Safety
-    ///
-    /// `opts` must point to a valid `BootOptions`, which is only read and not
-    /// retained.
-    fn cpp_boot_options_show_all(opts: *const BootOptions);
-}
+        /// The storage for the global `BootOptions` instance where this crate
+        /// provides it.
+        struct Storage(UnsafeCell<BootOptions>);
 
-impl BootOptions {
-    /// Returns a shared reference to the global `BootOptions` instance.
-    #[cfg(feature = "kernel")]
-    #[inline]
-    pub fn get() -> &'static Self {
-        // SAFETY: `cpp_boot_options_get()` has no preconditions in the kernel
-        // proper, to which the "kernel" feature is limited. The pointer it
-        // returns is that of the instance in the permanent hand-off data,
-        // which is set before the kernel's first instruction: it is non-null
-        // and aligned, and points to a fully initialized `BootOptions` (the
-        // layout being that of C++, as asserted above, and each field holding
-        // a valid value of its type) that is never modified thereafter, and
-        // so may be shared for `'static`.
-        unsafe { cpp_boot_options_get().as_ref_unchecked() }
+        // SAFETY: The instance is only modified through `get_mut()` and its
+        // C++ counterpart, whose callers must ensure that nothing else
+        // accesses it meanwhile. Short of that it is only read, which any
+        // number of threads may do at once.
+        unsafe impl Sync for Storage {}
+
+        static STORAGE: Storage = Storage(UnsafeCell::new(BootOptions::new()));
+
+        impl BootOptions {
+            /// Returns a shared reference to the global `BootOptions` instance,
+            /// which lives in storage that this crate provides. It holds the default
+            /// values until the options are parsed, so it is valid from the very
+            /// first instruction.
+            #[inline]
+            pub fn get() -> &'static Self {
+                // SAFETY: The instance is always initialized. It is only modified
+                // through `get_mut()` and its C++ counterpart, whose callers are to
+                // ensure that no reference given out here beforehand is used again.
+                unsafe { &*STORAGE.0.get() }
+            }
+
+            /// Returns an exclusive reference to the same instance as `get()`, for
+            /// direct mutation. This is only defined where this crate provides the
+            /// storage.
+            ///
+            /// # Safety
+            ///
+            /// The caller must ensure that no reference obtained from `get()`
+            /// before this call is used again after it. The caller must also
+            /// ensure that, for as long as the returned reference is used, the
+            /// instance is not accessed in any other way: not through `get()`
+            /// or another call to this, and not from C++.
+            #[inline]
+            pub unsafe fn get_mut() -> &'static mut Self {
+                // SAFETY: The instance is always initialized, and the caller
+                // guarantees that access through the reference is exclusive.
+                unsafe { &mut *STORAGE.0.get() }
+            }
+        }
     }
+    storage = "handoff" => {
+        use handoff::BootConstants;
 
-    /// Prints the current value and defaults for the boot option named `key`.
-    pub fn show_key(&self, key: &str) -> i32 {
-        // SAFETY: `self` is a valid `BootOptions` with the layout of its C++
-        // counterpart (asserted above), which is only read and not retained.
-        // `key` is valid for reads of its length and is not retained; when
-        // empty, its (dangling) pointer is ignored.
-        unsafe { cpp_boot_options_show_key(self, key.as_ptr().cast(), key.len()) }
+        impl BootOptions {
+            /// Returns a shared reference to the global `BootOptions` instance,
+            /// which is the one that `kBootConstants.boot_options` points to.
+            #[inline]
+            pub fn get() -> &'static Self {
+                let options = BootConstants::get().boot_options.as_ptr().cast::<Self>();
+                // SAFETY: `storage = "handoff"` requires that the pointer was set
+                // before the program was entered: it is non-null and aligned, and
+                // points to a fully initialized `BootOptions` (the layout being that
+                // of C++, as asserted above, and each field holding a valid value of
+                // its type) that is never modified thereafter, and so may be shared
+                // for `'static`.
+                unsafe { options.as_ref_unchecked() }
+            }
+        }
     }
-
-    /// Prints all boot options and their current values.
-    pub fn show(&self) {
-        // SAFETY: `self` is a valid `BootOptions` with the layout of its C++
-        // counterpart (asserted above), which is only read and not retained.
-        unsafe { cpp_boot_options_show_all(self) };
-    }
+    _ => {}
 }
 
 impl Default for BootOptions {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns a pointer to the global `BootOptions` instance: see
+/// `BootOptions::Get()` in <lib/boot-options/boot-options.h>.
+// SAFETY: This matches the declaration in that header, `BootOptions` having
+// the layout of its C++ counterpart (asserted above), and has no other
+// definition.
+#[cfg(any(storage = "static", storage = "handoff"))]
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_boot_options_get() -> *const BootOptions {
+    core::ptr::from_ref(BootOptions::get())
+}
+
+/// Returns a pointer to the same instance for direct mutation: see
+/// `BootOptions::GetMut()` in <lib/boot-options/boot-options.h>.
+// SAFETY: As above.
+#[cfg(storage = "static")]
+#[unsafe(no_mangle)]
+#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
+#[inline]
+extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
+    STORAGE.0.get()
+}
+
+/// Calls `f` with the name and value of each whitespace-separated word of a
+/// kernel command line in order: a word is either "name=value" or just
+/// "name", for which the value is empty.
+pub(crate) fn for_each_word(cmdline: &mut str, f: &mut dyn FnMut(&str, &mut str)) {
+    const WHITESPACE: [char; 5] = [' ', '\n', '\r', '\t', '\0'];
+
+    let mut rest = cmdline;
+    while let Some(start) = rest.find(|c| !WHITESPACE.contains(&c)) {
+        let (_, from_word) = mem::take(&mut rest).split_at_mut(start);
+        let end = from_word.find(WHITESPACE).unwrap_or(from_word.len());
+        let (word, after_word) = from_word.split_at_mut(end);
+        rest = after_word;
+        match word.find('=') {
+            Some(eq) => {
+                let (name, value) = word.split_at_mut(eq);
+                f(name, &mut value[1..]);
+            }
+            None => f(word, Default::default()),
+        }
+    }
+}
+
+/// Sets the option of the given name to the given value as parsed, which
+/// redacts the value if the type of the option calls for that. If the value
+/// does not parse, the option is set to the given default and a complaint is
+/// made.
+pub(crate) fn set_option<T: OptionType>(
+    option: &mut T,
+    default: T,
+    name: &str,
+    value: &mut str,
+    complain: &mut dyn fmt::Write,
+) {
+    if option.parse(value) {
+        return;
+    }
+    *option = default;
+    let _ = writeln!(
+        complain,
+        "WARN: Kernel ignored unparsable value of option '{name}': expected {}",
+        fmt::from_fn(T::syntax)
+    );
+}
+
+/// Complains about a word of the kernel command line that names no option,
+/// provided that it looks to have been meant for the kernel. Its name is not
+/// repeated if it is longer than that of any option: only its length is.
+pub(crate) fn complain_unrecognized(
+    name: &str,
+    max_name_len: usize,
+    complain: &mut dyn fmt::Write,
+) {
+    use fmt::Write as _;
+
+    if !name.starts_with("kernel") {
+        return;
+    }
+    if name.len() > max_name_len {
+        let _ = writeln!(
+            complain,
+            "NOTE: Unrecognized kernel option {} characters long (max {max_name_len})",
+            name.len()
+        );
+        return;
+    }
+    // Only printable ASCII comes through as is.
+    let sanitized = fmt::from_fn(|f| {
+        name.bytes().try_for_each(|byte| {
+            f.write_char(if byte.is_ascii_graphic() { byte.into() } else { '.' })
+        })
+    });
+    let _ = writeln!(complain, "WARN: Kernel ignored unrecognized option '{sanitized}'");
 }
 
 #[cfg(test)]
@@ -1682,6 +1805,210 @@ mod tests {
         assert_eq!(TestBootOptions::ARM64_TEST_OPTION_NAME, "test.arm64.option");
         assert_eq!(TestBootOptions::RISCV64_TEST_OPTION_NAME, "test.riscv64.option");
         assert_eq!(TestBootOptions::X86_TEST_OPTION_NAME, "test.x86.option");
+    }
+
+    #[test]
+    fn for_each_option() {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else if cfg!(target_arch = "riscv64") {
+            "riscv64"
+        } else {
+            "x86"
+        };
+        let arch_option = format!("test.{arch}.option=true (default true)");
+
+        let mut options = TestBootOptions::new();
+        options.test_bool = true;
+        options.test_uint32 = 12;
+
+        // Just the options that apply to the current architecture are
+        // visited, in order.
+        let mut visited = Vec::new();
+        options.for_each_option(&mut |name, value, default| {
+            visited.push(format!("{name}={value} (default {default})"));
+        });
+        assert_eq!(
+            visited,
+            [
+                "test.option.auto-or-uint32=auto (default auto)",
+                "test.option.bool=true (default false)",
+                "test.option.enum=value1 (default value1)",
+                "test.option.smallstring=test-default-value (default test-default-value)",
+                "test.option.uint32=0xc (default 0x7b)",
+                "test.option.uint64=0 (default 0)",
+                arch_option.as_str(),
+            ]
+        );
+    }
+
+    /// Returns the name and value of each word of the given command line.
+    fn words(cmdline: &str) -> Vec<[String; 2]> {
+        let mut words = Vec::new();
+        for_each_word(&mut String::from(cmdline), &mut |name, value| {
+            words.push([name.to_owned(), value.to_owned()]);
+        });
+        words
+    }
+
+    #[test]
+    fn for_each_word_splits_on_whitespace() {
+        assert!(words("").is_empty());
+        assert!(words(" \n\r\t\0").is_empty());
+        assert_eq!(words("a=1"), [["a", "1"]]);
+        assert_eq!(
+            words("a=1 b=2\nc=3\rd=4\te=5\0f=6"),
+            [["a", "1"], ["b", "2"], ["c", "3"], ["d", "4"], ["e", "5"], ["f", "6"]]
+        );
+        assert_eq!(words("  a=1 \t\n b=2\0\0"), [["a", "1"], ["b", "2"]]);
+    }
+
+    #[test]
+    fn for_each_word_splits_names_from_values() {
+        // Only the first '=' separates the two, either of which may be empty.
+        assert_eq!(
+            words("a a= a=b a=b=c =b = =="),
+            [["a", ""], ["a", ""], ["a", "b"], ["a", "b=c"], ["", "b"], ["", ""], ["", "="]]
+        );
+    }
+
+    #[test]
+    fn for_each_word_gives_values_in_place() {
+        let mut cmdline = String::from("a=b c  d=e=f");
+        for_each_word(&mut cmdline, &mut |_, value| value.make_ascii_uppercase());
+        assert_eq!(cmdline, "a=B c  d=E=F");
+    }
+
+    /// Returns the options set from the given command line along with the
+    /// complaints made and the command line as it was left.
+    fn set(cmdline: &str) -> (TestBootOptions, String, String) {
+        let mut options = TestBootOptions::new();
+        let mut cmdline = String::from(cmdline);
+        let mut complaints = String::new();
+        options.set(&mut cmdline, &mut complaints);
+        (options, complaints, cmdline)
+    }
+
+    #[test]
+    fn set_sets_options() {
+        let (options, complaints, _) = set("test.option.uint32=0x10 test.option.bool \
+             test.option.enum=default\ttest.option.smallstring=a=b\n\
+             test.option.auto-or-uint32=7\r\0  test.option.uint64=8");
+        assert_eq!(options.test_uint32, 0x10);
+        assert!(options.test_bool);
+        assert_eq!(options.test_enum, TestEnum::Default);
+        // Only the first '=' separates the name from the value.
+        assert_eq!(options.test_smallstring.to_str(), Ok("a=b"));
+        assert_eq!(options.test_auto_or_uint32, AutoOr::Some(7));
+        assert_eq!(options.test_uint64, 8);
+        assert_eq!(complaints, "");
+    }
+
+    #[test]
+    fn set_of_nothing_leaves_defaults() {
+        for cmdline in ["", " ", "\n\t \r\0"] {
+            let (options, complaints, _) = set(cmdline);
+            assert_eq!(options.test_uint32, 123);
+            assert_eq!(options.test_enum, TestEnum::Value1);
+            assert_eq!(complaints, "");
+        }
+    }
+
+    #[test]
+    fn set_later_words_supersede_earlier_ones() {
+        let (options, complaints, _) =
+            set("test.option.uint32=1 test.option.bool test.option.uint32=2");
+        assert_eq!(options.test_uint32, 2);
+        assert!(options.test_bool);
+        assert_eq!(complaints, "");
+
+        // The same goes for separate command lines.
+        let mut options = TestBootOptions::new();
+        let mut complaints = String::new();
+        options.set(&mut String::from("test.option.uint32=1 test.option.bool"), &mut complaints);
+        options.set(&mut String::from("test.option.bool=false"), &mut complaints);
+        assert_eq!(options.test_uint32, 1);
+        assert!(!options.test_bool);
+        assert_eq!(complaints, "");
+    }
+
+    #[test]
+    fn set_resets_unparsable_values_to_defaults() {
+        let (options, complaints, _) = set("test.option.uint32=1 test.option.uint32=one \
+             test.option.enum=default test.option.enum=value2 test.option.uint64");
+        assert_eq!(options.test_uint32, 123);
+        assert_eq!(options.test_enum, TestEnum::Value1);
+        assert_eq!(options.test_uint64, 0);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unparsable value of option 'test.option.uint32': \
+             expected <u32>\n\
+             WARN: Kernel ignored unparsable value of option 'test.option.enum': \
+             expected [default | value1]\n\
+             WARN: Kernel ignored unparsable value of option 'test.option.uint64': \
+             expected <u64>\n"
+        );
+    }
+
+    #[test]
+    fn set_complains_about_unrecognized_kernel_options() {
+        let (options, complaints, _) =
+            set("kernel.nope=1 other.nope kernel.\u{7f}\u{e9} test.option.bool =value");
+        assert!(options.test_bool);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unrecognized option 'kernel.nope'\n\
+             WARN: Kernel ignored unrecognized option 'kernel....'\n"
+        );
+
+        // A name longer than that of any option is not repeated, whether or
+        // not there is a value.
+        let longest = TestBootOptions::TEST_AUTO_OR_UINT32_NAME.len();
+        let fits = format!("kernel.{}", "x".repeat(longest - 7));
+        let (_, complaints, _) = set(&format!("{fits} {fits}y=1 {fits}yz"));
+        assert_eq!(
+            complaints,
+            format!(
+                "WARN: Kernel ignored unrecognized option '{fits}'\n\
+                 NOTE: Unrecognized kernel option {} characters long (max {longest})\n\
+                 NOTE: Unrecognized kernel option {} characters long (max {longest})\n",
+                longest + 1,
+                longest + 2
+            )
+        );
+    }
+
+    #[test]
+    fn set_leaves_command_line_as_is() {
+        let cmdline = "test.option.uint32=0x10  test.option.bool\tkernel.nope=1";
+        let (_, _, after) = set(cmdline);
+        assert_eq!(after, cmdline);
+    }
+
+    #[test]
+    fn set_redacts_values() {
+        let mut options = BootOptions::new();
+        let mut complaints = String::new();
+
+        let mut cmdline = String::from("aslr.disable kernel.entropy-mixin=abc123 kernel.shell");
+        options.set(&mut cmdline, &mut complaints);
+        assert_eq!(cmdline, "aslr.disable kernel.entropy-mixin=xxxxxx kernel.shell");
+        let mut expected = RedactedHex::DEFAULT;
+        assert!(expected.parse(&mut String::from("abc123")));
+        assert_eq!(options.entropy_mixin, expected);
+        assert_eq!(complaints, "");
+
+        // A value that does not parse is left as is, with the option reset
+        // to its default.
+        let mut cmdline = String::from("kernel.entropy-mixin=nothex");
+        options.set(&mut cmdline, &mut complaints);
+        assert_eq!(cmdline, "kernel.entropy-mixin=nothex");
+        assert_eq!(options.entropy_mixin, RedactedHex::DEFAULT);
+        assert_eq!(
+            complaints,
+            "WARN: Kernel ignored unparsable value of option 'kernel.entropy-mixin': \
+             expected <hexadecimal>\n"
+        );
     }
 
     #[cfg(feature = "serde")]

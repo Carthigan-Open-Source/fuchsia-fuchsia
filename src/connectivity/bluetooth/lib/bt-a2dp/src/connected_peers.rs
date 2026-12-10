@@ -4,6 +4,7 @@
 
 use anyhow::{Error, format_err};
 use bt_avdtp as avdtp;
+use core::task::{Context, Poll};
 use detachable_map::{DetachableMap, DetachableWeak};
 use fidl_fuchsia_bluetooth::ChannelParameters;
 use fidl_fuchsia_bluetooth_avrcp as avrcp;
@@ -16,7 +17,6 @@ use fuchsia_inspect_derive::{AttachError, Inspect};
 use fuchsia_sync::Mutex;
 use futures::channel::{mpsc, oneshot};
 use futures::stream::{Stream, StreamExt};
-use futures::task::{Context, Poll};
 use futures::{Future, FutureExt, TryFutureExt};
 use log::{info, warn};
 use std::collections::hash_map::Entry;

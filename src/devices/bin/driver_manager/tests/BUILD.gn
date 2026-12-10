@@ -48,11 +48,32 @@ source_set("driver_runner_test_fixture") {
   ]
   public_deps = [
     "modules:modules.basic",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp_testing",
+    "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp_testing",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+    "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/bin/driver_manager:driver_runner",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//zircon/system/ulib/inspect",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  check_includes = false
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_development_service, //src/devices/bin/driver_manager:driver_runner migrate
@@ -61,8 +82,21 @@ test("driver_runner_test") {
 
   deps = [
     ":driver_runner_test_fixture",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp_testing",
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/inspect/testing/cpp",
+    "//src/devices/bin/driver_manager:driver_runner",
     "//src/devices/bin/driver_manager/driver_development:driver_development_service",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/inspect",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 
@@ -125,7 +159,12 @@ fuchsia_unittest_component("pending-node-manager-test") {
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
 test("all_drivers_element_test") {
   sources = [ "all_drivers_element_test.cc" ]
-  deps = [ ":driver_manager_test_base" ]
+  deps = [
+    ":driver_manager_test_base",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+    "//src/devices/bin/driver_manager:driver_runner",
+    "//third_party/googletest:gtest",
+  ]
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager:driver_runner migrate
@@ -143,6 +182,8 @@ cc_test_executable("bind_manager_test") {
     "multibind_test.cc",
   ]
 
+  public = []
+  public_deps = [ "//src/devices/bin/driver_manager:driver_runner" ]
   deps = [
     ":driver_manager_test_base",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
@@ -163,7 +204,11 @@ cc_test_executable("composite_node_spec_impl_test") {
   testonly = true
   sources = [ "composite_node_spec_impl_test.cc" ]
 
-  deps = [ ":driver_manager_test_base" ]
+  deps = [
+    ":driver_manager_test_base",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
+    "//src/devices/bin/driver_manager:driver_runner",
+  ]
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_manager:driver_runner migrate
@@ -180,8 +225,16 @@ cc_test_executable("node_test") {
     ":driver_manager_test_base",
     ":driver_runner_test_fixture",
     "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+    "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp_testing",
+    "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp_testing",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/driver/component/cpp",
+    "//src/devices/bin/driver_manager:driver_runner",
+    "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
 
@@ -201,6 +254,8 @@ cc_test_executable("dictionary_util_test") {
     "//src/devices/bin/driver_manager:driver_runner",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//third_party/googletest:gtest",
+    "//zircon/system/ulib/zx",
   ]
 }
 
@@ -240,6 +295,8 @@ cc_test_executable("node_shutdown_test") {
   deps = [
     ":driver_manager_test_base",
     "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+    "//src/devices/bin/driver_manager:driver_runner",
   ]
 }
 
@@ -249,13 +306,17 @@ cc_test_executable("shutdown_manager_test") {
   sources = [ "shutdown_manager_test.cc" ]
 
   deps = [
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/async_patterns/testing/cpp",
+    "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/fake-resource/cpp",
     "//src/devices/bin/driver_manager:driver_runner",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//zircon/system/public",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
 }
@@ -294,6 +355,8 @@ test("driver_manager_devfs_test") {
 
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+    "//sdk/lib/async-loop:async-loop-cpp",
+    "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/fdio",
     "//src/devices/bin/driver_manager/devfs",
@@ -302,6 +365,15 @@ test("driver_manager_devfs_test") {
     "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zxtest",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
+
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  check_includes = false
 }
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/devfs:devfs migrate
@@ -317,6 +389,7 @@ test("driver_host_loader_service_test") {
   deps = [
     "//src/devices/bin/driver_manager:driver_host_loader_service",
     "//src/lib/loader_service:loader_service_test_fixture",
+    "//third_party/googletest:gtest",
   ]
 }
 
@@ -329,12 +402,18 @@ fuchsia_unittest_component("driver-host-loader-service-test") {
 
 # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/devices/bin/driver_manager/tests/modules:modules.basic, //src/devices/bin/driver_loader:driver_loader, //src/devices/bin/driver_manager:driver_runner migrate
 test("driver_host_runner_test") {
+  # Includes transitive HLCPP headers without being in hlcpp_visibility.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   sources = [ "driver_host_runner_test.cc" ]
   deps = [
     ":driver_runner_test_fixture",
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp_testing",
+    "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//src/devices/bin/driver_loader",
+    "//src/devices/bin/driver_manager:driver_runner",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
   ]
@@ -358,6 +437,7 @@ test("composite_node_spec_manager_test") {
     "//src/devices/bin/driver_manager:driver_runner",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/zircon-internal",
   ]
 }
@@ -375,6 +455,8 @@ test("bootup_tracker_test") {
     "bootup_tracker_test.cc",
   ]
 
+  public = []
+  public_deps = [ "//src/devices/bin/driver_manager:driver_runner" ]
   deps = [
     ":driver_manager_test_base",
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",

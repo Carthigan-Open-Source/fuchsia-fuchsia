@@ -94,7 +94,7 @@ _METRICS_TEST_PARAMS = [
     param(
         "cpu",
         processor=cpu_metrics.CpuMetricsProcessor(aggregates_only=False),
-        model_file="cpu_metric.json",
+        fxt_file="cpu_metric.fxt",
         expected_results=[
             TCR(label="CpuLoad", unit=U.percent, values=[43, 20]),
         ],
@@ -102,9 +102,8 @@ _METRICS_TEST_PARAMS = [
     param(
         "cpu_aggregates",
         processor=cpu_metrics.CpuMetricsProcessor(aggregates_only=True),
-        model_file="cpu_metric.json",
+        fxt_file="cpu_metric.fxt",
         expected_results=trace_utils.standard_metrics_set(
-            # ts in the json is in microseconds, durations is in ns.
             [43, 20],
             "Cpu",
             U.percent,
@@ -117,49 +116,20 @@ _METRICS_TEST_PARAMS = [
 class MetricProcessorsTest(unittest.TestCase):
     """Tests for the various MetricProcessors."""
 
-    def _load_model(self, model_file_name: str) -> trace_model.Model:
-        return trace_importing.create_model_from_file_path(
-            test_utils.runtime_dep_path(model_file_name)
-        )
-
     def _load_fxt_model(self, fxt_file: str) -> trace_model.Model:
         return trace_importing.create_model_from_trace_file_path(
             test_utils.runtime_dep_path(fxt_file),
         )
 
     @parameterized.expand(_METRICS_TEST_PARAMS)
-    def test_processor(
-        self,
-        _: str,
-        processor: trace_metrics.MetricsProcessor,
-        model_file: str,
-        expected_results: list[TCR],
-    ) -> None:
-        """Tests a processor's outputs with a given input model loaded from a json file"""
-        model = self._load_model(model_file)
-        actual_results = list(processor.process_metrics(model))
-
-        docs = processor.describe(actual_results)
-        self.assertEqual(
-            docs.get("classname", ""), processor.__class__.__name__
-        )
-        self.assertNotEqual(docs["doc"], "")
-        self.assertNotEqual(docs["code_path"], "")
-
-        # Improves assertEqual output when comparing lists.
-        self.maxDiff = 10000
-        self.assertEqual(actual_results, expected_results)
-
-    @parameterized.expand(_METRICS_TEST_PARAMS)
     def test_processor_fxt(
         self,
         _: str,
         processor: trace_metrics.MetricsProcessor,
-        model_file: str,
+        fxt_file: str,
         expected_results: list[TCR],
     ) -> None:
         """Tests a processor's outputs with a given input model loaded from an FXT file"""
-        fxt_file = model_file.replace(".json", ".fxt")
         model = self._load_fxt_model(fxt_file)
         actual_results = list(processor.process_metrics(model))
 

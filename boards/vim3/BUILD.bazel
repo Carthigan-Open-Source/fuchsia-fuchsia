@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@fuchsia_build_info//:args.bzl", "build_info_version", "compilation_mode", "use_vim3_dml")
+load("@fuchsia_build_info//:args.bzl", "build_info_version", "compilation_mode")
 load(
     "@rules_fuchsia//fuchsia:assembly.bzl",
     "fuchsia_board_configuration",
@@ -23,6 +23,7 @@ package(
     default_visibility = ["//visibility:public"],
 )
 
+# TODO(https://fxbug.dev/532275818): Rename once downstream consumers are updated.
 fuchsia_prebuilt_board_input_bundle(
     name = "devicetree_board_driver",
     files = "@gn_targets//boards/vim3:devicetree_board_driver",
@@ -49,7 +50,7 @@ fuchsia_board_input_bundle(
         "//src/devices/i2c/drivers/aml-i2c",
         "//src/devices/usb/drivers/aml-usb-phy",
         "//src/devices/usb/drivers/dwc2",
-    ] + ([] if use_vim3_dml else ["//src/devices/board/drivers/vim3-devicetree"]),
+    ],
     version = build_info_version,
 )
 
@@ -119,7 +120,6 @@ fuchsia_board_configuration(
     ],
     board_input_bundles = _COMMON_BOARD_INPUT_BUNDLES,
     board_name = "vim3",
-    devicetree = None if use_vim3_dml else "@gn_targets//src/devices/board/drivers/vim3-devicetree:vim3-dtb",
     filesystems = COMMON_FILESYSTEMS,
     kernel = {
         "contiguous_physical_pages": True,
@@ -142,7 +142,6 @@ fuchsia_board_configuration(
     ],
     board_input_bundles = _COMMON_BOARD_INPUT_BUNDLES,
     board_name = "vim3",
-    devicetree = None if use_vim3_dml else "@gn_targets//src/devices/board/drivers/vim3-devicetree:vim3-dtb",
     filesystems = COMMON_FILESYSTEMS,
     kernel = {
         "contiguous_physical_pages": True,
@@ -170,7 +169,6 @@ fuchsia_board_configuration(
     ],
     board_input_bundles = _COMMON_BOARD_INPUT_BUNDLES,
     board_name = "vim3",
-    devicetree = None if use_vim3_dml else "@gn_targets//src/devices/board/drivers/vim3-devicetree:vim3-dtb",
     filesystems = COMMON_FILESYSTEMS,
     kernel = {
         "contiguous_physical_pages": True,

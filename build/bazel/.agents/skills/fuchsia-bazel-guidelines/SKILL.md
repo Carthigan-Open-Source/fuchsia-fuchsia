@@ -18,12 +18,6 @@ generated `third_party/` directories). These conventions distill the [Fuchsia
 Bazel style guide][bazel-style] ([common][bazel-common], [BUILD.bazel
 files][bazel-build], and [tests and test suites][bazel-tests]).
 
-> [!IMPORTANT]
-> **`vendor/google/` new-files-only scope (temporary):** For files under
-> `vendor/google/`, apply these guidelines only to **new** `BUILD.bazel` and
-> `*.bzl` files. Do **not** flag or enforce these conventions when editing
-> pre-existing `vendor/google/` files.
-
 - When authoring or reviewing `.bzl` files, also apply
   [fuchsia-bzl-file-guidelines](/build/bazel/.agents/skills/fuchsia-bzl-file-guidelines/SKILL.md),
   and apply
@@ -146,6 +140,20 @@ files][bazel-build], and [tests and test suites][bazel-tests]).
     `py_binary()` targets that previously ran mypy in GN, add `#
     @bazel2gn:raw_attribute:enable_mypy = true` to avoid dropping type checking
     in both builds ([Python mypy][bazel2gn-mypy]).
+  - **Missing imports:** Until https://fxbug.dev/584035303 is fixed,
+    `//:pyproject.toml` sets `ignore-missing-imports = ["*"]`, so a passing
+    build doesn't prove that imports resolve. Depend on the target that provides
+    each imported module, and set `imports` where needed (such as `imports =
+    [".."]` for package roots, or `imports = ["."]` for bare sibling imports).
+    Never set `imports` on `bazel2gn`-synced `py_binary()` targets
+    (`pyrefly_aspect` already searches their `main` directory); for exported
+    `py_library()` targets in flat directories, use package-qualified imports
+    (`from <pkg> import ...`) instead of `imports = ["."]` so their directory
+    doesn't leak onto `sys.path`. To check, comment out that `pyproject.toml`
+    line locally (don't commit it) and run `fx bazel build --config=host
+    <target>`. Leave imports that can't resolve in Bazel (for example, locally
+    generated modules) as they are: Pyrefly rejects unused `# pyrefly:
+    ignore[missing-import]` comments while the wildcard is set.
 - **Platform and CPU constraints (`target_compatible_with`):** See [BUILD.bazel
   files][bazel-target-compat] for full details:
   - **Host targets:** Host tools, host tests, and host-only libraries must set
@@ -208,8 +216,7 @@ hand-maintained `test_suite()` rollups:
 
 When reviewing changes against these guidelines, distinguish **`blocking`**
 defects (Gerrit Checks `WARNING`) from **`suggestion`** / hygiene notes (Gerrit
-Checks `INFO`), respecting the temporary `vendor/google/` new-files-only scope
-and documented SHAC exemptions:
+Checks `INFO`), respecting documented SHAC exemptions:
 
 - **`blocking` (Gerrit Checks `WARNING`):**
   - SHAC-enforced errors (for non-exempt platform files): missing
@@ -272,9 +279,10 @@ fx build
 - [ ] No `@fuchsia_sdk//`, `@internal_sdk//`, `@rules_fuchsia//`, or `fuchsia_*`
   definitions in platform packages.
 - [ ] Platform C/C++ and Rust targets use `fx_cc_*` and `rustc_*` wrappers;
-  Python targets declare direct imports in `deps`, omit `tags = ["no-pyrefly"]`
-  on non-exempt new targets, and document temporary migration opt-outs with a
-  tracking bug.
+  Python targets declare direct imports in `deps` (setting `imports` where
+  needed, but not on `bazel2gn`-synced `py_binary()` or exported flat-dir
+  `py_library()`), omit `tags = ["no-pyrefly"]` on non-exempt new targets, and
+  document temporary migration opt-outs with a tracking bug.
 - [ ] Host tools and host-only libraries use `HOST_OS_CONSTRAINTS` (not
   `HOST_CONSTRAINTS` or `@platforms//os:linux`), and `target_compatible_with`
   does not accidentally narrow multi-platform libraries.

@@ -17,9 +17,9 @@ source_set("service") {
     "service.h",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
     "//sdk/lib/fdio",
     "//sdk/lib/fit",
-    "//sdk/lib/syslog/cpp",
     "//src/lib/fxl",
     "//zircon/system/ulib/zx",
   ]
@@ -28,6 +28,8 @@ source_set("service") {
     "//sdk/fidl/fuchsia.vsock:fuchsia.vsock_cpp",
     "//sdk/lib/async",
     "//sdk/lib/component/incoming/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/syslog/cpp",
   ]
 }
 
@@ -36,13 +38,16 @@ source_set("data_dir") {
     "data_dir.cc",
     "data_dir.h",
   ]
+  public_deps = [
+    "//src/storage/lib/vfs/cpp",
+    "//zircon/system/ulib/fbl",
+  ]
   deps = [
     "//sdk/lib/syslog/cpp",
     "//src/lib/files",
-    "//src/storage/lib/vfs/cpp",
+    "//src/zircon/lib/zircon",
     "//third_party/openssh-portable:libssh",
     "//third_party/openssh-portable:sk",
-    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
   configs += [ "//third_party/openssh-portable:fuchsia" ]
@@ -56,6 +61,7 @@ executable("bin") {
     ":service",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/storage/lib/vfs/cpp",
   ]
@@ -102,6 +108,7 @@ cc_test_executable("test") {
   deps = [
     ":service",
     "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+    "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp_testing",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/sys/cpp",
@@ -110,6 +117,8 @@ cc_test_executable("test") {
     "//src/developer/sshd-host:sshd_constants",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
   ]
 }

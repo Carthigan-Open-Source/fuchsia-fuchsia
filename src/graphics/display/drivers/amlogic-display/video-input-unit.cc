@@ -264,7 +264,7 @@ void VideoInputUnit::SetColorCorrection(uint32_t rdma_table_idx,
              coef00_01, coef02_10, coef11_12, coef20_21, coef22);
 }
 
-void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageInfo& image_info,
+bool VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageInfo& image_info,
                                  const display::Mode& display_mode,
                                  const display::ColorConversion& color_conversion,
                                  display::DriverConfigStamp config_stamp) {
@@ -276,7 +276,7 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
   const int next_table_idx = rdma_->TryReserveNextRdmaTableIndex();
   if (next_table_idx < 0) {
     fdf::error("No table available!");
-    return;
+    return false;
   }
 
   fdf::trace("Table index {} used", next_table_idx);
@@ -319,7 +319,7 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
       // ImportImage() / CheckConfiguration().
       ZX_ASSERT_MSG(false, "Unsupported image format %u",
                     static_cast<uint32_t>(image_info.pixel_format.pixel_format));
-      return;
+      return false;
   }
 
   rdma_->SetRdmaTableValue(next_table_idx, IDX_BLK0_CFG_W0, cfg_w0.reg_value());
@@ -437,6 +437,7 @@ void VideoInputUnit::FlipOnVsync(const display::DriverLayer& layer, const ImageI
   }
 
   rdma_->ExecRdmaTable(next_table_idx, config_stamp, image_info.is_afbc);
+  return true;
 }
 
 void VideoInputUnit::ConfigOsdLayers(PixelGridSize2D layer_image_size,

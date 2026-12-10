@@ -14,7 +14,7 @@ import (
 // defaultBazelSelectCondition is the default match-the-rest select condition.
 const defaultBazelSelectCondition = "//conditions:default"
 
-const variantFeaturesPkgPrefix = "//build/bazel/config/variant_features/"
+const variantFeaturesTargetPrefix = "//build/bazel/config/variant_features:"
 
 // bazelSelectConditionToGN maps from Bazel select conditions (the keys of the
 // dictionaries to select calls) to GN condition expressions (the condition to
@@ -56,6 +56,11 @@ func buildBazelSelectConditions() map[string]string {
 		set(pkg+":false", falseExpr)
 	}
 
+	registerVariantFeature := func(feature, trueExpr, falseExpr string) {
+		set(variantFeaturesTargetPrefix+feature+"_true", trueExpr)
+		set(variantFeaturesTargetPrefix+feature+"_false", falseExpr)
+	}
+
 	// Pure tag-based features in //build/bazel/config/variant_features/ (keep in
 	// sync with //build/bazel/config/bazel_args.gni).
 	for _, feature := range []string{
@@ -71,8 +76,7 @@ func buildBazelSelectConditions() map[string]string {
 		"tsan",
 		"ubsan",
 	} {
-		registerBoolPkg(
-			variantFeaturesPkgPrefix+feature,
+		registerVariantFeature(
 			feature,
 			gnHasVariantTag(feature),
 			gnLacksVariantTag(feature),
@@ -81,8 +85,7 @@ func buildBazelSelectConditions() map[string]string {
 
 	// GN's hwasan variants also set `"asan"` in `toolchain_variant.tags`, so the
 	// Bazel `asan` feature is enabled only when `"hwasan"` is absent.
-	registerBoolPkg(
-		variantFeaturesPkgPrefix+"asan",
+	registerVariantFeature(
 		"asan",
 		gnHasVariantTag("asan")+" && "+gnLacksVariantTag("hwasan"),
 		gnLacksVariantTag("asan")+" || "+gnHasVariantTag("hwasan"),
@@ -99,8 +102,7 @@ func buildBazelSelectConditions() map[string]string {
 		{feature: "profile-use-rust", cfg: "//build/config/profile:profile-use-rust"},
 		{feature: "thinlto", cfg: "//build/config/lto:thinlto"},
 	} {
-		registerBoolPkg(
-			variantFeaturesPkgPrefix+entry.feature,
+		registerVariantFeature(
 			entry.feature,
 			gnHasVariantConfig(entry.cfg),
 			gnLacksVariantConfig(entry.cfg),
@@ -109,20 +111,17 @@ func buildBazelSelectConditions() map[string]string {
 
 	// Disambiguated coverage and profile features in
 	// //build/bazel/config/variant_features/.
-	registerBoolPkg(
-		variantFeaturesPkgPrefix+"coverage",
+	registerVariantFeature(
 		"coverage",
 		gnHasVariantTag("coverage_clang")+" && "+gnLacksVariantConfig("//build/config/profile:coverage-cts"),
 		gnLacksVariantTag("coverage_clang")+" || "+gnHasVariantConfig("//build/config/profile:coverage-cts"),
 	)
-	registerBoolPkg(
-		variantFeaturesPkgPrefix+"coverage-rust",
+	registerVariantFeature(
 		"coverage-rust",
 		gnHasVariantTag("coverage_rust")+" && "+gnLacksVariantTag("coverage_clang"),
 		gnLacksVariantTag("coverage_rust")+" || "+gnHasVariantTag("coverage_clang"),
 	)
-	registerBoolPkg(
-		variantFeaturesPkgPrefix+"profile-rust",
+	registerVariantFeature(
 		"profile-rust",
 		gnHasVariantConfig("//build/config/profile:profile-rust")+" && "+gnLacksVariantConfig("//build/config/profile"),
 		gnLacksVariantConfig("//build/config/profile:profile-rust")+" || "+gnHasVariantConfig("//build/config/profile"),

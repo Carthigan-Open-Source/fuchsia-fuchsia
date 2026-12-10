@@ -40,6 +40,9 @@ fx_cc_source_library_zx(
         "//src/devices/bind/fuchsia:fuchsia_cpp",
         "//src/devices/lib/driver:driver_runtime",
         "//src/storage/lib/block_server:block_server_cc",
+        # On Fuchsia, //zircon/system/public would shadow the sysroot's
+        # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/sync:sync-cpp",

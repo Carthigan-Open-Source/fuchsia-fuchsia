@@ -75,8 +75,10 @@ void BeforeCtors(zx::channel deferred, zx_startup_arguments_t args) {
 // It's in a separate function so that main's direct caller will always be just
 // __libc_start_main, but other calls won't be under the umbrella of the
 // no_sanitizer attribute that is necessary to call main.
-zx_startup_arguments_t PreMain(void* hook, zx_handle_t svc_server_end) {
+zx_startup_arguments_t PreMain(void* hook, zx_handle_t svc_server_end,
+                               zx_handle_t ldsvc_client_end) {
   zx::channel deferred_svc{svc_server_end};
+  zx::channel ldsvc_client{ldsvc_client_end};
 
   // Now finish core libc initialization.
   zx_startup_arguments_t args = _zx_startup_get_arguments(hook);
@@ -104,6 +106,9 @@ zx_startup_arguments_t PreMain(void* hook, zx_handle_t svc_server_end) {
 
   // Do any final initialization that's contingent on the bootstrap protocol.
   _zx_startup_preinit(hook);
+
+  // TODO(https://fxbug.dev/338239708): plumb for dlopen to find
+  ldsvc_client.reset();
 
   // Finally run user constructors and then main.
   StartupCtors();
@@ -144,9 +149,10 @@ void SetStartHandles(zx::process process_self, zx::vmar allocation_vmar) {
 // includes the attribute saying that the actual signature of the callee need
 // not exactly match the type used here, since any of the three signatures is
 // equally valid in the user's definition.
-void __libc_start_main(  //
-    void* hook, zx_handle_t svc_server_end, MainFunction* main) {
-  zx_startup_arguments_t args = PreMain(hook, svc_server_end);
+void __libc_start_main(void* hook,  //
+                       zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end,
+                       MainFunction* main) {
+  zx_startup_arguments_t args = PreMain(hook, svc_server_end, ldsvc_client_end);
   exit((*main)(args.argc, args.argv, __environ));
 }
 

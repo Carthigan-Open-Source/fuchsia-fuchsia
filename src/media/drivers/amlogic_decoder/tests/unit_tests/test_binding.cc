@@ -154,6 +154,8 @@ struct IncomingNamespace {
   component::OutgoingDirectory outgoing_clk_dos{async_get_default_dispatcher()};
   fake_registers::FakeRegisters fake_hiu_regs{async_get_default_dispatcher()};
   component::OutgoingDirectory outgoing_hiu_regs{async_get_default_dispatcher()};
+  fake_registers::FakeRegisters fake_ao_rti_regs{async_get_default_dispatcher()};
+  component::OutgoingDirectory outgoing_ao_rti_regs{async_get_default_dispatcher()};
 };
 
 constexpr uint32_t kBufferLifetimeOrdinal = 1;
@@ -221,11 +223,11 @@ class BindingTest : public testing::Test {
     config.use_fake_irq = true;
 
     config.device_info = {
-        .mmio_count = 6,
+        .mmio_count = 5,
         .irq_count = 4,
     };
     for (uint32_t i = 0; i < config.device_info->mmio_count; i++) {
-      // Large enough for any memory range, including AOBUS and CBUS.
+      // Large enough for any memory range, including CBUS and DOS.
       constexpr uint64_t kMmioSize = 0x100000;
       constexpr uint32_t kDosbusMmioIndex = 3;
       zx::vmo vmo;
@@ -330,6 +332,24 @@ class BindingTest : public testing::Test {
                           std::move(outgoing_endpoints.client), "vdec-hiu");
   }
 
+  void InitAoRtiRegs() {
+    auto outgoing_endpoints = fidl::Endpoints<fuchsia_io::Directory>::Create();
+    incoming_.SyncCall(
+        [server = std::move(outgoing_endpoints.server)](IncomingNamespace* infra) mutable {
+          infra->fake_ao_rti_regs.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                    aml_registers::VDEC_AO_RTI_SM1_MASK);
+          infra->fake_ao_rti_regs.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                                    aml_registers::VDEC_AO_RTI_SM1_MASK);
+          ASSERT_EQ(ZX_OK, infra->outgoing_ao_rti_regs
+                               .AddService<fuchsia_hardware_registers::Service>(
+                                   infra->fake_ao_rti_regs.GetInstanceHandler())
+                               .status_value());
+          ASSERT_EQ(ZX_OK, infra->outgoing_ao_rti_regs.Serve(std::move(server)).status_value());
+        });
+    root_->AddFidlService(fuchsia_hardware_registers::Service::Name,
+                          std::move(outgoing_endpoints.client), "vdec-ao-rti");
+  }
+
   void InitFirmware() {
     struct PackageEntryHeader {
       char name[32];
@@ -407,6 +427,7 @@ class BindingTest : public testing::Test {
     InitGclkVdec();
     InitClkDos();
     InitHiuRegs();
+    InitAoRtiRegs();
     InitFirmware();
     auto device = std::make_unique<DeviceCtx>(&driver_ctx_, root_.get());
     amlogic_decoder::AmlogicVideo* video = device->video();
@@ -634,13 +655,16 @@ TEST_F(BindingTest, HevcPowerOnWriteErrorRollsBackClocksAndRef) {
 
   constexpr uint32_t kMpeg1NonOwnedBits = ~aml_registers::VDEC_GCLK_MPEG1_MASK;
   incoming_.SyncCall([=](IncomingNamespace* infra) {
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                  0xffffffffu);
     infra->fake_hiu_regs.SetRegister<uint32_t>(HhiGclkMpeg1::Get().addr(), kMpeg1NonOwnedBits);
     infra->fake_hiu_regs.SetMask<uint32_t>(aml_registers::HHI_HEVC_CLK_CNTL_OFFSET, 0);
   });
 
   EXPECT_EQ(ZX_ERR_INVALID_ARGS, video->hevc_core()->IncrementPowerRef());
-  EXPECT_NE(0u, AoRtiGenPwrSleep0::Get().ReadFrom(video->mmio()->aobus).reg_value());
   incoming_.SyncCall([=](IncomingNamespace* infra) {
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
     EXPECT_FALSE(infra->fake_clk_dos.enabled());
     EXPECT_EQ(kMpeg1NonOwnedBits,
               infra->fake_hiu_regs.GetRegister<uint32_t>(HhiGclkMpeg1::Get().addr()));
@@ -650,6 +674,112 @@ TEST_F(BindingTest, HevcPowerOnWriteErrorRollsBackClocksAndRef) {
 
   EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
   incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_TRUE(infra->fake_clk_dos.enabled()); });
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, AoRtiVdec1AndHevcPowerViaRegistersIo) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                  0xffffffffu);
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                                  0xffffffffu);
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+  });
+
+  EXPECT_EQ(ZX_OK, video->vdec1_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(~aml_registers::VDEC_AO_RTI_SM1_MASK, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                                                        aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_VDEC1_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_VDEC1_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+  });
+
+  EXPECT_EQ(ZX_OK, video->vdec1_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+  });
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOnSleepWriteErrorRollsBack) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  // Failure clearing sleep bit rolls back UngateClocks.
+  incoming_.SyncCall(
+      [](IncomingNamespace* infra) { infra->fake_ao_rti_regs.InjectNextWriteError(ZX_ERR_IO); });
+  EXPECT_EQ(ZX_ERR_IO, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_FALSE(infra->fake_clk_dos.enabled()); });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOnIsoWriteErrorRollsBack) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  // Failure clearing iso bit rolls back DosMemPdHevc, HEVC clock, sleep bit, and UngateClocks.
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                  0xffffffffu);
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                                  0xffffffffu);
+    infra->fake_ao_rti_regs.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET, 0);
+  });
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, video->hevc_core()->IncrementPowerRef());
+  EXPECT_EQ(0xffffffffu, DosMemPdHevc::Get().ReadFrom(video->mmio()->dosbus).reg_value());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+    EXPECT_EQ(HhiHevcClkCntl::Get()
+                  .FromValue(0)
+                  .set_vdec_en(false)
+                  .set_vdec_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+                  .set_front_enable(false)
+                  .set_front_sel(HhiHevcClkCntl::kG12xFclkDiv5)
+                  .reg_value(),
+              infra->fake_hiu_regs.GetRegister<uint32_t>(HhiHevcClkCntl::Get().addr()) &
+                  aml_registers::VDEC_HEVC_CLK_CNTL_MASK);
+    EXPECT_FALSE(infra->fake_clk_dos.enabled());
+    infra->fake_ao_rti_regs.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                              aml_registers::VDEC_AO_RTI_SM1_MASK);
+  });
+
+  EXPECT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
   EXPECT_EQ(ZX_OK, video->hevc_core()->DecrementPowerRef());
 
   RemoveDevice(device);
@@ -667,6 +797,64 @@ TEST_F(BindingTest, HevcPowerOffWriteErrorStillGatesClocks) {
 
   EXPECT_EQ(ZX_ERR_IO, video->hevc_core()->DecrementPowerRef());
   incoming_.SyncCall([](IncomingNamespace* infra) { EXPECT_FALSE(infra->fake_clk_dos.enabled()); });
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOffIsoWriteErrorStillGatesClocks) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                  0xffffffffu);
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                                  0xffffffffu);
+  });
+  ASSERT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_TRUE(infra->fake_clk_dos.enabled());
+    infra->fake_ao_rti_regs.InjectNextWriteError(ZX_ERR_IO);
+  });
+
+  EXPECT_EQ(ZX_ERR_IO, video->hevc_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_FALSE(infra->fake_clk_dos.enabled());
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+  });
+
+  RemoveDevice(device);
+}
+
+TEST_F(BindingTest, HevcPowerOffSleepWriteErrorStillGatesClocks) {
+  auto* device = Init();
+  amlogic_decoder::AmlogicVideo* video = device->video();
+
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+                                                  0xffffffffu);
+    infra->fake_ao_rti_regs.SetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+                                                  0xffffffffu);
+  });
+  ASSERT_EQ(ZX_OK, video->hevc_core()->IncrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_TRUE(infra->fake_clk_dos.enabled());
+    infra->fake_ao_rti_regs.SetMask<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET, 0);
+  });
+
+  EXPECT_EQ(ZX_ERR_INVALID_ARGS, video->hevc_core()->DecrementPowerRef());
+  incoming_.SyncCall([](IncomingNamespace* infra) {
+    EXPECT_FALSE(infra->fake_clk_dos.enabled());
+    EXPECT_EQ(0xffffffffu, infra->fake_ao_rti_regs.GetRegister<uint32_t>(
+                               aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET));
+    EXPECT_EQ(
+        ~aml_registers::VDEC_AO_RTI_HEVC_SM1_MASK,
+        infra->fake_ao_rti_regs.GetRegister<uint32_t>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET));
+  });
 
   RemoveDevice(device);
 }

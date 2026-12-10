@@ -10,8 +10,9 @@
 
 namespace debug_agent {
 
-MockDebugAgentHarness::MockDebugAgentHarness(std::unique_ptr<MockSystemInterface> system_interface)
-    : system_interface_(system_interface.get()), agent_(std::move(system_interface)) {
+MockDebugAgentHarness::MockDebugAgentHarness(std::unique_ptr<MockSystemInterface> system_interface,
+                                             DebugAgentOptions options)
+    : system_interface_(system_interface.get()), agent_(std::move(system_interface), options) {
   auto stream_backend = std::make_unique<MockStreamBackend>();
   stream_backend_ = stream_backend.get();
   agent_.TakeAndConnectRemoteAPIStream(std::move(stream_backend));

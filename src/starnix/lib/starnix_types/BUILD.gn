@@ -53,8 +53,7 @@ rustc_library("starnix_types") {
   lint_config = "//src/starnix/build:kernel_library_config"
   visibility = [
     ":*",
-    "//src/starnix/kernel/core/*",
-    "//src/starnix/kernel/runner:*",
+    "//src/starnix/kernel/*",
     "//src/starnix/lib/*",
     "//src/starnix/modules/*",
     "//vendor/google/*",

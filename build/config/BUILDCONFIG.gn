@@ -167,6 +167,7 @@ _kasan_variant = {
 
 # When fuzzing with ASan, we configure it to be ClusterFuzz-friendly
 # (https://google.github.io/clusterfuzz).
+# LINT.IfChange(asan_fuzzer_default_options)
 _asan_fuzzer_toolchain_args = {
   forward_variables_from(_asan_variant.toolchain_args, "*")
   asan_default_options = string_join(
@@ -190,6 +191,8 @@ _asan_fuzzer_toolchain_args = {
             "symbolize=0",
           ])
 }
+
+# LINT.ThenChange(//build/config/sanitizers/sanitizer_default_options.bzl:asan_fuzzer_default_options)
 
 # This is the basic hwasan variant. Other configs can use this for mixing
 # other variants (like hwasan-ubsan).
@@ -222,7 +225,7 @@ _hwasan_variant = {
 # LINT.IfChange(fuzzer_remove_common_configs)
 _fuzzer_remove_common_configs = [ "//build/config:icf" ]
 
-# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:variant_removed_common_configs)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:fuzzer_removed_common_configs)
 
 # Disable warnings about symbols that will be provided by compiler runtimes.
 _fuzzer_remove_shared_configs = [ "//build/config:symbol_no_undefined" ]
@@ -242,7 +245,7 @@ _fuzzer_remove_shared_configs = [ "//build/config:symbol_no_undefined" ]
 # LINT.IfChange(ubsan)
 _ubsan_remove_common_configs = [ "//build/config:no_rtti" ]
 
-# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:variant_removed_common_configs)
+# LINT.ThenChange(//build/bazel/scripts/bazel_build_flags.py:ubsan_removed_common_configs)
 
 declare_args() {
   # List of variants that will form the basis for variant toolchains.
@@ -1923,7 +1926,10 @@ foreach(_target_type, _built_in_target_types_with_internal_wrapper) {
         # On-demand prebuilt targets (`cipd_prebuilt()`) declare their source
         # `//prebuilt/...` paths in `cipd_prebuilts` metadata rather than Ninja
         # `inputs` (since those files may not exist prior to the fetch action).
-        if (defined(_metadata.cipd_prebuilts)) {
+        # Skip legacy source-tree `README.fuchsia` lookup when the target
+        # declares explicit `applicable_licenses` (such as a `license()` backed
+        # by a staged `cipd_prebuilt("license_text")` target).
+        if (defined(_metadata.cipd_prebuilts) && _applicable_licenses == []) {
           foreach(cipd_entry, _metadata.cipd_prebuilts) {
             foreach(cipd_path, cipd_entry.paths) {
               _resources += [ "//${cipd_path}" ]

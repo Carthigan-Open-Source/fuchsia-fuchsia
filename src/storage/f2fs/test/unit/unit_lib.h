@@ -140,9 +140,9 @@ class FileTester {
   static void RenameChild(fbl::RefPtr<Dir> &old_vnode, fbl::RefPtr<Dir> &new_vnode,
                           std::string_view oldname, std::string_view newname);
   static void CreateChildren(F2fs *fs, std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes,
-                             std::vector<uint32_t> &inos, fbl::RefPtr<Dir> &parent,
-                             std::string name, size_t inode_cnt);
-  static void DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, fbl::RefPtr<Dir> &parent,
+                             std::vector<uint32_t> &inos, Dir &parent, std::string name,
+                             size_t inode_cnt);
+  static void DeleteChildren(std::vector<fbl::RefPtr<VnodeF2fs>> &vnodes, Dir &parent,
                              size_t inode_cnt);
 
   static void VnodeWithoutParent(F2fs *fs, umode_t mode, fbl::RefPtr<VnodeF2fs> &vnode);
@@ -191,11 +191,11 @@ class MapTester {
   static void RemoveAllNatEntries(NodeManager &manager) __TA_EXCLUDES(manager.nat_tree_lock_);
   static nid_t ScanFreeNidList(NodeManager &manager) __TA_EXCLUDES(manager.free_nid_tree_lock_);
   static void GetCachedNatEntryBlockAddress(NodeManager &manager, nid_t nid, block_t &out)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static void SetCachedNatEntryBlockAddress(NodeManager &manager, nid_t nid, block_t address)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static void SetCachedNatEntryCheckpointed(NodeManager &manager, nid_t nid)
-      __TA_EXCLUDES(manager.free_nid_tree_lock_);
+      __TA_EXCLUDES(manager.nat_tree_lock_);
   static nid_t GetNextFreeNidInList(NodeManager &manager)
       __TA_EXCLUDES(manager.free_nid_tree_lock_) {
     std::lock_guard nat_lock(manager.free_nid_tree_lock_);

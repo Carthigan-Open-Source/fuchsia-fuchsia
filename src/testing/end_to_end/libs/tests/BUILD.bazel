@@ -7,7 +7,6 @@ load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
 package(default_applicable_licenses = ["//:license"])
 
-# LINT.IfChange(e2e_libs_tests)
 host_py_test(
     name = "errors_test",
     srcs = ["errors_test.py"],
@@ -52,4 +51,3 @@ host_py_test(
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//src/testing/end_to_end/libs"],
 )
-# LINT.ThenChange(BUILD.gn:e2e_libs_tests)

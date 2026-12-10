@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -56,4 +58,33 @@ fx_cc_library(
         ],
         "//conditions:default": [],
     }),
+)
+
+fx_cc_test_binary(
+    name = "inspect_unittests",
+    srcs = [
+        "inspect_data_tests.cc",
+        "inspect_tree_tests.cc",
+        "operation_tracker/operation_tracker_fuchsia_tests.cc",
+    ],
+    gn_output_name = "fs-inspect-unittests",
+    # Uses unguarded Zircon/FIDL headers and depends on Fuchsia-only targets.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":inspect",
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+        "//sdk/lib/inspect/testing/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/storage/lib/block_client/cpp:fake_device",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "vfs-inspect-tests",
+    unit_tests = [":inspect_unittests"],
 )

@@ -918,7 +918,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_emit_left() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -939,7 +939,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_other_emit() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -962,7 +962,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_replace_left() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -987,7 +987,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_replace_right() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -1012,7 +1012,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_left_less_than_right() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -1030,7 +1030,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_left_equals_right() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let item = Item::new(TestKey(1..1), 1);
         skip_lists[0].insert(item.clone()).expect("insert error");
         skip_lists[1].insert(item.clone()).expect("insert error");
@@ -1050,7 +1050,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_keep() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -1083,7 +1083,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_10_layers() {
-        let skip_lists: Vec<_> = (0..10).map(|_| SkipListLayer::new(100)).collect();
+        let skip_lists: Vec<_> = (0..10).map(|_| SkipListLayer::new()).collect();
         let mut rng = rand::rng();
         for i in 0..100 {
             skip_lists[rng.random_range(0..10) as usize]
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_uses_cmp_lower_bound() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..10), 1), Item::new(TestKey(2..3), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -1129,7 +1129,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into_emit_left() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items =
             [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2), Item::new(TestKey(3..3), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -1152,7 +1152,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into_emit_last_after_replacing() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_list.insert(items[0].clone()).expect("insert error");
 
@@ -1183,7 +1183,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into_emit_left_after_replacing() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(3..3), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
 
@@ -1215,7 +1215,7 @@ mod tests {
     // This tests emitting in both branches of merge_into, and most of the discard paths.
     #[fuchsia::test]
     async fn test_merge_into_emit_other_and_discard() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items =
             [Item::new(TestKey(1..1), 1), Item::new(TestKey(3..3), 3), Item::new(TestKey(5..5), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -1256,7 +1256,7 @@ mod tests {
     // discard path) in the top branch in merge_into.
     #[fuchsia::test]
     async fn test_merge_into_replace_and_discard() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(3..3), 3)];
         skip_list.insert(items[0].clone()).expect("insert error");
 
@@ -1280,7 +1280,7 @@ mod tests {
     // bottom branch of merge_into.
     #[fuchsia::test]
     async fn test_merge_into_replace_merge_item() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items =
             [Item::new(TestKey(1..1), 1), Item::new(TestKey(3..3), 3), Item::new(TestKey(5..5), 5)];
         skip_list.insert(items[0].clone()).expect("insert error");
@@ -1313,7 +1313,7 @@ mod tests {
     // This tests replacing the right item in the bottom branch of merge_into.
     #[fuchsia::test]
     async fn test_merge_into_replace_existing() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(3..3), 3)];
         skip_list.insert(items[1].clone()).expect("insert error");
 
@@ -1341,7 +1341,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into_discard_last() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_list.insert(items[0].clone()).expect("insert error");
 
@@ -1360,7 +1360,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_into_empty() {
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         let items = [Item::new(TestKey(1..1), 1)];
 
         skip_list.merge_into(items[0].clone(), &items[0].key, |_left, _right| {
@@ -1376,7 +1376,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_seek_uses_minimum_number_of_iterators() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..2), 1), Item::new(TestKey(1..2), 2)];
         skip_lists[0].insert(items[0].clone()).expect("insert error");
         skip_lists[1].insert(items[1].clone()).expect("insert error");
@@ -1405,7 +1405,7 @@ mod tests {
     ) {
         let mut skip_lists = Vec::new();
         for &layer in layers {
-            let skip_list = SkipListLayer::new(100);
+            let skip_list = SkipListLayer::new();
             for (k, v) in layer {
                 skip_list.insert(Item::new(k.clone(), *v)).expect("insert error");
             }
@@ -1561,8 +1561,7 @@ mod tests {
         // | 1 |   |
         // |   | 2 |
         // | 3 | 4 |
-        let skip_lists =
-            [SkipListLayer::new(100), SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new(), SkipListLayer::new()];
         let items = [
             Item::new(TestKeyWithFullMerge(1..2), 1),
             Item::new(TestKeyWithFullMerge(2..3), 2),
@@ -1713,7 +1712,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_no_merge_seek_finds_lower_layer() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [
             Item::new(TestKeyWithDefaultLayerKey(2..3), 1),
             Item::new(TestKeyWithDefaultLayerKey(0..1), 2),
@@ -1736,7 +1735,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_no_merge_seek_stops_at_exact_match() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [
             Item::new(TestKeyWithDefaultLayerKey(2..3), 1),
             Item::new(TestKeyWithDefaultLayerKey(1..4), 2),
@@ -1761,7 +1760,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_seek_less_than() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[0].clone()).expect("insert error");
         skip_lists[1].insert(items[1].clone()).expect("insert error");
@@ -1783,7 +1782,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_seek_to_end() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..1), 1), Item::new(TestKey(2..2), 2)];
         skip_lists[0].insert(items[0].clone()).expect("insert error");
         skip_lists[1].insert(items[1].clone()).expect("insert error");
@@ -1802,7 +1801,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_merge_all_discarded() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items = [Item::new(TestKey(1..2), 1), Item::new(TestKey(2..3), 2)];
         skip_lists[0].insert(items[1].clone()).expect("insert error");
         skip_lists[1].insert(items[0].clone()).expect("insert error");
@@ -1817,8 +1816,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_overlapping_keys() {
-        let skip_lists =
-            [SkipListLayer::new(100), SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new(), SkipListLayer::new()];
         let items = [
             Item::new(TestKey(0..10), 1),
             Item::new(TestKey(0..20), 2),
@@ -2105,7 +2103,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_optimized_merge_lazy_pull() {
-        let skip_lists = [SkipListLayer::new(100), SkipListLayer::new(100)];
+        let skip_lists = [SkipListLayer::new(), SkipListLayer::new()];
         let items_top = [
             Item::new(TestKey(10..20), 1),
             Item::new(TestKey(20..30), 2),
@@ -2304,7 +2302,7 @@ mod tests {
         }
 
         // Left-to-right, right-to-left, and 3-way hole fill (`0..10`, `20..30`, then `10..20`).
-        let skip_list = SkipListLayer::new(100);
+        let skip_list = SkipListLayer::new();
         for range in [0..10, 20..30, 10..20] {
             let bound = CoalescingTestKey(range.start..range.start);
             skip_list.merge_into(Item::new(CoalescingTestKey(range), 1), &bound, split_only_merge);

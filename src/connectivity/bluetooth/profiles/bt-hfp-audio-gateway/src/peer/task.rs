@@ -28,7 +28,7 @@ use vigil::{DropWatch, Vigil};
 use super::calls::{Call, CallAction, Calls};
 use super::gain_control::GainControl;
 use super::indicators::{AgIndicator, AgIndicators, HfIndicator};
-use super::procedure::{ProcedureMarker, query_operator_selection};
+use super::procedure::{ProcedureMarker, codec_connection_setup, query_operator_selection};
 use super::ringer::Ringer;
 use super::service_level_connection::ServiceLevelConnection;
 use super::slc_request::SlcRequest;
@@ -535,16 +535,32 @@ impl PeerTask {
                 let result = self.handle_initiate_call(call_action).await;
                 self.connection.receive_ag_request(marker.unwrap(), response(result)).await;
             }
-            SlcRequest::SynchronousConnectionSetup { response } => {
-                if self.sco_state.is_active() {
-                    warn!(peer:% = self.id; "SCO setup request when SCO state was active");
-                    // Drop existing SCO connection.
-                    self.sco_state.iset(sco::State::SettingUp);
-                }
+            SlcRequest::SynchronousConnectionSetup { initiator, response } => {
                 // TODO(https://fxbug.dev/42152169): Because we may need to send an OK response to the HF
                 // just before setting up the synchronous connection, we send it here by routing
                 // through the procedure.
                 self.connection.receive_ag_request(marker.unwrap(), AgUpdate::Ok).await;
+
+                if initiator == codec_connection_setup::Initiator::Ag
+                    && !matches!(*self.sco_state, sco::State::SettingUp)
+                {
+                    info!(
+                        peer:% = self.id,
+                        sco_state:? = self.sco_state;
+                        "Skipping obsolete AG-initiated SCO setup"
+                    );
+                    self.connection.receive_ag_request(marker.unwrap(), response(Ok(()))).await;
+                    return;
+                }
+
+                if self.sco_state.is_active() {
+                    warn!(peer:% = self.id; "SCO setup request when SCO state was active");
+                }
+                if !matches!(*self.sco_state, sco::State::SettingUp) {
+                    // Drop any existing SCO connection or remote-accept future and mark setup in
+                    // progress.
+                    self.sco_state.iset(sco::State::SettingUp);
+                }
 
                 let codecs = self.get_codecs();
                 let pause_token = self.a2dp_control.pause(Some(self.id)).await.unwrap_or(None);
@@ -574,8 +590,19 @@ impl PeerTask {
                         }
                     };
                 };
-                let result =
-                    finish_result.map_err(|e| warn!(e:?; "Error setting up audio connection"));
+                let result = match finish_result {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        warn!(e:?; "Error setting up audio connection");
+                        if !self.calls.is_call_active() && !self.audio_without_call {
+                            self.sco_state.iset(sco::State::Inactive);
+                            if self.calls.is_call_transferred_to_ag() {
+                                let _ = self.update_sco_state().await;
+                            }
+                        }
+                        Err(())
+                    }
+                };
                 self.connection.receive_ag_request(marker.unwrap(), response(result)).await;
             }
             SlcRequest::RestartCodecConnectionSetup { response } => {
@@ -991,6 +1018,7 @@ mod tests {
     use futures::stream::{FusedStream, Stream};
     use proptest::prelude::*;
     use std::collections::HashSet;
+    use std::io::Cursor;
     use std::pin::pin;
     use test_case::test_case;
     use test_profile_server::{ConnectChannel, TestProfileServer};
@@ -2710,5 +2738,193 @@ mod tests {
         // Case 2: Invalid operator name (containing quotes) is ignored (treated as None/empty)
         let response = make_query_operator_request(Some("My\"Operator".to_string()), transport);
         assert_eq!(response, "\r\n+COPS: 0,0\r\n\r\nOK\r\n");
+    }
+
+    #[track_caller]
+    fn send_at_command(
+        exec: &mut fasync::TestExecutor,
+        remote: &mut Channel,
+        command: at::Command,
+    ) {
+        let mut buf = Vec::new();
+        at::Command::serialize(&mut buf, &vec![command]).expect("serialization is ok");
+        let mut write_fut = remote.send(buf);
+        assert_write_initiated(exec.run_until_stalled(&mut write_fut));
+    }
+
+    async fn expect_at_responses(remote: &mut Channel, expected: Vec<at::Response>) {
+        let mut received = Vec::new();
+        let mut remainder = at::DeserializeBytes::new();
+        while received.len() < expected.len() {
+            let bytes = remote.next().await.unwrap().expect("packet expected");
+            let deserialized = at::Response::deserialize(&mut Cursor::new(bytes), remainder);
+            received.extend(deserialized.values);
+            remainder = deserialized.remaining_bytes;
+        }
+        assert_eq!(received, expected);
+    }
+
+    fn codec_negotiation_slc_state() -> SlcState {
+        let mut ag_features = AgFeatures::default();
+        ag_features.set(AgFeatures::CODEC_NEGOTIATION, true);
+        let mut hf_features = HfFeatures::default();
+        hf_features.set(HfFeatures::CODEC_NEGOTIATION, true);
+        SlcState {
+            ag_features,
+            hf_features,
+            hf_supported_codecs: Some(vec![CodecId::CVSD, CodecId::MSBC]),
+            ..SlcState::default()
+        }
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn late_bcs_after_request_stop_skips_sco_and_allows_hf_bcc(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+        let (connection, mut remote) =
+            create_and_initialize_slc(codec_negotiation_slc_state(), transport);
+        let (peer, mut sender, receiver, mut profile, test_audio_control, mut a2dp_requests) =
+            setup_peer_task_audiocontrol(Some(connection));
+
+        let run_fut = pin!(peer.run(receiver));
+
+        // RequestStart initiates AG-driven codec negotiation (+BCS=mSBC) and sets SettingUp.
+        let (send_res, run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            sender.send(PeerRequest::Audio(audio::ControlEvent::RequestStart { id: PeerId(1) })),
+        );
+        assert_matches!(send_res, Ok(()));
+        let ((), run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_data_received_by_peer(
+                &mut remote,
+                vec![at::success(at::Success::Bcs { codec: CodecId::MSBC.into() })],
+            ),
+        );
+
+        // RequestStop arrives before HF replies with AT+BCS, transitioning sco_state to Inactive.
+        let (send_res, mut run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            sender.send(PeerRequest::Audio(audio::ControlEvent::RequestStop { id: PeerId(1) })),
+        );
+        assert_matches!(send_res, Ok(()));
+        let _ = exec.run_until_stalled(&mut run_fut);
+
+        // Late AT+BCS arrives: AG replies OK to finish the procedure without opening SCO.
+        send_at_command(&mut exec, &mut remote, at::Command::Bcs { codec: CodecId::MSBC.into() });
+        let ((), mut run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_data_received_by_peer(&mut remote, vec![at::Response::Ok]),
+        );
+        let _ = exec.run_until_stalled(&mut run_fut);
+        assert!(exec.run_until_stalled(&mut a2dp_requests.next()).is_pending());
+        assert!(exec.run_until_stalled(&mut profile.next()).is_pending());
+        assert!(!test_audio_control.is_started(PeerId(1)));
+
+        // HF-initiated AT+BCC while sco_state is Inactive still initiates SCO setup.
+        send_at_command(&mut exec, &mut remote, at::Command::Bcc {});
+        let (_token_requests, run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
+        let (sco, mut run_fut) =
+            run_while(&mut exec, run_fut, expect_sco_connection(&mut profile, true, Ok(())));
+        let _sco = sco.expect("HF-initiated AT+BCC should still establish SCO");
+        let _ = exec.run_until_stalled(&mut run_fut);
+
+        sender.try_send(PeerRequest::Shutdown).unwrap();
+        let _ = exec.run_until_stalled(&mut run_fut).expect("run_fut to complete");
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn hf_bcc_cvsd_fallback_survives_unrelated_peer_request(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let (connection, mut remote) =
+            create_and_initialize_slc(codec_negotiation_slc_state(), transport);
+        let (peer, mut sender, receiver, mut profile, mut a2dp_requests) =
+            setup_peer_task(Some(connection));
+
+        let run_fut = pin!(peer.run(receiver));
+
+        // HF initiates audio connection via AT+BCC while sco_state is Inactive.
+        send_at_command(&mut exec, &mut remote, at::Command::Bcc {});
+        let ((), run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_at_responses(
+                &mut remote,
+                vec![
+                    at::Response::Ok,
+                    at::success(at::Success::Bcs { codec: CodecId::MSBC.into() }),
+                ],
+            ),
+        );
+
+        // HF confirms mSBC; both initial and retried mSBC SCO attempts fail.
+        send_at_command(&mut exec, &mut remote, at::Command::Bcs { codec: CodecId::MSBC.into() });
+        let (_token_requests, run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
+
+        let accepted_paramset = vec![bredr::HfpParameterSet::S4];
+        let (sco, mut run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_sco_connection_with_parameters(&mut profile, true, &accepted_paramset, Ok(())),
+        );
+        assert!(sco.is_none(), "expected mSBC SCO attempt to fail");
+
+        let _ = exec.run_until_stalled(&mut run_fut);
+        exec.set_fake_time(fasync::MonotonicInstant::after(MonotonicDuration::from_seconds(1)));
+        let _ = exec.wake_expired_timers();
+        let (sco, run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_sco_connection_with_parameters(&mut profile, true, &accepted_paramset, Ok(())),
+        );
+        assert!(sco.is_none(), "expected mSBC SCO retry to fail");
+
+        // AG falls back to CVSD (+BCS=1) after sending OK for the previous AT+BCS=2.
+        let ((), run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_at_responses(
+                &mut remote,
+                vec![
+                    at::Response::Ok,
+                    at::success(at::Success::Bcs { codec: CodecId::CVSD.into() }),
+                ],
+            ),
+        );
+
+        // An unrelated PeerRequest arrives before AT+BCS=1, invoking update_sco_state() which
+        // resets sco_state from SettingUp back to Inactive when no call is active.
+        let (send_res, mut run_fut) =
+            run_while(&mut exec, run_fut, sender.send(PeerRequest::BatteryLevel(3)));
+        assert_matches!(send_res, Ok(()));
+        let _ = exec.run_until_stalled(&mut run_fut);
+
+        // HF confirms CVSD: because the procedure preserved Initiator::Hf across the CVSD
+        // fallback restart, SCO setup still proceeds instead of being skipped as obsolete.
+        send_at_command(&mut exec, &mut remote, at::Command::Bcs { codec: CodecId::CVSD.into() });
+        let (_token_requests, run_fut) =
+            run_while(&mut exec, run_fut, expect_a2dp_paused(&mut a2dp_requests));
+        let (sco, run_fut) = run_while(
+            &mut exec,
+            run_fut,
+            expect_sco_connection_with_parameters(&mut profile, true, &accepted_paramset, Ok(())),
+        );
+        let _sco = sco.expect("HF-initiated CVSD fallback should establish SCO");
+        let ((), mut run_fut) =
+            run_while(&mut exec, run_fut, expect_at_responses(&mut remote, vec![at::Response::Ok]));
+        let _ = exec.run_until_stalled(&mut run_fut);
+
+        sender.try_send(PeerRequest::Shutdown).unwrap();
+        let _ = exec.run_until_stalled(&mut run_fut).expect("run_fut to complete");
     }
 }

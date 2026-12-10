@@ -553,6 +553,11 @@ class AmlG12TdmDaiRingBufferTest : public AmlG12TdmDaiTest {
     client_->dai_->CreateRingBuffer(std::move(dai_format), std::move(ring_buffer_format),
                                     std::move(ring_buffer_intf));
     ring_buffer_.emplace(std::move(local));
+
+    // Wait for CreateRingBuffer (and its MMIO Stop/Reset writes) to complete on the DAI loop
+    // before tests configure MMIO callbacks or issue subsequent requests.
+    ::fuchsia::hardware::audio::RingBufferProperties unused_properties;
+    ASSERT_OK(ring_buffer_->GetProperties(&unused_properties));
   }
 
   void TearDown() override {
@@ -830,6 +835,10 @@ TEST_F(AmlG12TdmDaiRingBufferTest, RingBufferPeerCloseStopsDma) {
 
   // DMA enable bit (bit 31) must be 0 after RingBuffer peer close cleanup.
   EXPECT_EQ(*frddr_ctrl0 & (1u << 31), 0u);
+
+  // Detach callbacks referencing stack locals before leaving scope (prior to TearDown).
+  mmio_.reg(0x258).SetReadCallback([]() { return 0; });
+  mmio_.reg(0x240).SetWriteCallback([](size_t) {});
 }
 
 TEST_F(AmlG12TdmDaiRingBufferTest, StaleRingBufferResetOnRecreation) {

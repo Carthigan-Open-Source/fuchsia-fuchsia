@@ -12,7 +12,8 @@
 #include <zircon/types.h>
 
 #include <gtest/gtest.h>
-#include <src/lib/testing/loop_fixture/test_loop_fixture.h>
+
+#include "src/lib/testing/loop_fixture/test_loop_fixture.h"
 
 namespace {
 

@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use argh::FromArgs;
 use async_utils::PollExt;
 use diagnostics_assertions::assert_data_tree;
 use fidl::Error as FidlError;
@@ -22,7 +21,7 @@ use std::time::Duration;
 
 use crate::packet_logs::{append_pcap, write_pcap_header};
 use crate::{
-    Args, ClientId, ClientRequest, ConcurrentClientRequestFutures, ConcurrentSnooperPacketFutures,
+    ClientId, ClientRequest, ConcurrentClientRequestFutures, ConcurrentSnooperPacketFutures,
     IdGenerator, PacketLogs, SnoopConfig, SnoopPacket, SubscriptionManager, chunk_packets,
     handle_client_request, register_new_client,
 };
@@ -101,40 +100,145 @@ fn unwrap_request<T, E>(request: Poll<Option<Result<T, E>>>) -> T {
     panic!("Failed to receive request");
 }
 
-#[fuchsia::test]
-fn test_snoop_default_command_line_args() {
-    let args = Args::from_args(&["bt-snoop-v2"], &[]).expect("Args created from empty args");
-    assert_eq!(args.log_size_soft_kib, 32);
-    assert_eq!(args.log_size_hard_kib, 256);
-    assert_eq!(args.log_time_seconds, 60);
-    assert_eq!(args.max_device_count, 8);
-    assert_eq!(args.truncate_payload, None);
+#[fuchsia::test(allow_stalls = false)]
+async fn test_snoop_config_defaults() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: 32,
+        log_size_hard_kib: 256,
+        log_time_seconds: 60,
+        max_device_count: 8,
+        truncate_payload: -1,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let config = SnoopConfig::try_from_config(raw_config, snoop_config_node)
+        .expect("default config should be valid");
+    assert_eq!(config.log_size_soft_max_bytes, 32 * 1024);
+    assert_eq!(config.log_size_hard_max_bytes, 256 * 1024);
+    assert_eq!(config.log_time, Duration::from_secs(60));
+    assert_eq!(config.max_device_count, 8);
+    assert_eq!(config.truncate_payload, None);
+    assert_data_tree!(inspect, root: {
+        configuration: {
+            log_size_soft_max_bytes: 32768u64,
+            log_size_hard_max_bytes: "262144",
+            log_time: 60u64,
+            max_device_count: 8u64,
+            truncate_payload: "No Truncation",
+        }
+    });
+    drop(config);
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn test_snoop_config_no_hard_max_and_zero_truncation() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: 16,
+        log_size_hard_kib: 0,
+        log_time_seconds: 30,
+        max_device_count: 1,
+        truncate_payload: 0,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let config = SnoopConfig::try_from_config(raw_config, snoop_config_node)
+        .expect("config should be valid");
+    assert_eq!(config.log_size_soft_max_bytes, 16 * 1024);
+    assert_eq!(config.log_size_hard_max_bytes, 0);
+    assert_eq!(config.log_time, Duration::from_secs(30));
+    assert_eq!(config.max_device_count, 1);
+    assert_eq!(config.truncate_payload, Some(0));
+    assert_data_tree!(inspect, root: {
+        configuration: {
+            log_size_soft_max_bytes: 16384u64,
+            log_size_hard_max_bytes: "No Hard Max",
+            log_time: 30u64,
+            max_device_count: 1u64,
+            truncate_payload: "0 bytes",
+        }
+    });
+    drop(config);
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn test_snoop_config_negative_truncate_payload() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: 32,
+        log_size_hard_kib: 256,
+        log_time_seconds: 60,
+        max_device_count: 8,
+        truncate_payload: -10,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let config = SnoopConfig::try_from_config(raw_config, snoop_config_node)
+        .expect("negative truncate_payload should be valid");
+    assert_eq!(config.truncate_payload, None);
+    assert_data_tree!(inspect, root: {
+        configuration: {
+            log_size_soft_max_bytes: 32768u64,
+            log_size_hard_max_bytes: "262144",
+            log_time: 60u64,
+            max_device_count: 8u64,
+            truncate_payload: "No Truncation",
+        }
+    });
+    drop(config);
 }
 
 #[fuchsia::test]
-fn test_snoop_command_line_args() {
-    let log_size_kib = 1;
-    let log_time_seconds = 2;
-    let max_device_count = 3;
-    let truncate_payload = 4;
-    let raw_args = &[
-        "--log-size-soft-kib",
-        &log_size_kib.to_string(),
-        "--log-size-hard-kib",
-        &log_size_kib.to_string(),
-        "--log-time-seconds",
-        &log_time_seconds.to_string(),
-        "--max-device-count",
-        &max_device_count.to_string(),
-        "--truncate-payload",
-        &truncate_payload.to_string(),
-    ];
-    let args = Args::from_args(&["bt-snoop-v2"], raw_args).expect("Args created from args");
-    assert_eq!(args.log_size_soft_kib, log_size_kib);
-    assert_eq!(args.log_size_hard_kib, log_size_kib);
-    assert_eq!(args.log_time_seconds, log_time_seconds);
-    assert_eq!(args.max_device_count, max_device_count);
-    assert_eq!(args.truncate_payload, Some(truncate_payload));
+fn test_snoop_config_zero_max_device_count_is_err() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: 32,
+        log_size_hard_kib: 256,
+        log_time_seconds: 60,
+        max_device_count: 0,
+        truncate_payload: -1,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let err = SnoopConfig::try_from_config(raw_config, snoop_config_node).unwrap_err();
+    assert!(err.to_string().contains("max_device_count"), "unexpected error: {err:?}");
+}
+
+#[fuchsia::test]
+fn test_snoop_config_soft_exceeds_hard_is_err() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: 64,
+        log_size_hard_kib: 32,
+        log_time_seconds: 60,
+        max_device_count: 8,
+        truncate_payload: -1,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let err = SnoopConfig::try_from_config(raw_config, snoop_config_node).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("log_size_soft_kib") && msg.contains("log_size_hard_kib"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[fuchsia::test]
+fn test_snoop_config_max_kib_no_overflow() {
+    let raw_config = bt_snoop_config::Config {
+        log_size_soft_kib: u32::MAX,
+        log_size_hard_kib: u32::MAX,
+        log_time_seconds: u64::MAX,
+        max_device_count: u32::MAX,
+        truncate_payload: i64::MAX,
+    };
+    let inspect = Inspector::default();
+    let snoop_config_node = inspect.root().create_child("configuration");
+    let config = SnoopConfig::try_from_config(raw_config, snoop_config_node)
+        .expect("u32::MAX KiB should fit in 64-bit usize");
+    assert_eq!(config.log_size_soft_max_bytes, (u32::MAX as usize) * 1024);
+    assert_eq!(config.log_size_hard_max_bytes, (u32::MAX as usize) * 1024);
+    assert_eq!(config.log_time, Duration::from_secs(u64::MAX));
+    assert_eq!(config.max_device_count, u32::MAX as usize);
+    assert_eq!(config.truncate_payload, Some(i64::MAX as usize));
 }
 
 #[fuchsia::test(allow_stalls = false)]
@@ -199,16 +303,22 @@ async fn test_packet_logs_inspect() {
 
 #[fuchsia::test(allow_stalls = false)]
 async fn test_snoop_config_inspect() {
-    let args = Args {
+    let raw_config = bt_snoop_config::Config {
         log_size_soft_kib: 1,
         log_size_hard_kib: 1,
         log_time_seconds: 2,
         max_device_count: 3,
-        truncate_payload: Some(4),
+        truncate_payload: 4,
     };
     let inspect = Inspector::default();
     let snoop_config_node = inspect.root().create_child("configuration");
-    let config = SnoopConfig::from_args(args, snoop_config_node);
+    let config = SnoopConfig::try_from_config(raw_config, snoop_config_node)
+        .expect("config should be valid");
+    assert_eq!(config.log_size_soft_max_bytes, 1024);
+    assert_eq!(config.log_size_hard_max_bytes, 1024);
+    assert_eq!(config.log_time, Duration::from_secs(2));
+    assert_eq!(config.max_device_count, 3);
+    assert_eq!(config.truncate_payload, Some(4));
     assert_data_tree!(inspect, root: {
         configuration: {
             log_size_soft_max_bytes: 1024u64,

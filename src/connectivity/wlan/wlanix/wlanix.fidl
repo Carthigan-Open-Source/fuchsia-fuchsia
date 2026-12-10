@@ -219,10 +219,11 @@ open protocol WifiStaIface {
 };
 
 open protocol WifiStaIfaceEventCallback {
-    flexible OnRssiThresholdBreached(table {
+    flexible OnRssiThresholdBreached(resource table {
         1: cmd_id int32;
         2: curr_bssid fuchsia.wlan.ieee80211.MacAddr;
         3: curr_rssi_dbm int8;
+        4: wake_lease fuchsia.power.system.LeaseToken;
     });
 };
 
@@ -283,24 +284,27 @@ open protocol SupplicantStaIface {
 };
 
 open protocol SupplicantStaIfaceCallback {
-    flexible OnStateChanged(table {
+    flexible OnStateChanged(resource table {
         1: new_state StaIfaceCallbackState;
         2: bssid fuchsia.wlan.ieee80211.MacAddr;
         3: id uint32;
         4: ssid fuchsia.wlan.ieee80211.Ssid;
+        5: wake_lease fuchsia.power.system.LeaseToken;
     });
 
-    flexible OnDisconnected(table {
+    flexible OnDisconnected(resource table {
         1: bssid fuchsia.wlan.ieee80211.MacAddr;
         2: locally_generated bool;
         3: reason_code fuchsia.wlan.ieee80211.ReasonCode;
+        4: wake_lease fuchsia.power.system.LeaseToken;
     });
 
-    flexible OnAssociationRejected(table {
+    flexible OnAssociationRejected(resource table {
         1: ssid fuchsia.wlan.ieee80211.Ssid;
         2: bssid fuchsia.wlan.ieee80211.MacAddr;
         3: status_code fuchsia.wlan.ieee80211.StatusCode;
         4: timed_out bool;
+        5: wake_lease fuchsia.power.system.LeaseToken;
     });
 
     /// A connect scan finished without finding the selected network.

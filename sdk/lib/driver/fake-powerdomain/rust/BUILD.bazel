@@ -40,5 +40,4 @@ rustc_test(
 fx_unittest_package(
     name = "fake_powerdomain_tests",
     unit_tests = [":fake_powerdomain_lib_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

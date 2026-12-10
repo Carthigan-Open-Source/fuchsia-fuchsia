@@ -853,15 +853,15 @@ TEST(ZxdumpTests, ProcessDumpToZstdPipe) {
   ASSERT_TRUE(read_result.is_ok()) << read_result.error_value();
   ASSERT_NO_FATAL_FAILURE(process.CheckDump(holder, false));
 
-  // The reader should have consumed the all of the tool's stdout by now,
-  // so it will have been unblocked to finish after its stdin hit EOF when
-  // the writer's destruction closed the pipe.
+  // With read_memory=false, TaskHolder::Insert stops reading once it has
+  // parsed the ELF headers and notes, then shrink_to_fit() closes the read end
+  // of zstd's stdout pipe without waiting for EOF.  If zstd has not finished
+  // flushing and closing stdout by then, it may exit with a broken pipe error
+  // rather than EXIT_SUCCESS; any other failure (such as a malformed stream)
+  // still fails the test.
   int exit_status;
   ASSERT_NO_FATAL_FAILURE(zstd.Finish(exit_status));
-  EXPECT_EQ(exit_status, EXIT_SUCCESS);
-
-  // The zstd tool would complain about a malformed stream.
-  EXPECT_EQ(zstd.collected_stderr(), "");
+  zxdump::testing::ExpectZstdPipeExit(exit_status, zstd.collected_stderr());
 }
 
 TEST(ZxdumpTests, ProcessDumpSystemInfo) {

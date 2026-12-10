@@ -37,7 +37,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_screenshot_test",
     crate = ":ffx_target_screenshot",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.math:fuchsia.math_rust_fdomain",
         "//src/lib/fdomain/client",

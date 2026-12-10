@@ -51,11 +51,8 @@ pub type AbsolutePackageUrl =
 pub struct Scheme;
 impl crate::Sealer for Scheme {}
 impl generic::SchemeTrait for Scheme {
-    fn try_from_part(scheme: crate::Scheme) -> Result<Self, crate::ParseError> {
-        match scheme {
-            crate::Scheme::FuchsiaBoot => Ok(Self),
-            _ => Err(crate::ParseError::InvalidScheme),
-        }
+    fn try_from_part(scheme: &str) -> Result<Self, crate::ParseError> {
+        if scheme == SCHEME_STR { Ok(Self) } else { Err(crate::ParseError::InvalidScheme) }
     }
 }
 impl std::fmt::Display for Scheme {

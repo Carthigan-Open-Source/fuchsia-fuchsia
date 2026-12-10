@@ -85,8 +85,4 @@ fuchsia_unittest_package("fuchsia-rtc-test") {
   package_name = "fuchsia-rtc-test-gn"
   component_name = "fuchsia-rtc-test"
   deps = [ ":fuchsia_rtc_test" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

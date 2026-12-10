@@ -6,7 +6,7 @@ use crate::fastboot_interface::{
     Fastboot, FastbootError, FastbootInterface, FlashError, RebootEvent, StageError,
     UploadProgress, Variable,
 };
-use crate::interface_factory::InterfaceFactory;
+use crate::interface_factory::{InterfaceFactory, InterfaceFactoryError};
 use crate::stream::{StreamCommand, StreamOp};
 use anyhow::{Result, anyhow};
 use chrono::Duration;
@@ -23,7 +23,16 @@ use futures::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use safe_string::TermSafe;
 use std::fmt::Debug;
 use std::fs::File;
+use std::time::Duration as StdDuration;
 use tokio::sync::mpsc::Sender;
+
+/// Total reconnect budget after `reboot-fastboot`. Recovery must boot and switch its USB function
+/// before userspace fastboot enumerates, which takes longer than a bootloader reboot and can
+/// exceed a factory's single rediscovery or retry window.
+const REBOOT_FASTBOOT_RECONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(180);
+
+/// Sleep interval between reconnect attempts after `reboot-fastboot`.
+const REBOOT_FASTBOOT_RECONNECT_RETRY_DELAY: StdDuration = StdDuration::from_secs(1);
 
 ///////////////////////////////////////////////////////////////////////////////
 // FastbootProxy
@@ -168,6 +177,69 @@ where
         self.interface.replace(self.interface_factory.open().await?);
         log::warn!("Reconnected");
         Ok(())
+    }
+
+    async fn reconnect_with_retry(
+        &mut self,
+        timeout: StdDuration,
+        retry_delay: StdDuration,
+    ) -> Result<(), InterfaceFactoryError> {
+        let mut last_err = None;
+        let retry = async {
+            loop {
+                match self.reconnect().await {
+                    Ok(()) => return,
+                    Err(err) => {
+                        log::debug!("Reconnect after reboot-fastboot failed ({err}); retrying");
+                        last_err = Some(err);
+                        tokio::time::sleep(retry_delay).await;
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(timeout, retry).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                Err(InterfaceFactoryError::ReconnectTimeout { last_error: last_err.map(Box::new) })
+            }
+        }
+    }
+
+    async fn send_reboot_command(
+        &mut self,
+        command: Command,
+        listener: Sender<RebootEvent>,
+        map_fail: impl FnOnce(String) -> FastbootError,
+    ) -> Result<(), FastbootError> {
+        // Note: the target may not successfully send a response when asked to reboot,
+        // so let's use a short time-out, and treat a timeout error as a success.
+        let res = handle_timeout_as_okay(
+            send_with_timeout(
+                self.ctx.clone(),
+                command.clone(),
+                self.interface().await?,
+                Duration::seconds(3),
+            )
+            .await,
+        )
+        .map_err(FastbootError::from);
+        match self.invalidate_on_transport_error(res)? {
+            Reply::Okay(_) => {
+                log::debug!("Successfully sent {command}");
+                let send_res = listener.send(RebootEvent::OnReboot).await;
+                if send_res.is_err() {
+                    log::debug!(
+                        "{command} hit error sending the reboot event to caller: {send_res:#?}"
+                    );
+                }
+                Ok(())
+            }
+            Reply::Fail(s) => Err(map_fail(s)),
+            r => Err(FastbootError::UnexpectedReply {
+                method: command.to_string(),
+                reply: r.to_string(),
+            }),
+        }
     }
 
     async fn interface(
@@ -566,38 +638,30 @@ where
         listener: Sender<RebootEvent>,
     ) -> BoxFuture<'_, Result<(), FastbootError>> {
         Box::pin(async move {
-            // Note: the target may not successfully send a response when asked to reboot-bootloader,
-            // so let's use a short time-out, and treat a timeout error as a success.
-            let reply = handle_timeout_as_okay(
-                send_with_timeout(
-                    self.ctx.clone(),
-                    Command::RebootBootLoader,
-                    self.interface().await?,
-                    Duration::seconds(3),
-                )
-                .await,
-            )?;
-            match reply {
-                Reply::Okay(_) => {
-                    log::debug!("Successfully sent reboot bootloader");
-                    let send_res = listener.send(RebootEvent::OnReboot).await;
-                    if send_res.is_err() {
-                        log::debug!(
-                            "reboot_bootloader hit error sending the reboot event to caller: {:#?}",
-                            send_res
-                        );
-                    }
-                }
-                Reply::Fail(s) => return Err(FastbootError::RebootBootloaderFailed { message: s }),
-                r @ _ => {
-                    return Err(FastbootError::UnexpectedReply {
-                        method: Command::RebootBootLoader.to_string(),
-                        reply: r.to_string(),
-                    });
-                }
-            };
+            self.send_reboot_command(Command::RebootBootLoader, listener, |message| {
+                FastbootError::RebootBootloaderFailed { message }
+            })
+            .await?;
             // Once the target is rebooted, reconnect
             self.reconnect().await?;
+            Ok(())
+        })
+    }
+
+    fn reboot_fastboot(
+        &mut self,
+        listener: Sender<RebootEvent>,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        Box::pin(async move {
+            self.send_reboot_command(Command::RebootFastboot, listener, |message| {
+                FastbootError::RebootFastbootFailed { message }
+            })
+            .await?;
+            self.reconnect_with_retry(
+                REBOOT_FASTBOOT_RECONNECT_TIMEOUT,
+                REBOOT_FASTBOOT_RECONNECT_RETRY_DELAY,
+            )
+            .await?;
             Ok(())
         })
     }
@@ -1282,6 +1346,218 @@ mod test {
 
         assert!(var_server.recv().await.is_none());
 
+        Ok(())
+    }
+
+    ///////////////////////////////////////////////////////////////////////////
+    // reboot_fastboot
+    //
+
+    #[derive(Debug)]
+    struct FlakyReconnectFactory {
+        failures_remaining: usize,
+        attempts: usize,
+    }
+
+    impl InterfaceFactoryBase<TestTransport> for FlakyReconnectFactory {
+        async fn open(&mut self) -> Result<TestTransport, InterfaceFactoryError> {
+            Ok(TestTransport::new())
+        }
+
+        async fn close(&self) {}
+
+        async fn rediscover(&mut self) -> Result<(), InterfaceFactoryError> {
+            self.attempts += 1;
+            if self.failures_remaining > 0 {
+                self.failures_remaining -= 1;
+                return Err(InterfaceFactoryError::RediscoverTargetError(
+                    "recovery still booting".to_string(),
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    impl InterfaceFactory<TestTransport> for FlakyReconnectFactory {}
+
+    #[derive(Debug)]
+    struct PendingReconnectFactory;
+
+    impl InterfaceFactoryBase<TestTransport> for PendingReconnectFactory {
+        async fn open(&mut self) -> Result<TestTransport, InterfaceFactoryError> {
+            Ok(TestTransport::new())
+        }
+
+        async fn close(&self) {}
+
+        async fn rediscover(&mut self) -> Result<(), InterfaceFactoryError> {
+            futures::future::pending().await
+        }
+    }
+
+    impl InterfaceFactory<TestTransport> for PendingReconnectFactory {}
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_ok() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport.push(Reply::Okay("done".to_string()));
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+            mpsc::channel(3);
+
+        fastboot_client.reboot_fastboot(var_client).await?;
+
+        assert_eq!(var_server.recv().await, Some(RebootEvent::OnReboot));
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_fail() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport.push(Reply::Fail("could not reboot fastboot".to_string()));
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+            mpsc::channel(3);
+        let err = fastboot_client.reboot_fastboot(var_client).await.unwrap_err();
+        assert!(matches!(
+            err,
+            FastbootError::RebootFastbootFailed { ref message }
+                if message == "could not reboot fastboot"
+        ));
+
+        assert!(var_server.recv().await.is_none());
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_unexpected_response() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport.push(Reply::Data(1234));
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+            mpsc::channel(3);
+        assert!(matches!(
+            fastboot_client.reboot_fastboot(var_client).await,
+            Err(FastbootError::UnexpectedReply { ref method, .. })
+                if method == "REBOOT_FASTBOOT"
+        ));
+
+        assert!(var_server.recv().await.is_none());
+
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_transport_error_invalidates_interface() -> Result<()> {
+        // Empty transport yields EOF (`ReplyTooShort { reply_len: 0 }`).
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(TestTransport::new()),
+            interface_factory: TestTransportFactory {},
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+            mpsc::channel(3);
+        assert!(fastboot_client.reboot_fastboot(var_client).await.is_err());
+        assert!(
+            fastboot_client.interface.is_none(),
+            "non-timeout transport error during reboot_fastboot must invalidate cached interface"
+        );
+        assert!(var_server.recv().await.is_none());
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_retries_reconnect() -> Result<()> {
+        let mut test_transport = TestTransport::new();
+        test_transport.push(Reply::Okay("done".to_string()));
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(test_transport),
+            interface_factory: FlakyReconnectFactory { failures_remaining: 1, attempts: 0 },
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let (var_client, mut var_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+            mpsc::channel(3);
+        fastboot_client.reboot_fastboot(var_client).await?;
+
+        assert_eq!(var_server.recv().await, Some(RebootEvent::OnReboot));
+        assert_eq!(fastboot_client.interface_factory.attempts, 2);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reconnect_with_retry_times_out() -> Result<()> {
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(TestTransport::new()),
+            interface_factory: FlakyReconnectFactory {
+                failures_remaining: usize::MAX,
+                attempts: 0,
+            },
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let err = fastboot_client
+            .reconnect_with_retry(StdDuration::from_millis(200), StdDuration::from_millis(1))
+            .await
+            .expect_err("expected reconnect timeout error");
+        assert!(matches!(
+            err,
+            InterfaceFactoryError::ReconnectTimeout { last_error: Some(ref inner) }
+                if matches!(
+                    inner.as_ref(),
+                    InterfaceFactoryError::RediscoverTargetError(msg)
+                        if msg == "recovery still booting"
+                )
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("Timed out reconnecting after reboot-fastboot"), "got: {msg}");
+        assert!(msg.contains("recovery still booting"), "got: {msg}");
+        assert!(fastboot_client.interface_factory.attempts >= 2);
+        Ok(())
+    }
+
+    #[fuchsia::test]
+    async fn test_reconnect_with_retry_bounds_pending_reconnect() -> Result<()> {
+        let mut fastboot_client = FastbootProxy {
+            interface: Some(TestTransport::new()),
+            interface_factory: PendingReconnectFactory,
+            ctx: FastbootContext::new(),
+            gbl_async_tasks_override: None,
+        };
+
+        let res = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            fastboot_client
+                .reconnect_with_retry(StdDuration::from_millis(50), StdDuration::from_millis(1)),
+        )
+        .await
+        .expect("reconnect_with_retry did not enforce timeout");
+        let err = res.expect_err("expected reconnect timeout error");
+        assert!(matches!(err, InterfaceFactoryError::ReconnectTimeout { last_error: None }));
+        assert_eq!(err.to_string(), "Timed out reconnecting after reboot-fastboot");
         Ok(())
     }
 

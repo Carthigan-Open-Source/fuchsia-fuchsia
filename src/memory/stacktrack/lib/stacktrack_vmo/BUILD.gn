@@ -66,8 +66,4 @@ fuchsia_unittest_package("tests") {
   package_name = "stacktrack-vmo-tests-gn"
   component_name = "stacktrack-vmo-tests"
   deps = [ ":stacktrack_vmo_test" ]
-  visibility = [
-    ":*",
-    "//src/memory/*",
-  ]
 }

@@ -32,7 +32,6 @@ host_rustc_test(
     name = "base_package_test",
     crate = ":base_package",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/lib/assembly/test_util",
         "//src/lib/fuchsia-url",

@@ -132,9 +132,5 @@ if (is_host) {
              "//third_party/rust_crates:tokio",
            ]
     output_name = "ffx_diagnostics_checks_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx/*",
-    ]
   }
 }

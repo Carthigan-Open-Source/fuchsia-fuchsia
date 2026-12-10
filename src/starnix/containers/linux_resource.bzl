@@ -6,6 +6,7 @@
 
 load("@fuchsia_build_info//:args.bzl", "target_cpu")
 load("@fuchsia_rules_common//:utils.bzl", "make_resource_struct")
+load("@fuchsia_rules_common//build_flags:variant_defs.bzl", "INSTRUMENTED_TAG_FEATURES")
 load(
     "@fuchsia_rules_common//packages:resources.bzl",
     "package_resources_providers",
@@ -34,28 +35,7 @@ _EXTRA_RUSTC_FLAGS = "@rules_rust//rust/settings:extra_rustc_flags"
 # removed from @fuchsia_rules_common//build_flags:enabled_features instead,
 # because the linux_starnix platforms set it (from the host build
 # configuration) after the transition.
-#
-# LINT.IfChange(instrumentation_features)
-_INSTRUMENTATION_FEATURES = [
-    "asan",
-    "coverage",
-    "coverage-cts",
-    "coverage-rust",
-    "fuzzer",
-    "heapdump",
-    "hwasan",
-    "instrumented",
-    "lsan",
-    "msan",
-    "profile",
-    "profile-rust",
-    "profile-use",
-    "profile-use-rust",
-    "sancov",
-    "tsan",
-    "ubsan",
-]
-# LINT.ThenChange(//build/bazel/rules/cc/instrumentation.bzl:instrumentation_features)
+_INSTRUMENTATION_FEATURES = list(INSTRUMENTED_TAG_FEATURES) + ["instrumented"]
 
 def _linux_settings(cpu, settings):
     disabled = ["-" + f for f in _INSTRUMENTATION_FEATURES]

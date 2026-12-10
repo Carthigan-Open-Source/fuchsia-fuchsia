@@ -85,8 +85,11 @@ source_set("tests") {
     ":format",
     ":test_support",
     "//src/developer/debug/shared",
+    "//src/developer/debug/zxdb/common",
     "//src/developer/debug/zxdb/common:test_support",
+    "//src/developer/debug/zxdb/expr",
     "//src/developer/debug/zxdb/expr:test_support",
+    "//src/developer/debug/zxdb/symbols",
     "//src/developer/debug/zxdb/symbols:test_support",
     "//third_party/googletest:gtest",
   ]

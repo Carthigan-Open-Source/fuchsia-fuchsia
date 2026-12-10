@@ -51,8 +51,6 @@ use types::{
 
 pub use merge::Query;
 
-const SKIP_LIST_LAYER_ITEMS: usize = 512;
-
 // For serialization.
 pub use persistent_layer::{
     BloomFilterOptions, LayerHeader as PersistentLayerHeader,
@@ -558,7 +556,7 @@ impl<'tree, K: MergeableKey, V: Value> LSMTree<K, V> {
 
     /// Returns a new mutable layer.
     pub fn new_mutable_layer() -> Arc<SkipListLayer<K, V>> {
-        SkipListLayer::new(SKIP_LIST_LAYER_ITEMS)
+        SkipListLayer::new()
     }
 
     /// Replaces the mutable layer.

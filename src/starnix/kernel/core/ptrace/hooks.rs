@@ -16,8 +16,8 @@ use crate::ptrace::{
 use crate::signals::syscalls::WaitingOptions;
 use crate::signals::{SignalDetail, SignalInfo, send_signal_first};
 use crate::task::{
-    CurrentTask, ExitStatus, PidTableGuard, ProcessSelector, Task, TaskMutableState, WaitResult,
-    ZombieState,
+    CurrentTask, ExitStatus, PidTableGuard, ProcessSelector, Task, TaskBuilder, TaskMutableState,
+    WaitResult, ZombieState,
 };
 
 /// Provides access to ptrace hooks for a [`CurrentTask`].
@@ -126,7 +126,7 @@ impl<'a> CurrentTaskPtrace<'a> {
 
     /// For traced tasks, attaches `child_task` to the same tracer if required by the clone
     /// flags/ptrace options, and returns the `PtraceOptions` event to emit after spawning.
-    pub fn on_clone(self, clone_args: &clone_args, child_task: &Arc<Task>) -> PtraceOptions {
+    pub fn on_clone(self, clone_args: &clone_args, child_task: &TaskBuilder) -> PtraceOptions {
         let (trace_type, ptrace_state) = {
             let state = self.current_task.read();
             let Some(ptrace) = &state.ptrace else {

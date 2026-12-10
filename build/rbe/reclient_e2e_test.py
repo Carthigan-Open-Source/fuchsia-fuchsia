@@ -307,6 +307,56 @@ class ReclientE2eTest(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 3)
         self.assertEqual(mock_ensure_creds.call_count, 2)
 
+    @mock.patch.object(auth_env, "ensure_credentials", autospec=True)
+    @mock.patch.object(auth_env, "resolve_and_cache_auth_type", autospec=True)
+    @mock.patch.object(reclient_e2e, "subprocess", autospec=True, spec_set=True)
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_auth_none_runs_single_attempt_without_reauth(
+        self,
+        mock_load: mock.Mock,
+        mock_subprocess: mock.Mock,
+        mock_resolve_auth: mock.Mock,
+        mock_ensure_creds: mock.Mock,
+    ) -> None:
+        mock_load.return_value = rbe_profile.fake(
+            rbe_service="grpc://localhost:50051",
+            rbe_instance="main",
+            remote_exec_root="/tmp/buildbox-*",
+            auth_type="none",
+        )
+        mock_subprocess.run.return_value = subprocess.CompletedProcess((), 1)
+
+        stale_env = rbe_profile.fake(
+            rbe_service="grpcs://old.example.com:443",
+            tls_ca_cert="/stale/ca.pem",
+        ).to_env_dict(fuchsia_dir=self.fuchsia_dir) | {
+            auth_env.ENV_RBE_AUTH_TYPE: "loas",
+            auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS: "/stale/adc.json",
+        }
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaisesRegex(
+                reclient_e2e.ReclientE2eError,
+                r"grpc://localhost:50051",
+            ),
+        ):
+            reclient_e2e.run_reclient_e2e(self.fuchsia_dir, stale_env)
+
+        mock_subprocess.run.assert_called_once()
+        called_env = mock_subprocess.run.call_args.kwargs["env"]
+        self.assertEqual(
+            called_env[auth_env.ENV_RBE_AUTH_TYPE],
+            auth_env.AuthType.NONE.value,
+        )
+        self.assertNotIn(
+            auth_env.ENV_GOOGLE_APPLICATION_CREDENTIALS, called_env
+        )
+        self.assertNotIn("RBE_tls_ca_cert", called_env)
+        self.assertNotIn("FX_BUILD_INTERNAL_RBE_TLS_CA_CERT", called_env)
+        mock_resolve_auth.assert_not_called()
+        mock_ensure_creds.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

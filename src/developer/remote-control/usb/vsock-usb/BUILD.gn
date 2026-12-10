@@ -44,6 +44,7 @@ source_set("vsock-usb-lib") {
     "//src/devices/usb/lib/usb-endpoint:usb-endpoint-client-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-inspect",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/inspect",
     "//zircon/system/ulib/zx",
   ]
 }
@@ -69,13 +70,21 @@ test("vsock-usb-test-bin") {
   sources = [ "vsock_usb_test.cc" ]
   deps = [
     ":vsock-usb-lib",
+    "//sdk/fidl/fuchsia.hardware.usb.function:fuchsia.hardware.usb.function_cpp",
+    "//sdk/fidl/fuchsia.hardware.vsockbridge:fuchsia.hardware.vsockbridge_cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/async-loop:async-loop-default",
+    "//sdk/lib/driver/compat/cpp",
     "//sdk/lib/driver/testing/cpp",
+    "//sdk/lib/fidl/cpp/wire",
+    "//sdk/lib/fit",
     "//sdk/lib/inspect/testing/cpp",
     "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
+    "//src/devices/usb/lib/usb-inspect",
     "//src/lib/fxl/test:gtest_main",
+    "//src/zircon/lib/zircon",
+    "//zircon/system/ulib/fbl",
   ]
 }
 

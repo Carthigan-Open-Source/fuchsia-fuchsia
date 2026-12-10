@@ -89,9 +89,9 @@ impl FxblobInstance {
         .expect("failed to connect to Debug protocol")
     }
 
-    pub fn clear_unreferenced_blobs(&self) {
+    pub async fn clear_unreferenced_blobs(&self) {
         if let Some(pager) = &self.pager_and_verifier {
-            pager.clear_cache();
+            pager.clear_cache().await;
         }
     }
 

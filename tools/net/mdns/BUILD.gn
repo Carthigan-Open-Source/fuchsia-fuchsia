@@ -48,10 +48,6 @@ if (is_host) {
   go_test("mdns_tests") {
     sources = [ "mdns_test.go" ]
     embed = [ ":mdns" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

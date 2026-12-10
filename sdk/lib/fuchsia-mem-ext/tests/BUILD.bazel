@@ -20,5 +20,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fuchsia-mem-ext-test-package",
     unit_tests = [":fuchsia-mem-ext-test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

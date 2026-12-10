@@ -41,12 +41,11 @@ subtrees via Starlark feature transitions) rather than independent Skylib
      `variant_features/`.
    - **Command-line `--features` and Starlark transitions**: Transitions that
      rewrite `//command_line_option:features` (such as
-     `disable_instrumentation = True` on `fx_cc_binary()`,
+     `exclude_toolchain_tags`, `disable_instrumentation`, and
      `transitive_features` in `@fuchsia_rules_common//:transition_utils.bzl`,
-     `//src/starnix/containers/linux_resource.bzl`, or future transitions for
-     other GN `exclude_toolchain_tags`) update both `cc_toolchain` and
-     `feature_flag()` / `select()` evaluation across the entire dependency
-     subtree.
+     or `//src/starnix/containers/linux_resource.bzl`) update both
+     `cc_toolchain` and `feature_flag()` / `select()` evaluation across the
+     entire dependency subtree.
 2. **Single source of truth between toolchain and flags**: Both the Clang
    toolchain (`sanitizer.bzl`, `toolchain_utils.bzl`) and `build_flags()`
    `select()` predicates read from the same active feature set, guaranteeing
@@ -63,8 +62,8 @@ subtrees via Starlark feature transitions) rather than independent Skylib
 ## Scope: `variant_features/` vs. General `cc_toolchain` Features
 
 This package **only** contains the 20 build-variant and instrumentation features
-listed in `_SUPPORTED_FEATURES` in
-`//build/bazel_sdk/fuchsia_rules_common/build_flags/feature_flag.bzl`.
+listed in `SUPPORTED_VARIANT_FEATURES` in
+`//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl`.
 
 General `cc_toolchain` features in
 `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl`
@@ -120,16 +119,16 @@ variant tags bundle aggregate/implied features (for example, GN's `asan` and
 `hwasan` variants also set `"lsan"` and `"instrumented"`, and `thinlto` also
 sets `"lto"`).
 
-### Supported Features (`_SUPPORTED_FEATURES`)
+### Supported Features (`SUPPORTED_VARIANT_FEATURES`)
 
 | Bazel Feature | GN Source (`//build/bazel/config/bazel_args.gni`) | GN Variant(s) (`BUILDCONFIG.gn`) | Bazel Toolchain `feature()` |
 | :--- | :--- | :--- | :--- |
 | `asan` | `"asan"` in `tags` and `"hwasan"` not in `tags` | `asan`, `asan-ubsan`, `asan-sancov`, `asan-fuzzer`, `kasan`, `kasan-sancov` | `sanitizer.bzl` |
-| `cfi` | `"cfi"` in `tags` | `lto-cfi`, `thinlto-cfi` | `toolchain_utils.bzl` (marker) |
-| `coverage` | `"coverage_clang"` in `tags` and `//build/config/profile:coverage-cts` not in `configs` | `coverage` (and Rust when `"coverage_rust"` also set via `--config`) | `toolchain_utils.bzl` |
-| `coverage-cts` | `//build/config/profile:coverage-cts` in `configs` | `coverage-cts` (has `"coverage_clang"` tag in GN) | `toolchain_utils.bzl` (marker) |
-| `coverage-rust` | `"coverage_rust"` in `tags` and `"coverage_clang"` not in `tags` | `coverage-rust` (unified `coverage` uses `"coverage"` + `--config`) | `toolchain_utils.bzl` |
-| `fuzzer` | `"fuzzer"` in `tags` | `asan-fuzzer`, `ubsan-fuzzer` | `toolchain_utils.bzl` (marker) |
+| `cfi` | `"cfi"` in `tags` | `lto-cfi`, `thinlto-cfi` | `sanitizer.bzl` |
+| `coverage` | `"coverage_clang"` in `tags` and `//build/config/profile:coverage-cts` not in `configs` | `coverage` (covers both C/C++ and Rust) | `toolchain_utils.bzl` |
+| `coverage-cts` | `//build/config/profile:coverage-cts` in `configs` | `coverage-cts` (has `"coverage_clang"` tag in GN) | `toolchain_utils.bzl` |
+| `coverage-rust` | `"coverage_rust"` in `tags` and `"coverage_clang"` not in `tags` | `coverage-rust` (disambiguated from unified `coverage`) | `toolchain_utils.bzl` |
+| `fuzzer` | `"fuzzer"` in `tags` | `asan-fuzzer`, `ubsan-fuzzer` | `sanitizer.bzl` |
 | `heapdump` | `"heapdump"` in `tags` | `heapdump` | `toolchain_utils.bzl` |
 | `hwasan` | `"hwasan"` in `tags` (suppresses `asan` and `lsan`) | `hwasan`, `hwasan-ubsan` (have `"lsan"` tag in GN) | `sanitizer.bzl` |
 | `instrumented` | Derived by `feature_flag()` from active leaf features | All sanitizer, coverage, profile, profile-use, and heapdump variants | `toolchain_utils.bzl` (marker) |
@@ -137,9 +136,9 @@ sets `"lto"`).
 | `lto` | `"lto"` in `tags` when `thinlto` is not set (derived otherwise) | `lto`, `lto-cfi` (and implied by `thinlto`, `thinlto-cfi`) | `toolchain_utils.bzl` (marker) |
 | `msan` | `"msan"` in `tags` | Reserved in Bazel; not currently in `variant_tags.gni` | `sanitizer.bzl` |
 | `profile` | `//build/config/profile` in `configs` | `profile` (disambiguated from `profile-rust`, which shares `"profile"` tag) | `toolchain_utils.bzl` |
-| `profile-rust` | `//build/config/profile:profile-rust` in `configs` and `//build/config/profile` not in `configs` | `profile-rust` (also emits `--config={fuchsia,host}_rust_profile`) | `toolchain_utils.bzl` |
-| `profile-use` | `//build/config/profile:profile-use` in `configs` | `profile-use` (GN variant only sets `"instrumented"` tag) | `toolchain_utils.bzl` (marker) |
-| `profile-use-rust` | `//build/config/profile:profile-use-rust` in `configs` | `profile-use-rust` (GN variant only sets `"instrumented"` tag) | `toolchain_utils.bzl` (marker) |
+| `profile-rust` | `//build/config/profile:profile-rust` in `configs` and `//build/config/profile` not in `configs` | `profile-rust` (disambiguated from unified `profile`) | `toolchain_utils.bzl` |
+| `profile-use` | `//build/config/profile:profile-use` in `configs` | `profile-use` (GN variant only sets `"instrumented"` tag) | `toolchain_utils.bzl` |
+| `profile-use-rust` | `//build/config/profile:profile-use-rust` in `configs` | `profile-use-rust` (GN variant only sets `"instrumented"` tag) | `toolchain_utils.bzl` |
 | `sancov` | `"sancov"` in `tags` | `ubsan-sancov`, `asan-sancov`, `kasan-sancov` | `sanitizer.bzl` |
 | `thinlto` | `//build/config/lto:thinlto` in `configs` | `thinlto`, `thinlto-cfi` (GN sets `"lto"` tag alongside this config) | `toolchain_utils.bzl` (marker) |
 | `tsan` | `"tsan"` in `tags` | `tsan` | `sanitizer.bzl` |
@@ -159,9 +158,9 @@ leaf Bazel features (e.g. `asan-ubsan` enables `asan` and `ubsan`, from which
 `feature_flag()` derives composite features dynamically:
 
 - **`instrumented`**: Evaluates to `True` when `instrumented` is enabled
-  directly or when any instrumented leaf feature (`asan`, `coverage`,
-  `coverage-cts`, `coverage-rust`, `fuzzer`, `heapdump`, `hwasan`, `lsan`,
-  `msan`, `profile`, `profile-rust`, `profile-use`, `profile-use-rust`,
+  directly or when any leaf feature in `INSTRUMENTED_TAG_FEATURES` (`asan`,
+  `coverage`, `coverage-cts`, `coverage-rust`, `fuzzer`, `heapdump`, `hwasan`,
+  `lsan`, `msan`, `profile`, `profile-rust`, `profile-use`, `profile-use-rust`,
   `sancov`, `tsan`, `ubsan`) is active, unless `instrumented` itself is in
   `ctx.disabled_features`.
 - **`lto`**: Evaluates to `True` when `lto` is enabled directly or when
@@ -194,14 +193,11 @@ from `variant_features/`:
 ## Package Layout
 
 - **`//build/bazel/config/variant_features/BUILD.bazel`**:
-  Declares one `feature_flag()` target per supported feature with
-  `visibility = ["//:__subpackages__"]`, kept in sync with
-  `_SUPPORTED_FEATURES` via `LINT.IfChange(supported_variant_features)`.
-- **`//build/bazel/config/variant_features/<feature>/BUILD.bazel`**:
-  Defines `config_setting()` predicates `:true`, `:false`, and
-  `alias(name = "<feature>", actual = ":true")` (all with
-  `visibility = ["//:__subpackages__"]`) matching against `flag_values` on
-  `//build/bazel/config/variant_features:<feature>`.
+  Iterates over `SUPPORTED_VARIANT_FEATURES` from
+  `@fuchsia_rules_common//build_flags:variant_defs.bzl` to declare, for each
+  feature `<feature>`, a `feature_flag()` (`:<feature>`) and matching
+  `config_setting()` predicates (`:<feature>_true` and `:<feature>_false`),
+  all with `visibility = ["//:__subpackages__"]`.
 
 ## Checklist: Adding a New Variant or Tag
 
@@ -214,26 +210,27 @@ need to query:
    feature name reserved by upstream Bazel (such as `"thin_lto"`).
 2. **GN -> Bazel forwarding**: Update `//build/bazel/config/bazel_args.gni` to
    detect the tag in `toolchain_variant.tags` and/or config label in
-   `toolchain_variant.configs` and append the Bazel feature name to
+   `toolchain_variant.configs` and append the leaf Bazel feature name to
    `_enabled_features`.
-3. **`feature_flag()` allowlist**: Add the feature name (sorted alphabetically)
-   to `_SUPPORTED_FEATURES` in
-   `//build/bazel_sdk/fuchsia_rules_common/build_flags/feature_flag.bzl`.
-4. **Target definitions**: Add the `feature_flag()` target to
-   `//build/bazel/config/variant_features/BUILD.bazel` and create
-   `//build/bazel/config/variant_features/<feature>/BUILD.bazel` (`:true`,
-   `:false`, and `:<feature>`, all with `visibility = ["//:__subpackages__"]`).
-5. **Toolchain registration**: Ensure a `feature(name = "<feature>", ...)` is
-   created in
-   `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl`
-   or in the marker list in `toolchain_utils.bzl` (`known_feature_names`
-   validation fails analysis if `enabled_features` contains an unregistered
-   feature name). If the feature represents compiler instrumentation, also
-   update `//build/bazel/rules/cc/instrumentation.bzl`
-   (`_INSTRUMENTATION_FEATURES`) and
-   `//src/starnix/containers/linux_resource.bzl` (`_INSTRUMENTATION_FEATURES`),
-   plus any `variant_config_settings` if it introduces a new runtime sysroot
-   directory.
+3. **Canonical metadata (`variant_defs.bzl`)**: Add the feature to
+   `SUPPORTED_VARIANT_FEATURES`, `FEATURE_TO_IMPLIED_GN_TAGS`, and (if
+   instrumented) `INSTRUMENTED_TAG_FEATURES` in
+   `//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl` (if it
+   adds a new runtime/sysroot directory, also add it to
+   `CLANG_RUNTIME_FEATURE_FLAGS`, `DYNAMIC_LINKER_OVERRIDE_FEATURES`, and
+   `CLANG_RUNTIME_VARIANTS`). `//build/bazel/config/variant_features/BUILD.bazel`,
+   `sanitizer_default_options.bzl`, `sanitizer.bzl`, `clang_package_resources.bzl`,
+   and `//build/bazel/toolchains/clang/BUILD.bazel` derive their targets from
+   `variant_defs.bzl` automatically.
+4. **Toolchain registration and variant flags**:
+   - Ensure a `feature(name = "<feature>", ...)` is created in
+     `//build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl`
+     or in `toolchain_utils.bzl` (`known_feature_names` validation fails
+     analysis if `enabled_features` contains an unregistered feature name).
+   - Declare a `build_flags()` target for any Rust compiler flags (plus an
+     `extra_linker_flags()` target for executable runtime deps if needed) and
+     wire it into `//build/config:default_variant_build_flags` (and
+     `//build/config:default_variant_executable_deps`).
 
 ## Usage Example
 
@@ -243,7 +240,7 @@ load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 build_flags(
     name = "foo",
     rustflags = select({
-        "//build/bazel/config/variant_features/instrumented:true": ["-Cpasses=..."],
+        "//build/bazel/config/variant_features:instrumented_true": ["-Cpasses=..."],
         "//conditions:default": [],
     }),
     visibility = ["//:__subpackages__"],

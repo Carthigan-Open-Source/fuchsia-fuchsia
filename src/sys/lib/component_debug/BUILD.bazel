@@ -64,6 +64,7 @@ _COMMON_SRCS = [
 # @bazel2gn:transformer=deps
 _COMMON_DEPS = [
     "//sdk/rust/zx-status",
+    "//src/developer/ffx/lib/safe_string:lib",
     "//src/lib/directed_graph",
     "//src/lib/fidl/rust/fidl",
     "//src/lib/fuchsia-async",
@@ -229,5 +230,4 @@ fx_package(
 fx_test(
     name = "component_debug_unittests",
     package = ":component_debug_unittests-package",
-    visibility = ["//src/sys:__pkg__"],
 )

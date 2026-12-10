@@ -37,11 +37,14 @@ fx_cc_library(
         # USB descriptors (usb_interface_descriptor_t, usb_endpoint_descriptor_t)
         # for the lazy inspect parser, without pulling in any compiled helper
         # library object code (which would cause duplicate symbol linker errors).
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
         "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
         "//sdk/lib/async:async-cpp",
         "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
         "//src/devices/usb/lib/usb:descriptors",
         "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )
@@ -54,6 +57,7 @@ fx_cc_test_binary(
         ":usb-inspect",
         "//sdk/lib/fit-promise",
         "//sdk/lib/inspect/testing/cpp",
+        "//src/devices/usb/lib/usb:descriptors",
         "//src/lib/fxl/test:gtest_main",
         "//zircon/system/ulib/inspect",
         "@com_google_googletest//:gtest",

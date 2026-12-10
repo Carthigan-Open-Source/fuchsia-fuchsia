@@ -16,6 +16,10 @@ fidl("fuchsia.driver.transport.test") {
 }
 
 test("test") {
+  # Transitively #includes headers from dependencies without declaring direct
+  # dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes = false.
+  check_includes = false
   output_name = "driver-transport-test"
 
   sources = [ "test.cc" ]
@@ -26,10 +30,16 @@ test("test") {
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
     "//zircon/system/ulib/fbl",
   ]
+
+  # Allow dependents to #include transitive public_deps headers without
+  # declaring direct dependencies on them.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
 }
 
 fuchsia_unittest_package("driver-transport-test") {
@@ -92,6 +102,7 @@ fuchsia_cc_driver("child-drv") {
     ":child-driver-bind",
     ":fuchsia.driver.transport.test_cpp",
     "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/fidl_driver",
     "//src/devices/lib/driver",
     "//src/devices/lib/driver:driver_runtime",
     "//src/lib/ddk",

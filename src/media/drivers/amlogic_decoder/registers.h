@@ -8,6 +8,8 @@
 #include <lib/driver/mmio/cpp/mmio.h>
 #include <lib/registers/registers-io.h>
 
+#include <type_traits>
+
 #include <hwreg/bitfields.h>
 
 namespace amlogic_decoder {
@@ -58,10 +60,22 @@ class DosRegisterIo : public fdf::MmioBuffer {
 };
 
 // Aobus communicates with the always-on power management processor.
-class AoRegisterIo : public fdf::MmioBuffer {
+class AoRegisterIo : public registers::RegistersIo {
  public:
-  AoRegisterIo(fdf::MmioBuffer mmio) : fdf::MmioBuffer(std::move(mmio)) {}
+  explicit AoRegisterIo(const registers::Registers& registers)
+      : registers::RegistersIo(registers) {}
 };
+
+// Sets or clears bits in an AO-RTI register via RegistersIo.
+template <typename RegType>
+zx::result<> UpdateAoRegisterBits(const registers::Registers& aobus, uint32_t bits, bool set) {
+  static_assert(std::is_same_v<typename RegType::Mmio, AoRegisterIo>);
+  AoRegisterIo ao(aobus);
+  auto temp = RegType::Get().ReadFrom(&ao);
+  temp.set_reg_value(set ? (temp.reg_value() | bits) : (temp.reg_value() & ~bits));
+  temp.WriteTo(&ao);
+  return ao.status();
+}
 
 // Hiubus mainly seems to handle clock control and gating.
 class HiuRegisterIo : public registers::RegistersIo {

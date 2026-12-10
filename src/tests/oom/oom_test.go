@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"go.fuchsia.dev/fuchsia/tools/emulator"
@@ -31,8 +29,7 @@ var initMessages []string = []string{
 // Triggers the OOM signal without leaking memory. Verifies that filesystems are shut down and the
 // system reboots in a somewhat orderly fashion.
 func TestOOMSignal(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -74,8 +71,7 @@ func TestOOMSignal(t *testing.T) {
 // Verifies that once the system has committed to an OOM reboot, the termination of a critical
 // process will not supercede the OOM and change the reboot reason.
 func TestOOMSignalBeforeCriticalProcess(t *testing.T) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -113,8 +109,7 @@ func TestOOMSignalBeforeCriticalProcess(t *testing.T) {
 // Boots with |cmdline| appended to boot-options, runs |cmd|, then waits for any of |msgs| to be
 // emitted.
 func testOOMCommon(t *testing.T, cmdline []string, cmd string, msgs ...string) {
-	exDir := execDir(t)
-	distro := emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	distro := emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 	arch := distro.TargetCPU()
@@ -175,12 +170,4 @@ func TestOOMHard(t *testing.T) {
 // See that failing to allocate will trigger an OOM reboot.
 func TestOOMDip(t *testing.T) {
 	testOOMCommon(t, cmdlineCommon, "k mem oom dip", stateTransitionString)
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

@@ -268,6 +268,66 @@ TEST_F(ProcessMemoryReleaseTest, VmsplicePreservesPipePayload) {
   ASSERT_TRUE(fork_helper.WaitForChildren());
 }
 
+TEST_F(ProcessMemoryReleaseTest, VmspliceUnalignedCrossPagePreservesPipePayload) {
+  test_helper::ScopedPipe data_pipe;
+
+  const size_t page_size = SAFE_SYSCALL(sysconf(_SC_PAGE_SIZE));
+  constexpr size_t kOffset = 137;
+  const size_t slice_len = page_size + 200;
+  std::vector<char> expected(slice_len);
+  for (size_t i = 0; i < slice_len; ++i) {
+    expected[i] = static_cast<char>('A' + (i % 26));
+  }
+
+  test_helper::ForkHelper fork_helper;
+  fork_helper.KillChildrenOnDestroy();
+  pid_t child_pid = fork_helper.RunInForkedProcess([&data_pipe, &expected, page_size, slice_len]() {
+    data_pipe.ReadSide().reset();
+    auto mapping = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, 2 * page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    char* base = static_cast<char*>(mapping.mapping());
+    memcpy(base + kOffset, expected.data(), slice_len);
+    iovec iov = {
+        .iov_base = base + kOffset,
+        .iov_len = slice_len,
+    };
+    ASSERT_THAT(vmsplice(data_pipe.WriteSide().get(), &iov, 1, 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(slice_len)));
+    ASSERT_THAT(ptrace(PTRACE_TRACEME, 0, nullptr, nullptr), SyscallSucceeds());
+    raise(SIGSTOP);
+    _exit(0);
+  });
+  data_pipe.WriteSide().reset();
+
+  int status = 0;
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+  ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACEEXIT), SyscallSucceeds());
+
+  fbl::unique_fd child_pidfd(DoPidFdOpen(child_pid));
+  ASSERT_THAT(child_pidfd.get(), SyscallSucceeds());
+
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, 0), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child_pid, &status, 0), SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status));
+  ASSERT_EQ(status >> 8, (SIGTRAP | (PTRACE_EVENT_EXIT << 8)));
+
+  EXPECT_THAT(DoProcessMRelease(child_pidfd.get()), SyscallSucceeds());
+
+  std::vector<char> read_buf(slice_len);
+  size_t total_read = 0;
+  while (total_read < slice_len) {
+    ssize_t n = HANDLE_EINTR(
+        read(data_pipe.ReadSide().get(), read_buf.data() + total_read, slice_len - total_read));
+    ASSERT_GT(n, 0) << strerror(errno);
+    total_read += static_cast<size_t>(n);
+  }
+  EXPECT_EQ(read_buf, expected);
+
+  ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, 0), SyscallSucceeds());
+  ASSERT_TRUE(fork_helper.WaitForChildren());
+}
+
 TEST_F(ProcessMemoryReleaseTest, ReleaseDuringPtraceEventExit) {
   test_helper::ForkHelper fork_helper;
   pid_t child_pid = fork_helper.RunInForkedProcess([]() {

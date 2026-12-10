@@ -109,14 +109,16 @@ zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset, fdf::MmioVie
         async::PostTask(dispatcher_result->async_dispatcher(), [this, offset, mmio_view] mutable {
           if (zx_status_t irq_status = StartIrqThread(); irq_status != ZX_OK) {
             irq_handler_.Cancel();
-            IMAN::Get(offset, interrupter_).FromValue(0).set_IE(0).WriteTo(&mmio_view);
+            if (hci_) {
+              hci_->DisableInterrupterInterrupt(offset, interrupter_, &mmio_view);
+            }
             bool still_running = false;
             {
               fbl::AutoLock _(&dispatcher_lock_);
               active_ = false;
               still_running = std::holds_alternative<RunningState>(dispatcher_state_);
             }
-            if (still_running) {
+            if (still_running && (!hci_ || hci_->Running())) {
               fdf::warn(
                   "Interrupter {} StartIrqThread() failed ({}); disabling interrupts until Stop()",
                   interrupter_, zx_status_get_string(irq_status));
@@ -132,7 +134,9 @@ zx_status_t Interrupter::Start(const RuntimeRegisterOffset& offset, fdf::MmioVie
     // failed Start() never leaves hardware interrupts enabled. StartIrqThread() acquires
     // dispatcher_lock_ before enabling the IRQ handler or Ring0Bringup(), so IMAN.IE is
     // guaranteed visible before either runs.
-    IMAN::Get(offset, interrupter_).FromValue(0).set_IE(1).WriteTo(&mmio_view);
+    if (!hci_ || hci_->Running()) {
+      IMAN::Get(offset, interrupter_).FromValue(0).set_IE(1).WriteTo(&mmio_view);
+    }
     dispatcher_state_ = RunningState{
         .dispatcher = std::move(*dispatcher_result),
         .shutdown_completion = shutdown_completion,
@@ -177,6 +181,9 @@ fpromise::promise<void, zx_status_t> Interrupter::Timeout(zx::time deadline) {
 }
 
 zx_status_t Interrupter::StartIrqThread() {
+  if (hci_ && !hci_->Running()) {
+    return ZX_ERR_BAD_STATE;
+  }
   async_dispatcher_t* async_dispatcher = nullptr;
   {
     fbl::AutoLock _(&dispatcher_lock_);
@@ -225,14 +232,20 @@ zx_status_t Interrupter::StartIrqThread() {
     // initializing interrupts, since Qemu initialization
     // code assumes that interrupts are active and simulates
     // a port status changed event.
-    if (event_ring_.Ring0Bringup() != ZX_OK) {
-      fdf::error("Failed to bring up ring 0");
-      return ZX_ERR_INTERNAL;
+    if (zx_status_t status = event_ring_.Ring0Bringup(); status != ZX_OK) {
+      if (!hci_ || hci_->Running()) {
+        fdf::error("Failed to bring up ring 0: {}", zx_status_get_string(status));
+      }
+      return status;
     }
   }
-  // Emplace wake_lease_ only after irq_handler_.Begin() and Ring0Bringup() succeed so a failed
-  // start does not connect to ActivityGovernor. Because StartIrqThread() runs on the
-  // synchronized async_dispatcher, the IRQ handler cannot fire until this function returns.
+  // Emplace wake_lease_ only after irq_handler_.Begin() and Ring0Bringup() succeed (and while
+  // still running) so a failed start or concurrent teardown does not connect to ActivityGovernor.
+  // Because StartIrqThread() runs on the synchronized async_dispatcher, the IRQ handler cannot
+  // fire until this function returns.
+  if (hci_ && !hci_->Running()) {
+    return ZX_ERR_BAD_STATE;
+  }
   wake_lease_.emplace(async_dispatcher, "xhci-wake", hci_->ConnectActivityGovernor(),
                       &wake_events_);
   return ZX_OK;

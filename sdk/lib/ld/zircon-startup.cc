@@ -29,8 +29,6 @@
 namespace ld {
 namespace {
 
-using VmoFile = elfldltl::VmoFile<Diagnostics>;
-
 // For the initial-exec allocator, always get individual pages and populate
 // page tables eagerly for each page as it's mapped.  The page will always be
 // written immediately after it's allocated, so faulting it in is just slower.
@@ -92,6 +90,19 @@ LoadExecutableResult LoadExecutable(Diagnostics& diag, StartupData& startup,
     }
   }
   return result;
+}
+
+// If the PT_INTERP has a prefix before a slash and the standard PT_INTERP
+// string, then the prefix is a fuchsia.ldsvc.Loader/Config argument to send.
+std::string_view ExecutableLdsvcConfig(std::string_view interp) {
+  std::string_view config;
+  constexpr size_t kSuffixLen = abi::kInterp.size() + 1;
+  if (interp.size() > kSuffixLen && interp.ends_with(abi::kInterp) &&
+      interp[interp.size() - kSuffixLen] == '/') {
+    config = interp;
+    config.remove_suffix(kSuffixLen);
+  }
+  return config;
 }
 
 [[maybe_unused]] void ProtectData(Diagnostics& diag, const StartupBootstrap& bootstrap,
@@ -170,12 +181,15 @@ ld::Debugdata::Deferred PublishProfdata(Diagnostics& diag, zx::unowned_vmar vmar
     return {};
   }
 
-  zx_info_vmar_t bottom = VmarBottomHalf(info, page_size);
+  // TODO(https://fxbug.dev/592339968): Temporarily reserve the bottom quarter
+  // rather than the bottom half so the reservation always fits inside the
+  // program loader's lower-half reservation despite low-address-space offsets.
+  zx_info_vmar_t bottom = VmarBottomQuarter(info, page_size);
 
   VmarReservation reservation;
   auto result = reservation.Init(startup.vmar.borrow(), info, bottom, kReserveVmarFlags);
   if (result.is_error()) [[unlikely]] {
-    diag.SystemError("cannot reserve lower half [", bottom.base, ", ", bottom.base + bottom.len,
+    diag.SystemError("cannot reserve lower quarter [", bottom.base, ", ", bottom.base + bottom.len,
                      ") of root VMAR [", info.base, ", ", info.base + info.len,
                      "): ", elfldltl::ZirconError{result.status_value()});
     return {};
@@ -190,9 +204,11 @@ ld::Debugdata::Deferred PublishProfdata(Diagnostics& diag, zx::unowned_vmar vmar
 // zx_process_start, as well as passing them through to StartLd.  StartLd
 // returns this to give it the user entry point address to hand off to.  It
 // unwinds the stack to starting conditions and hands off with the same two
-// original argument register values, and the third argument register here.
+// original argument register values, plus third and fourth 32-bit argument
+// registers unpacked from the second return register (low and high 32 bits).
 struct StartLdResult {
-  uintptr_t entry, third_argument;
+  uintptr_t entry;
+  uint64_t arguments;
 };
 
 extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
@@ -210,15 +226,19 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // Read the bootstrap message.
   StartupData startup = ReadBootstrap(zx::unowned_channel{handle});
 
-  // Reserve the bottom half of the root VMAR to force all allocations and
-  // loaded modules into the top half of the address space. This helps
-  // facilitate large allocations to be placed into the bottom half of the
-  // address space for things like sanitizers.
+  // Reserve the bottom quarter of the root VMAR to force all allocations and
+  // loaded modules into the upper three-quarters of the address space. This
+  // helps facilitate large allocations to be placed into the bottom quarter of
+  // the address space for things like sanitizers.
+  //
+  // TODO(https://fxbug.dev/592339968): Temporarily reserve the bottom quarter
+  // rather than the bottom half until the program-loader / startup-linker
+  // reservation contract is unified.
   //
   // The reserve_vmar object's destructor will automatically remove this
   // reservation (by destroying the child VMAR) when it goes out of scope at
   // the end of StartLd, just before returning to start the executable,
-  // ensuring libc has free access to the bottom half of the address space.
+  // ensuring libc has free access to the bottom quarter of the address space.
   VmarReservation reserve_vmar = CreateReservationVmar(startup, bootstrap.page_size());
 
   // Set up the allocators.  These objects hold zx::unowned_vmar copies but do
@@ -254,6 +274,10 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   mutable_abi.preinit_array = main.preinit_array;
   mutable_abi.stack_size = main.stack_size.value_or(0);
 
+  // The loader service channel is owned by StartupLoaderService for this
+  // session and then recovered via Finish() to pass on to the user entry point.
+  StartupLoaderService ldsvc{std::move(startup.ldsvc)};
+
   // It doesn't matter whether or how this dynamic linker binary itself is
   // instrumented.  It's only the executable's instrumentation details that
   // affect what DT_NEEDED libraries it wants to select.  This is indicated by
@@ -262,29 +286,19 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // not be instrumented in similar ways as the executable and what it expects
   // of its DT_NEEDED dependencies.
   //
-  // If the PT_INTERP has a prefix before a slash and the standard PT_INTERP
-  // string, then the prefix is a fuchsia.ldsvc.Loader/Config argument to send.
-  constexpr size_t kSuffixLen = abi::kInterp.size() + 1;
-  if (main.interp.size() > kSuffixLen && main.interp.ends_with(abi::kInterp) &&
-      main.interp[main.interp.size() - kSuffixLen] == '/') {
-    std::string_view config = main.interp;
-    config.remove_suffix(kSuffixLen);
-    startup.ConfigLdsvc(diag, config);
-  }
-
-  auto fetch = [&startup](Diagnostics& diag, Soname soname,
-                          StartupModule& module) -> fit::result<bool, VmoFile> {
-    if (zx::vmo vmo = startup.GetLibraryVmo(diag, soname.c_str())) {
-      return fit::ok(VmoFile{std::move(vmo), diag});
-    }
-    return fit::error{true};
-  };
-
-  StartupModule::LinkModules(diag, scratch, initial_exec, main.module, NoPrefetch, fetch, bootstrap,
-                             main.needed_count, startup.vmar);
+  // The loader service only hears about this if and when the first dependency
+  // that isn't preloaded is actually requested.  So a session with no such
+  // dependencies neither sends a wasted message nor needs the channel at all.
+  StartupModule::LinkModules(diag, scratch, initial_exec, main.module,
+                             ldsvc.prefetch_function(ExecutableLdsvcConfig(main.interp)),
+                             ldsvc.fetch_function(), bootstrap, main.needed_count, startup.vmar);
 
   // Bail out before relocation if there were any loading errors.
   CheckErrors(diag);
+
+  // Recover the loader service channel now that all startup requests are
+  // complete (draining any unread Config() reply) for handoff to user code.
+  startup.ldsvc = std::move(ldsvc).Finish();
 
   if constexpr (kProtectData) {
     // Now that startup is completed, protect not only the RELRO, but also all
@@ -303,8 +317,10 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   return {
       .entry = main.entry,
       // The two arguments to StartLd are the first two arguments to the user
-      // entry point, and this is the third.
-      .third_argument = debugdata.svc_server_end.release(),
+      // entry point.  The third and fourth 32-bit arguments are packed into
+      // the second return register (low 32 bits and high 32 bits).
+      .arguments =
+          uint64_t{debugdata.svc_server_end.release()} | (uint64_t{startup.ldsvc.release()} << 32u),
   };
 }
 

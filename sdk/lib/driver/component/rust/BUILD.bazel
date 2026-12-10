@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -28,7 +30,7 @@ rustc_library(
     crate_name = "fdf_component",
     edition = "2024",
     link_deps = [
-        "//src/devices/lib/driver:driver_runtime",  # @bazel2gn:path_overwrite://src/devices/bin/driver_runtime
+        "//src/devices/lib/driver:driver_runtime",
     ],
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     visibility = [
@@ -77,4 +79,29 @@ rustc_library(
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:log",
     ],
+)
+
+rustc_test(
+    name = "rust_test",
+    crate = ":rust",
+    # Match the original GN output_name ("fdf_component_lib_test") and avoid
+    # a generic `rust_test` binary collision.
+    crate_name = "fdf_component_lib_test",
+    link_deps = ["//src/devices/bin/driver_runtime"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//examples/fidl/fuchsia.examples:fuchsia.examples_rust_next",
+        "//sdk/fidl/fuchsia.data:fuchsia.data_rust_next",
+        "//sdk/fidl/fuchsia.hardware.i2c:fuchsia.hardware.i2c_rust",
+        "//sdk/fidl/fuchsia.hwinfo:fuchsia.hwinfo_rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust",
+        "//src/lib/fuchsia",
+    ],
+)
+
+fx_unittest_package(
+    name = "fdf_rust_component_tests",
+    unit_tests = [":rust_test"],
 )

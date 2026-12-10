@@ -6,6 +6,14 @@ load("@fuchsia_rules_common//build_flags:build_flags.bzl", "build_flags")
 
 package(default_applicable_licenses = ["//:license"])
 
+exports_files(
+    [
+        "scripts/diff_json.py",
+        "scripts/gen_icd_manifest.sh",
+    ],
+    visibility = ["//src/graphics/magma/tests/codegen:__pkg__"],
+)
+
 # This config allows inclusion of headers via relative paths from src.
 # LINT.IfChange(magma_src_include_config)
 build_flags(

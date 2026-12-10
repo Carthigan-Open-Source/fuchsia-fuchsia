@@ -34,5 +34,4 @@ host_rustc_test(
     crate = ":fidlgen_rs",
     edition = "2024",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

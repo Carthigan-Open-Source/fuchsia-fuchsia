@@ -1256,28 +1256,118 @@ function _fx-command-resolve {
   _fx_command_child_path="${_fx_computed_path}"
 }
 
-function fx-command-run {
+# Invokes tools/devshell/fx_cli/metrics.py directly without sourcing
+# lib/metrics.sh or embedding direct prebuilt paths. Returns 127 when
+# metrics.py or a Python interpreter is unavailable.
+function _fx-metrics-run {
+  local -r _m_py="${FUCHSIA_DIR}/tools/devshell/fx_cli/metrics.py"
+  [[ -f "${_m_py}" ]] || return 127
+  local _m_py_bin
+  _m_py_bin="$(_fx_ensure_python3_bin 2>/dev/null)" || return 127
+  [[ -n "${_m_py_bin}" && -x "${_m_py_bin}" ]] || return 127
+  local -a _m_py_env_args=()
+  case "${PYTHONHOME:-}:${PYTHONPATH:-}" in
+    */_fx_host_tools/*)
+      _m_py_env_args+=(-u PYTHONHOME -u PYTHONPATH -u PYTHONSAFEPATH)
+      ;;
+  esac
+  if [[ -n "${_METRICS_DEBUG_LOG_FILE:-}" ]]; then
+    _m_py_env_args+=("_METRICS_DEBUG_LOG_FILE=${_METRICS_DEBUG_LOG_FILE}")
+  fi
+  if [[ -n "${_METRICS_TESTING_DEBUG_LOG_FILE:-}" ]]; then
+    _m_py_env_args+=("_METRICS_TESTING_DEBUG_LOG_FILE=${_METRICS_TESTING_DEBUG_LOG_FILE}")
+  fi
+  if [[ -n "${FUCHSIA_BUILD_DIR:-}" ]]; then
+    _m_py_env_args+=("FUCHSIA_BUILD_DIR=${FUCHSIA_BUILD_DIR}")
+  fi
+  if [[ -n "${_FX_BUILD_DIR:-}" ]]; then
+    _m_py_env_args+=("_FX_BUILD_DIR=${_FX_BUILD_DIR}")
+  fi
+  if [[ -n "${HOST_OUT_DIR:-}" ]]; then
+    _m_py_env_args+=("HOST_OUT_DIR=${HOST_OUT_DIR}")
+  fi
+  if [[ -n "${FUCHSIA_DEVICE_ADDR:-}" ]]; then
+    _m_py_env_args+=("FUCHSIA_DEVICE_ADDR=${FUCHSIA_DEVICE_ADDR}")
+  fi
+  if [[ -n "${FUCHSIA_NODENAME:-}" ]]; then
+    _m_py_env_args+=("FUCHSIA_NODENAME=${FUCHSIA_NODENAME}")
+  fi
+  env \
+    ${_m_py_env_args[@]+"${_m_py_env_args[@]}"} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    HOSTNAME="${HOSTNAME:-}" \
+    BASH_VERSION="${BASH_VERSION:-}" \
+    ZSH_VERSION="${ZSH_VERSION:-}" \
+    PWD="${PWD:-}" \
+    USER="${USER:-}" \
+    FUCHSIA_DIR="${FUCHSIA_DIR:-}" \
+    METRICS_CONFIG="${METRICS_CONFIG:-}" \
+    NINJA_PERSISTENT_MODE="${NINJA_PERSISTENT_MODE:-}" \
+    FUCHSIA_FX_INVOKER="${FUCHSIA_FX_INVOKER:-}" \
+    FUCHSIA_METRICS_CALL_STACK="${FUCHSIA_METRICS_CALL_STACK:-}" \
+    FUCHSIA_FX_ITERATIVE="${FUCHSIA_FX_ITERATIVE:-}" \
+    FUCHSIA_FX_TEST_RUN="${FUCHSIA_FX_TEST_RUN:-}" \
+    FUCHSIA_FX_MULTI_RUN="${FUCHSIA_FX_MULTI_RUN:-}" \
+    _METRICS_DEBUG="${_METRICS_DEBUG:-0}" \
+    _METRICS_USE_VALIDATION_SERVER="${_METRICS_USE_VALIDATION_SERVER:-0}" \
+    "${_m_py_bin}" -S -B "${_m_py}" "$@"
+}
+
+function _fx-should-use-fx-reentry {
+  [[ "${_FX_IN_REENTRY_EXEC:-0}" != "1" ]] &&
+    [[ -x "${FUCHSIA_DIR}/scripts/fx" ]] &&
+    [[ -f "${FUCHSIA_DIR}/.fx-root" ]]
+}
+
+function _fx-command-run-direct {
   local -a _fx_command_resolve_result
   local _fx_command_inject_prebuilt_paths
   local _fx_command_child_path
+  local _fx_in_reentry="${_FX_IN_REENTRY_EXEC:-0}"
   _fx-command-resolve "$1"
   shift
-  FX_CALLER="$0" \
+  (
+    unset _FX_IN_REENTRY_EXEC
+    if [[ "${_fx_in_reentry}" != "1" ]]; then
+      export FX_CALLER="$0"
+    fi
     FX_INJECT_PREBUILT_PATHS="${_fx_command_inject_prebuilt_paths}" \
+      PATH="${_fx_command_child_path}" \
+      exec "${_fx_command_resolve_result[@]}" "$@"
+  )
+}
+
+function _fx-command-exec-direct {
+  local -a _fx_command_resolve_result
+  local _fx_command_inject_prebuilt_paths
+  local _fx_command_child_path
+  local _fx_in_reentry="${_FX_IN_REENTRY_EXEC:-0}"
+  _fx-command-resolve "$1"
+  shift
+  unset _FX_IN_REENTRY_EXEC
+  if [[ "${_fx_in_reentry}" != "1" ]]; then
+    export FX_CALLER="$0"
+  fi
+  FX_INJECT_PREBUILT_PATHS="${_fx_command_inject_prebuilt_paths}" \
     PATH="${_fx_command_child_path}" \
-    "${_fx_command_resolve_result[@]}" "$@"
+    exec "${_fx_command_resolve_result[@]}" "$@"
+}
+
+function fx-command-run {
+  if _fx-should-use-fx-reentry; then
+    FX_CALLER="$0" FX_ENTRY_CMD="${FX_ENTRY_CMD:-${0##*/}}" \
+      "${FUCHSIA_DIR}/scripts/fx" fx-reentry "$@"
+    return $?
+  fi
+  _fx-command-run-direct "$@"
 }
 
 function fx-command-exec {
-  local -a _fx_command_resolve_result
-  local _fx_command_inject_prebuilt_paths
-  local _fx_command_child_path
-  _fx-command-resolve "$1"
-  shift
-  FX_CALLER="$0" \
-    FX_INJECT_PREBUILT_PATHS="${_fx_command_inject_prebuilt_paths}" \
-    PATH="${_fx_command_child_path}" \
-    exec "${_fx_command_resolve_result[@]}" "$@"
+  if _fx-should-use-fx-reentry; then
+    FX_CALLER="$0" FX_ENTRY_CMD="${FX_ENTRY_CMD:-${0##*/}}" \
+      exec "${FUCHSIA_DIR}/scripts/fx" fx-reentry "$@"
+  fi
+  _fx-command-exec-direct "$@"
 }
 
 function fx-print-command-help {

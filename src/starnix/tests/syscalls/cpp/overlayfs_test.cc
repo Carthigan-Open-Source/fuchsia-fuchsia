@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string_view>
 #include <tuple>
 #include <utility>
@@ -2507,5 +2508,469 @@ TEST_F(OverlayFsTest, OpenReadOnlyTruncLowerSwitchesToUpper) {
   fbl::unique_fd sync_fd(open((overlay_ + "/file_sync").c_str(), O_RDONLY | O_TRUNC));
   ASSERT_THAT(sync_fd.get(), SyscallSucceeds());
   EXPECT_THAT(fsync(sync_fd.get()), SyscallSucceeds());
+}
+
+// Verify that copying up a lower regular file or symlink via `utimensat(..., UTIME_OMIT, ...)` or
+// `chmod()` preserves `lower`'s omitted `atime`/`mtime`, and that nested child copy-ups preserve
+// the parent directory's `atime`/`mtime`.
+TEST_F(OverlayFsTest, CopyUpPreservesOmittedLowerTimestamps) {
+  constexpr struct timespec kLowerAtime = {.tv_sec = 10, .tv_nsec = 123};
+  constexpr struct timespec kLowerMtime = {.tv_sec = 20, .tv_nsec = 456};
+  const struct timespec kLowerTimes[2] = {kLowerAtime, kLowerMtime};
+
+  std::string lower_utimens = lower_ + "/lower_utimens";
+  ASSERT_TRUE(files::WriteFile(lower_utimens, "lower_payload"));
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_utimens.c_str(), kLowerTimes, 0), SyscallSucceeds());
+
+  std::string lower_chmod = lower_ + "/lower_chmod";
+  ASSERT_TRUE(files::WriteFile(lower_chmod, "lower_payload"));
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_chmod.c_str(), kLowerTimes, 0), SyscallSucceeds());
+
+  std::string lower_symlink = lower_ + "/lower_symlink";
+  ASSERT_THAT(symlink("symlink_target", lower_symlink.c_str()), SyscallSucceeds());
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_symlink.c_str(), kLowerTimes, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+
+  constexpr struct timespec kParentAtime = {.tv_sec = 50, .tv_nsec = 111};
+  constexpr struct timespec kParentMtime = {.tv_sec = 60, .tv_nsec = 222};
+  const struct timespec kParentTimes[2] = {kParentAtime, kParentMtime};
+  std::string lower_parent = lower_ + "/parent_dir";
+  ASSERT_THAT(mkdir(lower_parent.c_str(), 0755), SyscallSucceeds());
+  for (const char* child_name : {"child1", "child2"}) {
+    std::string lower_child = lower_parent + "/" + child_name;
+    ASSERT_TRUE(files::WriteFile(lower_child, "nested_payload"));
+    ASSERT_THAT(utimensat(AT_FDCWD, lower_child.c_str(), kLowerTimes, 0), SyscallSucceeds());
+  }
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_parent.c_str(), kParentTimes, 0), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  auto expect_times = [](const std::string& path, const struct timespec& expected_atime,
+                         const struct timespec& expected_mtime) {
+    SCOPED_TRACE(path);
+    struct stat st{};
+    ASSERT_THAT(lstat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(std::tie(st.st_atim.tv_sec, st.st_atim.tv_nsec),
+              std::tie(expected_atime.tv_sec, expected_atime.tv_nsec));
+    EXPECT_EQ(std::tie(st.st_mtim.tv_sec, st.st_mtim.tv_nsec),
+              std::tie(expected_mtime.tv_sec, expected_mtime.tv_nsec));
+  };
+
+  // 1. `utimensat(UTIME_OMIT, new_mtime)` on a lower regular file preserves `lower`'s `atime`.
+  constexpr struct timespec kNewMtime = {.tv_sec = 30, .tv_nsec = 789};
+  const struct timespec kOmitAtimeUpdate[2] = {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, kNewMtime};
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_utimens").c_str(), kOmitAtimeUpdate, 0),
+              SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_utimens", upper_ + "/lower_utimens"}) {
+    expect_times(path, kLowerAtime, kNewMtime);
+  }
+
+  // 2. `chmod()` copying up a lower regular file preserves both `lower`'s `atime` and `mtime`.
+  ASSERT_THAT(chmod((overlay_ + "/lower_chmod").c_str(), 0600), SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_chmod", upper_ + "/lower_chmod"}) {
+    expect_times(path, kLowerAtime, kLowerMtime);
+  }
+
+  // 3. `utimensat(..., AT_SYMLINK_NOFOLLOW)` copying up a lower symlink preserves `lower`'s
+  // omitted `atime`.
+  constexpr struct timespec kNewSymlinkMtime = {.tv_sec = 40, .tv_nsec = 999};
+  const struct timespec kOmitSymlinkAtime[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+      kNewSymlinkMtime,
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_symlink").c_str(), kOmitSymlinkAtime,
+                        AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_symlink", upper_ + "/lower_symlink"}) {
+    expect_times(path, kLowerAtime, kNewSymlinkMtime);
+  }
+
+  // 4. Copying up children inside a lower directory preserves both the newly copied-up (`child1`)
+  // and already-upper (`child2`) parent directory's `atime`/`mtime`.
+  for (const char* child_name : {"child1", "child2"}) {
+    SCOPED_TRACE(child_name);
+    std::string overlay_child = overlay_ + "/parent_dir/" + child_name;
+    ASSERT_THAT(chmod(overlay_child.c_str(), 0600), SyscallSucceeds());
+    for (const std::string& path : {overlay_ + "/parent_dir", upper_ + "/parent_dir"}) {
+      expect_times(path, kParentAtime, kParentMtime);
+    }
+    for (const std::string& path : {overlay_child, upper_ + "/parent_dir/" + child_name}) {
+      expect_times(path, kLowerAtime, kLowerMtime);
+    }
+  }
+}
+
+// Verify that `read()` on an upper-backed overlay file updates `atime` and preserves it across
+// `statx(..., AT_STATX_DONT_SYNC)`, `fallocate()`, syncing `stat()`, and close, while reading a
+// lower-only file leaves `atime` unchanged across refresh and copy-up until a post-copy-up
+// `pread()` on the already-open FD updates `atime` on both overlay and `upper`.
+TEST_F(OverlayFsTest, ReadAtimePreservedAcrossStatxDontSyncAndRefresh) {
+  constexpr struct timespec kOldAtime = {.tv_sec = 1, .tv_nsec = 0};
+  constexpr struct timespec kOldMtime = {.tv_sec = 2, .tv_nsec = 0};
+  const struct timespec kOldTimes[2] = {kOldAtime, kOldMtime};
+  auto atime_tuple = [](const auto& ts) {
+    return std::pair<int64_t, int64_t>(ts.tv_sec, ts.tv_nsec);
+  };
+
+  ASSERT_TRUE(files::WriteFile(upper_ + "/upper_file", "hello"));
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_file", "world"));
+  ASSERT_THAT(utimensat(AT_FDCWD, (lower_ + "/lower_file").c_str(), kOldTimes, 0),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  // 1. Upper-backed overlay file: `read()` updates `atime`, preserved across `AT_STATX_DONT_SYNC`,
+  // `fallocate()`, and syncing `stat()` on both the overlay and upper layers.
+  std::string upper_overlay_path = overlay_ + "/upper_file";
+  ASSERT_THAT(utimensat(AT_FDCWD, upper_overlay_path.c_str(), kOldTimes, 0), SyscallSucceeds());
+  {
+    fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDWR));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(5));
+
+    struct statx stx_dont_sync = {};
+    ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, upper_overlay_path.c_str(), AT_STATX_DONT_SYNC,
+                        STATX_BASIC_STATS, &stx_dont_sync),
+                SyscallSucceeds());
+    EXPECT_GT(atime_tuple(stx_dont_sync.stx_atime), atime_tuple(kOldAtime));
+
+    ASSERT_THAT(fallocate(fd.get(), 0, 0, 4096), SyscallSucceeds());
+
+    struct stat after_sync{};
+    struct stat upper_after{};
+    ASSERT_THAT(stat(upper_overlay_path.c_str(), &after_sync), SyscallSucceeds());
+    ASSERT_THAT(stat((upper_ + "/upper_file").c_str(), &upper_after), SyscallSucceeds());
+    EXPECT_EQ(after_sync.st_size, 4096);
+    EXPECT_EQ(atime_tuple(after_sync.st_atim), atime_tuple(stx_dont_sync.stx_atime));
+    EXPECT_EQ(atime_tuple(upper_after.st_atim), atime_tuple(after_sync.st_atim));
+  }
+
+  // Closing the only open FD after `read()` (without an intervening `stat()`) leaves the
+  // read-updated `atime` visible on `upper`.
+  ASSERT_THAT(utimensat(AT_FDCWD, upper_overlay_path.c_str(), kOldTimes, 0), SyscallSucceeds());
+  {
+    fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(buf))));
+  }
+  struct stat upper_after_close{};
+  ASSERT_THAT(stat((upper_ + "/upper_file").c_str(), &upper_after_close), SyscallSucceeds());
+  EXPECT_GT(atime_tuple(upper_after_close.st_atim), atime_tuple(kOldAtime));
+
+  // 2. Lower-only overlay file: matching Linux overlayfs, `read()` leaves `atime` unchanged across
+  // `AT_STATX_DONT_SYNC`, syncing `stat()`, and `chmod()` copy-up without copying up on read.
+  // Once copied up, a subsequent `pread(..., 0)` on the same already-open `O_RDONLY` fd advances
+  // `atime` on both the overlay and `upper`.
+  std::string lower_overlay_path = overlay_ + "/lower_file";
+  {
+    fbl::unique_fd fd(open(lower_overlay_path.c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+    char buf[16] = {};
+    ASSERT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(5));
+
+    struct statx lower_stx_dont_sync = {};
+    ASSERT_THAT(syscall(SYS_statx, AT_FDCWD, lower_overlay_path.c_str(), AT_STATX_DONT_SYNC,
+                        STATX_BASIC_STATS, &lower_stx_dont_sync),
+                SyscallSucceeds());
+    EXPECT_EQ(atime_tuple(lower_stx_dont_sync.stx_atime), atime_tuple(kOldAtime));
+
+    struct stat lower_after_sync{};
+    ASSERT_THAT(stat(lower_overlay_path.c_str(), &lower_after_sync), SyscallSucceeds());
+    EXPECT_EQ(atime_tuple(lower_after_sync.st_atim), atime_tuple(kOldAtime));
+    struct stat missing_upper{};
+    EXPECT_THAT(stat((upper_ + "/lower_file").c_str(), &missing_upper),
+                SyscallFailsWithErrno(ENOENT));
+
+    ASSERT_THAT(chmod(lower_overlay_path.c_str(), 0600), SyscallSucceeds());
+    for (const std::string& path : {lower_overlay_path, upper_ + "/lower_file"}) {
+      SCOPED_TRACE(path + " after copy-up");
+      struct stat st{};
+      ASSERT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+      EXPECT_EQ(atime_tuple(st.st_atim), atime_tuple(kOldAtime));
+    }
+
+    ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0), SyscallSucceedsWithValue(5));
+    struct stat overlay_after_pread{};
+    struct stat upper_after_pread{};
+    ASSERT_THAT(stat(lower_overlay_path.c_str(), &overlay_after_pread), SyscallSucceeds());
+    ASSERT_THAT(stat((upper_ + "/lower_file").c_str(), &upper_after_pread), SyscallSucceeds());
+    EXPECT_GT(atime_tuple(overlay_after_pread.st_atim), atime_tuple(kOldAtime));
+    EXPECT_EQ(atime_tuple(upper_after_pread.st_atim), atime_tuple(overlay_after_pread.st_atim));
+  }
+}
+
+// Verify that a no-op `chown()` stripping `security.capability` on OverlayFs advances `st_ctim`
+// and persists the updated `st_ctim` across subsequent `stat()` refreshes for both existing upper
+// files and lower-layer files copied up on removal.
+TEST_F(OverlayFsTest, NoOpChownClearingCapsAdvancesCtime) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapabilityEffective(CAP_SETFCAP)) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  std::string upper_staged = upper_ + "/upper_caps";
+  ASSERT_TRUE(files::WriteFile(upper_staged, "upper"));
+  ASSERT_THAT(chmod(upper_staged.c_str(), 0755), SyscallSucceeds());
+
+  std::string lower_staged = lower_ + "/lower_caps";
+  ASSERT_TRUE(files::WriteFile(lower_staged, "lower"));
+  ASSERT_THAT(chmod(lower_staged.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(lower_staged, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  auto verify_noop_chown_clears_caps_and_advances_ctime = [&](const std::string& name) {
+    SCOPED_TRACE(name);
+    std::string overlay_path = overlay_ + "/" + name;
+    std::string upper_path = upper_ + "/" + name;
+
+    struct stat before{};
+    ASSERT_THAT(stat(overlay_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+
+    ASSERT_THAT(chown(overlay_path.c_str(), before.st_uid, static_cast<gid_t>(-1)),
+                SyscallSucceeds());
+    EXPECT_THAT(getxattr(overlay_path.c_str(), "security.capability", nullptr, 0),
+                SyscallFailsWithErrno(ENODATA));
+
+    struct stat after1{};
+    struct stat after2{};
+    struct stat upper_after{};
+    ASSERT_THAT(stat(overlay_path.c_str(), &after1), SyscallSucceeds());
+    ASSERT_THAT(stat(overlay_path.c_str(), &after2), SyscallSucceeds());
+    ASSERT_THAT(stat(upper_path.c_str(), &upper_after), SyscallSucceeds());
+
+    EXPECT_GT(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+              std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(after2.st_ctim.tv_sec, after2.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(upper_after.st_ctim.tv_sec, upper_after.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+  };
+
+  // 1. Existing upper file carrying `security.capability`.
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(overlay_ + "/upper_caps", 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(verify_noop_chown_clears_caps_and_advances_ctime("upper_caps"));
+
+  // 2. Lower-layer file carrying `security.capability` with no upper entry yet.
+  struct stat missing_upper{};
+  ASSERT_THAT(stat((upper_ + "/lower_caps").c_str(), &missing_upper),
+              SyscallFailsWithErrno(ENOENT));
+  ASSERT_NO_FATAL_FAILURE(verify_noop_chown_clears_caps_and_advances_ctime("lower_caps"));
+  EXPECT_THAT(getxattr(lower_staged.c_str(), "security.capability", nullptr, 0), SyscallSucceeds());
+}
+
+// Verify that a failing `fallocate()` exceeding `RLIMIT_FSIZE` on an overlay file carrying
+// `security.capability` (without `S_ISUID`/`S_ISGID`) still advances `st_ctim` on both overlay
+// and upper (matching across `stat()` refreshes) while leaving `st_mtim` unchanged.
+TEST_F(OverlayFsTest, FallocateRlimitFsizeFailureClearingCapsAdvancesCtime) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapabilityEffective(CAP_SETFCAP)) {
+    GTEST_SKIP() << "Caller lacks CAP_SETFCAP, skipping test.";
+  }
+
+  std::string upper_staged = upper_ + "/falloc_caps";
+  ASSERT_TRUE(files::WriteFile(upper_staged, "initial"));
+  ASSERT_THAT(chmod(upper_staged.c_str(), 0755), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  std::string overlay_path = overlay_ + "/falloc_caps";
+  std::string upper_path = upper_ + "/falloc_caps";
+  ASSERT_THAT(test_helper::SetFileCapabilitiesV2(overlay_path, 1ULL << CAP_NET_RAW),
+              SyscallSucceeds());
+
+  struct stat before{};
+  ASSERT_THAT(stat(overlay_path.c_str(), &before), SyscallSucceeds());
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+
+  test_helper::ForkHelper falloc_helper;
+  falloc_helper.RunInForkedProcess([&] {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGXFSZ);
+    ASSERT_THAT(sigprocmask(SIG_BLOCK, &mask, nullptr), SyscallSucceeds());
+
+    const struct rlimit fsize_limit = {.rlim_cur = 16, .rlim_max = 16};
+    ASSERT_THAT(setrlimit(RLIMIT_FSIZE, &fsize_limit), SyscallSucceeds());
+
+    fbl::unique_fd fd(open(overlay_path.c_str(), O_RDWR));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    EXPECT_THAT(fallocate(fd.get(), 0, 0, 64), SyscallFailsWithErrno(EFBIG));
+
+    sigset_t pending;
+    sigemptyset(&pending);
+    ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+    EXPECT_EQ(sigismember(&pending, SIGXFSZ), 1);
+  });
+  ASSERT_TRUE(falloc_helper.WaitForChildren());
+
+  EXPECT_THAT(getxattr(overlay_path.c_str(), "security.capability", nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
+
+  struct stat after1{};
+  struct stat after2{};
+  struct stat upper_after{};
+  ASSERT_THAT(stat(overlay_path.c_str(), &after1), SyscallSucceeds());
+  ASSERT_THAT(stat(overlay_path.c_str(), &after2), SyscallSucceeds());
+  ASSERT_THAT(stat(upper_path.c_str(), &upper_after), SyscallSucceeds());
+
+  EXPECT_EQ(after1.st_size, 7);
+  EXPECT_EQ(upper_after.st_size, 7);
+  EXPECT_GT(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+            std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+  EXPECT_EQ(std::tie(after2.st_ctim.tv_sec, after2.st_ctim.tv_nsec),
+            std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+  EXPECT_EQ(std::tie(upper_after.st_ctim.tv_sec, upper_after.st_ctim.tv_nsec),
+            std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+  EXPECT_EQ(std::tie(after1.st_mtim.tv_sec, after1.st_mtim.tv_nsec),
+            std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+  EXPECT_EQ(std::tie(upper_after.st_mtim.tv_sec, upper_after.st_mtim.tv_nsec),
+            std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+}
+
+// Verify direct `setxattr`/`fsetxattr`/`lsetxattr` and `removexattr`/`fremovexattr`/`lremovexattr`
+// on OverlayFs advance `st_ctim` (persisting across subsequent `stat()` refreshes and matching
+// upper) while leaving `st_mtim` unchanged, and leave `st_ctim` unchanged on error.
+TEST_F(OverlayFsTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
+  ASSERT_TRUE(files::WriteFile(upper_ + "/upper_xattr", "upper"));
+  ASSERT_TRUE(files::WriteFile(lower_ + "/lower_xattr", "lower"));
+  ASSERT_THAT(symlink("lower_xattr", (lower_ + "/lower_symlink").c_str()), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  constexpr char kAttr[] = "user.overlay_ctime";
+  std::string upper_overlay_path = overlay_ + "/upper_xattr";
+  std::string upper_backing_path = upper_ + "/upper_xattr";
+  fbl::unique_fd fd(open(upper_overlay_path.c_str(), O_RDWR));
+  ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+  auto expect_ctime_update = [&](const std::string& overlay_path, const std::string& upper_path,
+                                 const std::string& label, bool expect_advance, auto&& op,
+                                 bool follow_links = true) {
+    SCOPED_TRACE(label);
+    auto do_stat = [&](const char* path, struct stat* st) {
+      return follow_links ? stat(path, st) : lstat(path, st);
+    };
+    struct stat before{};
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &before), SyscallSucceeds());
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(before.st_ctim));
+    op();
+    struct stat after1{};
+    struct stat after2{};
+    struct stat upper_after{};
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &after1), SyscallSucceeds());
+    ASSERT_THAT(do_stat(overlay_path.c_str(), &after2), SyscallSucceeds());
+    ASSERT_THAT(do_stat(upper_path.c_str(), &upper_after), SyscallSucceeds());
+    if (expect_advance) {
+      EXPECT_GT(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    } else {
+      EXPECT_EQ(std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec),
+                std::tie(before.st_ctim.tv_sec, before.st_ctim.tv_nsec));
+    }
+    EXPECT_EQ(std::tie(after2.st_ctim.tv_sec, after2.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(upper_after.st_ctim.tv_sec, upper_after.st_ctim.tv_nsec),
+              std::tie(after1.st_ctim.tv_sec, after1.st_ctim.tv_nsec));
+    EXPECT_EQ(std::tie(after1.st_mtim.tv_sec, after1.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+    EXPECT_EQ(std::tie(upper_after.st_mtim.tv_sec, upper_after.st_mtim.tv_nsec),
+              std::tie(before.st_mtim.tv_sec, before.st_mtim.tv_nsec));
+  };
+
+  struct XattrSyscallVariant {
+    const char* name;
+    std::function<int(const char*, const void*, size_t, int)> set_fn;
+    std::function<int(const char*)> remove_fn;
+  };
+  const XattrSyscallVariant variants[] = {
+      {
+          .name = "setxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return setxattr(upper_overlay_path.c_str(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) {
+            return removexattr(upper_overlay_path.c_str(), name);
+          },
+      },
+      {
+          .name = "fsetxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return fsetxattr(fd.get(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) { return fremovexattr(fd.get(), name); },
+      },
+      {
+          .name = "lsetxattr",
+          .set_fn = [&](const char* name, const void* value, size_t size, int flags) {
+            return lsetxattr(upper_overlay_path.c_str(), name, value, size, flags);
+          },
+          .remove_fn = [&](const char* name) {
+            return lremovexattr(upper_overlay_path.c_str(), name);
+          },
+      },
+  };
+
+  for (const auto& variant : variants) {
+    expect_ctime_update(upper_overlay_path, upper_backing_path,
+                        std::string(variant.name) + " XATTR_REPLACE missing", false, [&] {
+                          EXPECT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_REPLACE),
+                                      SyscallFailsWithErrno(ENODATA));
+                        });
+    expect_ctime_update(
+        upper_overlay_path, upper_backing_path, std::string(variant.name) + " remove missing",
+        false, [&] { EXPECT_THAT(variant.remove_fn(kAttr), SyscallFailsWithErrno(ENODATA)); });
+    expect_ctime_update(
+        upper_overlay_path, upper_backing_path, std::string(variant.name) + " create", true,
+        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v1", 2, XATTR_CREATE), SyscallSucceeds()); });
+    expect_ctime_update(upper_overlay_path, upper_backing_path,
+                        std::string(variant.name) + " XATTR_CREATE existing", false, [&] {
+                          EXPECT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_CREATE),
+                                      SyscallFailsWithErrno(EEXIST));
+                        });
+    expect_ctime_update(
+        upper_overlay_path, upper_backing_path, std::string(variant.name) + " replace", true,
+        [&] { ASSERT_THAT(variant.set_fn(kAttr, "v2", 2, XATTR_REPLACE), SyscallSucceeds()); });
+    expect_ctime_update(upper_overlay_path, upper_backing_path,
+                        std::string(variant.name) + " remove", true,
+                        [&] { ASSERT_THAT(variant.remove_fn(kAttr), SyscallSucceeds()); });
+  }
+
+  // Direct `setxattr` copying up a lower-layer file advances `st_ctim` (matching upper and
+  // persisting across repeat `stat()`) while preserving `st_mtim` on both layers.
+  std::string lower_overlay_path = overlay_ + "/lower_xattr";
+  std::string lower_upper_path = upper_ + "/lower_xattr";
+  expect_ctime_update(
+      lower_overlay_path, lower_upper_path, "lower file setxattr copy-up", true, [&] {
+        ASSERT_THAT(setxattr(lower_overlay_path.c_str(), kAttr, "v5", 2, XATTR_CREATE),
+                    SyscallSucceeds());
+      });
+
+  // `lsetxattr` / `lremovexattr` on a lower-layer symlink copies up the symlink and advances its
+  // `st_ctim` on both overlay and upper without changing `st_mtim` or modifying lower.
+  constexpr char kSymlinkAttr[] = "trusted.overlay_symlink_ctime";
+  std::string lower_symlink_overlay = overlay_ + "/lower_symlink";
+  std::string lower_symlink_upper = upper_ + "/lower_symlink";
+  struct stat missing_upper_symlink{};
+  ASSERT_THAT(lstat(lower_symlink_upper.c_str(), &missing_upper_symlink),
+              SyscallFailsWithErrno(ENOENT));
+  expect_ctime_update(
+      lower_symlink_overlay, lower_symlink_upper, "lower symlink lsetxattr copy-up", true,
+      [&] {
+        ASSERT_THAT(lsetxattr(lower_symlink_overlay.c_str(), kSymlinkAttr, "sv1", 3, XATTR_CREATE),
+                    SyscallSucceeds());
+      },
+      /*follow_links=*/false);
+  expect_ctime_update(
+      lower_symlink_overlay, lower_symlink_upper, "lower symlink lremovexattr", true,
+      [&] {
+        ASSERT_THAT(lremovexattr(lower_symlink_overlay.c_str(), kSymlinkAttr), SyscallSucceeds());
+      },
+      /*follow_links=*/false);
+  EXPECT_THAT(lgetxattr((lower_ + "/lower_symlink").c_str(), kSymlinkAttr, nullptr, 0),
+              SyscallFailsWithErrno(ENODATA));
 }
 }  // namespace

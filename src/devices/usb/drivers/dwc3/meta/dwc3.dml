@@ -124,6 +124,14 @@
             availability: "optional",
             bind: { service: "fuchsia.hardware.vreg.Service" },
         },
+
+        // The interrupt controller providing the interrupt. Including this parent enables composite
+        // binding and ensures the interrupt controller starts before dwc3.
+        {
+            name: "interrupt-controller-0",
+            availability: "optional",
+            bind: { node_name: "interrupt-controller-0" },
+        },
     ],
     expose: [
         {

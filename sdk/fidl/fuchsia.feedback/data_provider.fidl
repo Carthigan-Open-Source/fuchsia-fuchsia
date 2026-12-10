@@ -66,6 +66,11 @@ type GetSnapshotParameters = resource table {
     /// of being set in the |archive| field in the |Snapshot| response. This is typically useful if
     /// the client is on the host and does not support VMOs.
     2: response_channel zx.Handle:CHANNEL;
+
+    /// If true and supported by the product, includes a bounded stack-only Starnix
+    /// zxdump in the snapshot archive. Defaults to false.
+    @available(added=HEAD)
+    3: include_starnix_zxdump bool;
 };
 
 /// Annotations about the device's state.

@@ -16,7 +16,9 @@ use scrutiny_utils::bootfs::{BootfsFileIndex, BootfsPackageIndex, BootfsReader};
 use scrutiny_utils::key_value::parse_key_value;
 use scrutiny_utils::package::PackageIndexContents;
 use scrutiny_utils::url::from_package_name_variant_path;
-use scrutiny_utils::zbi::{ZbiReader, ZbiSection};
+use scrutiny_utils::zbi::{
+    ZBI_CMDLINE_WHITESPACE, ZbiReader, ZbiSection, parse_zbi_cmdline_section,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -101,11 +103,7 @@ fn parse_zbi_payload(sections: Vec<ZbiSection>, deps: HashSet<PathBuf>) -> Resul
                 warn!("Multiple StorageBootfs sections found in ZBI; ignoring subsequent section");
             }
         } else if section.section_type == zbi::Type::CMDLINE {
-            let mut cmd_buffer = section.buffer.clone();
-            // The cmdline.blk contains a trailing 0.
-            cmd_buffer.truncate(cmd_buffer.len() - 1);
-            let cmd_str = std::str::from_utf8(&cmd_buffer)
-                .context("Failed to convert kernel arguments to utf-8")?;
+            let cmd_str = parse_zbi_cmdline_section(&section.buffer)?;
             parse_cmdline(cmd_str, &mut cmdline_map);
         }
     }
@@ -144,9 +142,11 @@ fn parse_zbi_payload(sections: Vec<ZbiSection>, deps: HashSet<PathBuf>) -> Resul
     Ok(Zbi { deps, sections, bootfs_files, bootfs_packages, cmdline })
 }
 
-// Parses settings from a CMDLINE string payload into a key->setting hashmap.
+/// Parses settings from a validated `ZBI_TYPE_CMDLINE` payload into a
+/// key->setting hashmap using the whitespace delimiters shared by Zircon's
+/// `WordView`, `userboot`, and `component_manager`.
 fn parse_cmdline(cmd_str: &str, cmdline_map: &mut HashMap<String, String>) {
-    for setting in cmd_str.split_whitespace() {
+    for setting in cmd_str.split(ZBI_CMDLINE_WHITESPACE).filter(|s| !s.is_empty()) {
         let key = match setting.split_once('=') {
             Some((key, _)) => key,
             None => setting,
@@ -206,10 +206,13 @@ fn lookup_zbi_hash_in_images_json(
 
 #[cfg(test)]
 mod tests {
-    use super::ZbiCollector;
+    use super::{ZbiCollector, parse_cmdline, parse_zbi_payload};
     use scrutiny_collection::model::DataModel;
     use scrutiny_collection::model_config::ModelConfig;
     use scrutiny_collection::zbi::Zbi;
+    use scrutiny_utils::bootfs::BOOTFS_MAGIC;
+    use scrutiny_utils::zbi::ZbiSection;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
     const PRODUCT_BUNDLE_PATH: &str = env!("PRODUCT_BUNDLE_PATH");
@@ -238,9 +241,6 @@ mod tests {
 
     #[test]
     fn test_parse_cmdline() {
-        use super::parse_cmdline;
-        use std::collections::HashMap;
-
         // Test simple parsing
         let mut map = HashMap::new();
         parse_cmdline("foo=bar baz=qux", &mut map);
@@ -291,8 +291,6 @@ mod tests {
     }
 
     fn make_bootfs_bytes(files: &[(&str, &[u8])]) -> Vec<u8> {
-        use scrutiny_utils::bootfs::BOOTFS_MAGIC;
-
         let mut dir_entries = Vec::new();
         let mut file_payloads = Vec::new();
 
@@ -343,10 +341,6 @@ mod tests {
 
     #[test]
     fn test_multiple_storage_bootfs_uses_first_section() {
-        use super::parse_zbi_payload;
-        use scrutiny_utils::zbi::ZbiSection;
-        use std::collections::HashSet;
-
         let bootfs1 = make_bootfs_bytes(&[("bin/first", b"first_content")]);
         let bootfs2 = make_bootfs_bytes(&[("bin/second", b"second_content")]);
 
@@ -363,10 +357,6 @@ mod tests {
 
     #[test]
     fn test_multiple_storage_bootfs_first_corrupted_fails_and_does_not_fallback() {
-        use super::parse_zbi_payload;
-        use scrutiny_utils::zbi::ZbiSection;
-        use std::collections::HashSet;
-
         let corrupted_bootfs = vec![0u8; 32];
         let bootfs2 = make_bootfs_bytes(&[("bin/second", b"second_content")]);
 
@@ -377,5 +367,148 @@ mod tests {
 
         let result = parse_zbi_payload(sections, HashSet::new());
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_nul_terminated() {
+        let sections =
+            vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=1 b=2\0".to_vec() }];
+        let zbi = parse_zbi_payload(sections, HashSet::new()).unwrap();
+        assert_eq!(zbi.cmdline, vec!["a=1".to_string(), "b=2".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_non_nul_terminated() {
+        let sections = vec![ZbiSection {
+            section_type: zbi::Type::CMDLINE,
+            buffer: b"kernel.panic=1".to_vec(),
+        }];
+        let zbi = parse_zbi_payload(sections, HashSet::new()).unwrap();
+        assert_eq!(zbi.cmdline, vec!["kernel.panic=1".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_empty() {
+        let sections = vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: Vec::new() }];
+        let zbi = parse_zbi_payload(sections, HashSet::new()).unwrap();
+        assert!(zbi.cmdline.is_empty());
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_single_and_multiple_trailing_nuls() {
+        let single_nul =
+            vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"\0".to_vec() }];
+        assert!(parse_zbi_payload(single_nul, HashSet::new()).unwrap().cmdline.is_empty());
+
+        let only_nuls =
+            vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"\0\0\0".to_vec() }];
+        assert!(parse_zbi_payload(only_nuls, HashSet::new()).unwrap().cmdline.is_empty());
+
+        let trailing_nuls =
+            vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=1\0\0".to_vec() }];
+        assert_eq!(
+            parse_zbi_payload(trailing_nuls, HashSet::new()).unwrap().cmdline,
+            vec!["a=1".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_rejects_leading_and_embedded_nuls() {
+        // Leading and embedded NUL bytes create a parser differential between
+        // Zircon's WordView (splits on NUL) and component_manager (only trims
+        // trailing NULs), so Scrutiny must fail closed.
+        for payload in [
+            b"\0\0a=1\0".as_slice(),
+            b"a=1\0b=2\0".as_slice(),
+            b"a=1\0\0b=2".as_slice(),
+            b"console.shell=true \0console.shell=false\0".as_slice(),
+            b"foo=bar\0kernel.enable-debugging-syscalls=true foo=baz\0".as_slice(),
+            b"a=1\0 ".as_slice(),
+        ] {
+            let sections =
+                vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: payload.to_vec() }];
+            assert!(
+                parse_zbi_payload(sections, HashSet::new()).is_err(),
+                "expected error for payload {:?}",
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_multiple_sections() {
+        // Two non-NUL-terminated sections must remain separated tokens.
+        let non_nul_sections = vec![
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=1".to_vec() },
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"b=2".to_vec() },
+        ];
+        assert_eq!(
+            parse_zbi_payload(non_nul_sections, HashSet::new()).unwrap().cmdline,
+            vec!["a=1".to_string(), "b=2".to_string()]
+        );
+
+        // Later sections override earlier keys ("last wins").
+        let override_sections = vec![
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=1 b=2".to_vec() },
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"a=3".to_vec() },
+        ];
+        assert_eq!(
+            parse_zbi_payload(override_sections, HashSet::new()).unwrap().cmdline,
+            vec!["a=3".to_string(), "b=2".to_string()]
+        );
+
+        // Empty section followed by non-NUL-terminated section.
+        let empty_then_value = vec![
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: Vec::new() },
+            ZbiSection { section_type: zbi::Type::CMDLINE, buffer: b"kernel.panic=1".to_vec() },
+        ];
+        assert_eq!(
+            parse_zbi_payload(empty_then_value, HashSet::new()).unwrap().cmdline,
+            vec!["kernel.panic=1".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_whitespace_and_rejects_ambiguous_whitespace() {
+        let shared_ws = vec![ZbiSection {
+            section_type: zbi::Type::CMDLINE,
+            buffer: b"a=1\tb=2\rc=3\nd=4 e=5\0".to_vec(),
+        }];
+        assert_eq!(
+            parse_zbi_payload(shared_ws, HashSet::new()).unwrap().cmdline,
+            vec![
+                "a=1".to_string(),
+                "b=2".to_string(),
+                "c=3".to_string(),
+                "d=4".to_string(),
+                "e=5".to_string(),
+            ]
+        );
+
+        // Whitespace outside `[' ', '\n', '\r', '\t']` (e.g. `\x0b`, `\x0c`,
+        // `\u{0085}`, `\u{00a0}`) is split by component_manager/userboot but
+        // not by Zircon's WordView; Scrutiny must fail closed.
+        for payload in [
+            b"kernel.enable-debugging-syscalls=false\x0c".as_slice(),
+            b"kernel.serial=none\x0cconsole.shell=true\0".as_slice(),
+            b"a=1\x0bb=2".as_slice(),
+            "a=1\u{0085}b=2".as_bytes(),
+            "a=1\u{00a0}b=2".as_bytes(),
+        ] {
+            let sections =
+                vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: payload.to_vec() }];
+            assert!(
+                parse_zbi_payload(sections, HashSet::new()).is_err(),
+                "expected error for payload {:?}",
+                payload
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_zbi_payload_cmdline_invalid_utf8_fails() {
+        let invalid_utf8 =
+            vec![ZbiSection { section_type: zbi::Type::CMDLINE, buffer: vec![0xff, 0xfe] }];
+        assert!(parse_zbi_payload(invalid_utf8, HashSet::new()).is_err());
     }
 }

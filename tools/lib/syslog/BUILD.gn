@@ -58,9 +58,5 @@ if (is_host) {
   go_test("syslog_tests") {
     sources = [ "syslog_test.go" ]
     embed = [ ":syslog" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

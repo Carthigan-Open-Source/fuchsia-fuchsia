@@ -147,7 +147,7 @@ rustc_binary("inspect_test_component_bin") {
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   deps = [
     ":inspect_test_component_config_bindings",
-    "//src/lib/diagnostics/inspect/runtime/rust",
+    ":rust",
     "//src/lib/diagnostics/inspect/rust",
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-async",

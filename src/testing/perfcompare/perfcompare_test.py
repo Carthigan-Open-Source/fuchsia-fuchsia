@@ -751,6 +751,65 @@ class PerfCompareTest(TempDirTestCase):
                 io.StringIO(),
             )
 
+    def test_compare_perf_alpha_changes_ci_and_verdict(self):
+        # Mean difference of 40 with stddev=100 across 100 boots overlaps at
+        # alpha=0.01 (99% CI) -> no_sig_diff, but separates at alpha=0.20
+        # (80% CI) -> regressed.
+        dir1 = self.ExampleDataDir(mean=1000, stddev=100, drop_one=True)
+        dir2 = self.ExampleDataDir(mean=1040, stddev=100, drop_one=True)
+
+        stdout_default = io.StringIO()
+        perfcompare.Main(["compare_perf", dir1, dir2], stdout_default)
+        self.assertIn(
+            "Confidence level used for confidence intervals: 99% (alpha=0.01)",
+            stdout_default.getvalue(),
+        )
+        self.assertIn(
+            "1 test case had no significant difference",
+            stdout_default.getvalue(),
+        )
+        self.assertIn("992 +/- 26 ns", stdout_default.getvalue())
+        self.assertIn("1032 +/- 26 ns", stdout_default.getvalue())
+
+        stdout_relaxed = io.StringIO()
+        perfcompare.Main(
+            ["compare_perf", "--alpha", "0.20", dir1, dir2], stdout_relaxed
+        )
+        self.assertIn(
+            "Confidence level used for confidence intervals: 80% (alpha=0.2)",
+            stdout_relaxed.getvalue(),
+        )
+        self.assertIn("1 test case regressed", stdout_relaxed.getvalue())
+        self.assertIn("992 +/- 13 ns", stdout_relaxed.getvalue())
+        self.assertIn("1032 +/- 13 ns", stdout_relaxed.getvalue())
+
+    def test_compare_perf_alpha_validation(self):
+        # Use an empty dataset so Stats.__init__ is not called, verifying
+        # ComparePerf validates --alpha up front even with 0 metrics.
+        empty_dir = self.MakeTempDir()
+        os.mkdir(os.path.join(empty_dir, "by_boot"))
+        for bad_alpha in ("-0.1", "0", "1", "1.5", "nan", "inf", "-inf"):
+            with self.subTest(cli_alpha=bad_alpha):
+                with self.assertRaisesRegex(
+                    AssertionError, "--alpha must be strictly between 0 and 1"
+                ):
+                    perfcompare.Main(
+                        [
+                            "compare_perf",
+                            f"--alpha={bad_alpha}",
+                            empty_dir,
+                            empty_dir,
+                        ],
+                        io.StringIO(),
+                    )
+            with self.subTest(stats_alpha=bad_alpha):
+                with self.assertRaisesRegex(
+                    AssertionError, "alpha must be strictly between 0 and 1"
+                ):
+                    perfcompare.Stats(
+                        [1.0, 2.0, 3.0], "ns", alpha=float(bad_alpha)
+                    )
+
 
 class RunLocalTest(TempDirTestCase):
     # Test basic operation of the "run_local" subcommand.

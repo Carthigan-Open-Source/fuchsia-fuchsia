@@ -43,5 +43,4 @@ host_go_test(
         ":agents",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

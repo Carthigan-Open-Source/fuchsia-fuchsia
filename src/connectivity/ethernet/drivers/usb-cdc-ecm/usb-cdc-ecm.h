@@ -50,6 +50,13 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
 
   uint32_t us_bps() const { return us_bps_.load(std::memory_order_relaxed); }
   uint32_t ds_bps() const { return ds_bps_.load(std::memory_order_relaxed); }
+  // Returns the current RX/TX endpoint backoff delay in microseconds.
+  uint64_t rx_endpoint_delay_for_testing() const {
+    return rx_endpoint_delay_.load(std::memory_order_relaxed);
+  }
+  uint64_t tx_endpoint_delay_for_testing() const {
+    return tx_endpoint_delay_.load(std::memory_order_relaxed);
+  }
 
  private:
   // Name of the child node this driver publishes the EthernetImpl protocol on.
@@ -125,14 +132,14 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   size_t tx_completions_in_progress_ __TA_GUARDED(&mutex_) = 0;
   fbl::ConditionVariable tx_completions_done_;
   std::optional<fdf::StopCompleter> stop_completer_ __TA_GUARDED(&mutex_);
-  uint64_t tx_endpoint_delay_;
+  std::atomic<uint64_t> tx_endpoint_delay_ = 0;  // microseconds between transmit requests
 
   size_t parent_req_size_;
 
   // Receive context
   std::optional<EcmEndpoint> rx_endpoint_;
   usb::RequestPool<void> rx_request_pool_ TA_GUARDED(mutex_);
-  uint64_t rx_endpoint_delay_;  // wait time between 2 recv requests
+  std::atomic<uint64_t> rx_endpoint_delay_ = 0;  // microseconds between recv requests
   uint16_t rx_packet_filter_;
   uint8_t comm_intf_num_ = 0;
 };

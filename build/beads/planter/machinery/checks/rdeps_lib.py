@@ -148,6 +148,7 @@ BAZEL_NON_GN_SYNCED_RULES = {
     "cc_test",
     "cml_shard",
     "driver_bind_bytecode_test",
+    "fx_bootfs_test",
     "fx_cc_test_binary",
     "fx_packaged_binary",
     "fx_test_component",

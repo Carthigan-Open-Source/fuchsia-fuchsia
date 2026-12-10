@@ -30,7 +30,4 @@ host_go_test(
     srcs = ["pargzip_test.go"],
     embed = [":lib"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = [
-        "//build/tools:__pkg__",
-    ],
 )

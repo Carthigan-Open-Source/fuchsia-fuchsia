@@ -2,19 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use core::task::{Context, Poll, Waker};
 use fuchsia_bluetooth::types::Channel;
 use fuchsia_sync::Mutex;
 
 use futures::ready;
 use futures::stream::{FusedStream, Stream, StreamExt};
-use futures::task::{Context, Poll, Waker};
 use log::{info, trace, warn};
 use packet_encoding::{Decodable, Encodable};
 use std::collections::VecDeque;
-use std::mem;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::Wake;
 
 #[cfg(test)]
 mod tests;
@@ -41,6 +41,9 @@ struct PeerInner {
 
     channel_closed: AtomicBool,
 
+    /// Shared waker registered on `channel` that wakes all waiting streams when data arrives.
+    channel_waker: Waker,
+
     /// A map of transaction ids that have been sent but the response has not
     /// been received and/or processed yet.
     ///
@@ -54,10 +57,26 @@ struct PeerInner {
     incoming_requests: Mutex<CommandQueue>,
 }
 
+/// A shared `Waker` that wakes all waiting streams on a `PeerInner` when channel data arrives.
+/// Holds a `Weak` reference to avoid a reference cycle with `PeerInner::channel`.
+struct ChannelWaker(Weak<PeerInner>);
+
+impl Wake for ChannelWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.wake_all();
+        }
+    }
+}
+
 impl Peer {
     /// Create a new peer object from a established L2CAP socket with the peer.
     pub fn new(channel: Channel) -> Self {
-        Self { inner: Arc::new(PeerInner::new(channel)) }
+        Self { inner: PeerInner::new(channel) }
     }
 
     /// Returns a stream of incoming commands from a remote peer.
@@ -89,13 +108,14 @@ impl Peer {
 }
 
 impl PeerInner {
-    fn new(channel: Channel) -> Self {
-        Self {
+    fn new(channel: Channel) -> Arc<Self> {
+        Arc::new_cyclic(|weak| Self {
             channel: Mutex::new(channel),
             channel_closed: AtomicBool::new(false),
+            channel_waker: Waker::from(Arc::new(ChannelWaker(weak.clone()))),
             response_waiters: Mutex::<ResponseWaiters>::default(),
             incoming_requests: Mutex::<CommandQueue>::default(),
-        }
+        })
     }
 
     /// Add a response waiter, and return a id that can be used to send the
@@ -115,21 +135,23 @@ impl PeerInner {
     /// Resolves to an error if there was an error reading from the socket or if the peer
     /// disconnected.
     fn poll_recv_request(&self, cx: &mut Context<'_>) -> Poll<Result<Packet>> {
-        let is_closed = self.recv_all(cx)?;
+        // Register our waker before draining the channel so a concurrent channel wake cannot
+        // miss this listener.
+        {
+            let mut lock = self.incoming_requests.lock();
+            if let Some(request) = lock.queue.pop_front() {
+                return Poll::Ready(Ok(request));
+            }
+            lock.listener = CommandListener::Some(cx.waker().clone());
+        }
+
+        let is_closed = self.recv_all()?;
 
         let mut lock = self.incoming_requests.lock();
-
         match lock.queue.pop_front() {
             Some(request) => Poll::Ready(Ok(request)),
-            _ => {
-                if is_closed {
-                    Poll::Ready(Err(Error::PeerDisconnected))
-                } else {
-                    // Set the waker to be notified when a command shows up.
-                    lock.listener = CommandListener::Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
+            None if is_closed => Poll::Ready(Err(Error::PeerDisconnected)),
+            None => Poll::Pending,
         }
     }
 
@@ -138,42 +160,52 @@ impl PeerInner {
     /// Resolves to an error if there was an error reading from the socket, if the peer
     /// disconnected, or if the |label| is not being waited on.
     fn poll_recv_response(&self, label: &TxLabel, cx: &mut Context<'_>) -> Poll<Result<Packet>> {
-        let is_closed = self.recv_all(cx)?;
+        // Register our waker before draining the channel so a concurrent channel wake cannot
+        // miss this waiter.
+        {
+            let mut waiters = self.response_waiters.lock();
+            // We expect() below because the label above came from an internally-created object,
+            // so the waiters should always exist in the map.
+            let waiter = waiters.get_mut(label).expect("Polled unregistered waiter");
+            if waiter.has_response() {
+                return Poll::Ready(Ok(waiter.pop_received()));
+            }
+            waiter.waker = Some(cx.waker().clone());
+        }
+
+        let is_closed = self.recv_all()?;
 
         let mut waiters = self.response_waiters.lock();
-        // We expect() below because the label above came from an internally-created object,
-        // so the waiters should always exist in the map.
         let waiter = waiters.get_mut(label).expect("Polled unregistered waiter");
         if waiter.has_response() {
-            // We got our response.
-            let packet = waiter.pop_received();
-            Poll::Ready(Ok(packet))
+            Poll::Ready(Ok(waiter.pop_received()))
+        } else if is_closed {
+            Poll::Ready(Err(Error::PeerDisconnected))
         } else {
-            if is_closed {
-                Poll::Ready(Err(Error::PeerDisconnected))
-            } else {
-                // Set the waker to be notified when a response shows up.
-                waiter.listener = ResponseListener::Some(cx.waker().clone());
-                Poll::Pending
-            }
+            Poll::Pending
         }
     }
 
     /// Poll for any packets on the socket
     /// Returns whether the channel was closed, or an Error::PeerRead or Error::PeerWrite
     /// if there was a problem communicating on the socket.
-    fn recv_all(&self, cx: &mut Context<'_>) -> Result<bool> {
+    fn recv_all(&self) -> Result<bool> {
         if self.channel_closed.load(Ordering::SeqCst) {
             return Ok(true);
         }
+        let mut channel_cx = Context::from_waker(&self.channel_waker);
         loop {
             let mut buf = {
                 let mut channel = self.channel.lock();
-                match channel.poll_next_unpin(cx) {
+                match channel.poll_next_unpin(&mut channel_cx) {
                     Poll::Ready(Some(Ok(packet))) => packet,
                     Poll::Ready(Some(Err(zx::Status::PEER_CLOSED))) | Poll::Ready(None) => {
                         trace!("Peer closed");
                         self.channel_closed.store(true, Ordering::SeqCst);
+                        // Release `channel` before waking other waiting streams so they observe
+                        // EOF without holding locks across waker callbacks.
+                        drop(channel);
+                        self.wake_all();
                         return Ok(true);
                     }
                     Poll::Ready(Some(Err(e))) => return Err(Error::PeerRead(e)),
@@ -212,50 +244,45 @@ impl PeerInner {
             }
 
             let body = buf.split_off(avctp_header.encoded_len());
-            // Commands from the remote get translated into requests.
-            match avctp_header.message_type() {
-                MessageType::Command => {
-                    let mut lock = self.incoming_requests.lock();
-                    lock.queue.push_back(Packet { header: avctp_header, body });
-                    if let CommandListener::Some(ref waker) = lock.listener {
-                        waker.wake_by_ref();
-                    }
-                }
-                MessageType::Response => {
-                    // Should be a response to a command we sent.
-                    let mut waiters = self.response_waiters.lock();
-
-                    if let Some(waiter) = waiters.get_mut(avctp_header.label()) {
-                        waiter.queue.push_back(Packet { header: avctp_header, body });
-                        let old_entry = mem::replace(&mut waiter.listener, ResponseListener::New);
-                        if let ResponseListener::Some(waker) = old_entry {
-                            waker.wake();
-                        }
-                    } else {
-                        trace!("response for {:?} we did not send, dropping", avctp_header.label());
-                    };
-                    // Note: we drop any TxLabel response we are not waiting for
-                }
+            let packet = Packet { header: avctp_header, body };
+            match packet.header().message_type() {
+                MessageType::Command => self.handle_incoming_command(packet),
+                MessageType::Response => self.handle_incoming_response(packet),
             }
         }
     }
 
-    // Wakes up an arbitrary task that has begun polling on the channel so that
-    // it will call recv_all and be registered as the new channel reader.
-    fn wake_any(&self) {
-        // Try to wake up response waiters first, rather than the event listener.
-        // The event listener is a stream, and so could be between poll_nexts,
-        // Response waiters should always be actively polled once
-        // they've begun being polled on a task.
-        if self.response_waiters.lock().wake_one() {
-            return;
+    fn handle_incoming_command(&self, packet: Packet) {
+        let waker = self.incoming_requests.lock().push(packet);
+        if let Some(waker) = waker {
+            waker.wake();
         }
-        {
-            let lock = self.incoming_requests.lock();
-            if let CommandListener::Some(ref waker) = lock.listener {
-                waker.wake_by_ref();
-                return;
+    }
+
+    fn handle_incoming_response(&self, packet: Packet) {
+        let waker = {
+            let mut waiters = self.response_waiters.lock();
+            if let Some(waiter) = waiters.get_mut(packet.header().label()) {
+                waiter.queue.push_back(packet);
+                waiter.waker.take()
+            } else {
+                trace!("response for {:?} we did not send, dropping", packet.header().label());
+                None
             }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Wakes all active response waiters and the command listener outside of any locks.
+    fn wake_all(&self) {
+        let mut wakers: Vec<Waker> = self.response_waiters.lock().wakers().collect();
+        if let CommandListener::Some(ref waker) = self.incoming_requests.lock().listener {
+            wakers.push(waker.clone());
+        }
+        for waker in wakers {
+            waker.wake();
         }
     }
 
@@ -310,8 +337,7 @@ impl Stream for CommandStream {
 
 impl Drop for CommandStream {
     fn drop(&mut self) {
-        self.inner.incoming_requests.lock().listener = CommandListener::None;
-        self.inner.wake_any();
+        self.inner.incoming_requests.lock().clear();
     }
 }
 
@@ -367,6 +393,29 @@ struct CommandQueue {
     queue: VecDeque<Packet>,
 }
 
+impl CommandQueue {
+    /// Buffers an incoming command up to `TxLabel::NUM_LABELS` (the AVCTP maximum of 16
+    /// outstanding transaction labels per channel; see AVCTP 1.4 Section 6.1.1 and AVRCP 1.6.2
+    /// Section 5.5). Drops the newest incoming packet when full. Returns any registered waker to
+    /// notify outside the lock.
+    fn push(&mut self, packet: Packet) -> Option<Waker> {
+        if self.queue.len() >= TxLabel::NUM_LABELS {
+            trace!("incoming command queue full, dropping command");
+            return None;
+        }
+        self.queue.push_back(packet);
+        match &self.listener {
+            CommandListener::Some(waker) => Some(waker.clone()),
+            _ => None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.listener = CommandListener::None;
+        self.queue.clear();
+    }
+}
+
 #[derive(Debug)]
 enum CommandListener {
     /// No one is listening.
@@ -416,14 +465,8 @@ impl ResponseWaiters {
         self.slots[usize::from(label)].take()
     }
 
-    fn wake_one(&self) -> bool {
-        for waiter in self.slots.iter().flatten() {
-            if let ResponseListener::Some(ref waker) = waiter.listener {
-                waker.wake_by_ref();
-                return true;
-            }
-        }
-        false
+    fn wakers(&self) -> impl Iterator<Item = Waker> + '_ {
+        self.slots.iter().flatten().filter_map(|w| w.waker.clone())
     }
 
     #[cfg(test)]
@@ -434,23 +477,8 @@ impl ResponseWaiters {
 
 #[derive(Debug, Default)]
 struct ResponseWaiter {
-    listener: ResponseListener,
+    waker: Option<Waker>,
     queue: VecDeque<Packet>,
-}
-
-/// An enum representing an interest in the response to a command.
-#[derive(Debug)]
-enum ResponseListener {
-    /// A new waiter which hasn't been polled yet.
-    New,
-    /// A task waiting for a response, which can be woken with the waker.
-    Some(Waker),
-}
-
-impl Default for ResponseListener {
-    fn default() -> Self {
-        ResponseListener::New
-    }
 }
 
 impl ResponseWaiter {
@@ -487,7 +515,6 @@ impl CommandResponseStream {
             self.inner.remove_response_interest(id);
             self.id = None;
             self.done = true;
-            self.inner.wake_any();
         }
     }
 }

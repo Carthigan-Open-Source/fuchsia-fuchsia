@@ -31,13 +31,6 @@ group("downstream_test_deps") {
   public_deps = [ ":downstream-test-fonts-collection" ]
 }
 
-# Retained in GN for //bundles/assembly/bazel_inputs/src/fonts:pkg while
-# //src/storage/lib/vfs/rust:vfs_dylib is dual-built in GN.
-fuchsia_package("pkg") {
-  package_name = "fonts"
-  deps = [ ":font_provider_cm" ]
-}
-
 # A hermetic fonts provider which includes the fonts resources useful for
 # testing. Retained in GN for //src/chromium/base_deps.gni.
 fuchsia_package("fonts_hermetic_for_test") {

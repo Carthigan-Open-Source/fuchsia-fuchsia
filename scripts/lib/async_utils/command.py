@@ -27,6 +27,7 @@ import os
 import signal
 import time
 import typing
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from io import BytesIO, StringIO
 
@@ -158,7 +159,7 @@ class AsyncCommand:
         program: str,
         *args: str,
         symbolizer_args: list[str] | None = None,
-        env: dict[str, str] | None = None,
+        env: Mapping[str, str | None] | None = None,
         timeout: float | None = None,
         input_bytes: bytes | None = None,
     ) -> AsyncCommand:
@@ -169,12 +170,13 @@ class AsyncCommand:
             args (List[str]): Arguments to pass to the program.
             symbolizer_args (List[str], optional): If set, pipe
                 output from the program through this program.
-            env (Dict[str,str], optional): If set, use this dict
-                to populate the command's environment.
+            env (Mapping[str, str | None], optional): If set, use this mapping
+                to populate the command's environment. Keys mapped to `None`
+                are removed from the inherited environment.
                 Note: the CWD environment variable is handled specially to ensure
                     that the command runs in the given working directory.
                 Note: fx test's own environment is inherited and overridden by
-                    the values in this dict, if set.
+                    the values in this mapping, if set.
             timeout (float, optional): Terminate the command after the given number of seconds.
             input_bytes (bytes, optional): If set, send this input to the running command.
 
@@ -184,22 +186,29 @@ class AsyncCommand:
         Raises:
             AsyncCommandError: If there is a problem executing the process.
         """
-        if env:
-            env = env.copy()
-        cwd = env["CWD"] if env and "CWD" in env else None
-        if cwd and env:
-            env.pop("CWD")
-            if not env:
-                env = None
-        if env:
-            # Ensure that we inherit the incoming environment and
-            # extend it with the arguments to env, only if set.
-            new_env = dict(os.environ.items())
-            new_env.update(env)
-            env = new_env
-            if cwd is not None and "CWD" in env:
+        raw_cwd = env.get("CWD") if env else None
+        cwd = raw_cwd or None
+        overrides = (
+            {k: v for k, v in env.items() if k != "CWD" or v is None}
+            if env
+            else None
+        )
+        process_env: dict[str, str] | None
+        if overrides or (raw_cwd is not None and "CWD" in os.environ):
+            # Ensure that we inherit the incoming environment and apply the
+            # overrides (removing any keys mapped to None).
+            process_env = dict(os.environ.items())
+            if overrides:
+                for key, value in overrides.items():
+                    if value is None:
+                        process_env.pop(key, None)
+                    else:
+                        process_env[key] = value
+            if raw_cwd is not None:
                 # CWD is already handled above, do not inherit.
-                env.pop("CWD")
+                process_env.pop("CWD", None)
+        else:
+            process_env = None
 
         try:
 
@@ -212,9 +221,9 @@ class AsyncCommand:
                     stdout=output_pipe,
                     stderr=output_pipe,
                     stdin=input_pipe,
-                    env=env,
+                    env=process_env,
                     cwd=cwd,
-                    preexec_fn=os.setpgrp,  # To support killing by pgid.
+                    process_group=0,  # To support killing by pgid.
                 )
 
             base_command = None
@@ -237,7 +246,7 @@ class AsyncCommand:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     stdin=read_pipe,
-                    preexec_fn=os.setpgrp,  # To support killing by pgid.
+                    process_group=0,  # To support killing by pgid.
                 )
                 if input_bytes is not None and base_command.stdin is not None:
                     input_writer = _InputWriter(input_bytes, base_command.stdin)

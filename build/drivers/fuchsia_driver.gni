@@ -198,6 +198,33 @@ set_defaults("fuchsia_cc_driver") {
 # `$target_name-test-staticlib` that can be used to link the driver code into
 # separate unit tests that depend on finding the driver registration.
 template("fuchsia_rust_driver") {
+  # Rust drivers link against //src/devices/lib/driver:driver_runtime (the ABI
+  # stub) in driver code (so they satisfy driver_shared_library_allowlist and
+  # assert_no_deps = ["//src/devices/bin/driver_runtime"]), while standalone
+  # unit tests run outside driver_host and need the real runtime shared library.
+  _needs_driver_runtime_test_dep =
+      is_fuchsia && defined(invoker.with_unit_tests) &&
+      invoker.with_unit_tests != false && invoker.with_unit_tests != "host"
+  _exclude_args = [
+    "applicable_licenses",
+    "test",
+    "visibility",
+  ]
+  if (_needs_driver_runtime_test_dep) {
+    _exclude_args += [ "test_deps" ]
+    _unit_test_deps = []
+    if (defined(invoker.test_deps)) {
+      _unit_test_deps += invoker.test_deps
+    }
+    if (filter_include(_unit_test_deps,
+                       [
+                         "//src/devices/bin/driver_runtime",
+                         "//src/devices/bin/driver_runtime:driver_runtime",
+                       ]) == []) {
+      _unit_test_deps += [ "//src/devices/bin/driver_runtime" ]
+    }
+  }
+
   _fuchsia_driver(target_name) {
     target_type = "rustc_cdylib"
 
@@ -209,13 +236,10 @@ template("fuchsia_rust_driver") {
                              "applicable_licenses",
                              "visibility",
                            ])
-    forward_variables_from(invoker,
-                           "*",
-                           [
-                             "applicable_licenses",
-                             "test",
-                             "visibility",
-                           ])
+    forward_variables_from(invoker, "*", _exclude_args)
+    if (_needs_driver_runtime_test_dep) {
+      test_deps = _unit_test_deps
+    }
   }
 
   rustc_staticlib("${target_name}-test-staticlib") {
@@ -232,11 +256,10 @@ template("fuchsia_rust_driver") {
                            ])
     forward_variables_from(invoker,
                            "*",
-                           [
-                             "applicable_licenses",
-                             "test",
-                             "visibility",
-                           ])
+                           _exclude_args + [ "exclude_toolchain_tags" ])
+    if (_needs_driver_runtime_test_dep) {
+      test_deps = _unit_test_deps
+    }
   }
 }
 

@@ -12,31 +12,50 @@
 
 namespace aml_usb_phy {
 
-class A0_RTI_GEN_PWR_SLEEP0 : public hwreg::RegisterBase<A0_RTI_GEN_PWR_SLEEP0, uint32_t> {
+class AO_RTI_GEN_PWR_SLEEP0 : public hwreg::RegisterBase<AO_RTI_GEN_PWR_SLEEP0, uint32_t> {
  public:
+  static constexpr uint32_t kUsbCombBit = 17;
+  static constexpr uint32_t kPciCombBit = 18;
+  static constexpr uint32_t kGe2dBit = 19;
+
   DEF_BIT(0, dos_hcodec_power_off);
   DEF_BIT(1, dos_vdec_power_off);
   DEF_BIT(2, dos_hevc_power_off);
   DEF_BIT(3, dos_hevc_encoder_power_off);
   DEF_BIT(8, dos_hdmi_vpu_power_off);
-  DEF_BIT(17, usb_comb_power_off);
-  DEF_BIT(18, pci_comb_power_off);
-  DEF_BIT(19, ge2d_power_off);
-  static auto Get() { return hwreg::RegisterAddr<A0_RTI_GEN_PWR_SLEEP0>(0x0); }
+  DEF_BIT(kUsbCombBit, usb_comb_power_off);
+  DEF_BIT(kPciCombBit, pci_comb_power_off);
+  DEF_BIT(kGe2dBit, ge2d_power_off);
+  static auto Get() {
+    return hwreg::RegisterAddr<AO_RTI_GEN_PWR_SLEEP0>(aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET);
+  }
 };
 
-class A0_RTI_GEN_PWR_ISO0 : public hwreg::RegisterBase<A0_RTI_GEN_PWR_ISO0, uint32_t> {
+class AO_RTI_GEN_PWR_ISO0 : public hwreg::RegisterBase<AO_RTI_GEN_PWR_ISO0, uint32_t> {
  public:
+  static constexpr uint32_t kUsbCombBit = 17;
+  static constexpr uint32_t kPciCombBit = 18;
+  static constexpr uint32_t kGe2dBit = 19;
+
   DEF_BIT(0, dos_hcodec_isolation_enable);
   DEF_BIT(1, dos_vdec_isolation_enable);
   DEF_BIT(2, dos_hevc_isolation_enable);
   DEF_BIT(3, dos_hevc_encoder_isolation_enable);
   DEF_BIT(8, dos_hdmi_vpu_isolation_enable);
-  DEF_BIT(17, usb_comb_isolation_enable);
-  DEF_BIT(18, pci_comb_isolation_enable);
-  DEF_BIT(19, ge2d_isolation_enable);
-  static auto Get() { return hwreg::RegisterAddr<A0_RTI_GEN_PWR_ISO0>(0x4); }
+  DEF_BIT(kUsbCombBit, usb_comb_isolation_enable);
+  DEF_BIT(kPciCombBit, pci_comb_isolation_enable);
+  DEF_BIT(kGe2dBit, ge2d_isolation_enable);
+  static auto Get() {
+    return hwreg::RegisterAddr<AO_RTI_GEN_PWR_ISO0>(aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET);
+  }
 };
+
+static_assert(aml_registers::USB_COMB_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_SLEEP0::kUsbCombBit));
+static_assert(aml_registers::PCI_COMB_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_SLEEP0::kPciCombBit));
+static_assert(aml_registers::GE2D_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_SLEEP0::kGe2dBit));
+static_assert(aml_registers::USB_COMB_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_ISO0::kUsbCombBit));
+static_assert(aml_registers::PCI_COMB_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_ISO0::kPciCombBit));
+static_assert(aml_registers::GE2D_AO_RTI_MASK == (1u << AO_RTI_GEN_PWR_ISO0::kGe2dBit));
 
 // TODO: See https://fxbug.dev/42120085
 class HHI_MEM_PD_REG0 : public hwreg::RegisterBase<HHI_MEM_PD_REG0, uint32_t> {

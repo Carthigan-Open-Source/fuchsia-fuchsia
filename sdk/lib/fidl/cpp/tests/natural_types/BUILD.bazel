@@ -69,5 +69,4 @@ fx_package(
 fx_test(
     name = "fidl_cpp_natural_type_api_tests",
     package = ":fidl_cpp_natural_type_api_tests_package",
-    visibility = ["//sdk/lib:__pkg__"],
 )

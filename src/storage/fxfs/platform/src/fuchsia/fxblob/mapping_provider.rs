@@ -1259,8 +1259,8 @@ mod tests {
         );
 
         let device = fixture.fs().device().clone();
-        let service: Arc<dyn mapping::reader::BlockService> =
-            Arc::new(DeviceBlockService::new(device));
+        let (service, service_dropped) = DeviceBlockService::new(device).with_drop_signal();
+        let service: Arc<dyn mapping::reader::BlockService> = Arc::new(service);
 
         let port = zx::Port::create();
         let delivery_queue = zx::Vmo::create(mapping::DELIVERY_VMO_SIZE)
@@ -1320,7 +1320,7 @@ mod tests {
         vmo_provider
             .register_vmo(key, paged_vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap());
 
-        let _pager_thread = files.spawn_pager_thread("blob-pager");
+        let pager_thread = files.spawn_pager_thread("blob-pager");
 
         let (tx, rx) = oneshot::channel();
         let len = uncompressed_data.len();
@@ -1337,6 +1337,11 @@ mod tests {
         let msg = receiver.claim().expect("Failed to claim close message");
         mapping::process_mapping_command(msg, &receiver, &files)
             .expect("process_mapping_command failed");
+
+        // `PagerThread` detaches on drop, so wait for it to exit and drop `DeviceBlockService`
+        // (and its `Arc<dyn Device>`) before returning to `fixture.close()`.
+        drop((pager_thread, files));
+        service_dropped.await;
     }
 
     /// Size of the blobs `fragment_free_space` uses to consume contiguous free space.  This is

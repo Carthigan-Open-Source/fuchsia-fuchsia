@@ -34,7 +34,6 @@ use fidl_fuchsia_bluetooth_sys::{
     InputCapability, OutputCapability, PairingDelegateEvent, PairingDelegateEventStream,
     PairingDelegateProxy, PairingDelegateRequestStream,
 };
-use fuchsia_async as fasync;
 use fuchsia_bluetooth::inspect::DebugExt;
 use fuchsia_bluetooth::types::{HostId, Peer, PeerId};
 use fuchsia_inspect as inspect;
@@ -42,11 +41,15 @@ use fuchsia_inspect_derive::{AttachError, Inspect};
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, FutureExt};
 use futures::select;
-use futures::sink::SinkExt;
 use futures::stream::StreamExt;
 use log::{info, warn};
 
 use crate::services::pairing::pairing_requests::PairingRequests;
+
+/// Maximum number of queued host registrations awaiting processing by `PairingDispatcher`.
+/// Devices normally have 1-2 hosts, so a small fixed buffer avoids unbounded allocation while
+/// keeping `PairingDispatcherHandle::add_host` synchronous.
+const MAX_PENDING_HOSTS: usize = 16;
 
 type Responder = fidl_fuchsia_bluetooth_sys::PairingDelegateOnPairingRequestResponder;
 
@@ -209,14 +212,14 @@ impl PairingDispatcher {
             },
             event = self.upstream_events.next() => {
                 match event {
-                     // TODO(https://fxbug.dev/42156004): Handle OnLocalKeypress event.
-                     Some(Ok(PairingDelegateEvent::OnLocalKeypress {id: _, keypress: _})) => {
-                         warn!("Ignoring pairing delegate local keypress (unimplemented)");
-                         false
-                     },
-                     // If the pairing delegate event stream closes or errors, terminate the dispatcher.
-                     _ => true,
-
+                    // Local keypress notifications are deprecated and unsupported; ignore them
+                    // rather than closing the dispatcher so older clients remain wire-compatible.
+                    Some(Ok(PairingDelegateEvent::OnLocalKeypress { .. })) => {
+                        warn!("Ignoring deprecated pairing delegate local keypress");
+                        false
+                    }
+                    // If the pairing delegate event stream closes or errors, terminate the dispatcher.
+                    _ => true,
                 }
             },
         }
@@ -296,22 +299,23 @@ pub struct PairingDispatcherHandle {
 
 impl PairingDispatcherHandle {
     pub fn new(upstream: PairingDelegateProxy) -> (mpsc::Receiver<(HostId, HostProxy)>, Self) {
-        let (add_hosts, hosts_receiver) = mpsc::channel(0);
+        let (add_hosts, hosts_receiver) = mpsc::channel(MAX_PENDING_HOSTS);
         (hosts_receiver, Self { add_hosts, upstream })
     }
 
     /// Add a new Host identified by `id` to this PairingDispatcher, so the dispatcher will handle
     /// pairing requests from the host serving to `proxy`.
-    pub fn add_host(&self, id: HostId, proxy: HostProxy) {
-        let mut channel = self.add_hosts.clone();
-        let host_id = id.clone();
-        let sent = async move { channel.send((host_id, proxy)).await };
-        fasync::Task::spawn(async move {
-            if let Err(_) = sent.await {
-                info!("Failed to send channel for Host {:?} to pairing delegate", id)
+    pub fn add_host(&mut self, id: HostId, proxy: HostProxy) {
+        if let Err(e) = self.add_hosts.try_send((id, proxy)) {
+            if e.is_full() {
+                warn!(
+                    "Host channel full, dropping pairing delegate registration for Host {:?}",
+                    id
+                );
+            } else {
+                info!("Failed to send channel for Host {:?} to pairing delegate", id);
             }
-        })
-        .detach();
+        }
     }
 
     /// Is the upstream channel this dispatcher routes to closed?
@@ -325,6 +329,7 @@ mod test {
     use super::*;
     use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
+    use fidl::endpoints::{RequestStream as _, Responder as _};
     use fidl_fuchsia_bluetooth::Appearance;
     use fidl_fuchsia_bluetooth_sys as sys;
     use fuchsia_bluetooth::types::Address;
@@ -492,12 +497,15 @@ mod test {
     #[fuchsia::test]
     async fn test_add_host() -> Result<(), Error> {
         let passkey = 42;
-        let (dispatcher, handle, run_upstream) = dispatcher_from_handler(move |req| async move {
-            if let OnPairingRequest { peer: _, method: _, displayed_passkey: _, responder } = req {
-                assert!(responder.send(true, passkey).is_ok());
-            }
-            Ok(())
-        })?;
+        let (dispatcher, mut handle, run_upstream) =
+            dispatcher_from_handler(move |req| async move {
+                if let OnPairingRequest { peer: _, method: _, displayed_passkey: _, responder } =
+                    req
+                {
+                    assert!(responder.send(true, passkey).is_ok());
+                }
+                Ok(())
+            })?;
 
         let make_request = async move {
             // Create a fake Host connection
@@ -559,5 +567,57 @@ mod test {
         dispatcher.run().await;
 
         assert_data_tree!(inspector, root: {});
+    }
+
+    #[fuchsia::test]
+    async fn test_on_local_keypress_ignored() -> Result<(), Error> {
+        let (proxy, requests) =
+            fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+        let (upstream, mut upstream_requests) =
+            fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+
+        let (mut dispatcher, handle) =
+            PairingDispatcher::new(upstream, InputCapability::Keyboard, OutputCapability::None);
+        let _ =
+            dispatcher.hosts.insert(HostId(0), requests.tagged(HostId(0)).with_epitaph(HostId(0)));
+
+        let peer = simple_test_peer(PeerId(1));
+        let passkey = 123456;
+
+        // Sending a local keypress before a pairing request is ignored and keeps the dispatcher alive.
+        upstream_requests
+            .control_handle()
+            .send_on_local_keypress(&peer.id.into(), sys::PairingKeypress::DigitEntered)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        // Start a PasskeyEntry pairing request and send another local keypress while it is in flight.
+        let result_fut =
+            proxy.on_pairing_request(&(&peer).into(), sys::PairingMethod::PasskeyEntry, 0);
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        let req = upstream_requests
+            .try_next()
+            .await?
+            .expect("expected OnPairingRequest forwarded to upstream");
+        let OnPairingRequest { peer: _, method, displayed_passkey: _, responder } = req else {
+            panic!("unexpected PairingDelegateRequest");
+        };
+        assert_eq!(method, sys::PairingMethod::PasskeyEntry);
+
+        responder
+            .control_handle()
+            .send_on_local_keypress(&peer.id.into(), sys::PairingKeypress::PasskeyEntered)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        // Responding to the pairing request still succeeds after ignoring local keypresses.
+        responder.send(true, passkey)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        let result = result_fut.await;
+        assert_matches!(result, Ok((true, p)) if p == passkey);
+
+        std::mem::drop(handle);
+        dispatcher.run().await;
+        Ok(())
     }
 }

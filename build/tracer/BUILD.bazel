@@ -16,7 +16,6 @@ host_py_test(
         "action_tracer_test.py",
     ],
     imports = ["."],
-    visibility = ["//build:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/346606208): Resolve mypy errors and enable type checking (enable_mypy = false in GN).
@@ -27,7 +26,6 @@ host_py_test(
         "output_cacher_test.py",
     ],
     imports = ["."],
-    visibility = ["//build:__pkg__"],
 )
 
 # TODO(https://fxbug.dev/346606208): Resolve mypy errors and enable type checking (enable_mypy = false in GN).
@@ -38,7 +36,6 @@ host_py_test(
         "restat_cacher_test.py",
     ],
     imports = ["."],
-    visibility = ["//build:__pkg__"],
 )
 
 # LINT.ThenChange(BUILD.gn)

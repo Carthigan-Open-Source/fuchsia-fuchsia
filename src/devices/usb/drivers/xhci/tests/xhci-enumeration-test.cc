@@ -630,6 +630,8 @@ void UsbXhci::UsbHciRequestQueue(usb_request_t* usb_request,
   state.pending_operations.push_back(std::move(context));
 }
 
+uint64_t UsbXhci::UsbHciGetCurrentFrame() { return 0; }
+
 zx_status_t UsbXhci::UsbHciCancelAll(uint32_t device_id, uint8_t ep_address) {
   return ZX_ERR_NOT_SUPPORTED;
 }

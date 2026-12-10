@@ -25,6 +25,7 @@ fx_cc_library(
         "//sdk/lib/driver/logging/cpp",
         "//src/devices/block/lib/sdmmc",
         "//src/lib/vmo_store",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/hwreg",
@@ -67,6 +68,7 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_cpp",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/logging/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/trace",
@@ -77,6 +79,8 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.sdhci:fuchsia.hardware.sdhci_cpp",
         "//sdk/fidl/fuchsia.hardware.sdmmc:fuchsia.hardware.sdmmc_cpp",
         "//sdk/lib/async:async-cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/metadata/cpp",
         "//sdk/lib/driver/mmio/cpp",
         "//src/devices/block/lib/sdmmc",
@@ -84,6 +88,7 @@ fx_cc_library(
         "//src/devices/lib/driver:driver_runtime",
         "//src/lib/vmo_store",
         "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zircon-internal",
         "//zircon/system/ulib/zx",
@@ -95,7 +100,10 @@ cc_driver(
     name = "sdhci-driver",
     srcs = ["export.cc"],
     output_name = "sdhci",
-    deps = [":sdhci-driver-source"],
+    deps = [
+        ":sdhci-driver-source",
+        "//sdk/lib/driver/component/cpp",
+    ],
 )
 
 driver_component(
@@ -120,11 +128,14 @@ fx_cc_test_binary(
     srcs = ["sdhci-test.cc"],
     gn_output_name = "sdhci-test",
     deps = [
+        ":sdhci-config",
         ":sdhci-driver-source",
         "//sdk/fidl/fuchsia.hardware.inlineencryption:fuchsia.hardware.inlineencryption_cpp",
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-default",
         "//sdk/lib/component/incoming/cpp",
+        "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/fake-bti/cpp",
         "//sdk/lib/driver/mmio/cpp",
         "//sdk/lib/driver/mmio/testing/cpp",
@@ -132,8 +143,10 @@ fx_cc_test_binary(
         "//sdk/lib/fit",
         "//src/lib/fxl/test:gtest_main",
         "//src/lib/testing/predicates",
+        "//zircon/system/ulib/hwreg",
         "//zircon/system/ulib/mmio-ptr",
         "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/zircon-internal",
     ],
 )
 

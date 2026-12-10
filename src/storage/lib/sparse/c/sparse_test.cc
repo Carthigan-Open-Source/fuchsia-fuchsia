@@ -464,3 +464,33 @@ TEST(FuchsiaSparseWriterSecurityTest, TestOutputOffsetOverflowDontCareChunk) {
   SparseIoInterface io = test_storage.Interface();
   ASSERT_FALSE(sparse_unpack_image(&io, sparse_nop_logger, &sparse_image));
 }
+
+TEST(FuchsiaSparseWriterTest, TestRefillsDistinctFillBufferAcrossCalls) {
+  constexpr uint32_t kFillWord = 0x33333333;
+  constexpr SparseDataDescriptor chunks[] = {
+      {SparseDataDescriptor::SparseChunkType::kFill, 2, kFillWord},
+  };
+  const std::vector<uint8_t> image_bytes =
+      MakeSparseImage<sizeof(sparse_header_t), sizeof(chunk_header_t)>(chunks);
+  const std::vector<uint8_t> expected = GenerateExpectedData(chunks, 0);
+
+  // First unpack primes a fill buffer with `kFillWord`.
+  TestSparseIo first_storage(kDiskSize);
+  TestSparseIoBuffer first_image(image_bytes);
+  SparseIoInterface first_io = first_storage.Interface();
+  ASSERT_TRUE(sparse_unpack_image(&first_io, sparse_nop_logger, &first_image));
+
+  // Second unpack uses a distinct fill buffer whose first 4 bytes already match `kFillWord` while
+  // the rest holds stale data; `sparse_unpack_image` must refill it instead of reusing stale state.
+  TestSparseIo second_storage(kDiskSize);
+  TestSparseIoBuffer second_fill(std::vector<uint8_t>(kScratchBufferSize, 0xaa));
+  memcpy(second_fill.data.data(), &kFillWord, sizeof(kFillWord));
+  TestSparseIoBuffer second_image(image_bytes);
+  SparseIoInterface second_io = second_storage.Interface();
+  second_io.fill_handle = &second_fill;
+  ASSERT_TRUE(sparse_unpack_image(&second_io, sparse_nop_logger, &second_image));
+
+  std::vector<uint8_t> actual(expected.size());
+  ASSERT_TRUE(second_storage.Read(0, actual.data(), actual.size()));
+  EXPECT_EQ(actual, expected);
+}

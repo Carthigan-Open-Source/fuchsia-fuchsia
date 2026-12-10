@@ -68,9 +68,5 @@ if (is_host) {
              "//third_party/rust_crates:humansize",
              "//third_party/rust_crates:prettytable-rs",
            ] + [ "//src/sys/pkg/lib/fuchsia-pkg" ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

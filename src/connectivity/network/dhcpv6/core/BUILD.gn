@@ -95,8 +95,4 @@ fuchsia_unittest_package("dhcpv6-test") {
   package_name = "dhcpv6-test-gn"
   component_name = "dhcpv6-test"
   deps = [ ":core_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/network:*",
-  ]
 }

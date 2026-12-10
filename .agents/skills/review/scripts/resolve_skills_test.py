@@ -761,6 +761,404 @@ configs: {
                 vendor_lacewing_resolved.get(skill), expected_vendor_lacewing
             )
 
+        lacewing_framework_skill = (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-framework-guidelines/SKILL.md"
+        )
+        lacewing_e2e_skill = (
+            "src/testing/end_to_end/.agents/skills/"
+            "lacewing-e2e-guidelines/SKILL.md"
+        )
+        for rel_skill in (lacewing_framework_skill, lacewing_e2e_skill):
+            self.assertFalse(
+                os.path.islink(os.path.join(root, rel_skill)),
+                msg=f"CRACS skill path must not be a symlink: {rel_skill}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(root, rel_skill)),
+                msg=f"missing resolved skill: {rel_skill}",
+            )
+
+        lacewing_split_fuchsia_files = (
+            "build/bazel/rules/host_tests/python_mobly_test.bzl",
+            "build/python/python_mobly_test.gni",
+            "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+            "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+            "src/testing/end_to_end/examples/test_hello_world/"
+            "test_hello_world.py",
+            "src/testing/end_to_end/honeydew/BUILD.bazel",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/"
+            "netstack/tests/functional_tests.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/usb.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/tests/"
+            "functional_tests/test_usb.py",
+            "src/testing/end_to_end/mobly_controller/fuchsia_device.py",
+            "src/tests/end_to_end/battery/battery_test.py",
+            "src/tests/end_to_end/power/BUILD.bazel",
+            "testing/lacewing/ghoneydew/BUILD.gn",
+            "tests/end_to_end/battery/only_in_vendor.py",
+        )
+        lacewing_split_fuchsia_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, lacewing_split_fuchsia_files, root, project="fuchsia"
+            )
+        }
+        self.assertSequenceEqual(
+            lacewing_split_fuchsia_resolved.get(lacewing_framework_skill, ()),
+            (
+                "build/bazel/rules/host_tests/python_mobly_test.bzl",
+                "build/python/python_mobly_test.gni",
+                "src/testing/end_to_end/driver_stress_test/BUILD.gn",
+                "src/testing/end_to_end/honeydew/BUILD.bazel",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/usb/"
+                "usb.py",
+                "src/testing/end_to_end/mobly_controller/fuchsia_device.py",
+            ),
+        )
+        self.assertSequenceEqual(
+            lacewing_split_fuchsia_resolved.get(lacewing_e2e_skill, ()),
+            (
+                "src/connectivity/wlan/tests/core/ConnectToApTest.py",
+                "src/testing/end_to_end/examples/test_hello_world/"
+                "test_hello_world.py",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/"
+                "connectivity/netstack/tests/functional_tests.py",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/usb/"
+                "tests/functional_tests/test_usb.py",
+                "src/tests/end_to_end/battery/battery_test.py",
+                "src/tests/end_to_end/power/BUILD.bazel",
+            ),
+        )
+        for on_demand_skill in (
+            "src/testing/end_to_end/.agents/skills/"
+            "ffx-to-honeydew-affordance/SKILL.md",
+            "src/testing/end_to_end/.agents/skills/"
+            "fidl-to-honeydew-affordance/SKILL.md",
+        ):
+            self.assertNotIn(on_demand_skill, lacewing_split_fuchsia_resolved)
+
+        lacewing_split_vendor_files = (
+            "build/bazel/rules/host_tests/python_mobly_test.bzl",
+            "build/python/python_mobly_test.gni",
+            "src/testing/end_to_end/honeydew/BUILD.gn",
+            "src/tests/end_to_end/battery/battery_test.py",
+            "testing/lacewing/examples/hello_world/test.py",
+            "testing/lacewing/ghoneydew/BUILD.gn",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/oobe.py",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+            "functional_tests.py",
+            "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+            "functional_tests/test_oobe.py",
+            "tests/end_to_end/usb/usb_test.py",
+        )
+        lacewing_split_vendor_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text,
+                lacewing_split_vendor_files,
+                root,
+                project="vendor/google",
+            )
+        }
+        self.assertSequenceEqual(
+            lacewing_split_vendor_resolved.get(lacewing_framework_skill, ()),
+            (
+                "testing/lacewing/ghoneydew/BUILD.gn",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/oobe.py",
+            ),
+        )
+        self.assertSequenceEqual(
+            lacewing_split_vendor_resolved.get(lacewing_e2e_skill, ()),
+            (
+                "testing/lacewing/examples/hello_world/test.py",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+                "functional_tests.py",
+                "testing/lacewing/ghoneydew/ghoneydew/affordances/oobe/tests/"
+                "functional_tests/test_oobe.py",
+                "tests/end_to_end/usb/usb_test.py",
+            ),
+        )
+
+        usb_guidelines_skill = (
+            "src/devices/usb/.agents/skills/usb-guidelines/SKILL.md"
+        )
+        adb_guidelines_skill = (
+            "src/developer/adb/.agents/skills/adb-guidelines/SKILL.md"
+        )
+        usb_test_evidence_skill = (
+            "src/devices/usb/.agents/skills/usb-review-test-evidence/SKILL.md"
+        )
+        for skill in (
+            usb_guidelines_skill,
+            adb_guidelines_skill,
+            usb_test_evidence_skill,
+        ):
+            self.assertFalse(
+                os.path.islink(os.path.join(root, skill)),
+                msg=f"CRACS skill path must not be a symlink: {skill}",
+            )
+            self.assertTrue(
+                os.path.isfile(os.path.join(root, skill)),
+                msg=f"missing resolved skill: {skill}",
+            )
+
+        usb_adb_fuchsia_files = (
+            "sdk/banjo/fuchsia.hardware.usb/usb.fidl",
+            "sdk/fidl/fuchsia.hardware.adb/adb.fidl",
+            "sdk/fidl/fuchsia.hardware.power.usb/usb.fidl",
+            "sdk/fidl/fuchsia.hardware.usb.dci/usb-dci.fidl",
+            "sdk/fidl/fuchsia.usb.policy/policy.fidl",
+            "src/connectivity/bluetooth/hci/transport/usb/bt_transport_usb.cc",
+            "src/connectivity/ethernet/drivers/rndis-function/"
+            "rndis_function.cc",
+            "src/connectivity/ethernet/drivers/rndis-function/"
+            "rndis_function_test.cc",
+            "src/developer/adb/.agents/skills/adb-guidelines/scripts/helper.rs",
+            "src/developer/adb/bin/adb/adb.cc",
+            "src/developer/adb/drivers/usb-adb-function/adb-function.cc",
+            "src/developer/ffx/lib/target/src/usb_connector.rs",
+            "src/developer/ffx/lib/usb_vsock_host/src/lib.rs",
+            "src/developer/lib/usb_vsock/src/connection.rs",
+            "src/developer/remote-control/usb/vsock-usb/vsock_usb.cc",
+            "src/devices/block/drivers/ums-function/ums-function-test.cc",
+            "src/devices/block/drivers/ums-function/ums-function.cc",
+            "src/devices/block/drivers/usb-mass-storage/tests/"
+            "usb-mass-storage.cc",
+            "src/devices/usb/.agents/skills/usb-guidelines/SKILL.md",
+            "src/devices/usb/.agents/skills/usb-guidelines/scripts/helper.rs",
+            "src/devices/usb/OWNERS",
+            "src/devices/usb/bin/lsusb/test.cc",
+            "src/devices/usb/drivers/dwc3/dwc3-test.cc",
+            "src/devices/usb/drivers/dwc3/dwc3.cc",
+            "src/devices/usb/drivers/dwc3/dwc3_test.cc",
+            "src/devices/usb/drivers/dwc3/meta/dwc3.dml",
+            "src/devices/usb/drivers/usb-bus/tests/common.cc",
+            "src/devices/usb/drivers/usb-composite/test-helper.h",
+            "src/devices/usb/drivers/usb-hub/fake-device.h",
+            "src/devices/usb/drivers/usb-zero-function/src/tests.rs",
+            "src/devices/usb/drivers/xhci/tests/test-endpoint.cc",
+            "src/devices/usb/lib/fuchsia.hardware.usb.dwc2/dwc2.fidl",
+            "src/devices/usb/lib/typec/src/tests/attach.rs",
+            "src/devices/usb/lib/usb-endpoint/testing/"
+            "fake-usb-endpoint-server.h",
+            "src/devices/usb/lib/usb-endpoint/tests/BUILD.gn",
+            "src/devices/usb/testing/usb-function-fidl-test/src/endpoint.rs",
+            "src/devices/usb/tests/usb/usb-test.cc",
+            "src/firmware/fastboot-usb/main.cc",
+            "src/lib/assembly/platform_configuration/src/subsystems/usb.rs",
+            "src/lib/usb_rs/src/bulk_interface.rs",
+            "src/starnix/modules/android_usb/lib.rs",
+            "src/starnix/modules/functionfs/lib.rs",
+            "src/starnix/tools/adb_proxy/src/main.rs",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/power/"
+            "system_power_state_controller/"
+            "system_power_state_controller_using_usb_cli.py",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/usb.py",
+            "src/testing/end_to_end/honeydew/honeydew/device_classes/"
+            "android_device.py",
+            "src/testing/end_to_end/honeydew/honeydew/device_classes/tests/"
+            "functional_tests/test_android_device.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/"
+            "adb_impl.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/"
+            "functional_tests/test_adb.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/"
+            "unit_tests/adb_test.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/fastboot/"
+            "fastboot_impl.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/ffx/"
+            "ffx_impl.py",
+            "src/testing/end_to_end/honeydew/scripts/create_adb_keys_tar.py",
+            "src/tests/end_to_end/power/suspend_resume/"
+            "no_suspend_on_usb_test.py",
+            "src/tests/end_to_end/usb/functional/usb_enumeration_test.py",
+            "src/tests/end_to_end/usb/lib/usb_config_test.py",
+            "src/tests/end_to_end/usb/lib/usb_lib/usb_power_hub_base_test.py",
+            "src/tests/end_to_end/usb/stress/test_adb_random_stress.py",
+        )
+        usb_adb_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, usb_adb_fuchsia_files, root, project="fuchsia"
+            )
+        }
+        expected_fuchsia_guidelines = (
+            "sdk/banjo/fuchsia.hardware.usb/usb.fidl",
+            "sdk/fidl/fuchsia.hardware.adb/adb.fidl",
+            "sdk/fidl/fuchsia.hardware.power.usb/usb.fidl",
+            "sdk/fidl/fuchsia.hardware.usb.dci/usb-dci.fidl",
+            "sdk/fidl/fuchsia.usb.policy/policy.fidl",
+            "src/connectivity/bluetooth/hci/transport/usb/"
+            "bt_transport_usb.cc",
+            "src/connectivity/ethernet/drivers/rndis-function/"
+            "rndis_function.cc",
+            "src/connectivity/ethernet/drivers/rndis-function/"
+            "rndis_function_test.cc",
+            "src/developer/adb/bin/adb/adb.cc",
+            "src/developer/adb/drivers/usb-adb-function/adb-function.cc",
+            "src/developer/ffx/lib/target/src/usb_connector.rs",
+            "src/developer/ffx/lib/usb_vsock_host/src/lib.rs",
+            "src/developer/lib/usb_vsock/src/connection.rs",
+            "src/developer/remote-control/usb/vsock-usb/vsock_usb.cc",
+            "src/devices/block/drivers/ums-function/ums-function-test.cc",
+            "src/devices/block/drivers/ums-function/ums-function.cc",
+            "src/devices/block/drivers/usb-mass-storage/tests/"
+            "usb-mass-storage.cc",
+            "src/devices/usb/bin/lsusb/test.cc",
+            "src/devices/usb/drivers/dwc3/dwc3-test.cc",
+            "src/devices/usb/drivers/dwc3/dwc3.cc",
+            "src/devices/usb/drivers/dwc3/dwc3_test.cc",
+            "src/devices/usb/drivers/dwc3/meta/dwc3.dml",
+            "src/devices/usb/drivers/usb-bus/tests/common.cc",
+            "src/devices/usb/drivers/usb-composite/test-helper.h",
+            "src/devices/usb/drivers/usb-hub/fake-device.h",
+            "src/devices/usb/drivers/usb-zero-function/src/tests.rs",
+            "src/devices/usb/drivers/xhci/tests/test-endpoint.cc",
+            "src/devices/usb/lib/fuchsia.hardware.usb.dwc2/dwc2.fidl",
+            "src/devices/usb/lib/typec/src/tests/attach.rs",
+            "src/devices/usb/lib/usb-endpoint/testing/"
+            "fake-usb-endpoint-server.h",
+            "src/devices/usb/lib/usb-endpoint/tests/BUILD.gn",
+            "src/devices/usb/testing/usb-function-fidl-test/src/endpoint.rs",
+            "src/devices/usb/tests/usb/usb-test.cc",
+            "src/firmware/fastboot-usb/main.cc",
+            "src/lib/assembly/platform_configuration/src/subsystems/usb.rs",
+            "src/lib/usb_rs/src/bulk_interface.rs",
+            "src/starnix/modules/android_usb/lib.rs",
+            "src/starnix/modules/functionfs/lib.rs",
+            "src/starnix/tools/adb_proxy/src/main.rs",
+            "src/testing/end_to_end/honeydew/honeydew/affordances/usb/usb.py",
+            "src/testing/end_to_end/honeydew/honeydew/device_classes/"
+            "android_device.py",
+            "src/testing/end_to_end/honeydew/honeydew/device_classes/tests/"
+            "functional_tests/test_android_device.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/"
+            "adb_impl.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/"
+            "functional_tests/test_adb.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/"
+            "unit_tests/adb_test.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/fastboot/"
+            "fastboot_impl.py",
+            "src/testing/end_to_end/honeydew/honeydew/transports/ffx/"
+            "ffx_impl.py",
+            "src/tests/end_to_end/usb/functional/usb_enumeration_test.py",
+            "src/tests/end_to_end/usb/lib/usb_config_test.py",
+            "src/tests/end_to_end/usb/lib/usb_lib/usb_power_hub_base_test.py",
+            "src/tests/end_to_end/usb/stress/test_adb_random_stress.py",
+        )
+        for skill in (usb_guidelines_skill, adb_guidelines_skill):
+            self.assertSequenceEqual(
+                usb_adb_resolved.get(skill, ()), expected_fuchsia_guidelines
+            )
+        self.assertSequenceEqual(
+            usb_adb_resolved.get(usb_test_evidence_skill, ()),
+            (
+                "sdk/fidl/fuchsia.hardware.adb/adb.fidl",
+                "sdk/fidl/fuchsia.hardware.power.usb/usb.fidl",
+                "sdk/fidl/fuchsia.hardware.usb.dci/usb-dci.fidl",
+                "sdk/fidl/fuchsia.usb.policy/policy.fidl",
+                "src/connectivity/bluetooth/hci/transport/usb/"
+                "bt_transport_usb.cc",
+                "src/connectivity/ethernet/drivers/rndis-function/"
+                "rndis_function.cc",
+                "src/developer/adb/bin/adb/adb.cc",
+                "src/developer/adb/drivers/usb-adb-function/adb-function.cc",
+                "src/developer/ffx/lib/target/src/usb_connector.rs",
+                "src/developer/ffx/lib/usb_vsock_host/src/lib.rs",
+                "src/developer/lib/usb_vsock/src/connection.rs",
+                "src/developer/remote-control/usb/vsock-usb/vsock_usb.cc",
+                "src/devices/block/drivers/ums-function/ums-function.cc",
+                "src/devices/usb/drivers/dwc3/dwc3.cc",
+                "src/devices/usb/drivers/dwc3/meta/dwc3.dml",
+                "src/devices/usb/lib/fuchsia.hardware.usb.dwc2/dwc2.fidl",
+                "src/devices/usb/tests/usb/usb-test.cc",
+                "src/firmware/fastboot-usb/main.cc",
+                "src/lib/assembly/platform_configuration/src/subsystems/usb.rs",
+                "src/lib/usb_rs/src/bulk_interface.rs",
+                "src/starnix/modules/android_usb/lib.rs",
+                "src/starnix/modules/functionfs/lib.rs",
+                "src/starnix/tools/adb_proxy/src/main.rs",
+                "src/testing/end_to_end/honeydew/honeydew/affordances/usb/"
+                "usb.py",
+                "src/testing/end_to_end/honeydew/honeydew/device_classes/"
+                "android_device.py",
+                "src/testing/end_to_end/honeydew/honeydew/device_classes/"
+                "tests/functional_tests/test_android_device.py",
+                "src/testing/end_to_end/honeydew/honeydew/transports/adb/"
+                "adb_impl.py",
+                "src/testing/end_to_end/honeydew/honeydew/transports/adb/tests/"
+                "functional_tests/test_adb.py",
+                "src/testing/end_to_end/honeydew/honeydew/transports/fastboot/"
+                "fastboot_impl.py",
+                "src/tests/end_to_end/usb/functional/usb_enumeration_test.py",
+                "src/tests/end_to_end/usb/lib/usb_lib/"
+                "usb_power_hub_base_test.py",
+                "src/tests/end_to_end/usb/stress/test_adb_random_stress.py",
+            ),
+        )
+
+        vendor_usb_adb_files = (
+            ".agents/skills/usb-helper/scripts/check_usb.py",
+            "board_a/board/drivers/board_a-dml/meta/usb.shard.dml",
+            "board_a/drivers/pmic_tcpc/state.rs",
+            "board_a/pmic/drivers/pmic_x/src/tcpc/state.rs",
+            "board_a/usb/drivers/usb-phy/latest.cc",
+            "board_a/usb/drivers/usb-phy/meta/usb_phy.dml",
+            "board_a/usb/drivers/usb-phy/usb-phy-test.cc",
+            "board_a/usb/drivers/usb-phy/usb-phy.cc",
+            "board_a/usb/drivers/usb-phy/usb_test_mode.cc",
+            "board_a/usb/testing/fake_usb.h",
+            "drivers/usb_drv/tests/common.cc",
+            "starnix/tests/usb/hermetic_adb_e2e/test.rs",
+            "starnix/tests/usb/hermetic_usbfs_e2e/test.rs",
+            "tests/end_to_end/usb/usb_test.py",
+            "tests/end_to_end/wlan/utils/adb_utils.py",
+            "tools/usb_check/usb_device.rs",
+        )
+        vendor_usb_adb_resolved = {
+            os.path.relpath(r["skill_path"], root): r["files"]
+            for r in resolve_skills.resolve(
+                text, vendor_usb_adb_files, root, project="vendor/google"
+            )
+        }
+        expected_vendor_guidelines = (
+            "board_a/board/drivers/board_a-dml/meta/usb.shard.dml",
+            "board_a/drivers/pmic_tcpc/state.rs",
+            "board_a/pmic/drivers/pmic_x/src/tcpc/state.rs",
+            "board_a/usb/drivers/usb-phy/latest.cc",
+            "board_a/usb/drivers/usb-phy/meta/usb_phy.dml",
+            "board_a/usb/drivers/usb-phy/usb-phy-test.cc",
+            "board_a/usb/drivers/usb-phy/usb-phy.cc",
+            "board_a/usb/drivers/usb-phy/usb_test_mode.cc",
+            "board_a/usb/testing/fake_usb.h",
+            "drivers/usb_drv/tests/common.cc",
+            "starnix/tests/usb/hermetic_adb_e2e/test.rs",
+            "starnix/tests/usb/hermetic_usbfs_e2e/test.rs",
+            "tests/end_to_end/usb/usb_test.py",
+        )
+        for skill in (usb_guidelines_skill, adb_guidelines_skill):
+            self.assertSequenceEqual(
+                vendor_usb_adb_resolved.get(skill, ()),
+                expected_vendor_guidelines,
+            )
+        self.assertSequenceEqual(
+            vendor_usb_adb_resolved.get(usb_test_evidence_skill, ()),
+            (
+                "board_a/board/drivers/board_a-dml/meta/usb.shard.dml",
+                "board_a/drivers/pmic_tcpc/state.rs",
+                "board_a/pmic/drivers/pmic_x/src/tcpc/state.rs",
+                "board_a/usb/drivers/usb-phy/latest.cc",
+                "board_a/usb/drivers/usb-phy/meta/usb_phy.dml",
+                "board_a/usb/drivers/usb-phy/usb-phy.cc",
+                "board_a/usb/drivers/usb-phy/usb_test_mode.cc",
+                "starnix/tests/usb/hermetic_adb_e2e/test.rs",
+                "starnix/tests/usb/hermetic_usbfs_e2e/test.rs",
+                "tests/end_to_end/usb/usb_test.py",
+            ),
+        )
+
     def test_filter_skipped_files_defaults_and_custom(self):
         retained, skipped = resolve_skills.filter_skipped_files(
             [

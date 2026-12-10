@@ -22,8 +22,8 @@ rustc_binary(
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-component",
         "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:base64",
-        "//third_party/rust_crates/vendor:clap",
         "//third_party/rust_crates/vendor:futures",
     ],
 )

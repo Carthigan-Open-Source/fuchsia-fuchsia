@@ -87,6 +87,7 @@ const MAX_BITRATE_AAC: u32 = 320000;
 
 async fn streams_builder(
     metrics_logger: bt_metrics::MetricsLogger,
+    inspect_root: &inspect::Node,
     config: &A2dpConfiguration,
 ) -> Result<stream::StreamsBuilder, Error> {
     // SBC is required to be playable if sink is enabled, check early before AAC.
@@ -136,8 +137,18 @@ async fn streams_builder(
     use media::AudioSourceType::*;
     match source_type {
         AudioOut | BigBen => {
-            let inband_source_builder =
-                media::encoding_source::Builder::new(source_type, aac_available).await?;
+            let mut source_metrics = media::encoding_source::SourceMetrics::default();
+            let metrics_node = inspect_root.create_child("audio_metrics");
+            if let Err(e) = source_metrics.iattach(&metrics_node, "source") {
+                warn!("Failed to attach source metrics to inspect: {e:?}");
+            }
+            let inband_source_builder = media::encoding_source::Builder::new(
+                source_type,
+                aac_available,
+                Arc::new(source_metrics),
+            )
+            .await?;
+            inspect_root.record(metrics_node);
             streams_builder.add_builder(inband_source_builder);
         }
         Offload => {
@@ -341,7 +352,7 @@ async fn main() -> Result<(), Error> {
     // Set up the metrics logger.
     let metrics_logger = bt_metrics::MetricsLogger::new();
 
-    let stream_builder = streams_builder(metrics_logger.clone(), &config).await?;
+    let stream_builder = streams_builder(metrics_logger.clone(), inspect.root(), &config).await?;
     let profile_svc = fuchsia_component::client::connect_to_protocol::<bredr::ProfileMarker>()
         .context("Failed to connect to Bluetooth Profile service")?;
 
@@ -454,6 +465,7 @@ mod tests {
 
     use async_utils::PollExt;
     use bt_channel_test_support::{Transport, create_test_channels};
+    use diagnostics_assertions::assert_data_tree;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_a2dp as a2dp;
     use futures::task::Poll;
@@ -486,10 +498,14 @@ mod tests {
     /// MediaPlayer isn't available in the test environment.
     fn test_sbc_unavailable_error() {
         let mut exec = fasync::TestExecutor::new();
+        let inspect = inspect::Inspector::default();
         let config =
             A2dpConfiguration { source: Some(AudioSourceType::BigBen), ..Default::default() };
-        let mut streams_fut =
-            Box::pin(streams_builder(bt_metrics::MetricsLogger::default(), &config));
+        let mut streams_fut = Box::pin(streams_builder(
+            bt_metrics::MetricsLogger::default(),
+            inspect.root(),
+            &config,
+        ));
 
         let streams_builder = exec.run_singlethreaded(&mut streams_fut);
 
@@ -497,6 +513,19 @@ mod tests {
             streams_builder.is_err(),
             "Stream building should fail when it can't play SBC / encode SBC"
         );
+        assert_data_tree!(@executor exec, inspect, root: {});
+    }
+
+    #[fuchsia::test]
+    async fn streams_builder_omits_source_metrics_without_source() {
+        let inspect = inspect::Inspector::default();
+        let config = A2dpConfiguration { source: None, enable_sink: false, ..Default::default() };
+        let _builder =
+            streams_builder(bt_metrics::MetricsLogger::default(), inspect.root(), &config)
+                .await
+                .expect("streams builder without source or sink");
+
+        assert_data_tree!(inspect, root: {});
     }
 
     #[cfg(feature = "test_encoding")]
@@ -504,17 +533,31 @@ mod tests {
     /// build local_streams should not include the AAC streams
     fn test_aac_switch() {
         let mut exec = fasync::TestExecutor::new();
+        let inspect = inspect::Inspector::default();
         let mut config = A2dpConfiguration {
             source: Some(AudioSourceType::BigBen),
             enable_sink: false,
             ..Default::default()
         };
-        let mut builder_fut =
-            Box::pin(streams_builder(bt_metrics::MetricsLogger::default(), &config));
+        let mut builder_fut = Box::pin(streams_builder(
+            bt_metrics::MetricsLogger::default(),
+            inspect.root(),
+            &config,
+        ));
 
         let builder_res = exec.run_singlethreaded(&mut builder_fut);
 
         let builder = builder_res.expect("should generate streams builder");
+        assert_data_tree!(@executor exec, inspect, root: {
+            audio_metrics: {
+                source: {
+                    packets_sent: 0u64,
+                    streaming_duration_ns: 0u64,
+                    underflow_count: 0u64,
+                    underflow_duration_ns: 0u64,
+                },
+            },
+        });
         let mut peer_streams_fut = Box::pin(builder.peer_streams(&PeerId(1), None));
 
         let peer_streams = exec.run_singlethreaded(&mut peer_streams_fut).expect("Should succeed");
@@ -527,8 +570,12 @@ mod tests {
 
         config.enable_aac = false;
 
-        let mut builder_fut =
-            Box::pin(streams_builder(bt_metrics::MetricsLogger::default(), &config));
+        let inspect = inspect::Inspector::default();
+        let mut builder_fut = Box::pin(streams_builder(
+            bt_metrics::MetricsLogger::default(),
+            inspect.root(),
+            &config,
+        ));
 
         let builder_res = exec.run_singlethreaded(&mut builder_fut);
 

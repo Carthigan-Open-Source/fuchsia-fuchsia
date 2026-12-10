@@ -1063,6 +1063,10 @@ impl FileOps for MagmaFile {
                 // Expand semaphores.
                 let mut status: i32 = MAGMA_STATUS_OK;
                 let mut child_semaphore_items: Vec<magma_poll_item_t> = vec![];
+                // Keep `Arc<MagmaSemaphore>` alive across `magma_poll`, which dereferences
+                // the raw `magma_semaphore_t` (`PlatformSemaphore*`) pointers stored in
+                // `magma_items`.
+                let mut semaphores: Vec<Arc<MagmaSemaphore>> = vec![];
 
                 for i in 0..magma_items.len() {
                     magma_items[i].result = 0;
@@ -1108,6 +1112,7 @@ impl FileOps for MagmaFile {
                                         );
                                     }
                                 }
+                                semaphores.push(semaphore);
                             }
                             Err(s) => status = s,
                         }
@@ -1167,9 +1172,14 @@ impl FileOps for MagmaFile {
                             //    containing at least `magma_items.len()` initialized elements.
                             // - `as_mut_ptr()` provides a raw mutable pointer with provenance over the
                             //    entire contiguous initialized allocation.
+                            // - `semaphores` retains an `Arc<MagmaSemaphore>` for every semaphore handle
+                            //    copied into `magma_items` until after the poll loop completes, preventing
+                            //    concurrent `CONNECTION_RELEASE_SEMAPHORE` from freeing the underlying
+                            //    `PlatformSemaphore` while `magma_poll` dereferences it.
                             // Derivation:
                             // - The pointer `magma_items.as_mut_ptr()` and count `magma_items.len() as u32`
-                            //   exactly span the initialized elements.
+                            //   exactly span the initialized elements, and all referenced semaphores remain
+                            //   alive.
                             // Result: The pointer meets all FFI validity and bounds requirements.
                             unsafe {
                                 magma_poll(
@@ -1198,6 +1208,8 @@ impl FileOps for MagmaFile {
                         }
                     }
                 }
+
+                drop(semaphores);
 
                 // Walk child items to restore modified parent items
                 for i in num_items..magma_items.len() {

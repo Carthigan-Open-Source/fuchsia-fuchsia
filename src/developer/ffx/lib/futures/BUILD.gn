@@ -62,9 +62,5 @@ if (is_host) {
     edition = "2024"
     deps = [] + [ "//src/lib/fuchsia" ]
     output_name = "ffx_futures_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

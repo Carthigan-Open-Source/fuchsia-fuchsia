@@ -169,9 +169,7 @@ rustc_binary(
     lint_config = "//build/config/rust/lints:clippy_warn_all",
     deps = [
         ":inspect_test_component_config_bindings",
-        # GN depends on the default `//src/lib/diagnostics/inspect/runtime/rust`
-        # (:rust) group; Bazel uses the same-package `:rust` rustc_library_group.
-        ":rust",  # @bazel2gn:path_overwrite://src/lib/diagnostics/inspect/runtime/rust
+        ":rust",
         "//src/lib/diagnostics/inspect/rust",
         "//src/lib/fuchsia",
         "//src/lib/fuchsia-async",

@@ -34,6 +34,19 @@ direct-prebuilt SHAC ratchet). For consumer how-tos, see
         `license(name = "license", license_text = ":license_text", ...)` loaded
         from `@rules_license//rules:license.bzl`, and set
         `applicable_licenses = [":license"]` on the prebuilt asset targets.
+    -   In GN (`BUILD.gn`), when a prebuilt ships its own license file (or
+        nested `.spdx.json`), use `cipd_prebuilt_license()` from
+        `//build/prebuilt/cipd_prebuilt.gni` and attach
+        `applicable_licenses = [ ":<license>" ]` to the `cipd_prebuilt()` asset
+        targets (using separate per-architecture license targets for multi-arch
+        packages). If you wire a custom `license()` target manually with `deps`
+        pointing at a `cipd_prebuilt()` or other generator target, that
+        generator target must set
+        `applicable_licenses = [ "//build/licenses:no_license" ]`: SPDX
+        metadata collection walks `license()` `deps`, and file-scoped
+        `applicable_licenses` applies to sibling targets, so omitting
+        `no_license` causes recursive license lookup errors or GN dependency
+        cycles.
     -   Declare targets explicitly rather than generating them with top-level
         `[... for ...]` list comprehensions so `bazel query` and static checks
         remain straightforward.

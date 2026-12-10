@@ -10,7 +10,7 @@ use flyweights::FlyStr;
 use futures::channel::oneshot;
 use std::rc::{Rc, Weak};
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Condition {
     Unknown = 0,
     Accept = 1,
@@ -37,7 +37,7 @@ impl std::convert::From<Condition> for fdf::Condition {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BindRule {
     pub key: FlyStr,
     pub condition: Condition,
@@ -64,7 +64,7 @@ impl std::convert::From<BindRule> for fdf::BindRule2 {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct ParentSpec {
     pub bind_rules: Vec<BindRule>,
     pub properties: Vec<NodeProperty>,
@@ -199,7 +199,6 @@ impl std::convert::From<fdf::CompositeInfo> for CompositeInfo {
 }
 
 pub struct CompositeNodeSpec {
-    #[allow(unused)]
     name: String,
     parent_specs: Vec<ParentSpec>,
     parent_nodes: Vec<Option<Weak<Node>>>,
@@ -228,6 +227,16 @@ impl CompositeNodeSpec {
             composite_info: None,
             driver_host_name_for_colocation,
         }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn has_same_definition(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.driver_host_name_for_colocation == other.driver_host_name_for_colocation
+            && self.parent_specs == other.parent_specs
     }
 
     fn bind_parent_impl(

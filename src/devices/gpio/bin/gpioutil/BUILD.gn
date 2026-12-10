@@ -85,8 +85,4 @@ fuchsia_unittest_package("gpioutil-test") {
   package_name = "gpioutil-test-gn"
   component_name = "gpioutil-test"
   deps = [ ":gpioutil-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

@@ -215,6 +215,15 @@ def filter_records[
             yield record
 
 
+def cpu_counter_index(event: trace_model.CounterEvent) -> int:
+    """Returns the CPU index of a per-CPU kernel counter event, such as `Rate`.
+
+    The kernel stores the CPU index of per-CPU counters in the counter ID. When
+    the CPU index is 0, the JSON trace importer leaves `event.id` unset.
+    """
+    return event.id if event.id is not None else 0
+
+
 def total_event_duration(
     events: Iterator[trace_model.Event],
 ) -> trace_time.TimeDelta:

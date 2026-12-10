@@ -73,5 +73,4 @@ fuchsia_unittest_package("mapped-clock-tests") {
   package_name = "mapped-clock-tests-gn"
   component_name = "mapped-clock-tests"
   deps = [ ":mapped_clock_lib_test" ]
-  visibility = [ "*" ]
 }

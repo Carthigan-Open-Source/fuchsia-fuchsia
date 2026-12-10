@@ -17,6 +17,7 @@
                     "prebuilt/starnix/internal/starfish-arm64",
                     "prebuilt/starnix/internal/starfish-cuttlefish-wear",
                     "prebuilt/third_party/clang",
+                    "prebuilt/third_party/perfetto/trace_processor_shell/linux-arm64",
                     "prebuilt/third_party/perfetto/trace_processor_shell/linux-x64",
                     "prebuilt/third_party/pydantic-core-wheel",
                     "prebuilt/tools/castv2_app_cli",

@@ -25,15 +25,14 @@
 #include <vm/vm_constants.h>
 
 class VmPageList;
-class VmPageSpliceList;
 
 // RAII helper for representing content in a page list node. This supports being in one of five
 // states
 //  * Empty       - Contains nothing.
 //  * Page p      - Contains a vm_page 'p'. This 'p' is considered owned by this wrapper and
-//                  `ReleasePage` must be called to give up ownership.
+//                  ownership must be transferred out before destruction.
 //  * Reference r - Contains a reference 'r' to some content. This 'r' is considered owned by this
-//                  wrapper and `ReleaseReference` must be called to give up ownership.
+//                  wrapper and ownership must be transferred out before destruction.
 //  * Marker      - Indicates that whilst not a page, it is also not empty. Markers can be used to
 //                  separate the distinction between "there's no page because we've deduped to the
 //                  zero page" (a `Marker` is inserted) and "there's no page because our parent
@@ -99,58 +98,6 @@ class VmPageOrMarker {
     return ReferenceValue(raw_ & ~BIT_MASK32(ReferenceValue::kAlignBits));
   }
 
-  // If this is a page, moves the underlying vm_page* out and returns it. After this IsPage will
-  // be false and IsEmpty will be true.
-  [[nodiscard]] vm_page* ReleasePage() {
-    DEBUG_ASSERT(IsPage());
-    // Do not need to mask any bits out of the Release since Page has 0's for the type
-    // anyway.
-    static_assert(kPageType == 0);
-    return Pmm::Node().IndexToPage(Release());
-  }
-
-  [[nodiscard]] ReferenceValue ReleaseReference() {
-    DEBUG_ASSERT(IsReference());
-    return ReferenceValue(Release() & ~BIT_MASK32(ReferenceValue::kAlignBits));
-  }
-
-  // Changes the content from a reference to a page and returns the original reference.
-  [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForPage(vm_page_t* p) {
-    DEBUG_ASSERT(p);
-
-    VmPageOrMarker::ReferenceValue ref = ReleaseReference();
-    *this = VmPageOrMarker::Page(p);
-
-    return ref;
-  }
-
-  static constexpr uint32_t kMaxMarkerShareCount = UINT32_MAX >> kVmPageListTypeBits;
-
-  uint32_t GetMarkerShareCount() const {
-    DEBUG_ASSERT(IsMarker());
-    return raw_ >> kMarkerShareCountShift;
-  }
-
-  void IncrementMarkerShareCount() {
-    DEBUG_ASSERT(IsMarker());
-    ASSERT(GetMarkerShareCount() < kMaxMarkerShareCount);
-    raw_ += (1u << kMarkerShareCountShift);
-  }
-
-  void DecrementMarkerShareCount() {
-    DEBUG_ASSERT(IsMarker());
-    // It is invalid to decrement marker share count from zero.
-    ASSERT(GetMarkerShareCount() > 0);
-
-    raw_ -= (1u << kMarkerShareCountShift);
-  }
-
-  [[nodiscard]] VmPageOrMarker Swap(VmPageOrMarker&& other) {
-    uint32_t ret = raw_;
-    raw_ = other.Release();
-    return VmPageOrMarker(ret);
-  }
-
   bool IsPage() const { return !IsEmpty() && (GetType() == kPageType); }
   bool IsMarker() const { return GetType() == kZeroMarkerType; }
   bool IsEmpty() const {
@@ -159,8 +106,6 @@ class VmPageOrMarker {
   }
   bool IsReference() const { return GetType() == kReferenceType; }
   bool IsPageOrRef() const { return IsPage() || IsReference(); }
-  bool IsInterval() const { return GetType() == kIntervalType; }
-  bool IsParentContent() const { return GetType() == kParentContentType; }
 
   VmPageOrMarker& operator=(VmPageOrMarker&& other) noexcept {
     // Forbid overriding content, as that would leak it.
@@ -172,59 +117,6 @@ class VmPageOrMarker {
   bool operator==(const VmPageOrMarker& other) const { return raw_ == other.raw_; }
 
   bool operator!=(const VmPageOrMarker& other) const { return raw_ != other.raw_; }
-
-  // A PageType that otherwise holds a null pointer is considered to be Empty.
-  static VmPageOrMarker Empty() { return VmPageOrMarker{kPageType}; }
-  static VmPageOrMarker ParentContent() { return VmPageOrMarker{kParentContentType}; }
-
-  [[nodiscard]] static VmPageOrMarker Page(vm_page* p) {
-    // Ensure the pmm page-to-index has enough zero bits.
-    static_assert(kTypeBits <= PmmNode::kIndexZeroBits);
-    static_assert(kPmmNodeIndexZeroBits == PmmNode::kIndexZeroBits);
-    // A null page is incorrect for two reasons
-    // 1. It's a violation of the API of this method
-    // 2. A null page cannot be represented internally as this is used to represent Empty
-    DEBUG_ASSERT(p);
-    const uint32_t raw = Pmm::Node().PageToIndex(p);
-    // Getting zero in |raw| means that |p| lives on the stack or the heap. This is not supported.
-    DEBUG_ASSERT(raw != 0u);
-    // A pointer should be aligned by definition, and hence the low bits should always be zero, but
-    // assert this anyway just in case kTypeBits is increased or someone passed an invalid pointer.
-    DEBUG_ASSERT((raw & BIT_MASK32(kTypeBits)) == 0);
-    return VmPageOrMarker{raw | kPageType};
-  }
-
-  // Interval type full bit allocation, from LSB to MSB:
-  // Type: 2b = 11 | SentinelType: 2b | IntervalType: 2b | DirtyState: 2b | Length: 24b
-  // note: Length is only valid when the DirtyState is Dirty.
-
-  // The types of sparse page interval types that are supported.
-  enum class IntervalType : uint32_t {
-    // Represents a range of zero pages.
-    Zero = 0,
-    NumTypes,
-  };
-
-  // Sentinel types that are used to represent a sparse page interval.
-  enum class SentinelType : uint32_t {
-    // Represents a single page interval.
-    Slot = 0,
-    // The first page of a multi-page interval.
-    Start,
-    // The last page of a multi-page interval.
-    End,
-    NumSentinels,
-  };
-
-  // Getters and setters for the interval type.
-  bool IsIntervalStart() const {
-    return IsInterval() && GetIntervalSentinel() == SentinelType::Start;
-  }
-  bool IsIntervalEnd() const { return IsInterval() && GetIntervalSentinel() == SentinelType::End; }
-  bool IsIntervalSlot() const {
-    return IsInterval() && GetIntervalSentinel() == SentinelType::Slot;
-  }
-  bool IsIntervalZero() const { return IsInterval() && GetIntervalType() == IntervalType::Zero; }
 
  private:
   explicit VmPageOrMarker(uint32_t raw) : raw_(raw) {}
@@ -239,34 +131,10 @@ class VmPageOrMarker {
   static constexpr uint32_t kIntervalType = 0b011;
   static constexpr uint32_t kParentContentType = 0b100;
 
-  static constexpr uint32_t kMarkerShareCountShift = kTypeBits;
-  static_assert(kMarkerShareCountShift == kVmPageListTypeBits);
-
   // Ensure the reference values have alignment such the type bits can be set without overlapping
   // actual ref being stored. Unlike the page type, which does not allow the 0 value to be stored, a
   // ref value of 0 is valid and may be stored.
   static_assert(ReferenceValue::kAlignBits == kTypeBits);
-
-  // In addition to storing the type for an interval, we also need to track the type of interval
-  // sentinel: the start, the end, or a single slot marker.
-  static constexpr int kIntervalSentinelBits = 2;
-  static_assert(static_cast<int>(SentinelType::NumSentinels) <= (1 << kIntervalSentinelBits));
-  static constexpr int kIntervalSentinelShift = kTypeBits;
-  SentinelType GetIntervalSentinel() const {
-    return static_cast<SentinelType>(
-        (raw_ & (BIT_MASK(kIntervalSentinelBits) << kIntervalSentinelShift)) >>
-        kIntervalSentinelShift);
-  }
-  // Next we also need to store the type of interval being represented; reserve a couple of bits for
-  // this. Currently we only support one type of interval: a range of zero pages, but reserving 2
-  // bits allows for more types in the future.
-  static constexpr uint64_t kIntervalTypeBits = 2;
-  static_assert(static_cast<uint32_t>(IntervalType::NumTypes) <= (1 << kIntervalTypeBits));
-  static constexpr uint64_t kIntervalTypeShift = kIntervalSentinelShift + kIntervalSentinelBits;
-  IntervalType GetIntervalType() const {
-    return static_cast<IntervalType>((raw_ & (BIT_MASK(kIntervalTypeBits) << kIntervalTypeShift)) >>
-                                     kIntervalTypeShift);
-  }
 
   uint32_t GetType() const { return raw_ & BIT_MASK(kTypeBits); }
 
@@ -284,66 +152,6 @@ class VmPageOrMarker {
   static_assert(kZeroMarkerType == kVmPageListZeroMarkerType);
   static_assert(kIntervalType == kVmPageListIntervalType);
   static_assert(kParentContentType == kVmPageListParentContentType);
-};
-
-// Limited reference to a VmPageOrMarker. This reference provides unrestricted const access to the
-// underlying VmPageOrMarker, but as it holds a non-const VmPageOrMarker* it has the ability to
-// modify the underlying entry. However, the interface for modification is very limited.
-//
-// This allows for the majority of VmPageList iterations that are not intended to allow for clearing
-// entries to the Empty state to allow limited mutation (such as between different content states),
-// without being completely mutable.
-class VmPageOrMarkerRef {
- public:
-  VmPageOrMarkerRef() = default;
-  explicit VmPageOrMarkerRef(VmPageOrMarker* page_or_marker) : page_or_marker_(page_or_marker) {}
-  ~VmPageOrMarkerRef() = default;
-
-  const VmPageOrMarker& operator*() const {
-    DEBUG_ASSERT(page_or_marker_);
-    return *page_or_marker_;
-  }
-
-  const VmPageOrMarker* operator->() const {
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_;
-  }
-
-  explicit operator bool() const { return !!page_or_marker_; }
-
-  // Changing the kind of content is an allowed mutation and this takes ownership of the provided
-  // page and returns ownership of the previous reference.
-  [[nodiscard]] VmPageOrMarker::ReferenceValue SwapReferenceForPage(vm_page_t* p) {
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_->SwapReferenceForPage(p);
-  }
-
-  // Replaces the contents of this VmPageOrMarker with some non-empty contents, and returns what was
-  // previously present. The previous content is allowed to be empty, but the provided content must
-  // be non-empty.
-  [[nodiscard]] VmPageOrMarker SwapContent(VmPageOrMarker&& content) {
-    DEBUG_ASSERT(!content.IsEmpty());
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_->Swap(ktl::move(content));
-  }
-
-  uint32_t GetMarkerShareCount() {
-    DEBUG_ASSERT(page_or_marker_);
-    return page_or_marker_->GetMarkerShareCount();
-  }
-
-  void IncrementMarkerShareCount() {
-    DEBUG_ASSERT(page_or_marker_);
-    page_or_marker_->IncrementMarkerShareCount();
-  }
-
-  void DecrementMarkerShareCount() {
-    DEBUG_ASSERT(page_or_marker_);
-    page_or_marker_->DecrementMarkerShareCount();
-  }
-
- private:
-  VmPageOrMarker* page_or_marker_ = nullptr;
 };
 
 class VmPageListNode;
@@ -368,103 +176,6 @@ class VmPageListNode final {
   // Creates a new VmPageListNode. Must be deleted using the specified deleter.
   static VmPlnOwner Create();
 
-  static uint64_t end_offset(uint64_t base_offset) {
-    DEBUG_ASSERT(NodeOffset(base_offset) == base_offset);
-    const uint64_t end = base_offset + (kPageFanOut * kPageSize);
-    // By construction the node cannot overflow, but the compiler does not know this. By explicitly
-    // telling it some checks can be avoided as the compiler does not have to consider the case
-    // where end wrapped.
-    if (end <= base_offset) {
-      __builtin_unreachable();
-    }
-    return end;
-  }
-
-  // for every page or marker in the node call the passed in function.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPage(uint64_t base, F func) {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, base, end_offset(base));
-  }
-
-  // for every page or marker in the node call the passed in function.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPage(uint64_t base, F func) const {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, base, end_offset(base));
-  }
-
-  // for every page or marker in the node in the range call the passed in function. The range is
-  // assumed to be within the nodes object range.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPageInRange(uint64_t base, F func, uint64_t start_offset,
-                                  uint64_t end_offset) {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, start_offset, end_offset);
-  }
-
-  // for every page or marker in the node in the range call the passed in function. The range is
-  // assumed to be within the nodes object range.
-  template <typename PTR_TYPE, typename F>
-  zx_status_t ForEveryPageInRange(uint64_t base, F func, uint64_t start_offset,
-                                  uint64_t end_offset) const {
-    return ForEveryPageInRange<PTR_TYPE>(this, base, func, start_offset, end_offset);
-  }
-
-  // Checks if the given offset is part of an interval involving this node. This method cannot find
-  // the full interval, since that may require looking at an additional node, but can determine if
-  // in an interval or not. Returns any interval sentinel found, otherwise a nullptr.
-  const VmPageOrMarker* IsOffsetInInterval(uint64_t obj_offset, uint64_t off) const {
-    DEBUG_ASSERT(off >= obj_offset);
-    DEBUG_ASSERT(off < end_offset(obj_offset));
-    const size_t index = (off - obj_offset) / kPageSize;
-    // If the target slot is any kind of interval (start, end, individual slot), then we are in an
-    // interval.
-    if (!pages_[index].IsEmpty()) {
-      return (pages_[index].IsInterval()) ? &pages_[index] : nullptr;
-    }
-    // Check if there is an interval end to the right, which would cause this to be in an interval.
-    // Finding anything else indicates we cannot be in an interval.
-    for (size_t i = index + 1; i < kPageFanOut; i++) {
-      if (!pages_[i].IsEmpty()) {
-        return pages_[i].IsIntervalEnd() ? &pages_[i] : nullptr;
-      }
-    }
-    // Nothing to our right, so check for an interval start to our left.
-    for (size_t i = index; i > 0; i--) {
-      if (!pages_[i - 1].IsEmpty()) {
-        return pages_[i - 1].IsIntervalStart() ? &pages_[i - 1] : nullptr;
-      }
-    }
-    panic("Unexpected empty node");
-    return nullptr;
-  }
-
-  // Check if this node begins in an interval, that is if an interval start was in a preceding node
-  // and this nodes contains the end. If the first non-empty slot is an interval end it is returned,
-  // otherwise we cannot have started in an interval and a nullptr is returned.
-  const VmPageOrMarker* NodeStartsInInterval() const {
-    for (size_t i = 0; i < kPageFanOut; i++) {
-      if (!pages_[i].IsEmpty()) {
-        return pages_[i].IsIntervalEnd() ? &pages_[i] : nullptr;
-      }
-    }
-    panic("Unexpected empty node");
-    return nullptr;
-  }
-
-  const VmPageOrMarker& Lookup(size_t index) const {
-    DEBUG_ASSERT(index < kPageFanOut);
-    return pages_[index];
-  }
-
-  // A node is empty if it contains no pages, page interval sentinels, references, or markers.
-  bool IsEmpty() const {
-    for (const auto& p : pages_) {
-      if (!p.IsEmpty()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
   // Returns true if there are no pages or references owned by this node. Meant to check whether the
   // node has any resource that needs to be returned.
   bool HasNoPageOrRef() const {
@@ -487,33 +198,6 @@ class VmPageListNode final {
     return true;
   }
 
-  // Returns true if there are no interval sentinels owned by this node.
-  bool HasNoIntervalSentinel() const {
-    for (const auto& p : pages_) {
-      if (p.IsInterval()) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  template <typename F>
-  void MergeRangeOnto(uint64_t base, uint64_t other_base, F migrate_fn, VmPageListNode& other,
-                      uint64_t start_offset, uint64_t end_offset, uint64_t other_start_offset) {
-    DEBUG_ASSERT(other_start_offset >= other_base);
-    DEBUG_ASSERT(other_start_offset + (end_offset - start_offset) <=
-                 VmPageListNode::end_offset(other_base));
-    ForEveryPageInRange<VmPageOrMarker*>(
-        base,
-        [&](VmPageOrMarker* slot, uint64_t offset) {
-          const uint64_t other_offset = offset - start_offset + other_start_offset;
-          DEBUG_ASSERT(NodeOffset(other_offset) == other_base);
-          migrate_fn(slot, &other.pages_[NodeIndex(other_offset)], other_offset);
-          return ZX_ERR_NEXT;
-        },
-        start_offset, end_offset);
-  }
-
   // Converts the supplied offset into a VmPageListNode base offset.
   static uint64_t NodeOffset(uint64_t offset) {
     return ROUNDDOWN(offset, kPageSize * VmPageListNode::kPageFanOut);
@@ -525,26 +209,6 @@ class VmPageListNode final {
   }
 
  private:
-  template <typename PTR_TYPE, typename S, typename F>
-  static zx_status_t ForEveryPageInRange(S self, uint64_t base, F func, uint64_t start_offset,
-                                         uint64_t end_offset) {
-    // Assert that the requested range is sensible and falls within our nodes actual offset range.
-    DEBUG_ASSERT(end_offset >= start_offset);
-    DEBUG_ASSERT(start_offset >= base);
-    DEBUG_ASSERT(end_offset <= VmPageListNode::end_offset(base));
-    const size_t start = (start_offset - base) / kPageSize;
-    const size_t end = (end_offset - base) / kPageSize;
-    for (size_t i = start; i < end; i++) {
-      if (!self->pages_[i].IsEmpty()) {
-        zx_status_t status = func(PTR_TYPE{&self->pages_[i]}, base + i * kPageSize);
-        if (status != ZX_ERR_NEXT) {
-          return status;
-        }
-      }
-    }
-    return ZX_ERR_NEXT;
-  }
-
   VmPageOrMarker pages_[kPageFanOut];
 };
 
@@ -554,10 +218,10 @@ using VmPageListBtree = btree::BTree<uint64_t, VmPlnOwner>;
 // Cursor type for iterating over B-Tree nodes in ascending order. Wraps a B-tree iterator in a
 // named, sized type that can be handed to Rust as an opaque value.
 //
-// Defined here rather than alongside the rest of the FFI types in vm_page_list_ffi.h so that
-// VmPageList::BatchInserter can hold one directly. A VmPageListBtreeCursor* cannot legally be
-// obtained by casting an iterator*: no VmPageListBtreeCursor object exists at that address, and the
-// iterator is not standard-layout in any case.
+// Defined here alongside `VmPageListBtree` rather than in vm_page_list_ffi.h. A
+// VmPageListBtreeCursor* cannot legally be obtained by casting an iterator*: no
+// VmPageListBtreeCursor object exists at that address, and the iterator is not standard-layout in
+// any case.
 struct VmPageListBtreeCursor {
   VmPageListBtree::iterator iter;
 };
@@ -575,232 +239,12 @@ class VmPageList final {
 
   DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(VmPageList);
 
-  // walk the page tree, calling the passed in function on every tree node.
-  template <typename F>
-  zx_status_t ForEveryPage(F per_page_func) const {
-    return ForEveryPage<const VmPageOrMarker*>(this, per_page_func);
-  }
-
-  // walk the page tree, calling the passed in function on every tree node.
-  template <typename F>
-  zx_status_t ForEveryPageInRange(F per_page_func, uint64_t start_offset,
-                                  uint64_t end_offset) const {
-    return ForEveryPageInRange<const VmPageOrMarker*>(this, per_page_func, start_offset,
-                                                      end_offset);
-  }
-
-  // walk the page tree, calling |per_page_func| on every page/marker and |per_gap_func| on every
-  // gap.
-  template <typename PAGE_FUNC, typename GAP_FUNC>
-  zx_status_t ForEveryPageAndGapInRange(PAGE_FUNC per_page_func, GAP_FUNC per_gap_func,
-                                        uint64_t start_offset, uint64_t end_offset) const {
-    return ForEveryPageAndGapInRange<const VmPageOrMarker*>(this, per_page_func, per_gap_func,
-                                                            start_offset, end_offset);
-  }
-  template <typename PAGE_FUNC, typename GAP_FUNC>
-  zx_status_t ForEveryPageAndGapInRangeMutable(PAGE_FUNC per_page_func, GAP_FUNC per_gap_func,
-                                               uint64_t start_offset, uint64_t end_offset) {
-    return ForEveryPageAndGapInRange<VmPageOrMarkerRef>(this, per_page_func, per_gap_func,
-                                                        start_offset, end_offset);
-  }
-
-  // Returns true if any owned pages (actual pages, references, or zero markers, skipping
-  // ParentContent markers) are in the given range, or if the range forms a part of a sparse page
-  // interval.
-  bool AnyOwnedPagesOrIntervalsInRange(uint64_t start_offset, uint64_t end_offset) const {
-    bool found_page = false;
-    ForEveryPageInRange(
-        [&found_page](const VmPageOrMarker* page, uint64_t offset) {
-          if (page->IsParentContent()) {
-            return ZX_ERR_NEXT;
-          }
-          found_page = true;
-          return ZX_ERR_STOP;
-        },
-        start_offset, end_offset);
-    // It is possible that the range forms a part of an interval even if no nodes in the range have
-    // populated slots. We can determine that by checking to see if the start offset in the range
-    // falls in an interval (we could technically perform this check for any inclusive offset in the
-    // range since the range is entirely unpopulated and hence would only fall in the same interval
-    // if applicable).
-    return found_page ? true : IsOffsetInInterval(start_offset);
-  }
-
-  // Attempts to return a reference to the VmPageOrMarker at the specified offset. The returned
-  // pointer is valid until the VmPageList is destroyed or any of the Remove*/Take/Merge etc
-  // functions are called.
-  //
-  // Lookup may return 'nullptr' if there is no slot allocated for the given offset. If non-null
-  // is returned it may still be the case that IsEmpty() on the returned PageOrMarker is true.
-  const VmPageOrMarker* Lookup(uint64_t offset) const {
-    // lookup the tree node that holds this offset
-    if (auto pln = list_.find(NodeOffset(offset)); pln.IsValid()) {
-      auto [node_offset, node] = *pln;
-      return &node->Lookup(NodeIndex(offset));
-    }
-    return nullptr;
-  }
-
-  // Helper object for performing repeated LookupOrAllocate operations that are likely to be close
-  // to each other. While using this object other (modifying) methods on this VmPageList must not be
-  // performed, if they are the |reset| method needs to be used before continuing.
-  class BatchInserter {
-   public:
-    // Construct a BatchInserter for the specified VmPageList. The list must be kept alive for the
-    // duration of this object.
-    explicit BatchInserter(VmPageList& list) : list_(list.list_) {}
-    ~BatchInserter() = default;
-
-    BatchInserter(const BatchInserter&) = delete;
-    BatchInserter& operator=(const BatchInserter&) = delete;
-
-    // Looks up or allocates the slot at |offset| assuming no intervals. If repeated offsets are
-    // 'near' each other (in the same node, or in following nodes) then this will be more efficient
-    // than a standalone lookup. However, regardless of the |offset| pattern this will always return
-    // correct results.
-    VmPageOrMarker* LookupOrAllocate(uint64_t offset);
-
-    // Reset the batch inserter. This makes it safe to use again if other VmPageList operations had
-    // been performed.
-    void reset() { node_ = {}; }
-
-   private:
-    // The Rust BatchInserter mirrors these two members in this order; see vm_page_list_ffi.h. The
-    // C++ side only ever hands |this| to Rust, so |list_| is never read from C++.
-    [[maybe_unused]] VmPageListBtree& list_;
-    VmPageListBtreeCursor node_;
-  };
-
-  // Release and call free_content_fn on every item in the page list. Gives free_content_fn
-  // ownership of the content. After calling this method, all slots in the page list are empty.
-  template <typename T>
-  void RemoveAllContent(T free_content_fn) {
-    // per page get a reference to the page pointer inside the page list node
-    auto per_page_func = [&free_content_fn](VmPageOrMarker* p, uint64_t offset) {
-      free_content_fn(ktl::move(*p));
-      *p = VmPageOrMarker::Empty();
-      return ZX_ERR_NEXT;
-    };
-
-    // walk the tree in order, freeing all the pages on every node
-    ForEveryPage<VmPageOrMarker*>(this, per_page_func);
-
-    // empty the tree
-    Clear();
-  }
-
-  // Clears the tree of any remaining slots, leaving it in the initially allocated state. It is an
-  // error, and will trigger a panic, for any of the slots to hold pages or references, as clearing
-  // them would otherwise result in a memory leak.
-  void Clear() { list_.clear(); }
-
-  // Calls the provided callback for every page or marker in the range [start_offset, end_offset).
-  // The callback can modify the VmPageOrMarker and take ownership of any pages, or leave them in
-  // place. The difference between this and ForEveryPage is as this allows for modifying the
-  // underlying pages any intermediate data structures can be checked and potentially freed if no
-  // longer needed.
-  template <typename T>
-  zx_status_t RemovePages(T per_page_fn, uint64_t start_offset, uint64_t end_offset) {
-    return ForEveryPageInRange<VmPageOrMarker*, NodeCheck::CleanupEmpty>(this, per_page_fn,
-                                                                         start_offset, end_offset);
-  }
-
-  // Similar to RemovePages but also takes a |per_gap_fn| callback to allow for iterating over any
-  // gaps encountered as well. This can be used when the intent is to modify the underlying pages
-  // and/or gaps, while checking any intermediate data structures to potentially free ones that are
-  // no longer needed.
-  template <typename P, typename G>
-  zx_status_t RemovePagesAndIterateGaps(P per_page_fn, G per_gap_fn, uint64_t start_offset,
-                                        uint64_t end_offset) {
-    return ForEveryPageAndGapInRange<VmPageOrMarker*, NodeCheck::CleanupEmpty>(
-        this, per_page_fn, per_gap_fn, start_offset, end_offset);
-  }
-
-  // Returns true if there are no pages, references, markers, or intervals in the page list.
-  bool IsEmpty() const { return list_.is_empty(); }
-
   // Returns true if the page list does not own any pages or references. Meant to check whether the
   // page list has any resource that needs to be returned.
   bool HasNoPageOrRef() const;
 
   // Similar to `HasNoPageOrRef` but returns false if there is a marker.
   bool HasNoPageRefOrMarker() const;
-
-  // Merges the pages in the specified range in |this| onto the |other| with |offset| in this
-  // mapping to the offset of 0 in |other|.
-  //
-  // For any offset in |this| that is not empty then the given |migrate_fn| is called with a
-  // reference to |this| and the corresponding slot in |other| and has the signature of:
-  // void migrate_fn(VmPageOrMarker* this_slot, VmPageOrMarker* other_slot, uint64_t other_offset);
-  //
-  // If this returns |true| then migrate_fn was called on everything in range of |offset| to
-  // |end_offset|. If false is returned then merging did not complete due to inability to allocates
-  // nodes in |other|. The partial merge is not rolled back and is up to the caller to deal with.
-  template <typename F>
-  bool MergeRangeOnto(F migrate_fn, VmPageList& other, uint64_t offset, uint64_t end_offset) {
-    // Iterate the range in this we are merging.
-    for (auto iter = list_.lower_bound(NodeOffset(offset)); iter && (*iter).first < end_offset;) {
-      auto [node_obj_offset, node] = *iter;
-
-      DEBUG_ASSERT(node->HasNoIntervalSentinel());
-      // Calculate start and end in |node|
-      uint64_t node_start_off = ktl::max(node_obj_offset, offset);
-      const uint64_t node_end_off =
-          ktl::min(VmPageListNode::end_offset(node_obj_offset), end_offset);
-
-      // If offset is not a multiple of kNodeSize then items in this node will need to be split
-      // across two different nodes in other.
-      while (node_start_off < node_end_off) {
-        // Translate the start in |node| to an offset in |other|
-        const uint64_t other_start_off = node_start_off - offset;
-
-        // Find the node in |other| that contains the start address.
-        const uint64_t other_obj_offset = NodeOffset(other_start_off);
-        auto cur_other = other.list_.lower_bound(other_obj_offset);
-
-        // Allocate a new node if none was found.
-        if (!cur_other || (*cur_other).first != other_obj_offset) {
-          fbl::AllocChecker ac;
-          VmPlnOwner pl = VmPageListNode::Create();
-          if (!pl) {
-            return false;
-          }
-          cur_other = other.list_.insert(cur_other, other_obj_offset, ktl::move(pl));
-          if (!cur_other) {
-            return false;
-          }
-        }
-        VmPageListNode* cur_other_node = (*cur_other).second;
-
-        // Cap the range to the end of |cur_other|, which could be less than length of the range in
-        // |node|.
-        const uint64_t other_end_off =
-            ktl::min(VmPageListNode::end_offset(other_obj_offset), node_end_off - offset);
-
-        const uint64_t len = other_end_off - other_start_off;
-
-        node->MergeRangeOnto(node_obj_offset, other_obj_offset, migrate_fn, *cur_other_node,
-                             node_start_off, node_start_off + len, other_start_off);
-
-        // If either nothing was transferred, or all existing content was removed, then remove
-        // |cur_other|.
-        if (cur_other_node->IsEmpty()) {
-          other.list_.erase(cur_other);
-        }
-
-        node_start_off += len;
-      }
-      // If all the content was moved out of |node| then remove it. |node| could still have content
-      // if |migrate_fn| chose to leave it, or if the range being processed only partially covered
-      // |node|.
-      if (node->IsEmpty()) {
-        iter = list_.erase(iter);
-      } else {
-        iter++;
-      }
-    }
-    return true;
-  }
 
   // Allow the implementation to use a one-past-the-end for VmPageListNode offsets.
   static constexpr uint64_t MAX_SIZE =
@@ -809,229 +253,8 @@ class VmPageList final {
  private:
   static uint64_t NodeOffset(uint64_t offset) { return VmPageListNode::NodeOffset(offset); }
 
-  static uint64_t NodeIndex(uint64_t offset) { return VmPageListNode::NodeIndex(offset); }
-
-  // Returns true if the specified offset falls in a sparse page interval.
-  bool IsOffsetInInterval(uint64_t offset) const;
-
-  // Internal helper used when checking whether the offset falls in an interval.
-  // lower_bound is the node that was queried with a lower_bound() lookup on the list using the
-  // offset. This node is passed in here so that we can reuse the node the callsite has looked up
-  // and avoid an extra lookup. Any interval sentinel found is returned, otherwise a nullptr is
-  // returned.
-  template <typename T>
-  static const VmPageOrMarker* IsOffsetInIntervalHelper(
-      uint64_t offset, btree::BTree<uint64_t, VmPlnOwner>::iterator_impl<T> lower_bound) {
-    auto [obj_offset, node] = *lower_bound;
-    if (offset < obj_offset) {
-      return node->NodeStartsInInterval();
-    }
-    return node->IsOffsetInInterval(obj_offset, offset);
-  }
-
-  template <typename PTR_TYPE, typename S, typename F>
-  static zx_status_t ForEveryPage(S self, F per_page_func) {
-    for (auto [node_offset, node] : self->list_) {
-      zx_status_t status = node->template ForEveryPage<PTR_TYPE>(node_offset, per_page_func);
-      if (status != ZX_ERR_NEXT) {
-        if (status == ZX_ERR_STOP) {
-          break;
-        }
-        return status;
-      }
-    }
-    return ZX_OK;
-  }
-
-  // Calls the provided callback for every page in the given range. If the CleanupNodes template
-  // argument is true then it is assumed the per_page_func may remove pages and page nodes will be
-  // checked to see if they are empty and can be cleaned up.
-  enum class NodeCheck : bool {
-    Skip = false,
-    CleanupEmpty = true,
-  };
-  template <typename PTR_TYPE, NodeCheck NODE_CHECK, typename S, typename F>
-  static zx_status_t ForEveryPageInRangeInternal(S self, F per_page_func, auto cur,
-                                                 uint64_t start_offset, uint64_t end_offset) {
-    DEBUG_ASSERT(IsPageRounded(start_offset));
-    DEBUG_ASSERT(IsPageRounded(end_offset));
-
-    while (cur) {
-      auto [cur_offset, node] = *cur;
-      if (cur_offset >= end_offset) {
-        break;
-      }
-      uint64_t start = ktl::max(start_offset, cur_offset);
-      uint64_t end = ktl::min(VmPageListNode::end_offset(cur_offset), end_offset);
-      zx_status_t status =
-          node->template ForEveryPageInRange<PTR_TYPE, F>(cur_offset, per_page_func, start, end);
-      if constexpr (NODE_CHECK == NodeCheck::CleanupEmpty) {
-        if (node->IsEmpty()) {
-          cur = self->list_.erase(cur);
-        } else {
-          cur++;
-        }
-      } else {
-        cur++;
-      }
-      if (status != ZX_ERR_NEXT) {
-        return status;
-      }
-    }
-
-    return ZX_ERR_NEXT;
-  }
-  template <typename PTR_TYPE, NodeCheck NODE_CHECK = NodeCheck::Skip, typename S, typename F>
-  static zx_status_t ForEveryPageInRange(S self, F per_page_func, uint64_t start_offset,
-                                         uint64_t end_offset) {
-    // Find the first node (if any) that will contain our starting offset.
-    auto cur = self->list_.lower_bound(self->NodeOffset(start_offset));
-    zx_status_t status = ForEveryPageInRangeInternal<PTR_TYPE, NODE_CHECK>(
-        self, per_page_func, ktl::move(cur), start_offset, end_offset);
-    if (status != ZX_ERR_NEXT) {
-      if (status == ZX_ERR_STOP) {
-        return ZX_OK;
-      }
-      return status;
-    }
-    return ZX_OK;
-  }
-
-  template <typename PTR_TYPE, NodeCheck NODE_CHECK = NodeCheck::Skip, typename S,
-            typename PAGE_FUNC, typename GAP_FUNC>
-  static zx_status_t ForEveryPageAndGapInRange(S self, PAGE_FUNC per_page_func,
-                                               GAP_FUNC per_gap_func, uint64_t start_offset,
-                                               uint64_t end_offset) {
-    auto cur = self->list_.lower_bound(self->NodeOffset(start_offset));
-
-    uint64_t expected_next_off = start_offset;
-    // Set to true when we encounter an interval start but haven't yet encountered the end.
-    bool in_interval = false;
-    auto per_page_wrapper_fn = [&](auto p, uint64_t off) {
-      // Update our interval tracking first. Should the callbacks later request an early exit then
-      // this work is wasted, but doing it first, and unconditionally, lets the compiler perform
-      // better common expression elimination with the per_gap_func check next.
-      if (p->IsIntervalStart()) {
-        // We should not already have been tracking an interval.
-        DEBUG_ASSERT(!in_interval);
-        // Start and end sentinel interval types should match. Since we only support zero
-        // intervals currently, we can simply check for that.
-        DEBUG_ASSERT(p->IsIntervalZero());
-        in_interval = true;
-      } else if (p->IsIntervalEnd()) {
-        // If this is not the first populated slot we encountered, we should have been tracking a
-        // valid interval.
-        DEBUG_ASSERT(in_interval || expected_next_off == start_offset);
-        // Start and end sentinel interval types should match. Since we only support zero
-        // intervals currently, we can simply check for that.
-        DEBUG_ASSERT(p->IsIntervalZero());
-        // Reset interval tracking.
-        in_interval = false;
-      }
-      zx_status_t status = ZX_ERR_NEXT;
-      // We can move ahead of expected_next_off in the case of an interval too, which represents a
-      // run of pages. Make sure this is not an interval before calling the per_gap_func.
-      if (expected_next_off != off && !p->IsIntervalEnd()) {
-        status = per_gap_func(expected_next_off, off);
-      }
-      expected_next_off = off + kPageSize;
-      if (status == ZX_ERR_NEXT) {
-        status = per_page_func(p, off);
-      }
-      return status;
-    };
-
-    zx_status_t status = ForEveryPageInRangeInternal<PTR_TYPE, NODE_CHECK>(
-        self, per_page_wrapper_fn, cur, start_offset, end_offset);
-    if (status != ZX_ERR_NEXT) {
-      if (status == ZX_ERR_STOP) {
-        return ZX_OK;
-      }
-      return status;
-    }
-
-    // Handle the last gap after checking that we are not in an interval. Note that simply checking
-    // for in_interval is not sufficient, as it is possible to have started the traversal partway
-    // into an interval, in which case we would not have seen the interval start and in_interval
-    // would be false. So we perform a quick check for in_interval first and if that fails perform
-    // the more expensive IsOffsetInInterval() check. The IsOffsetInInterval() call is further gated
-    // by whether we encountered any page at all in the traversal above. If we saw at least one
-    // page in the traversal, we know that we could not be in an interval without in_interval being
-    // true because we would have seen the interval start.
-    if (expected_next_off != end_offset) {
-      // Traversal ended in an interval if in_interval was true, OR if the traversal did not see any
-      // page at all and the start_offset is in an interval (Note that in this latter case all
-      // offsets in the range [start_offset, end_offset) would lie in the same interval, so we can
-      // just check one of them).
-      bool ended_in_interval = in_interval || (expected_next_off == start_offset && cur &&
-                                               !!IsOffsetInIntervalHelper(start_offset, cur));
-      if (!ended_in_interval) {
-        status = per_gap_func(expected_next_off, end_offset);
-        if (status != ZX_ERR_NEXT && status != ZX_ERR_STOP) {
-          return status;
-        }
-      }
-    }
-
-    return ZX_OK;
-  }
-
   using NodeList = btree::BTree<uint64_t, VmPlnOwner>;
   NodeList list_;
-};
-
-// Class which holds the list of vm_page structs removed from a VmPageList
-// by `VmPageSpliceList::add_pages_from`. The list includes information about uncommitted pages
-// and markers. Every splice list is expected to go through the following series of states:
-// 1. The splice list is created.
-// 2. List is Initialized with the desired range.
-// 3. Pages are added to the splice list.
-// 4. The list is finalized, meaning that it can no longer be modified by `insert`.
-// 5. Pages are then removed from the list on the Rust side (`pop`, or
-//    `remove_pages_and_iterate_gaps`). Once all the pages are removed, the list is considered
-//    "processed".
-// 6. The list is then considered `Processed` and can be destroyed.
-//
-// NOTE: The Rust `VmPageSpliceList` in vm_page_list.rs is a `#[repr(C)]` mirror of this class. The
-// out-of-line destructor forwards to it, and the inline members below operate directly on instances
-// created on either side, so the order and types of the data members, and the values of the
-// `State` enumerators, must be kept in sync between the two.
-class VmPageSpliceList final {
- public:
-  VmPageSpliceList() = default;
-  ~VmPageSpliceList();
-
-  // Initialize the list with the given range. Can only be done once, and must be done before
-  // providing pages.
-  void Initialize(uint64_t length) {
-    DEBUG_ASSERT(IsEmpty() && state_ == State::Constructed);
-    length_ = length;
-    state_ = State::Initialized;
-  }
-
-  // Returns true if this list is empty.
-  bool IsEmpty() const { return page_list_.IsEmpty(); }
-
-  DISALLOW_COPY_AND_ASSIGN_ALLOW_MOVE(VmPageSpliceList);
-
- private:
-  uint64_t length_ = 0;
-  // Only the Rust side reads and writes this.
-  [[maybe_unused]] uint64_t pos_ = 0;
-
-  // States used to represent the life cycle of the VmPageSpliceList, as per the comment at the
-  // declaration.
-  enum class State : uint8_t {
-    Constructed,
-    Initialized,
-    Finalized,
-    Processed,
-  };
-  State state_ = State::Constructed;
-
-  VmPageList page_list_;
-
-  friend VmPageList;
 };
 
 #endif  // ZIRCON_KERNEL_VM_INCLUDE_VM_VM_PAGE_LIST_H_

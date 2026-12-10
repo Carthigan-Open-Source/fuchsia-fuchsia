@@ -5,14 +5,14 @@
 //! Constructs that support Generic Receive Offload (GRO) at the device layer.
 
 use alloc::vec::Vec;
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, TryFromIntError};
 use core::ops::Range;
 
 use assert_matches::assert_matches;
 use derivative::Derivative;
 use net_types::ethernet::Mac;
 use net_types::for_any_ip_version;
-use net_types::ip::{IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
+use net_types::ip::{Ip, IpAddress, IpVersion, Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
 use packet::ParsablePacket;
 use packet_formats::ethernet::{EtherType, EthernetFrame, EthernetFrameLengthCheck};
 use packet_formats::ip::{DscpAndEcn, IpExt, IpProto, Ipv4Proto, Ipv6Proto};
@@ -206,19 +206,19 @@ enum IpFlowId {
 }
 
 impl IpFlowId {
-    /// Returns the partial sum of `segment`'s payload, computed from
-    /// `segment`'s checksum and this flow's pseudo header addresses.
-    fn recover_payload_partial_sum(&self, segment: &TcpSegment<&'_ [u8]>) -> [u8; 2] {
-        fn recover<A: IpAddress>(src_ip: A, dst_ip: A, segment: &TcpSegment<&'_ [u8]>) -> [u8; 2] {
-            segment
+    /// Returns the partial sum of `packet`'s payload, computed from `packet`'s
+    /// checksum and this flow's pseudo header addresses.
+    fn recover_payload_partial_sum(&self, packet: &TransportPacket<'_>) -> [u8; 2] {
+        fn recover<A: IpAddress>(src_ip: A, dst_ip: A, packet: &TransportPacket<'_>) -> [u8; 2] {
+            packet
                 .recover_payload_partial_sum::<A::Version>(src_ip, dst_ip)
                 .expect("transport len fits in IP total length")
         }
 
         match self {
-            IpFlowId::Ipv4(Ipv4FlowId { src_ip, dst_ip }) => recover(*src_ip, *dst_ip, segment),
+            IpFlowId::Ipv4(Ipv4FlowId { src_ip, dst_ip }) => recover(*src_ip, *dst_ip, packet),
             IpFlowId::Ipv6(Ipv6FlowId { src_ip, dst_ip, flowlabel: _, next_header: _ }) => {
-                recover(*src_ip, *dst_ip, segment)
+                recover(*src_ip, *dst_ip, packet)
             }
         }
     }
@@ -344,20 +344,26 @@ enum TransportPacket<'a> {
 }
 
 impl<'a> TransportPacket<'a> {
-    fn parse<A: IpAddress>(
+    fn parse_gro_eligible<A: IpAddress>(
         transport_view: &mut &'a [u8],
         proto: IpProto,
         src_ip: A,
         dst_ip: A,
+        protocols: GroTransportProtocolConfig,
         context: &mut NetworkParsingContext,
     ) -> Option<TransportPacket<'a>> {
+        let GroTransportProtocolConfig { tcp } = protocols;
         match proto {
-            IpProto::Tcp => TcpSegment::parse(
-                transport_view,
-                TcpParseArgs::with_context(src_ip, dst_ip, context),
-            )
-            .ok()
-            .map(TransportPacket::Tcp),
+            IpProto::Tcp => tcp
+                .then(|| {
+                    TcpSegment::parse(
+                        transport_view,
+                        TcpParseArgs::with_context(src_ip, dst_ip, context),
+                    )
+                    .ok()
+                    .map(TransportPacket::Tcp)
+                })
+                .flatten(),
             // TODO(https://fxbug.dev/555942793): Implement GRO for UDP.
             IpProto::Udp
             | IpProto::Ipv4Encap
@@ -367,9 +373,19 @@ impl<'a> TransportPacket<'a> {
         }
     }
 
-    fn is_eligible_for_gro(&self) -> bool {
+    fn body(&self) -> &[u8] {
         match self {
-            Self::Tcp(_) => true,
+            Self::Tcp(tcp) => tcp.body(),
+        }
+    }
+
+    fn recover_payload_partial_sum<I: Ip>(
+        &self,
+        src_ip: I::Addr,
+        dst_ip: I::Addr,
+    ) -> Result<[u8; 2], TryFromIntError> {
+        match self {
+            Self::Tcp(tcp) => tcp.recover_payload_partial_sum::<I>(src_ip, dst_ip),
         }
     }
 
@@ -455,6 +471,7 @@ impl<'a> GroPacket<'a> {
     fn parse<T: GroBufferDestination>(
         slice: &'a [u8],
         target: &T,
+        protocols: GroTransportProtocolConfig,
         context: &mut NetworkParsingContext,
     ) -> Option<GroPacket<'a>> {
         let total_len = slice.len();
@@ -481,8 +498,9 @@ impl<'a> GroPacket<'a> {
             // the number of trailing bytes. Derive the offset from the IP
             // header length instead.
             let transport_offset = ip_offset + ip.header_len();
-            let transport = TransportPacket::parse(&mut view, proto, src, dst, context)
-                .filter(|p| p.is_eligible_for_gro())?;
+            let transport = TransportPacket::parse_gro_eligible(
+                &mut view, proto, src, dst, protocols, context,
+            )?;
 
             (IpPacket::from(ip), flow_id, transport_offset, transport)
         });
@@ -528,6 +546,15 @@ enum CoalesceResult {
     Continue,
 }
 
+impl CoalesceResult {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Flush, _) | (_, Self::Flush) => Self::Flush,
+            (Self::Continue, Self::Continue) => Self::Continue,
+        }
+    }
+}
+
 /// Encapsulates raw TCP options bytes up to maximum supported options length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TcpOptions {
@@ -569,39 +596,13 @@ struct TcpFlow {
     /// a `FIN` is discarded by the state machine, so a segment that would only
     /// match the `FIN`-inclusive value can't be usefully coalesced anyways.
     next_seq: u32,
-    checksum: [u8; 2],
-    /// The total length of the first segment in the flow (header, options, and
-    /// payload), i.e. the pseudo header length that is covered by the
-    /// accumulated `checksum`.
-    ///
-    /// The difference between this and the final coalesced length is applied to
-    /// the checksum once in `finalize`.
-    orig_tcp_len: usize,
-    /// Whether the accumulated length of the coalesced TCP segment (header,
-    /// options, and payload so far) is odd.
-    ///
-    /// Determines whether the next coalesced payload starts on an odd byte
-    /// offset; see [`TcpFlow::update_checksum`].
-    tcp_len_is_odd: bool,
-    /// The maximum size of the individual segment payloads that comprise the
-    /// coalesced segment. These are all required to have the same length, with
-    /// the possible exception of the last which is permitted to be shorter.
-    ///
-    /// This is tracked so that the segment can be faithfully resegmented in the
-    /// event that it needs to be forwarded.
-    gso_size: NonZeroU16,
 }
 
 impl TcpFlow {
     fn new(segment: &TcpSegment<&'_ [u8]>) -> Self {
-        let payload_len = u16::try_from(segment.body().len()).expect("payload len fits in u16");
-        let next_seq = segment.seq_num().wrapping_add(u32::from(payload_len));
+        let payload_len = u32::try_from(segment.body().len()).expect("payload len fits in u32");
+        let next_seq = segment.seq_num().wrapping_add(payload_len);
         let options = TcpOptions::from_slice(segment.options().bytes());
-        // `TransportFlow::flush_if_not_merged` ensures that only payload
-        // segments can start GRO flows, so it's safe to assume here that
-        // payload length is nonzero.
-        let gso_size = NonZeroU16::new(payload_len).expect("payload len is non-zero");
-        let tcp_len = segment.total_segment_len();
         Self {
             flags: segment.flags(),
             reserved_bits: segment.reserved_bits(),
@@ -609,38 +610,16 @@ impl TcpFlow {
             win: segment.window_size(),
             options,
             next_seq,
-            checksum: segment.checksum(),
-            orig_tcp_len: tcp_len,
-            tcp_len_is_odd: tcp_len % 2 == 1,
-            gso_size,
         }
     }
 
     /// Determines whether a TCP segment already matched to this flow is
     /// permitted to coalesce with it.
-    fn can_coalesce(&self, current_frame_len: usize, segment: &TcpSegment<&'_ [u8]>) -> bool {
-        let Self {
-            flags,
-            reserved_bits,
-            ack,
-            win,
-            options,
-            next_seq,
-            checksum: _,
-            orig_tcp_len: _,
-            tcp_len_is_odd: _,
-            gso_size,
-        } = self;
-        let payload_len = segment.body().len();
-        // All coalesced segments must have size `gso_size` save for the last,
-        // which may be smaller but cannot be larger.
-        if payload_len == 0 || payload_len > usize::from(gso_size.get()) {
-            return false;
-        }
-        payload_len <= gro_headroom(current_frame_len)
-            // Coalesced segments' flags may only disagree on `PSH` or `FIN`.
-            // The coalesced segment will receive the union of the flags.
-            && (*flags & !PSH_OR_FIN) == (segment.flags() & !PSH_OR_FIN)
+    fn can_coalesce(&self, segment: &TcpSegment<&'_ [u8]>) -> bool {
+        let Self { flags, reserved_bits, ack, win, options, next_seq } = self;
+        // Coalesced segments' flags may only disagree on `PSH` or `FIN`.
+        // The coalesced segment will receive the union of the flags.
+        (*flags & !PSH_OR_FIN) == (segment.flags() & !PSH_OR_FIN)
             // The reserved bits must match exactly; they may carry semantics
             // that we don't know about.
             && *reserved_bits == segment.reserved_bits()
@@ -651,127 +630,165 @@ impl TcpFlow {
             && *next_seq == segment.seq_num()
     }
 
-    /// Updates the accumulated checksum to cover `segment`'s payload.
+    fn coalesce(&mut self, segment: &TcpSegment<&'_ [u8]>) -> CoalesceResult {
+        let added_payload_len =
+            u32::try_from(segment.body().len()).expect("payload len fits in u32");
+        self.next_seq = segment.seq_num().wrapping_add(added_payload_len);
+        self.flags |= segment.flags() & PSH_OR_FIN;
+        if flag_requires_flush(segment) { CoalesceResult::Flush } else { CoalesceResult::Continue }
+    }
+
+    fn finalize(&self, mut transport_view: &mut [u8], checksum: [u8; 2]) {
+        let mut tcp =
+            TcpSegmentRaw::parse_mut(&mut transport_view, ()).expect("valid TCP segment header");
+        tcp.set_checksum(checksum);
+        tcp.set_flags(self.flags);
+    }
+}
+
+/// Protocol-specific transport flow state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransportProtocolFlow {
+    Tcp(TcpFlow),
+}
+
+/// Transport-layer flow accumulation state shared across transport protocols.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TransportFlow {
+    checksum: [u8; 2],
+    /// The total length of the first transport packet in the flow (header, any
+    /// options, and payload), i.e. the pseudo header length covered by the
+    /// accumulated `checksum`.
+    ///
+    /// The difference between this and the final coalesced length is applied to
+    /// the checksum once in `finalize`.
+    orig_len: usize,
+    /// Whether the accumulated length of the coalesced transport packet
+    /// (header, any options, and payload so far) is odd.
+    ///
+    /// Determines whether the next coalesced payload starts on an odd byte
+    /// offset; see [`TransportFlow::update_checksum`].
+    len_is_odd: bool,
+    /// The maximum size of the individual packet payloads that comprise the
+    /// coalesced packet. These are all required to have the same length, with
+    /// the possible exception of the last which is permitted to be shorter.
+    ///
+    /// This is tracked so that the coalesced packet can be faithfully
+    /// resegmented in the event that it needs to be forwarded.
+    gso_size: NonZeroU16,
+    protocol: TransportProtocolFlow,
+}
+
+impl TransportFlow {
+    fn new(packet: &TransportPacket<'_>) -> Self {
+        let payload_len = u16::try_from(packet.body().len()).expect("payload len fits in u16");
+        // `TransportPacket::flush_if_not_merged` ensures that only non-empty
+        // payloads can start GRO flows.
+        let gso_size = NonZeroU16::new(payload_len).expect("payload len is non-zero");
+        let (total_len, checksum, protocol) = match packet {
+            TransportPacket::Tcp(tcp) => (
+                tcp.total_segment_len(),
+                tcp.checksum(),
+                TransportProtocolFlow::Tcp(TcpFlow::new(tcp)),
+            ),
+        };
+        Self { checksum, orig_len: total_len, len_is_odd: total_len % 2 == 1, gso_size, protocol }
+    }
+
+    fn can_coalesce(&self, current_frame_len: usize, packet: &TransportPacket<'_>) -> bool {
+        let Self { checksum: _, orig_len: _, len_is_odd: _, gso_size, protocol } = self;
+        let payload_len = packet.body().len();
+        // All coalesced packets must have size `gso_size` save for the last,
+        // which may be smaller but cannot be larger.
+        if payload_len == 0
+            || payload_len > usize::from(gso_size.get())
+            || payload_len > gro_headroom(current_frame_len)
+        {
+            return false;
+        }
+        match (protocol, packet) {
+            (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.can_coalesce(tcp),
+        }
+    }
+
+    /// Updates the accumulated checksum to cover `packet`'s payload.
     ///
     /// The pseudo header length is not updated here; it is applied once in
     /// `finalize`.
-    fn update_checksum(&mut self, ip_flow: &IpFlowId, segment: &TcpSegment<&'_ [u8]>) {
-        let mut partial_sum = ip_flow.recover_payload_partial_sum(segment);
-        // The TCP checksum is computed by summing the pseudo-header and segment
-        // two bytes at a time. If the accumulated segment length is odd, then
-        // the newly added payload would start in the middle of a two-byte pair.
-        // Because the Internet Checksum is byte-order independent, we can
-        // correct for this by swapping the bytes of the new payload's partial
-        // sum before adding it to our checksum.
-        if self.tcp_len_is_odd {
+    fn update_checksum(&mut self, ip_flow: &IpFlowId, packet: &TransportPacket<'_>) {
+        let mut partial_sum = ip_flow.recover_payload_partial_sum(packet);
+        // The transport checksum is computed by summing the pseudo-header and
+        // transport packet two bytes at a time. If the accumulated length is
+        // odd, then the newly added payload would start in the middle of a
+        // two-byte pair. Because the Internet Checksum is byte-order
+        // independent, we can correct for this by swapping the bytes of the new
+        // payload's partial sum before adding it to our checksum.
+        if self.len_is_odd {
             partial_sum = [partial_sum[1], partial_sum[0]];
         }
         self.checksum = internet_checksum::add(self.checksum, &partial_sum);
     }
 
-    /// Coalesces a TCP segment into this flow.
+    /// Coalesces a transport packet into this flow.
     ///
-    /// Note that this operation does not modify the header of the coalesced TCP
-    /// segment. Instead it performs internal bookkeeping and performs the
+    /// Note that this operation does not modify the header of the coalesced
+    /// packet. Instead it performs internal bookkeeping and writes header
     /// modifications once in `finalize`.
-    fn coalesce(
-        &mut self,
-        ip_flow: &IpFlowId,
-        segment: &TcpSegment<&'_ [u8]>,
-        coalesce_into: &mut Vec<u8>,
-    ) -> CoalesceResult {
-        coalesce_into.extend_from_slice(segment.body());
-        let added_payload_len =
-            u16::try_from(segment.body().len()).expect("payload len fits in u16");
-        self.update_checksum(ip_flow, segment);
-
-        self.tcp_len_is_odd ^= added_payload_len % 2 == 1;
-        self.next_seq = segment.seq_num().wrapping_add(u32::from(added_payload_len));
-        self.flags |= segment.flags() & PSH_OR_FIN;
-
-        // All GRO'd segments must be the same length, save for the last one,
-        // which may be shorter. This allows us to pass a single value up the
-        // stack to indicate the original segment size and ensure that we can
-        // resegment along the original segment boundaries if we end up
-        // forwarding the frame.
-        let is_smaller_than_gso = added_payload_len < self.gso_size.get();
-        if is_smaller_than_gso || flag_requires_flush(segment) {
-            CoalesceResult::Flush
-        } else {
-            CoalesceResult::Continue
-        }
-    }
-
-    /// Finalizes the coalesced TCP segment by updating the header with the
-    /// correct checksum and the merged flags (which may only set `FIN` and/or
-    /// `PSH`).
-    ///
-    /// Returns the GSO segment size (the payload length of each coalesced
-    /// segment).
-    fn finalize(&self, mut transport_view: &mut [u8]) -> NonZeroU16 {
-        // By the time the flow is finalized, the view holds exactly the
-        // coalesced segment: any trailing bytes on the seed frame were trimmed
-        // before the first payload was appended.
-        let tcp_len = transport_view.len();
-        let mut tcp =
-            TcpSegmentRaw::parse_mut(&mut transport_view, ()).expect("valid TCP segment header");
-
-        // NB: the IPv6 pseudo header carries a 32-bit upper layer length where
-        // the IPv4 pseudo header carries a 16-bit TCP length.
-        // `MAX_GRO_FRAME_LENGTH` ensures that our TCP segment length can be
-        // represented by the latter, but we don't bother casting from `usize`
-        // because the upper bits must all be zero anyways and thus have no
-        // effect on the checksum.
-        let checksum = internet_checksum::update(
-            self.checksum,
-            &self.orig_tcp_len.to_be_bytes(),
-            &tcp_len.to_be_bytes(),
-        );
-
-        tcp.set_checksum(checksum);
-        tcp.set_flags(self.flags);
-        self.gso_size
-    }
-}
-
-/// Transport-specific flow state.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum TransportFlow {
-    Tcp(TcpFlow),
-}
-
-impl TransportFlow {
-    fn new(packet: &TransportPacket<'_>) -> Self {
-        match packet {
-            TransportPacket::Tcp(tcp) => Self::Tcp(TcpFlow::new(tcp)),
-        }
-    }
-
-    fn can_coalesce(&self, current_frame_len: usize, packet: &TransportPacket<'_>) -> bool {
-        match (self, packet) {
-            (Self::Tcp(flow), TransportPacket::Tcp(tcp)) => {
-                flow.can_coalesce(current_frame_len, tcp)
-            }
-        }
-    }
-
     fn coalesce(
         &mut self,
         ip_flow: &IpFlowId,
         packet: &TransportPacket<'_>,
         coalesce_into: &mut Vec<u8>,
     ) -> CoalesceResult {
-        match (self, packet) {
-            (Self::Tcp(flow), TransportPacket::Tcp(tcp)) => {
-                flow.coalesce(ip_flow, tcp, coalesce_into)
-            }
-        }
+        let body = packet.body();
+        coalesce_into.extend_from_slice(body);
+        let proto_result = match (&mut self.protocol, packet) {
+            (TransportProtocolFlow::Tcp(flow), TransportPacket::Tcp(tcp)) => flow.coalesce(tcp),
+        };
+        self.update_checksum(ip_flow, packet);
+        self.len_is_odd ^= body.len() % 2 == 1;
+
+        // All GRO'd packets must be the same length, save for the last one,
+        // which may be shorter. This allows us to pass a single value up the
+        // stack to indicate the original packet size and ensure that we can
+        // resegment along the original packet boundaries if we end up
+        // forwarding the frame.
+        let size_result = if body.len() < usize::from(self.gso_size.get()) {
+            CoalesceResult::Flush
+        } else {
+            CoalesceResult::Continue
+        };
+        proto_result.combine(size_result)
     }
 
+    /// Finalizes the coalesced transport packet by updating its header with the
+    /// correct checksum and protocol-specific fields (e.g. merged `FIN`/`PSH`
+    /// flags for TCP).
+    ///
+    /// Returns the GSO segment size (the payload length of each coalesced
+    /// packet).
     fn finalize(&self, transport_view: &mut [u8]) -> NonZeroU16 {
-        match self {
-            Self::Tcp(tcp) => tcp.finalize(transport_view),
+        // By the time the flow is finalized, the view holds exactly the
+        // coalesced transport packet: any trailing bytes on the seed frame
+        // were trimmed before the first payload was appended.
+        let transport_len = transport_view.len();
+
+        // NB: the IPv6 pseudo header carries a 32-bit upper layer length where
+        // the IPv4 pseudo header carries a 16-bit transport length.
+        // `MAX_GRO_FRAME_LEN` ensures that our transport packet length can be
+        // represented by the latter, but we don't bother casting from `usize`
+        // because the upper bits must all be zero anyways and thus have no
+        // effect on the checksum.
+        let checksum = internet_checksum::update(
+            self.checksum,
+            &self.orig_len.to_be_bytes(),
+            &transport_len.to_be_bytes(),
+        );
+
+        match &self.protocol {
+            TransportProtocolFlow::Tcp(tcp_flow) => tcp_flow.finalize(transport_view, checksum),
         }
+        self.gso_size
     }
 }
 
@@ -1016,6 +1033,20 @@ impl<T: Eq> GroFlow<T> {
     }
 }
 
+/// The transport protocols for which GRO is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroTransportProtocolConfig {
+    /// Whether TCP segments may be coalesced.
+    pub tcp: bool,
+}
+
+impl GroTransportProtocolConfig {
+    /// Returns a configuration with GRO disabled for all protocols.
+    pub const fn none() -> Self {
+        Self { tcp: false }
+    }
+}
+
 /// An input buffer item for GRO processing.
 #[derive(Debug, PartialEq, Eq)]
 pub struct GroInputItem<B, T> {
@@ -1192,18 +1223,18 @@ impl<B: MaybeContiguousBuffer> GroBufferStorage<B> {
     pub fn coalesce<'a, I, T>(
         &'a mut self,
         iter: I,
-        enable_tcp_gro: bool,
+        protocols: GroTransportProtocolConfig,
         counters: &'a GroCounters,
     ) -> GroIter<'a, I, B, T>
     where
         I: Iterator<Item = GroInputItem<B, T>>,
         T: GroBufferDestination,
     {
-        let enable_tcp_gro = match iter.size_hint() {
-            (_, Some(1)) => false,
-            _ => enable_tcp_gro,
+        let protocols = match iter.size_hint() {
+            (_, Some(1)) => GroTransportProtocolConfig::none(),
+            _ => protocols,
         };
-        GroIter::new(iter, self, counters, enable_tcp_gro)
+        GroIter::new(iter, self, counters, protocols)
     }
 }
 
@@ -1368,7 +1399,7 @@ pub struct GroIter<'a, I, B, T> {
     next_flow_seq: usize,
     /// Item pending processing on next iteration.
     pending_item: Option<PendingItem<B, T>>,
-    enable_tcp_gro: bool,
+    protocols: GroTransportProtocolConfig,
 }
 
 impl<'a, I, B, T> GroIter<'a, I, B, T>
@@ -1379,7 +1410,7 @@ where
         iter: I,
         storage: &'a mut GroBufferStorage<B>,
         counters: &'a GroCounters,
-        enable_tcp_gro: bool,
+        protocols: GroTransportProtocolConfig,
     ) -> Self {
         counters.batches.increment();
         Self {
@@ -1389,7 +1420,7 @@ where
             active_flows: core::array::from_fn(|_| None),
             next_flow_seq: 0,
             pending_item: None,
-            enable_tcp_gro,
+            protocols,
         }
     }
 
@@ -1544,13 +1575,7 @@ where
         item: GroInputItem<B, T>,
     ) -> ProcessingResult<'b, B, T, alloc::vec::Drain<'b, B>> {
         let Self {
-            storage,
-            counters,
-            active_flows,
-            next_flow_seq,
-            pending_item,
-            enable_tcp_gro,
-            ..
+            storage, counters, active_flows, next_flow_seq, pending_item, protocols, ..
         } = self;
         let GroBufferStorage { flow_buffers, linearization_vec } = &mut **storage;
         let GroInputItem { mut buffer, target, checksum_offload } = item;
@@ -1587,12 +1612,12 @@ where
             }};
         }
 
-        if !*enable_tcp_gro {
+        if *protocols == GroTransportProtocolConfig::none() {
             return_single_buffer!(checksum_offload);
         }
 
         let mut context = NetworkParsingContext::new(checksum_offload);
-        let parsed = GroPacket::parse(buffer_slice.as_slice(), &target, &mut context);
+        let parsed = GroPacket::parse(buffer_slice.as_slice(), &target, *protocols, &mut context);
         // Note: even if `parse` failed to produce a GRO-eligible packet, it may
         // still have verified the transport checksum so we build the output
         // offloading indication prior to checking the parse result.
@@ -1786,6 +1811,13 @@ mod tests {
         }
     }
 
+    /// GRO disabled for all protocols.
+    const NO_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig::none();
+    /// GRO enabled for TCP only.
+    const TCP_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
+    /// GRO enabled for all supported protocols.
+    const ALL_GRO: GroTransportProtocolConfig = GroTransportProtocolConfig { tcp: true };
+
     /// Wraps `buffer` in an Ethernet GRO input item.
     fn input_item(buffer: TrackedBuffer) -> GroInputItem<TrackedBuffer, GroFrameType> {
         GroInputItem {
@@ -1813,7 +1845,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), false, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), NO_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output.push(item.buffers.slice_mut().to_vec());
         }
@@ -1828,27 +1860,19 @@ mod tests {
     const SRC_IP_V6: Ipv6Addr = net_ip_v6!("2001:db8::1");
     const DST_IP_V6: Ipv6Addr = net_ip_v6!("2001:db8::2");
 
-    /// A TCP-over-IP frame to feed to GRO.
+    /// A transport-over-IP frame to feed to GRO.
     ///
-    /// Construct with [`v4`] or [`v6`] and override the fields of interest with
-    /// struct update syntax, e.g. `FrameSpec { psh: true, ..v4(100, b"x") }`.
+    /// Construct with [`frame_spec`], [`tcp_v4`], or [`tcp_v6`] and override
+    /// any fields of interest with struct update syntax.
     #[derive(Clone, Debug)]
     struct FrameSpec {
         /// The IP version to emit, along with its version-specific fields.
         ip: IpSpec,
-        seq: u32,
-        ack: u32,
-        win: u16,
-        psh: bool,
-        fin: bool,
-        syn: bool,
-        rst: bool,
-        urg: bool,
+        /// The transport protocol to emit, along with its protocol-specific fields.
+        transport: TransportSpec,
         /// The TTL for IPv4, or the hop limit for IPv6.
         ttl: u8,
         dscp_and_ecn: DscpAndEcn,
-        /// Emits a TCP timestamp option with this TSval when set.
-        timestamp: Option<u32>,
         /// IPv6 only: emits a Hop-by-Hop Options extension header carrying a
         /// Router Alert option with this value when set.
         router_alert: Option<u16>,
@@ -1866,10 +1890,43 @@ mod tests {
         V6 { flowlabel: u32 },
     }
 
-    /// Returns a default IPv4 frame carrying `payload` at `seq`.
-    fn v4(seq: u32, payload: &'static [u8]) -> FrameSpec {
-        FrameSpec {
-            ip: IpSpec::V4 { df: false, id: 0 },
+    /// The transport-protocol-specific fields of a [`FrameSpec`].
+    #[derive(Clone, Copy, Debug)]
+    enum TransportSpec {
+        Tcp(TcpSegmentSpec),
+    }
+
+    impl From<TcpSegmentSpec> for TransportSpec {
+        fn from(spec: TcpSegmentSpec) -> Self {
+            Self::Tcp(spec)
+        }
+    }
+
+    /// The TCP-specific fields of a [`FrameSpec`].
+    #[derive(Clone, Copy, Debug)]
+    struct TcpSegmentSpec {
+        seq: u32,
+        ack: u32,
+        win: u16,
+        psh: bool,
+        fin: bool,
+        syn: bool,
+        rst: bool,
+        urg: bool,
+        /// Emits a TCP timestamp option with this TSval when set.
+        timestamp: Option<u32>,
+    }
+
+    fn v4() -> IpSpec {
+        IpSpec::V4 { df: false, id: 0 }
+    }
+
+    fn v6() -> IpSpec {
+        IpSpec::V6 { flowlabel: 0 }
+    }
+
+    fn tcp(seq: u32) -> TcpSegmentSpec {
+        TcpSegmentSpec {
             seq,
             ack: 1000,
             win: 64240,
@@ -1878,9 +1935,20 @@ mod tests {
             syn: false,
             rst: false,
             urg: false,
+            timestamp: None,
+        }
+    }
+
+    fn frame_spec(
+        ip: IpSpec,
+        transport: impl Into<TransportSpec>,
+        payload: &'static [u8],
+    ) -> FrameSpec {
+        FrameSpec {
+            ip,
+            transport: transport.into(),
             ttl: 64,
             dscp_and_ecn: DscpAndEcn::default(),
-            timestamp: None,
             router_alert: None,
             min_body_len: 0,
             payload,
@@ -1888,16 +1956,84 @@ mod tests {
         }
     }
 
-    /// Returns a default IPv6 frame carrying `payload` at `seq` with a
-    /// Hop-by-Hop Options extension header carrying a Router Alert option with
-    /// value `router_alert`.
-    fn v6_hbh(seq: u32, router_alert: u16, payload: &'static [u8]) -> FrameSpec {
-        FrameSpec { router_alert: Some(router_alert), ..v6(seq, payload) }
+    /// Returns a default IPv4 TCP frame carrying `payload` at `seq`.
+    fn tcp_v4(seq: u32, payload: &'static [u8]) -> FrameSpec {
+        frame_spec(v4(), tcp(seq), payload)
     }
 
-    /// Returns a default IPv6 frame carrying `payload` at `seq`.
-    fn v6(seq: u32, payload: &'static [u8]) -> FrameSpec {
-        FrameSpec { ip: IpSpec::V6 { flowlabel: 0 }, ..v4(seq, payload) }
+    /// Returns a default IPv6 TCP frame carrying `payload` at `seq` with a
+    /// Hop-by-Hop Options extension header carrying a Router Alert option with
+    /// value `router_alert`.
+    fn tcp_v6_hbh(seq: u32, router_alert: u16, payload: &'static [u8]) -> FrameSpec {
+        FrameSpec { router_alert: Some(router_alert), ..tcp_v6(seq, payload) }
+    }
+
+    /// Returns a default IPv6 TCP frame carrying `payload` at `seq`.
+    fn tcp_v6(seq: u32, payload: &'static [u8]) -> FrameSpec {
+        frame_spec(v6(), tcp(seq), payload)
+    }
+
+    fn serialize_tcp<A: IpAddress>(
+        TcpSegmentSpec { seq, ack, win, psh, fin, syn, rst, urg, timestamp }: TcpSegmentSpec,
+        src: A,
+        dst: A,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp =
+            TcpSegmentBuilder::new(src, dst, TEST_SRC_PORT, TEST_DST_PORT, seq, Some(ack), win);
+        tcp.psh(psh);
+        tcp.fin(fin);
+        tcp.syn(syn);
+        tcp.rst(rst);
+        tcp.urg(urg);
+        let body = Buf::new(payload.to_vec(), ..);
+        match timestamp {
+            None => body
+                .wrap_in(tcp)
+                .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                .unwrap()
+                .unwrap_b()
+                .into_inner(),
+            Some(ts_val) => {
+                let options = TcpOptionsBuilder {
+                    timestamp: Some(TimestampOption::new(ts_val, 0)),
+                    ..Default::default()
+                };
+                let tcp = TcpSegmentBuilderWithOptions::new(tcp, options).unwrap();
+                body.wrap_in(tcp)
+                    .serialize_vec_outer(&mut NetworkSerializationContext::default())
+                    .unwrap()
+                    .unwrap_b()
+                    .into_inner()
+            }
+        }
+    }
+
+    fn serialize_transport<A: IpAddress>(
+        transport: TransportSpec,
+        src: A,
+        dst: A,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        match transport {
+            TransportSpec::Tcp(spec) => serialize_tcp(spec, src, dst, payload),
+        }
+    }
+
+    fn serialize_ip_frame<B: packet::PacketBuilder<NetworkSerializationContext>>(
+        transport_bytes: Vec<u8>,
+        ip_builder: B,
+        ethertype: EtherType,
+        min_body_len: usize,
+    ) -> Vec<u8> {
+        Buf::new(transport_bytes, ..)
+            .wrap_in(ip_builder)
+            .wrap_in(EthernetFrameBuilder::new(SRC_MAC, DST_MAC, ethertype, min_body_len))
+            .serialize_vec_outer(&mut NetworkSerializationContext::default())
+            .map_err(|(err, _serializer)| err)
+            .unwrap()
+            .unwrap_b()
+            .into_inner()
     }
 
     impl FrameSpec {
@@ -1905,102 +2041,39 @@ mod tests {
         fn build(&self) -> Vec<u8> {
             let FrameSpec {
                 ip: ip_spec,
-                seq,
-                ack,
-                win,
-                psh,
-                fin,
-                syn,
-                rst,
-                urg,
+                transport,
                 ttl,
                 dscp_and_ecn,
-                timestamp,
                 router_alert,
                 min_body_len,
                 payload,
                 contiguous: _,
             } = *self;
 
-            let mut body = payload.to_vec();
-
-            macro_rules! tcp_builder {
-                ($src:expr, $dst:expr) => {{
-                    let mut tcp = TcpSegmentBuilder::new(
-                        $src,
-                        $dst,
-                        TEST_SRC_PORT,
-                        TEST_DST_PORT,
-                        seq,
-                        Some(ack),
-                        win,
-                    );
-                    tcp.psh(psh);
-                    tcp.fin(fin);
-                    tcp.syn(syn);
-                    tcp.rst(rst);
-                    tcp.urg(urg);
-                    tcp
-                }};
-            }
-
-            macro_rules! serialize {
-                ($tcp:expr, $ip:expr, $ethertype:expr) => {
-                    Buf::new(&mut body[..], ..)
-                        .wrap_in($tcp)
-                        .wrap_in($ip)
-                        .wrap_in(EthernetFrameBuilder::new(
-                            SRC_MAC,
-                            DST_MAC,
-                            $ethertype,
-                            min_body_len,
-                        ))
-                        .serialize_vec_outer(&mut NetworkSerializationContext::default())
-                        .unwrap()
-                        .unwrap_b()
-                        .as_ref()
-                        .to_vec()
-                };
-            }
-
-            // NB: the TCP builder type differs depending on whether options are
-            // present, so each combination needs its own serialization.
-            macro_rules! serialize_with_options {
-                ($tcp:expr, $ip:expr, $ethertype:expr) => {
-                    match timestamp {
-                        None => serialize!($tcp, $ip, $ethertype),
-                        Some(ts_val) => {
-                            let options = TcpOptionsBuilder {
-                                timestamp: Some(TimestampOption::new(ts_val, 0)),
-                                ..Default::default()
-                            };
-                            let tcp = TcpSegmentBuilderWithOptions::new($tcp, options).unwrap();
-                            serialize!(tcp, $ip, $ethertype)
-                        }
-                    }
-                };
-            }
+            let proto = match transport {
+                TransportSpec::Tcp(_) => IpProto::Tcp,
+            };
 
             match ip_spec {
                 IpSpec::V4 { df, id } => {
-                    let mut ip =
-                        Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, ttl, IpProto::Tcp.into());
+                    let transport_bytes =
+                        serialize_transport(transport, SRC_IP_V4, DST_IP_V4, payload);
+                    let mut ip = Ipv4PacketBuilder::new(SRC_IP_V4, DST_IP_V4, ttl, proto.into());
                     ip.dscp_and_ecn(dscp_and_ecn);
                     ip.df_flag(df);
                     ip.id(id);
-                    serialize_with_options!(tcp_builder!(SRC_IP_V4, DST_IP_V4), ip, EtherType::Ipv4)
+                    serialize_ip_frame(transport_bytes, ip, EtherType::Ipv4, min_body_len)
                 }
                 IpSpec::V6 { flowlabel } => {
-                    let mut ip =
-                        Ipv6PacketBuilder::new(SRC_IP_V6, DST_IP_V6, ttl, IpProto::Tcp.into());
+                    let transport_bytes =
+                        serialize_transport(transport, SRC_IP_V6, DST_IP_V6, payload);
+                    let mut ip = Ipv6PacketBuilder::new(SRC_IP_V6, DST_IP_V6, ttl, proto.into());
                     ip.dscp_and_ecn(dscp_and_ecn);
                     ip.flowlabel(flowlabel);
                     match router_alert {
-                        None => serialize_with_options!(
-                            tcp_builder!(SRC_IP_V6, DST_IP_V6),
-                            ip,
-                            EtherType::Ipv6
-                        ),
+                        None => {
+                            serialize_ip_frame(transport_bytes, ip, EtherType::Ipv6, min_body_len)
+                        }
                         Some(data) => {
                             let hbh_opt = [HopByHopOption {
                                 action: ExtensionHeaderOptionAction::SkipAndContinue,
@@ -2008,11 +2081,7 @@ mod tests {
                                 data: HopByHopOptionData::RouterAlert { data },
                             }];
                             let ip = Ipv6PacketBuilderWithHbhOptions::new(ip, &hbh_opt).unwrap();
-                            serialize_with_options!(
-                                tcp_builder!(SRC_IP_V6, DST_IP_V6),
-                                ip,
-                                EtherType::Ipv6
-                            )
+                            serialize_ip_frame(transport_bytes, ip, EtherType::Ipv6, min_body_len)
                         }
                     }
                 }
@@ -2020,8 +2089,12 @@ mod tests {
         }
     }
 
-    /// Runs GRO over `frames` and returns the frames it emits.
-    fn run_gro(frames: &[FrameSpec], enable_tcp_gro: bool) -> Vec<Vec<u8>> {
+    /// Runs GRO over `frames` and returns the frames it emits along with their
+    /// GSO metadata.
+    fn run_gro(
+        frames: &[FrameSpec],
+        protocols: GroTransportProtocolConfig,
+    ) -> Vec<(Vec<u8>, Option<GsoInfo>)> {
         let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = frames
             .iter()
             .map(|spec| input_item(TrackedBuffer::new(spec.build(), spec.contiguous)))
@@ -2030,9 +2103,9 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), enable_tcp_gro, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), protocols, &counters);
         while let Some(mut item) = gro.next() {
-            output.push(item.buffers.slice_mut().to_vec());
+            output.push((item.buffers.slice_mut().to_vec(), item.gso_info));
         }
         output
     }
@@ -2041,7 +2114,7 @@ mod tests {
     fn gro_counters() {
         let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8]| FrameSpec {
             ip: IpSpec::V6 { flowlabel },
-            ..v6(seq, payload)
+            ..tcp_v6(seq, payload)
         };
         let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
 
@@ -2071,8 +2144,8 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         // A single-frame batch is counted even though GRO is skipped for it.
-        for batch in [to_items(&frames), to_items(&[v4(106, b"a4")])] {
-            let mut gro = storage.coalesce(batch.into_iter(), true, &counters);
+        for batch in [to_items(&frames), to_items(&[tcp_v4(106, b"a4")])] {
+            let mut gro = storage.coalesce(batch.into_iter(), TCP_GRO, &counters);
             while let Some(_item) = gro.next() {}
         }
 
@@ -2094,7 +2167,7 @@ mod tests {
     #[test_case(false; "fragmented_newcomer")]
     fn gro_multiflow_cache_and_eviction(newcomer_contiguous: bool) {
         let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8], contiguous: bool| {
-            FrameSpec { ip: IpSpec::V6 { flowlabel }, contiguous, ..v6(seq, payload) }
+            FrameSpec { ip: IpSpec::V6 { flowlabel }, contiguous, ..tcp_v6(seq, payload) }
         };
         let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
 
@@ -2123,7 +2196,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             let parsed = parse_frame(item.buffers.slice_mut());
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
@@ -2148,10 +2221,8 @@ mod tests {
 
     #[test]
     fn gro_single_flow_flush_frees_slot_without_evicting_others() {
-        let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8], psh: bool| FrameSpec {
-            ip: IpSpec::V6 { flowlabel },
-            psh,
-            ..v6(seq, payload)
+        let flow_v6 = |flowlabel: u32, seq: u32, payload: &'static [u8], psh: bool| {
+            frame_spec(IpSpec::V6 { flowlabel }, TcpSegmentSpec { psh, ..tcp(seq) }, payload)
         };
         let max_flows = u32::try_from(MAX_ACTIVE_FLOWS).unwrap();
 
@@ -2177,7 +2248,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             let parsed = parse_frame(item.buffers.slice_mut());
             let IpFlowId::Ipv6(Ipv6FlowId { flowlabel, .. }) = parsed.flow_id.ip else {
@@ -2207,213 +2278,221 @@ mod tests {
         GroPacket::parse(
             frame,
             &GroFrameType::Ethernet,
+            ALL_GRO,
             &mut NetworkParsingContext::new(ChecksumRxOffloading::Offloaded(None)),
         )
         .expect("frame is a valid GRO packet")
     }
 
     #[test_case(
-        vec![v4(100, b"hello "), v4(106, b"world")],
+        vec![tcp_v4(100, b"hello "), tcp_v4(106, b"world")],
         vec![b"hello world"]; "coalesces_contiguous")]
     #[test_case(
         vec![
-            FrameSpec { contiguous: false, ..v4(100, b"foo ") },
-            FrameSpec { contiguous: false, ..v4(104, b"bar") },
+            FrameSpec { contiguous: false, ..tcp_v4(100, b"foo ") },
+            FrameSpec { contiguous: false, ..tcp_v4(104, b"bar") },
         ],
         vec![b"foo bar"]; "coalesces_fragmented")]
     #[test_case(
-        vec![v4(100, b"contig "), FrameSpec { contiguous: false, ..v4(107, b"frag") }],
+        vec![tcp_v4(100, b"contig "), FrameSpec { contiguous: false, ..tcp_v4(107, b"frag") }],
         vec![b"contig frag"]; "coalesces_contiguous_then_fragmented")]
     #[test_case(
-        vec![FrameSpec { contiguous: false, ..v4(100, b"single") }],
+        vec![FrameSpec { contiguous: false, ..tcp_v4(100, b"single") }],
         vec![b"single"]; "lone_fragmented_frame_is_emitted")]
     #[test_case(
-        vec![v4(100, b"first "), v4(106, b"second"), v4(112, b"third")],
+        vec![tcp_v4(100, b"first "), tcp_v4(106, b"second"), tcp_v4(112, b"third")],
         vec![b"first secondthird"]; "coalesces_three_frames")]
     #[test_case(
-        vec![v6(200, b"ipv6_1"), FrameSpec { psh: true, ..v6(206, b"ipv6_2") }],
+        vec![
+            tcp_v6(200, b"ipv6_1"),
+            frame_spec(v6(), TcpSegmentSpec { psh: true, ..tcp(206) }, b"ipv6_2"),
+        ],
         vec![b"ipv6_1ipv6_2"]; "coalesces_ipv6")]
     #[test_case(
-        vec![v4(100, b"a1"), v6(200, b"b1"), v4(102, b"a2"), v6(202, b"b2")],
+        vec![tcp_v4(100, b"a1"), tcp_v6(200, b"b1"), tcp_v4(102, b"a2"), tcp_v6(202, b"b2")],
         vec![b"a1a2", b"b1b2"]; "interleaved_flows_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { ack: 1000, ..v4(100, b"ack1000 ") },
-            FrameSpec { ack: 2000, ..v4(108, b"ack2000") },
+            frame_spec(v4(), TcpSegmentSpec { ack: 1000, ..tcp(100) }, b"ack1000 "),
+            frame_spec(v4(), TcpSegmentSpec { ack: 2000, ..tcp(108) }, b"ack2000"),
         ],
         vec![b"ack1000 ", b"ack2000"]; "ack_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { win: 64240, ..v4(100, b"win64k ") },
-            FrameSpec { win: 32120, ..v4(107, b"win32k") },
+            frame_spec(v4(), TcpSegmentSpec { win: 64240, ..tcp(100) }, b"win64k "),
+            frame_spec(v4(), TcpSegmentSpec { win: 32120, ..tcp(107) }, b"win32k"),
         ],
         vec![b"win64k ", b"win32k"]; "window_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { timestamp: Some(1), ..v4(100, b"opt1") },
-            FrameSpec { timestamp: Some(1), ..v4(104, b"opt2") },
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(1), ..tcp(100) }, b"opt1"),
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(1), ..tcp(104) }, b"opt2"),
         ],
         vec![b"opt1opt2"]; "matching_options_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { timestamp: Some(1), ..v4(100, b"opt1") },
-            FrameSpec { timestamp: Some(2), ..v4(104, b"mismatch") },
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(1), ..tcp(100) }, b"opt1"),
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(2), ..tcp(104) }, b"mismatch"),
         ],
         vec![b"opt1", b"mismatch"]; "options_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ttl: 64, ..v4(100, b"ttl64 ") },
-            FrameSpec { ttl: 63, ..v4(106, b"ttl63") },
+            FrameSpec { ttl: 64, ..tcp_v4(100, b"ttl64 ") },
+            FrameSpec { ttl: 63, ..tcp_v4(106, b"ttl63") },
         ],
         vec![b"ttl64 ", b"ttl63"]; "ttl_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: true, id: 0 }, ..v4(100, b"df1 ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 0 }, ..v4(104, b"df0") },
+            FrameSpec { ip: IpSpec::V4 { df: true, id: 0 }, ..tcp_v4(100, b"df1 ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 0 }, ..tcp_v4(104, b"df0") },
         ],
         vec![b"df1 ", b"df0"]; "df_flag_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { dscp_and_ecn: DscpAndEcn::new(1, 0), ..v4(100, b"ecn1 ") },
-            FrameSpec { dscp_and_ecn: DscpAndEcn::new(2, 0), ..v4(105, b"ecn2") },
+            FrameSpec { dscp_and_ecn: DscpAndEcn::new(1, 0), ..tcp_v4(100, b"ecn1 ") },
+            FrameSpec { dscp_and_ecn: DscpAndEcn::new(2, 0), ..tcp_v4(105, b"ecn2") },
         ],
         vec![b"ecn1 ", b"ecn2"]; "dscp_ecn_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ttl: 64, ..v6(200, b"hop64 ") },
-            FrameSpec { ttl: 63, ..v6(206, b"hop63") },
+            FrameSpec { ttl: 64, ..tcp_v6(200, b"hop64 ") },
+            FrameSpec { ttl: 63, ..tcp_v6(206, b"hop63") },
         ],
         vec![b"hop64 ", b"hop63"]; "hop_limit_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V6 { flowlabel: 123 }, ..v6(200, b"lbl1 ") },
-            FrameSpec { ip: IpSpec::V6 { flowlabel: 456 }, ..v6(205, b"lbl2") },
+            FrameSpec { ip: IpSpec::V6 { flowlabel: 123 }, ..tcp_v6(200, b"lbl1 ") },
+            FrameSpec { ip: IpSpec::V6 { flowlabel: 456 }, ..tcp_v6(205, b"lbl2") },
         ],
         vec![b"lbl1 ", b"lbl2"]; "flowlabel_mismatch_flushes")]
     #[test_case(
-        vec![v4(100, b"seq100 "), v4(200, b"seq200")],
+        vec![tcp_v4(100, b"seq100 "), tcp_v4(200, b"seq200")],
         vec![b"seq100 ", b"seq200"]; "out_of_order_seq_flushes")]
     #[test_case(
-        vec![v4(100, b"seq100 "), v4(200, b"seq200"), v4(206, b"seq206")],
+        vec![tcp_v4(100, b"seq100 "), tcp_v4(200, b"seq200"), tcp_v4(206, b"seq206")],
         vec![b"seq100 ", b"seq200seq206"]; "merge_failure_starts_new_flow")]
     #[test_case(
         vec![
-            FrameSpec { urg: true, ..v4(100, b"urg ") },
-            FrameSpec { urg: false, ..v4(104, b"normal") },
+            frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(100) }, b"urg "),
+            frame_spec(v4(), TcpSegmentSpec { urg: false, ..tcp(104) }, b"normal"),
         ],
         vec![b"urg ", b"normal"]; "urg_flag_flushes")]
     #[test_case(
         vec![
-            FrameSpec { urg: true, ..v4(100, b"urg1") },
-            FrameSpec { urg: true, ..v4(104, b"urg2") },
+            frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(100) }, b"urg1"),
+            frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(104) }, b"urg2"),
         ],
         vec![b"urg1", b"urg2"]; "consecutive_urg_flags_flush")]
     #[test_case(
         vec![
-            FrameSpec { syn: true, ..v4(100, b"syn1") },
-            FrameSpec { syn: true, ..v4(104, b"syn2") },
+            frame_spec(v4(), TcpSegmentSpec { syn: true, ..tcp(100) }, b"syn1"),
+            frame_spec(v4(), TcpSegmentSpec { syn: true, ..tcp(104) }, b"syn2"),
         ],
         vec![b"syn1", b"syn2"]; "syn_flag_flushes")]
     #[test_case(
         vec![
-            FrameSpec { rst: true, ..v4(100, b"rst1") },
-            FrameSpec { rst: true, ..v4(104, b"rst2") },
+            frame_spec(v4(), TcpSegmentSpec { rst: true, ..tcp(100) }, b"rst1"),
+            frame_spec(v4(), TcpSegmentSpec { rst: true, ..tcp(104) }, b"rst2"),
         ],
         vec![b"rst1", b"rst2"]; "rst_flag_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..v4(100, b"hello ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..v4(106, b"world ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..v4(112, b"again") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..tcp_v4(100, b"hello ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..tcp_v4(106, b"world ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 42 }, ..tcp_v4(112, b"again") },
         ],
         vec![b"hello world again"]; "consistent_ipv4_ids_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..v4(100, b"hello ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 101 }, ..v4(106, b"world ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 102 }, ..v4(112, b"again") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..tcp_v4(100, b"hello ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 101 }, ..tcp_v4(106, b"world ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 102 }, ..tcp_v4(112, b"again") },
         ],
         vec![b"hello world again"]; "increasing_ipv4_ids_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: false, id: u16::MAX }, ..v4(100, b"hello ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 0 }, ..v4(106, b"world") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: u16::MAX }, ..tcp_v4(100, b"hello ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 0 }, ..tcp_v4(106, b"world") },
         ],
         vec![b"hello world"]; "wrapping_ipv4_ids_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..v4(100, b"hello ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 105 }, ..v4(106, b"world") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..tcp_v4(100, b"hello ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 105 }, ..tcp_v4(106, b"world") },
         ],
         vec![b"hello ", b"world"]; "ipv4_id_mismatch_flushes")]
     #[test_case(
         vec![
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..v4(100, b"first ") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..v4(106, b"second") },
-            FrameSpec { ip: IpSpec::V4 { df: false, id: 101 }, ..v4(112, b"third") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..tcp_v4(100, b"first ") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 100 }, ..tcp_v4(106, b"second") },
+            FrameSpec { ip: IpSpec::V4 { df: false, id: 101 }, ..tcp_v4(112, b"third") },
         ],
         vec![b"first second", b"third"]; "ipv4_id_mode_switch_flushes")]
     #[test_case(
-        vec![FrameSpec { min_body_len: 46, ..v4(100, b"abcd") }, v4(104, b"e")],
+        vec![FrameSpec { min_body_len: 46, ..tcp_v4(100, b"abcd") }, tcp_v4(104, b"e")],
         vec![b"abcde"]; "padded_seed_frame_is_trimmed")]
     #[test_case(
         vec![
-            FrameSpec { min_body_len: 46, contiguous: false, ..v4(100, b"abcd") },
-            v4(104, b"e"),
+            FrameSpec { min_body_len: 46, contiguous: false, ..tcp_v4(100, b"abcd") },
+            tcp_v4(104, b"e"),
         ],
         vec![b"abcde"]; "linearized_padded_seed_frame_is_trimmed")]
     #[test_case(
-        vec![FrameSpec { min_body_len: 46, ..v4(100, b"a") }, v4(101, b"normal")],
+        vec![FrameSpec { min_body_len: 46, ..tcp_v4(100, b"a") }, tcp_v4(101, b"normal")],
         vec![b"a", b"normal"]; "unmerged_padded_frame_is_emitted_verbatim")]
     #[test_case(
-        vec![v4(100, b"first "), FrameSpec { min_body_len: 46, ..v4(106, b"b") }],
+        vec![tcp_v4(100, b"first "), FrameSpec { min_body_len: 46, ..tcp_v4(106, b"b") }],
         vec![b"first b"]; "padded_second_frame_is_trimmed")]
     #[test_case(
-        vec![FrameSpec { min_body_len: 70, ..v6(200, b"c") }, v6(201, b"ipv6_normal")],
+        vec![FrameSpec { min_body_len: 70, ..tcp_v6(200, b"c") }, tcp_v6(201, b"ipv6_normal")],
         vec![b"c", b"ipv6_normal"]; "unmerged_padded_ipv6_frame_is_emitted_verbatim")]
     #[test_case(
-        vec![v4(100, b"short"), v4(105, b"longer_payload")],
+        vec![tcp_v4(100, b"short"), tcp_v4(105, b"longer_payload")],
         vec![b"short", b"longer_payload"]; "payload_larger_than_gso_size_flushes")]
     #[test_case(
-        vec![v4(100, b"data"), v4(104, b"")],
+        vec![tcp_v4(100, b"data"), tcp_v4(104, b"")],
         vec![b"data", b""]; "empty_payload_in_active_flow_flushes")]
     #[test_case(
-        vec![v4(100, b"odd"), v4(103, b"len"), v4(106, b"tcp")],
+        vec![tcp_v4(100, b"odd"), tcp_v4(103, b"len"), tcp_v4(106, b"tcp")],
         vec![b"oddlentcp"]; "coalesces_odd_length_payloads")]
     #[test_case(
         vec![
-            FrameSpec { timestamp: Some(1), ..v4(100, b"odd") },
-            FrameSpec { timestamp: Some(1), ..v4(103, b"opt") },
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(1), ..tcp(100) }, b"odd"),
+            frame_spec(v4(), TcpSegmentSpec { timestamp: Some(1), ..tcp(103) }, b"opt"),
         ],
         vec![b"oddopt"]; "coalesces_odd_length_payloads_with_options")]
     #[test_case(
-        vec![v4(100, b"first "), v4(106, b"sub"), v4(109, b"more")],
+        vec![tcp_v4(100, b"first "), tcp_v4(106, b"sub"), tcp_v4(109, b"more")],
         vec![b"first sub", b"more"]; "payload_smaller_than_gso_size_terminates_flow")]
     #[test_case(
-        vec![v6_hbh(200, 7, b"ext1 "), v6_hbh(205, 7, b"ext2 "), v6_hbh(210, 7, b"ext3")],
+        vec![
+            tcp_v6_hbh(200, 7, b"ext1 "),
+            tcp_v6_hbh(205, 7, b"ext2 "),
+            tcp_v6_hbh(210, 7, b"ext3"),
+        ],
         vec![b"ext1 ext2 ext3"]; "matching_ipv6_ext_hdrs_coalesce")]
     #[test_case(
         vec![
-            FrameSpec { contiguous: false, ..v6_hbh(200, 7, b"ext1 ") },
-            FrameSpec { contiguous: false, ..v6_hbh(205, 7, b"ext2") },
+            FrameSpec { contiguous: false, ..tcp_v6_hbh(200, 7, b"ext1 ") },
+            FrameSpec { contiguous: false, ..tcp_v6_hbh(205, 7, b"ext2") },
         ],
         vec![b"ext1 ext2"]; "matching_ipv6_ext_hdrs_coalesce_non_contiguous")]
     #[test_case(
         vec![
-            v6_hbh(200, 7, b"ext7 "),
-            v6_hbh(205, 8, b"ext8 "),
-            v6_hbh(205, 7, b"more "),
-            v6_hbh(210, 8, b"again"),
+            tcp_v6_hbh(200, 7, b"ext7 "),
+            tcp_v6_hbh(205, 8, b"ext8 "),
+            tcp_v6_hbh(205, 7, b"more "),
+            tcp_v6_hbh(210, 8, b"again"),
         ],
         vec![b"ext7 more ", b"ext8 again"]; "ipv6_ext_hdrs_mismatch_is_separate_flow")]
     #[test_case(
-        vec![v6_hbh(200, 7, b"ext "), v6(204, b"none"), v6_hbh(204, 7, b"more")],
+        vec![tcp_v6_hbh(200, 7, b"ext "), tcp_v6(204, b"none"), tcp_v6_hbh(204, 7, b"more")],
         vec![b"ext more", b"none"]; "ipv6_ext_hdrs_presence_mismatch_is_separate_flow")]
     fn gro_coalescing(frames: Vec<FrameSpec>, expected: Vec<&'static [u8]>) {
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         assert_eq!(output.len(), expected.len(), "wrong number of frames emitted");
 
-        for (index, (frame, payload)) in output.iter().zip(expected.iter()).enumerate() {
+        for (index, ((frame, _), payload)) in output.iter().zip(expected.iter()).enumerate() {
             let parsed = parse_frame(&frame[..]);
             let TransportPacket::Tcp(tcp) = parsed.transport;
             assert_eq!(tcp.body(), *payload, "frame {index}");
@@ -2427,8 +2506,8 @@ mod tests {
         // Relabel the second frame's Hop-by-Hop Options header as a
         // Destination Options header, leaving every byte past the fixed header
         // equal to the first frame's.
-        let first = v6_hbh(200, 7, b"hbh ").build();
-        let mut second = v6_hbh(204, 7, b"dst").build();
+        let first = tcp_v6_hbh(200, 7, b"hbh ").build();
+        let mut second = tcp_v6_hbh(204, 7, b"dst").build();
         let next_header = parse_frame(&second).offsets.ip_offset + IPV6_NEXT_HEADER_OFFSET;
         second[next_header] = Ipv6ExtHdrType::DestinationOptions.into();
         assert_eq!(parse_frame(&first).ip_ext_hdrs, parse_frame(&second).ip_ext_hdrs);
@@ -2437,7 +2516,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
         let mut output = Vec::new();
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output.push(item.buffers.slice_mut().to_vec());
         }
@@ -2457,10 +2536,10 @@ mod tests {
 
     #[test]
     fn gro_coalesced_ipv6_frame_keeps_ext_hdrs() {
-        let frames = vec![v6_hbh(200, 7, b"hello "), v6_hbh(206, 7, b"world")];
+        let frames = vec![tcp_v6_hbh(200, 7, b"hello "), tcp_v6_hbh(206, 7, b"world")];
         let seed = frames[0].build();
-        let output = run_gro(&frames, true);
-        let output = assert_matches!(&output[..], [output] => output);
+        let output = run_gro(&frames, TCP_GRO);
+        let output = assert_matches!(&output[..], [(output, _)] => output);
 
         // The coalesced frame carries the seed frame's headers, including its
         // extension headers, verbatim.
@@ -2479,9 +2558,9 @@ mod tests {
 
     #[test]
     fn gro_disabled_emits_every_frame_unchanged() {
-        let frames = vec![v4(100, b"hello "), v4(106, b"world")];
-        let output = run_gro(&frames, false);
-        assert_eq!(output, vec![frames[0].build(), frames[1].build()]);
+        let frames = vec![tcp_v4(100, b"hello "), tcp_v4(106, b"world")];
+        let output = run_gro(&frames, NO_GRO);
+        assert_eq!(output, vec![(frames[0].build(), None), (frames[1].build(), None)]);
     }
 
     #[test_case(true; "contiguous")]
@@ -2490,13 +2569,19 @@ mod tests {
         // `URG` segments are never coalesced, so every frame is emitted on its
         // own with its headers and payload untouched.
         let frames = vec![
-            FrameSpec { urg: true, contiguous, ..v4(100, b"hello ") },
-            FrameSpec { urg: true, contiguous, ..v4(106, b"world") },
+            FrameSpec {
+                contiguous,
+                ..frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(100) }, b"hello ")
+            },
+            FrameSpec {
+                contiguous,
+                ..frame_spec(v4(), TcpSegmentSpec { urg: true, ..tcp(106) }, b"world")
+            },
         ];
-        let output = run_gro(&frames, true);
+        let output = run_gro(&frames, TCP_GRO);
         assert_eq!(output.len(), frames.len(), "wrong number of frames emitted");
 
-        for (index, (frame, spec)) in output.iter().zip(frames.iter()).enumerate() {
+        for (index, ((frame, _), spec)) in output.iter().zip(frames.iter()).enumerate() {
             let expected = spec.build();
             let parsed = parse_frame(&expected);
             // Trailing bytes (e.g. link layer padding) may or may not be
@@ -2509,9 +2594,12 @@ mod tests {
 
     #[test]
     fn gro_merges_psh_into_coalesced_frame() {
-        let frames = vec![v4(100, b"hello "), FrameSpec { psh: true, ..v4(106, b"world") }];
-        let output = run_gro(&frames, true);
-        let output = assert_matches!(&output[..], [output] => output);
+        let frames = vec![
+            tcp_v4(100, b"hello "),
+            frame_spec(v4(), TcpSegmentSpec { psh: true, ..tcp(106) }, b"world"),
+        ];
+        let output = run_gro(&frames, TCP_GRO);
+        let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
         let TransportPacket::Tcp(tcp) = parsed.transport;
@@ -2524,9 +2612,12 @@ mod tests {
 
     #[test]
     fn gro_merges_fin_into_coalesced_frame() {
-        let frames = vec![v4(100, b"data "), FrameSpec { fin: true, ..v4(105, b"fin") }];
-        let output = run_gro(&frames, true);
-        let output = assert_matches!(&output[..], [output] => output);
+        let frames = vec![
+            tcp_v4(100, b"data "),
+            frame_spec(v4(), TcpSegmentSpec { fin: true, ..tcp(105) }, b"fin"),
+        ];
+        let output = run_gro(&frames, TCP_GRO);
+        let output = assert_matches!(&output[..], [(output, _)] => output);
 
         let parsed = parse_frame(output);
         let TransportPacket::Tcp(tcp) = parsed.transport;
@@ -2542,15 +2633,15 @@ mod tests {
         // Consistent IPv4 IDs across the flow yield a fixed IP ID.
         let items = vec![
             input_item(TrackedBuffer::new(
-                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..v4(100, b"first ") }.build(),
+                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..tcp_v4(100, b"first ") }.build(),
                 true,
             )),
             input_item(TrackedBuffer::new(
-                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..v4(106, b"second") }.build(),
+                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..tcp_v4(106, b"second") }.build(),
                 true,
             )),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2567,15 +2658,15 @@ mod tests {
         // Increasing IPv4 IDs yield an incrementing IP ID mode.
         let items = vec![
             input_item(TrackedBuffer::new(
-                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..v4(100, b"first ") }.build(),
+                FrameSpec { ip: IpSpec::V4 { df: false, id: 1 }, ..tcp_v4(100, b"first ") }.build(),
                 true,
             )),
             input_item(TrackedBuffer::new(
-                FrameSpec { ip: IpSpec::V4 { df: false, id: 2 }, ..v4(106, b"second") }.build(),
+                FrameSpec { ip: IpSpec::V4 { df: false, id: 2 }, ..tcp_v4(106, b"second") }.build(),
                 true,
             )),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2591,10 +2682,10 @@ mod tests {
 
         // IPv6 flows have no IPv4 ID mode.
         let items = vec![
-            input_item(TrackedBuffer::new(v6(100, b"first ").build(), true)),
-            input_item(TrackedBuffer::new(v6(106, b"second").build(), true)),
+            input_item(TrackedBuffer::new(tcp_v6(100, b"first ").build(), true)),
+            input_item(TrackedBuffer::new(tcp_v6(106, b"second").build(), true)),
         ];
-        let mut gro = storage.coalesce(items.into_iter(), true, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), TCP_GRO, &counters);
         let item = gro.next().unwrap();
         assert_eq!(
             item.gso_info,
@@ -2610,8 +2701,8 @@ mod tests {
 
     #[test]
     fn gro_buffers_not_dropped_until_frame_processed() {
-        let pkt1 = v4(100, b"hello ").build();
-        let pkt2 = v4(106, b"world").build();
+        let pkt1 = tcp_v4(100, b"hello ").build();
+        let pkt2 = tcp_v4(106, b"world").build();
 
         let buffer1 = TrackedBuffer::new(pkt1, true);
         let buffer2 = TrackedBuffer::new(pkt2, true);
@@ -2621,7 +2712,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
 
         let item = gro.next();
         assert!(item.is_some());
@@ -2647,10 +2738,10 @@ mod tests {
     fn gro_unmerged_flows_are_not_copied() {
         // Nothing merges into either flow, so each hands its buffer back
         // verbatim rather than copying it into the coalescing buffer.
-        let first = v4(100, b"one").build();
+        let first = tcp_v4(100, b"one").build();
         // Not sequential with `first`, so it starts a new flow rather than
         // merging into it.
-        let second = v4(500, b"two").build();
+        let second = tcp_v4(500, b"two").build();
         let items = vec![
             input_item(TrackedBuffer::new(first.clone(), true)),
             input_item(TrackedBuffer::new(second.clone(), true)),
@@ -2658,7 +2749,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
 
         for expected in [first, second] {
             let mut item = gro.next().expect("emits a frame");
@@ -2669,8 +2760,8 @@ mod tests {
         assert!(gro.next().is_none());
     }
 
-    #[test_case(vec![v4(100, b"hello ")]; "single_flow")]
-    #[test_case(vec![v4(100, b"hello "), v4(106, b"world!")]; "coalescing_flow")]
+    #[test_case(vec![tcp_v4(100, b"hello ")]; "single_flow")]
+    #[test_case(vec![tcp_v4(100, b"hello "), tcp_v4(106, b"world!")]; "coalescing_flow")]
     fn gro_iter_drop_releases_held_buffers(flow_frames: Vec<FrameSpec>) {
         let mut dropped_handles = Vec::new();
         let mut items: Vec<_> = flow_frames
@@ -2688,7 +2779,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         {
-            let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+            let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
             let item = gro.next().expect("emits non-GRO frame");
             drop(item);
             for dropped in &dropped_handles {
@@ -2703,9 +2794,9 @@ mod tests {
 
     #[test]
     fn gro_interleaved_non_gro_packet() {
-        let pkt1 = v4(100, b"tcp1 ").build();
+        let pkt1 = tcp_v4(100, b"tcp1 ").build();
         let non_gro_pkt = vec![0u8; 30];
-        let pkt2 = v4(105, b"tcp2").build();
+        let pkt2 = tcp_v4(105, b"tcp2").build();
 
         let items: Vec<GroInputItem<TrackedBuffer, GroFrameType>> = vec![
             GroInputItem {
@@ -2728,7 +2819,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         let mut output_frames = Vec::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output_frames.push(item.buffers.slice_mut().to_vec());
         }
@@ -2741,9 +2832,9 @@ mod tests {
 
     #[test]
     fn gro_buffers_linearized_only_once() {
-        let buffer1 = TrackedBuffer::new(v4(100, b"first ").build(), false);
-        let buffer2 = TrackedBuffer::new(v4(106, b"second").build(), false);
-        let buffer3 = TrackedBuffer::new(v4(112, b"third").build(), false);
+        let buffer1 = TrackedBuffer::new(tcp_v4(100, b"first ").build(), false);
+        let buffer2 = TrackedBuffer::new(tcp_v4(106, b"second").build(), false);
+        let buffer3 = TrackedBuffer::new(tcp_v4(112, b"third").build(), false);
         let count1 = buffer1.linearized_count();
         let count2 = buffer2.linearized_count();
         let count3 = buffer3.linearized_count();
@@ -2752,7 +2843,7 @@ mod tests {
         let counters = GroCounters::default();
         let mut gro_state = GroBufferStorage::new();
         let mut output_frames = Vec::new();
-        let mut gro = gro_state.coalesce(items.into_iter(), true, &counters);
+        let mut gro = gro_state.coalesce(items.into_iter(), TCP_GRO, &counters);
         while let Some(mut item) = gro.next() {
             output_frames.push(item.buffers.slice_mut().to_vec());
         }
@@ -2770,12 +2861,12 @@ mod tests {
         // The transport offset must point at the transport header regardless of
         // any trailing link layer padding, which the IP parser strips from the
         // buffer before the transport header is parsed.
-        let pkt_padded = FrameSpec { min_body_len: 46, ..v4(100, b"a") }.build();
-        let pkt = v4(100, b"a").build();
+        let pkt_padded = FrameSpec { min_body_len: 46, ..tcp_v4(100, b"a") }.build();
+        let pkt = tcp_v4(100, b"a").build();
         assert!(pkt_padded.len() > pkt.len(), "packet should have been padded");
 
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&pkt_padded, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&pkt_padded, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse padded packet");
         // The IP packet ends where the unpadded frame ends; the padding beyond
         // it is not part of the packet.
@@ -2783,7 +2874,7 @@ mod tests {
         let padded_offset = parsed.offsets.transport_offset;
 
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&pkt, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&pkt, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse unpadded packet");
         assert_eq!(parsed.offsets.ip_offset + parsed.ip.total_len(), pkt.len());
         assert_eq!(padded_offset, parsed.offsets.transport_offset);
@@ -2803,7 +2894,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = storage.coalesce(items.into_iter(), false, &counters);
+        let mut gro = storage.coalesce(items.into_iter(), NO_GRO, &counters);
 
         let mut item1 = gro.next().unwrap();
         assert_eq!(item1.buffers.slice_mut(), &[1, 2, 3]);
@@ -2970,7 +3061,7 @@ mod tests {
         expected_flow_id: GroFlowId,
     ) {
         let mut context = NetworkParsingContext::default();
-        let parsed = GroPacket::parse(&packet_bytes, &target, &mut context)
+        let parsed = GroPacket::parse(&packet_bytes, &target, ALL_GRO, &mut context)
             .expect("GroPacket::parse should succeed");
         assert_eq!(parsed.offsets, expected_offsets);
         assert_eq!(parsed.flow_id, expected_flow_id);
@@ -2989,7 +3080,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&arp_bytes, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&arp_bytes, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3009,7 +3102,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3026,7 +3121,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3043,7 +3140,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3065,7 +3164,7 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("packets with extension headers are eligible");
         // 14-byte Ethernet + 40-byte fixed header + 8-byte HBH (Router Alert).
         assert_eq!(parsed.offsets, HeaderOffsets { ip_offset: 14, transport_offset: 62 });
@@ -3092,7 +3191,9 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
@@ -3109,14 +3210,16 @@ mod tests {
             .as_ref()
             .to_vec();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
     }
 
     #[test]
     fn gro_corrupt_tcp_checksum() {
         let mut packet = build_ethernet_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse valid packet");
         let checksum_offset =
             parsed.offsets.transport_offset + packet_formats::tcp::CHECKSUM_OFFSET;
@@ -3124,11 +3227,15 @@ mod tests {
 
         // Fails when checksum verification is not offloaded.
         let mut context = NetworkParsingContext::default();
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_none());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_none()
+        );
 
         // Succeeds when checksum verification is offloaded.
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        assert!(GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context).is_some());
+        assert!(
+            GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context).is_some()
+        );
     }
 
     #[test]
@@ -3136,14 +3243,14 @@ mod tests {
         let pure_v4 = build_pure_ip_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
         assert!(
-            GroPacket::parse(&pure_v4, &GroFrameType::PureIp(IpVersion::V6), &mut context)
+            GroPacket::parse(&pure_v4, &GroFrameType::PureIp(IpVersion::V6), ALL_GRO, &mut context)
                 .is_none()
         );
 
         let pure_v6 = build_pure_ip_tcp_packet::<Ipv6>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
         assert!(
-            GroPacket::parse(&pure_v6, &GroFrameType::PureIp(IpVersion::V4), &mut context)
+            GroPacket::parse(&pure_v6, &GroFrameType::PureIp(IpVersion::V4), ALL_GRO, &mut context)
                 .is_none()
         );
     }
@@ -3159,7 +3266,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(
             item.checksum_offload,
@@ -3194,7 +3301,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(item.checksum_offload, ChecksumRxOffloading::default());
     }
@@ -3203,7 +3310,7 @@ mod tests {
     fn preserves_input_csum_offload_on_corrupt_csum() {
         let mut packet = build_ethernet_tcp_packet::<Ipv4>();
         let mut context = NetworkParsingContext::new(ChecksumRxOffloading::FullyOffloaded);
-        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, &mut context)
+        let parsed = GroPacket::parse(&packet, &GroFrameType::Ethernet, ALL_GRO, &mut context)
             .expect("should parse valid packet");
         let checksum_offset =
             parsed.offsets.transport_offset + packet_formats::tcp::CHECKSUM_OFFSET;
@@ -3217,7 +3324,7 @@ mod tests {
 
         let counters = GroCounters::default();
         let mut storage = GroBufferStorage::new();
-        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, true);
+        let mut gro = GroIter::new(items.into_iter(), &mut storage, &counters, TCP_GRO);
         let item = gro.next().unwrap();
         assert_eq!(item.checksum_offload, ChecksumRxOffloading::default());
     }

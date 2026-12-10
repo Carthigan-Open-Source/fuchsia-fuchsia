@@ -227,15 +227,23 @@ modified U-Boot from source:
 1. Open a new terminal window in your host and run the following commands:
 
    ```posix-terminal
+   cd ~/fuchsia
+
+   BOOTLOADER_DIR="$(mktemp -d)"
+
+   fx jiri fetch-package -output-dir "${BOOTLOADER_DIR}" prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned
+
    cd ~/fuchsia/prebuilt/third_party/fastboot
 
    ./fastboot flashing unlock
 
    ./fastboot flashing unlock_critical
 
-   ./fastboot flash bootloader ~/fuchsia/prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned
+   ./fastboot flash bootloader "${BOOTLOADER_DIR}/prebuilt/third_party/firmware/vim3/u-boot.bin.unsigned"
 
    ./fastboot reboot bootloader
+
+   rm -rf "${BOOTLOADER_DIR}"
    ```
 
    Important: When working with Fuchsia, remember to use the

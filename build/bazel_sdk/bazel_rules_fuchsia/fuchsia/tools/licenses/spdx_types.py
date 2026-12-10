@@ -13,10 +13,10 @@ from typing import Any
 
 try:
     # Bazel build uses fully-qualified package names.
-    from fuchsia.tools.licenses.common_types import *
+    from fuchsia.tools.licenses.common_types import DictReader, LicenseException
 except ImportError:
     # Bazel uses shorter package names.
-    from common_types.common_types import *
+    from common_types.common_types import DictReader, LicenseException
 
 # Actually 2.2.2, but only SPDX-N.M is used in JSON serialization.
 _default_spdx_json_version = "SPDX-2.2"

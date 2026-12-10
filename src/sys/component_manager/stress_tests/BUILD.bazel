@@ -188,5 +188,4 @@ fx_test(
     name = "component-manager-stress-tests",
     package = ":component-manager-stress-tests_package",
     parallel = 1,
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

@@ -13,6 +13,7 @@ fx_cc_test_binary(
     deps = [
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/fidl/cpp/wire",
         "//src/devices/lib/acpi",
         "//src/devices/lib/acpi/mock:mock-acpi",
         "//src/lib/ddk",

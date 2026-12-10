@@ -2,23 +2,25 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
-#include <unordered_set>
+#include <vector>
 
 #include <safemath/checked_math.h>
 
 #include "src/storage/f2fs/f2fs.h"
-#include "src/storage/lib/block_client/cpp/fake_block_device.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-zx_status_t CheckDataPage(F2fs *fs, pgoff_t data_blkaddr, uint32_t index) {
+zx_status_t CheckDataPage(F2fs &fs, pgoff_t data_blkaddr, uint32_t index) {
   zx_status_t ret = ZX_ERR_INVALID_ARGS;
   LockedPage page;
-  if (ret = fs->GetMetaPage(data_blkaddr, &page); ret != ZX_OK) {
+  if (ret = fs.GetMetaPage(data_blkaddr, &page); ret != ZX_OK) {
     return ret;
   }
   if (*static_cast<uint32_t *>(page->GetAddress()) == index) {
@@ -58,7 +60,7 @@ block_t StartBidxOfNodeWithoutVnode(NodePage &node_page) {
       (kAddrsPerInode + safemath::CheckMul(bidx, kAddrsPerBlock)).ValueOrDie());
 }
 
-zx::result<pgoff_t> CheckNodePage(F2fs *fs, NodePage &node_page) {
+zx::result<pgoff_t> CheckNodePage(F2fs &fs, NodePage &node_page) {
   uint32_t block_count = 0, start_index = 0, checked = 0;
 
   if (node_page.IsInode()) {
@@ -83,36 +85,59 @@ zx::result<pgoff_t> CheckNodePage(F2fs *fs, NodePage &node_page) {
   return zx::ok(checked);
 }
 
-zx::result<fbl::RefPtr<VnodeF2fs>> CreateFileAndWritePages(Dir *dir_vnode,
-                                                           std::string_view file_name,
-                                                           pgoff_t page_count, uint32_t signiture) {
-  zx::result file_fs_vnode = dir_vnode->Create(file_name, fs::CreationType::kFile);
-  if (file_fs_vnode.is_error()) {
-    return file_fs_vnode.take_error();
-  }
-  fbl::RefPtr<VnodeF2fs> fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-  File *fsync_file_ptr = static_cast<File *>(fsync_vnode.get());
+using BlockData = std::array<uint32_t, kBlockSize / sizeof(uint32_t)>;
 
-  // Write a page
-  for (uint32_t index = 0; index < page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    for (uint32_t &integer : write_buf) {
-      integer = index + signiture;
-    }
-    FileTester::AppendToFile(fsync_file_ptr, write_buf, kBlockSize);
-  }
-  return zx::ok(std::move(fsync_vnode));
+// Options to mount f2fs with roll-forward recovery.
+TestEnvOptions RollForwardOptions(uint64_t block_count = kDefaultSectorCount) {
+  TestEnvOptions options;
+  options.block_count = block_count;
+  EXPECT_EQ(options.mount_options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
+  return options;
 }
 
-void CheckFsyncedFile(F2fs *fs, ino_t ino, pgoff_t data_page_count, pgoff_t node_page_count) {
-  block_t data_blkaddr = fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpointVer(true);
+uint64_t CheckpointVer(F2fs &fs) { return fs.GetSuperblockInfo().GetCheckpoint().checkpoint_ver; }
+
+// It fsyncs |vnode|, and returns the number of checkpoints that fsync wrote.
+uint64_t CheckpointsByFsync(F2fs &fs, VnodeF2fs &vnode) {
+  const uint64_t checkpoint_ver = CheckpointVer(fs);
+  EXPECT_EQ(vnode.SyncFile(false), ZX_OK);
+  return CheckpointVer(fs) - checkpoint_ver;
+}
+
+// It appends |block_count| blocks to |file|. It fills the block at |index| with
+// |index| + |signature|.
+void AppendBlocks(File &file, pgoff_t block_count, uint32_t signature = 0) {
+  for (uint32_t index = 0; index < block_count; ++index) {
+    BlockData block;
+    block.fill(index + signature);
+    FileTester::AppendToFile(&file, block.data(), kBlockSize);
+  }
+}
+
+// It checks that |file| has the blocks that AppendBlocks() wrote.
+void CheckBlocks(File &file, pgoff_t block_count, uint32_t signature = 0) {
+  ASSERT_EQ(file.GetSize(), block_count * kBlockSize);
+  for (uint32_t index = 0; index < block_count; ++index) {
+    BlockData block;
+    FileTester::ReadFromFile(&file, block.data(), kBlockSize,
+                             static_cast<size_t>(index) * kBlockSize);
+    ASSERT_EQ(block[0], index + signature);
+  }
+}
+
+void Rename(Dir &old_dir, std::string_view old_name, Dir &new_dir, std::string_view new_name) {
+  ASSERT_EQ(old_dir.Rename(fbl::RefPtr<Dir>(&new_dir), old_name, new_name, false, false), ZX_OK);
+}
+
+void CheckFsyncedFile(F2fs &fs, ino_t ino, pgoff_t data_page_count, pgoff_t node_page_count) {
+  block_t data_blkaddr = fs.GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
+  uint64_t curr_checkpoint_ver = fs.GetSuperblockInfo().GetCheckpointVer(true);
   pgoff_t checked_data_page_count = 0;
   pgoff_t checked_node_page_count = 0;
 
   while (true) {
     LockedPage page;
-    ASSERT_EQ(fs->GetMetaPage(data_blkaddr, &page), ZX_OK);
+    ASSERT_EQ(fs.GetMetaPage(data_blkaddr, &page), ZX_OK);
     NodePage *node_page = &page.GetPage<NodePage>();
 
     if (curr_checkpoint_ver != node_page->CpverOfNode()) {
@@ -135,518 +160,196 @@ void CheckFsyncedFile(F2fs *fs, ino_t ino, pgoff_t data_page_count, pgoff_t node
   ASSERT_EQ(checked_node_page_count, node_page_count);
 }
 
-TEST(FsyncRecoveryTest, FsyncInode) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
+struct FsyncedFile {
+  const char *name;
+  pgoff_t data_page_count;
+  pgoff_t node_page_count;
+};
 
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+class FsyncBlocksTest : public testing::TestWithParam<FsyncedFile> {};
 
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+TEST_P(FsyncBlocksTest, WritesBlocksWithoutCheckpoint) {
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file and write data pages
-  const pgoff_t data_page_count = 1;
-  const pgoff_t node_page_count = 1;
-  auto ret = CreateFileAndWritePages(root_dir.get(), "fsync_inode_file", data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode = std::move(ret.value());
+  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_file");
+  ASSERT_TRUE(file);
+  AppendBlocks(*file, GetParam().data_page_count);
 
   // 2. Fsync file
-  ino_t fsync_file_ino = fsync_vnode->Ino();
-  block_t pre_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  block_t pre_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  const ino_t ino = file->Ino();
+  const block_t next_node_blkaddr =
+      env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
+  const block_t next_data_blkaddr =
+      env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
+  const uint64_t checkpoint_ver = CheckpointVer(env.fs());
   // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 0U);
+  file.Close();
 
   // 3. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 4. Remount without roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
+  ASSERT_EQ(env.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
+  env.Mount();
+  ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver);
 
   // 5. Check fsynced inode pages
-  block_t curr_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  ASSERT_EQ(pre_next_node_blkaddr, curr_next_node_blkaddr);
-  block_t curr_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-  ASSERT_EQ(pre_next_data_blkaddr, curr_next_data_blkaddr);
-
-  CheckFsyncedFile(fs.get(), fsync_file_ino, data_page_count, node_page_count);
-
-  // 6. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  ASSERT_EQ(env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode),
+            next_node_blkaddr);
+  ASSERT_EQ(env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData),
+            next_data_blkaddr);
+  CheckFsyncedFile(env.fs(), ino, GetParam().data_page_count, GetParam().node_page_count);
 }
 
-TEST(FsyncRecoveryTest, FsyncDnode) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  // 1. Create file and write data pages to use dnode.
-  const pgoff_t data_page_count = kAddrsPerInode + 1;
-  const pgoff_t node_page_count = 2;
-  auto ret = CreateFileAndWritePages(root_dir.get(), "fsync_dnode_file", data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode = std::move(ret.value());
-
-  // 2. Fsync file
-  ino_t fsync_file_ino = fsync_vnode->Ino();
-  block_t pre_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  block_t pre_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 3. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-
-  // 4. Remount without roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  // 5. Check fsynced inode pages
-  block_t curr_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  ASSERT_EQ(pre_next_node_blkaddr, curr_next_node_blkaddr);
-  block_t curr_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-  ASSERT_EQ(pre_next_data_blkaddr, curr_next_data_blkaddr);
-
-  CheckFsyncedFile(fs.get(), fsync_file_ino, data_page_count, node_page_count);
-
-  // 6. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
-}
-
-TEST(FsyncRecoveryTest, FsyncIndirectDnode) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  // 1. Create file and write data pages to use indirect dnode.
-  const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
-  const pgoff_t node_page_count = 4;
-  auto ret =
-      CreateFileAndWritePages(root_dir.get(), "fsync_indirect_dnode_file", data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode = std::move(ret.value());
-
-  // 2. Fsync file
-  ino_t fsync_file_ino = fsync_vnode->Ino();
-  block_t pre_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  block_t pre_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 3. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-
-  // 4. Remount without roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  // 5. Check fsynced inode pages
-  block_t curr_next_node_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
-  ASSERT_EQ(pre_next_node_blkaddr, curr_next_node_blkaddr);
-  block_t curr_next_data_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmData);
-  ASSERT_EQ(pre_next_data_blkaddr, curr_next_data_blkaddr);
-
-  CheckFsyncedFile(fs.get(), fsync_file_ino, data_page_count, node_page_count);
-
-  // 6. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
-}
+INSTANTIATE_TEST_SUITE_P(
+    FsyncRecoveryTest, FsyncBlocksTest,
+    testing::Values(FsyncedFile{"Inode", 1, 1}, FsyncedFile{"Dnode", kAddrsPerInode + 1, 2},
+                    FsyncedFile{"IndirectDnode", kAddrsPerInode + kAddrsPerBlock * 2 + 1, 4}),
+    [](const testing::TestParamInfo<FsyncedFile> &info) { return std::string(info.param.name); });
 
 TEST(FsyncRecoveryTest, FsyncCheckpoint) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions());
 
   // 1. Fsync directory
-  zx::result file_fs_vnode = root_dir->Create("fsync_dir", fs::CreationType::kDirectory);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fbl::RefPtr<VnodeF2fs> fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  OpenVnode<Dir> dir = env.CreateDir(env.root(), "fsync_dir");
+  ASSERT_TRUE(dir);
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *dir), 1U);
+  dir.Close();
 
   // 2. Fsync Nlink > 1
-  file_fs_vnode = root_dir->Create("fsync_file_nlink", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-  fsync_vnode->IncrementLink();
-
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_file_nlink");
+  ASSERT_TRUE(file);
+  file->IncrementLink();
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-  fsync_vnode->DecrementLink();
-  fsync_vnode->SetDirty();
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
+  file->DecrementLink();
+  file->SetDirty();
+  file.Close();
 
   // 3. Fsync vnode with kNeedCp flag
-  file_fs_vnode = root_dir->Create("fsync_file_need_cp", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-  fsync_vnode->SetFlag(InodeInfoFlag::kNeedCp);
-
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  file = env.CreateFile(env.root(), "fsync_file_need_cp");
+  ASSERT_TRUE(file);
+  file->SetFlag(InodeInfoFlag::kNeedCp);
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
+  file.Close();
 
   // 4. Not enough SpaceForRollForward
-  file_fs_vnode = root_dir->Create("fsync_file_space_for_roll_forward", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-  block_t temp_user_block_count = fs->GetSuperblockInfo().GetTotalBlockCount();
-  fs->GetSuperblockInfo().SetTotalBlockCount(0);
-
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  file = env.CreateFile(env.root(), "fsync_file_space_for_roll_forward");
+  ASSERT_TRUE(file);
+  block_t temp_user_block_count = env.fs().GetSuperblockInfo().GetTotalBlockCount();
+  env.fs().GetSuperblockInfo().SetTotalBlockCount(0);
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-  fs->GetSuperblockInfo().SetTotalBlockCount(temp_user_block_count);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
+  env.fs().GetSuperblockInfo().SetTotalBlockCount(temp_user_block_count);
+  file.Close();
 
   // 5. NeedToSyncDir()
-  FileTester::CreateChild(root_dir.get(), S_IFDIR, "parent_dir");
-  fbl::RefPtr<fs::Vnode> child_dir_vn;
-  FileTester::Lookup(root_dir.get(), "parent_dir", &child_dir_vn);
-  file_fs_vnode = child_dir_vn->Create("fsync_file", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  dir = env.CreateDir(env.root(), "parent_dir");
+  ASSERT_TRUE(dir);
+  file = env.CreateFile(*dir, "fsync_file");
+  ASSERT_TRUE(file);
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(child_dir_vn->Close(), ZX_OK);
-  child_dir_vn = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
+  file.Close();
+  dir.Close();
 
   // 6. Enable kMountDisableRollForward option
   // Remount without roll-forward recovery
-  FileTester::Unmount(std::move(fs), &bc);
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Unmount();
+  ASSERT_EQ(env.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
+  env.Mount();
 
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-  file_fs_vnode = root_dir->Create("fsync_file_disable_roll_forward", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  file = env.CreateFile(env.root(), "fsync_file_disable_roll_forward");
+  ASSERT_TRUE(file);
   // fsync should trigger checkpoint
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
 }
 
 TEST(FsyncRecoveryTest, FsyncRecoveryIndirectDnode) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file and write data pages to use indirect dnode.
   const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
-  std::string file_name("recovery_indirect_dnode_file");
-  auto ret = CreateFileAndWritePages(root_dir.get(), file_name, data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode = std::move(ret.value());
+  constexpr std::string_view kFileName = "recovery_indirect_dnode_file";
+  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  AppendBlocks(*file, data_page_count);
 
   // 2. Fsync file
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  const uint64_t checkpoint_ver = CheckpointVer(env.fs());
   // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 0U);
+  file.Close();
 
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  // 3. SPO
+  env.PowerCut();
 
-  // 4. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  // 4. Remount with roll-forward recovery
+  env.Mount();
+  ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver + 1);
 
-  // 5. Remount with roll-forward recovery
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  // 6. Check fsynced file
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  fbl::RefPtr<fs::Vnode> file_fs_vnode;
-  FileTester::Lookup(root_dir.get(), file_name, &file_fs_vnode);
-  fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(file_fs_vnode));
-  File *fsync_file_ptr = static_cast<File *>(fsync_vnode.get());
-
-  ASSERT_EQ(fsync_vnode->GetSize(), data_page_count * kBlockSize);
-
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(fsync_file_ptr, write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index);
-  }
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 7. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 5. Check fsynced file
+  file = env.OpenFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  CheckBlocks(*file, data_page_count);
 }
 
 TEST(FsyncRecoveryTest, FsyncRecoveryMultipleFiles) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
+  constexpr std::string_view kFileName1 = "recovery_file_1";
+  constexpr std::string_view kFileName2 = "recovery_file_2";
+  constexpr uint32_t kSignature1 = 0x111111;
+  constexpr uint32_t kSignature2 = 0x222222;
 
   // 1. Create file 1
-  const pgoff_t data_page_count_1 = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
-  uint32_t file_1_signature = 0x111111;
-  std::string file_name_1("recovery_file_1");
-  auto ret =
-      CreateFileAndWritePages(root_dir.get(), file_name_1, data_page_count_1, file_1_signature);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode_1 = std::move(ret.value());
+  OpenVnode<File> file_1 = env.CreateFile(env.root(), kFileName1);
+  ASSERT_TRUE(file_1);
+  AppendBlocks(*file_1, data_page_count, kSignature1);
 
   // 2. Fsync file 1
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode_1->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  const uint64_t checkpoint_ver = CheckpointVer(env.fs());
   // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file_1), 0U);
 
   // 3. Create file 2
-  const pgoff_t data_page_count_2 = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
-  uint32_t file_2_signature = 0x222222;
-  std::string file_name_2("recovery_file_2");
-  ret = CreateFileAndWritePages(root_dir.get(), file_name_2, data_page_count_2, file_2_signature);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode_2 = std::move(ret.value());
+  OpenVnode<File> file_2 = env.CreateFile(env.root(), kFileName2);
+  ASSERT_TRUE(file_2);
+  AppendBlocks(*file_2, data_page_count, kSignature2);
 
   // 4. Fsync file 2
-  pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(fsync_vnode_2->SyncFile(false), ZX_OK);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
-
-  ASSERT_EQ(fsync_vnode_1->Close(), ZX_OK);
-  fsync_vnode_1 = nullptr;
-  ASSERT_EQ(fsync_vnode_2->Close(), ZX_OK);
-  fsync_vnode_2 = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *file_2), 0U);
+  file_1.Close();
+  file_2.Close();
 
   // 5. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 6. Remount with roll-forward recovery
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  env.Mount();
+  ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver + 1);
 
   // 7. Check fsynced file 1
-  fbl::RefPtr<fs::Vnode> file_fs_vnode_1;
-  FileTester::Lookup(root_dir.get(), file_name_1, &file_fs_vnode_1);
-  fsync_vnode_1 = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(file_fs_vnode_1));
-  File *fsync_file_ptr_1 = static_cast<File *>(fsync_vnode_1.get());
-
-  ASSERT_EQ(fsync_vnode_1->GetSize(), data_page_count_1 * kBlockSize);
-
-  for (uint32_t index = 0; index < data_page_count_1; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(fsync_file_ptr_1, write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + file_1_signature);
-  }
+  file_1 = env.OpenFile(env.root(), kFileName1);
+  ASSERT_TRUE(file_1);
+  CheckBlocks(*file_1, data_page_count, kSignature1);
 
   // 8. Check fsynced file 2
-  fbl::RefPtr<fs::Vnode> file_fs_vnode_2;
-  FileTester::Lookup(root_dir.get(), file_name_2, &file_fs_vnode_2);
-  fsync_vnode_2 = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(file_fs_vnode_2));
-  File *fsync_file_ptr_2 = static_cast<File *>(fsync_vnode_2.get());
-
-  ASSERT_EQ(fsync_vnode_2->GetSize(), data_page_count_2 * kBlockSize);
-
-  for (uint32_t index = 0; index < data_page_count_2; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(fsync_file_ptr_2, write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + file_2_signature);
-  }
-
-  ASSERT_EQ(fsync_vnode_1->Close(), ZX_OK);
-  fsync_vnode_1 = nullptr;
-  ASSERT_EQ(fsync_vnode_2->Close(), ZX_OK);
-  fsync_vnode_2 = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 9. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  file_2 = env.OpenFile(env.root(), kFileName2);
+  ASSERT_TRUE(file_2);
+  CheckBlocks(*file_2, data_page_count, kSignature2);
 }
 
-TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) TA_NO_THREAD_SAFETY_ANALYSIS {
+TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions());
 
   // The inline_data recovery policy is as follows.
   // [prev.] [next] of inline_data flag
@@ -655,659 +358,355 @@ TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // 1. recover inline_data
   // Inline file creation
-  std::string inline_file_name("inline");
-  zx::result inline_raw_vnode = root_dir->Create(inline_file_name, fs::CreationType::kFile);
-  ASSERT_TRUE(inline_raw_vnode.is_ok()) << inline_raw_vnode.status_string();
-  fbl::RefPtr<VnodeF2fs> inline_vnode =
-      fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(inline_raw_vnode));
-  File *inline_file_ptr = static_cast<File *>(inline_vnode.get());
-  inline_vnode->SetFlag(InodeInfoFlag::kInlineData);
-  FileTester::CheckInlineFile(inline_vnode.get());
+  constexpr std::string_view kFileName = "inline";
+  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  file->SetFlag(InodeInfoFlag::kInlineData);
+  FileTester::CheckInlineFile(file.get());
 
-  fs->SyncFs();
+  env.fs().SyncFs();
 
   // Write until entire inline data space is written
-  size_t target_size = inline_file_ptr->MaxInlineData() - 1;
-  auto w_buf = std::make_unique<char[]>(inline_file_ptr->MaxInlineData());
-  auto r_buf = std::make_unique<char[]>(inline_file_ptr->MaxInlineData());
+  size_t target_size = file->MaxInlineData() - 1;
+  auto w_buf = std::make_unique<char[]>(file->MaxInlineData());
+  auto r_buf = std::make_unique<char[]>(file->MaxInlineData());
 
-  for (size_t i = 0; i < inline_file_ptr->MaxInlineData(); ++i) {
+  for (size_t i = 0; i < file->MaxInlineData(); ++i) {
     w_buf[i] = static_cast<char>(rand());
   }
 
   // fill inline data
-  FileTester::AppendToInline(inline_file_ptr, w_buf.get(), target_size);
-  FileTester::CheckInlineFile(inline_vnode.get());
-  ASSERT_EQ(inline_file_ptr->GetSize(), target_size);
+  FileTester::AppendToInline(file.get(), w_buf.get(), target_size);
+  FileTester::CheckInlineFile(file.get());
+  ASSERT_EQ(file->GetSize(), target_size);
 
   // fsync()
-  ASSERT_EQ(inline_vnode->SyncFile(false), ZX_OK);
-  ASSERT_EQ(inline_vnode->Close(), ZX_OK);
-  inline_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(file->SyncFile(false), ZX_OK);
+  file.Close();
 
   // SPO and remount with roll-forward recovery
-  // |inline_vnode| should be recovered with the inline data.
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  // |file| should be recovered with the inline data.
+  env.PowerCut();
+  env.Mount();
 
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  file = env.OpenFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  FileTester::CheckInlineFile(file.get());
 
-  fbl::RefPtr<fs::Vnode> lookup_vn;
-  FileTester::Lookup(root_dir.get(), inline_file_name, &lookup_vn);
-  inline_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(lookup_vn));
-  inline_file_ptr = static_cast<File *>(inline_vnode.get());
-  FileTester::CheckInlineFile(inline_vnode.get());
-
-  inline_file_ptr->ConvertInlineData();
-  FileTester::CheckNonInlineFile(inline_vnode.get());
+  file->ConvertInlineData();
+  FileTester::CheckNonInlineFile(file.get());
 
   // fsync()
-  ASSERT_EQ(inline_file_ptr->GetSize(), target_size);
-  ASSERT_EQ(inline_vnode->SyncFile(false), ZX_OK);
-  ASSERT_EQ(inline_vnode->Close(), ZX_OK);
-  inline_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(file->GetSize(), target_size);
+  ASSERT_EQ(file->SyncFile(false), ZX_OK);
+  file.Close();
 
   // SPO and remount with roll-forward recovery
-  // |inline_vnode| should be recovered without any inline data.
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  // |file| should be recovered without any inline data.
+  env.PowerCut();
+  env.Mount();
 
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  file = env.OpenFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  FileTester::CheckNonInlineFile(file.get());
 
-  FileTester::Lookup(root_dir.get(), inline_file_name, &lookup_vn);
-  inline_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(lookup_vn));
-  inline_file_ptr = static_cast<File *>(inline_vnode.get());
-  FileTester::CheckNonInlineFile(inline_vnode.get());
-
-  ASSERT_EQ(inline_file_ptr->GetSize(), target_size);
-  FileTester::ReadFromFile(inline_file_ptr, r_buf.get(), target_size, 0);
+  ASSERT_EQ(file->GetSize(), target_size);
+  FileTester::ReadFromFile(file.get(), r_buf.get(), target_size, 0);
   ASSERT_EQ(memcmp(r_buf.get(), w_buf.get(), target_size), 0);
-
-  ASSERT_EQ(inline_vnode->Close(), ZX_OK);
-  inline_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
 }
 
 TEST(FsyncRecoveryTest, RecoveryWithoutFsync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
+  F2fsTestEnv env(RollForwardOptions());
 
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  // 1. Create file and write data pages to use indirect dnode.
-  const pgoff_t data_page_count = 1;
-  std::string file_name("recovery_without_fsync_file");
-  auto ret = CreateFileAndWritePages(root_dir.get(), file_name, data_page_count, 0);
-
-  auto fsync_vnode = std::move(ret.value());
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  // 1. Create file and write a data page.
+  constexpr std::string_view kFileName = "recovery_without_fsync_file";
+  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
+  AppendBlocks(*file, 1);
+  file.Close();
 
   // 2. SPO without fsync
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 3. Remount with roll-forward recovery
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Mount();
 
-  // 4. Check fsynced file
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  // File not found.
-  fbl::RefPtr<fs::Vnode> file_fs_vnode;
-  FileTester::Lookup(root_dir.get(), file_name, &file_fs_vnode);
-  ASSERT_EQ(file_fs_vnode, nullptr);
-
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 5. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 4. File not found.
+  fbl::RefPtr<fs::Vnode> vnode;
+  ASSERT_EQ(env.root().Lookup(kFileName, &vnode), ZX_ERR_NOT_FOUND);
 }
 
 TEST(FsyncRecoveryTest, RenameFileWithStrictFsync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  F2fsTestEnv env(RollForwardOptions());
 
   // This is same scenario of xfstest generic/342
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  constexpr uint32_t kFirstSignature = 0xa1;
+  constexpr uint32_t kSecondSignature = 0xb2;
+  constexpr pgoff_t kDataPageCount = 4;
 
   // 1. Create "a"
-  FileTester::CreateChild(root_dir.get(), S_IFDIR, "a");
-  fbl::RefPtr<fs::Vnode> child_dir_vn;
-  FileTester::Lookup(root_dir.get(), "a", &child_dir_vn);
-  fbl::RefPtr<Dir> child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
-  ASSERT_EQ(child_dir->SyncFile(false), ZX_OK);
+  OpenVnode<Dir> dir = env.CreateDir(env.root(), "a");
+  ASSERT_TRUE(dir);
+  ASSERT_EQ(dir->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  uint32_t first_signature = 0xa1;
-  uint32_t data_page_count = 4;
-  auto ret = CreateFileAndWritePages(child_dir.get(), "foo", data_page_count, first_signature);
-  ASSERT_TRUE(ret.is_ok());
-  fbl::RefPtr<VnodeF2fs> first_foo_vnode = std::move(*ret);
-  ASSERT_EQ(first_foo_vnode->SyncFile(false), ZX_OK);
+  OpenVnode<File> first_foo = env.CreateFile(*dir, "foo");
+  ASSERT_TRUE(first_foo);
+  AppendBlocks(*first_foo, kDataPageCount, kFirstSignature);
+  ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
 
   // 3. Rename "a/foo" to "a/bar"
-  FileTester::RenameChild(child_dir, child_dir, "foo", "bar");
+  Rename(*dir, "foo", *dir, "bar");
 
   // 4. Create "a/foo"
-  uint32_t second_signature = 0xb2;
-  ret = CreateFileAndWritePages(child_dir.get(), "foo", data_page_count, second_signature);
-  ASSERT_TRUE(ret.is_ok());
-  fbl::RefPtr<VnodeF2fs> second_foo_vnode = std::move(*ret);
+  OpenVnode<File> second_foo = env.CreateFile(*dir, "foo");
+  ASSERT_TRUE(second_foo);
+  AppendBlocks(*second_foo, kDataPageCount, kSecondSignature);
 
   // 5. Fsync "a/foo"
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(second_foo_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   // Checkpoint should be performed instead of fsync in STRICT mode
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(first_foo_vnode->Close(), ZX_OK);
-  first_foo_vnode = nullptr;
-  ASSERT_EQ(second_foo_vnode->Close(), ZX_OK);
-  second_foo_vnode = nullptr;
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  child_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *second_foo), 1U);
+  first_foo.Close();
+  second_foo.Close();
+  dir.Close();
 
   // 6. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 7. Remount
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Mount();
+  dir = env.OpenDir(env.root(), "a");
+  ASSERT_TRUE(dir);
 
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  // 8. Check "a/bar"
+  first_foo = env.OpenFile(*dir, "bar");
+  ASSERT_TRUE(first_foo);
+  CheckBlocks(*first_foo, kDataPageCount, kFirstSignature);
 
-  FileTester::Lookup(root_dir.get(), "a", &child_dir_vn);
-  child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
-
-  // 8. Find "a/bar"
-  fbl::RefPtr<fs::Vnode> first_foo_vn;
-  FileTester::Lookup(child_dir.get(), "bar", &first_foo_vn);
-  auto first_foo_file = fbl::RefPtr<File>::Downcast(std::move(first_foo_vn));
-
-  // 9. Find "a/foo"
-  fbl::RefPtr<fs::Vnode> second_foo_vn;
-  FileTester::Lookup(child_dir.get(), "foo", &second_foo_vn);
-  auto second_foo_file = fbl::RefPtr<File>::Downcast(std::move(second_foo_vn));
-
-  // 10. Check fsynced file
-  ASSERT_EQ(first_foo_file->GetSize(), data_page_count * kBlockSize);
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(first_foo_file.get(), write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + first_signature);
-  }
-
-  ASSERT_EQ(second_foo_file->GetSize(), data_page_count * kBlockSize);
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(second_foo_file.get(), write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + second_signature);
-  }
-
-  ASSERT_EQ(first_foo_file->Close(), ZX_OK);
-  first_foo_file = nullptr;
-  ASSERT_EQ(second_foo_file->Close(), ZX_OK);
-  second_foo_file = nullptr;
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  child_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 11. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 9. Check "a/foo"
+  second_foo = env.OpenFile(*dir, "foo");
+  ASSERT_TRUE(second_foo);
+  CheckBlocks(*second_foo, kDataPageCount, kSecondSignature);
 }
 
 TEST(FsyncRecoveryTest, RenameFileToOtherDirWithStrictFsync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
+  F2fsTestEnv env(RollForwardOptions());
 
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
+  constexpr uint32_t kFirstSignature = 0xa1;
+  constexpr uint32_t kSecondSignature = 0xb2;
+  constexpr pgoff_t kDataPageCount = 4;
 
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  // 1. Create "a" and "b"
+  OpenVnode<Dir> dir_a = env.CreateDir(env.root(), "a");
+  ASSERT_TRUE(dir_a);
+  ASSERT_EQ(dir_a->SyncFile(false), ZX_OK);
 
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  // 1. Create "a"
-  FileTester::CreateChild(root_dir.get(), S_IFDIR, "a");
-  fbl::RefPtr<fs::Vnode> child_a_dir_vn;
-  FileTester::Lookup(root_dir.get(), "a", &child_a_dir_vn);
-  fbl::RefPtr<Dir> child_a_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_a_dir_vn));
-  ASSERT_EQ(child_a_dir->SyncFile(false), ZX_OK);
-
-  // 1. Create "b"
-  FileTester::CreateChild(root_dir.get(), S_IFDIR, "b");
-  fbl::RefPtr<fs::Vnode> child_b_dir_vn;
-  FileTester::Lookup(root_dir.get(), "b", &child_b_dir_vn);
-  fbl::RefPtr<Dir> child_b_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_b_dir_vn));
-  ASSERT_EQ(child_b_dir->SyncFile(false), ZX_OK);
+  OpenVnode<Dir> dir_b = env.CreateDir(env.root(), "b");
+  ASSERT_TRUE(dir_b);
+  ASSERT_EQ(dir_b->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  uint32_t first_signature = 0xa1;
-  uint32_t data_page_count = 4;
-  auto ret = CreateFileAndWritePages(child_a_dir.get(), "foo", data_page_count, first_signature);
-  ASSERT_TRUE(ret.is_ok());
-  fbl::RefPtr<VnodeF2fs> first_foo_vnode = std::move(*ret);
-  ASSERT_EQ(first_foo_vnode->SyncFile(false), ZX_OK);
+  OpenVnode<File> first_foo = env.CreateFile(*dir_a, "foo");
+  ASSERT_TRUE(first_foo);
+  AppendBlocks(*first_foo, kDataPageCount, kFirstSignature);
+  ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
 
   // 3. Rename "a/foo" to "b/bar"
-  FileTester::RenameChild(child_a_dir, child_b_dir, "foo", "bar");
+  Rename(*dir_a, "foo", *dir_b, "bar");
 
   // 4. Create "a/foo"
-  uint32_t second_signature = 0xb2;
-  ret = CreateFileAndWritePages(child_a_dir.get(), "foo", data_page_count, second_signature);
-  ASSERT_TRUE(ret.is_ok());
-  fbl::RefPtr<VnodeF2fs> second_foo_vnode = std::move(*ret);
+  OpenVnode<File> second_foo = env.CreateFile(*dir_a, "foo");
+  ASSERT_TRUE(second_foo);
+  AppendBlocks(*second_foo, kDataPageCount, kSecondSignature);
 
   // 5. Fsync "a/foo"
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(second_foo_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   // Checkpoint should be performed instead of fsync in STRICT mode
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(first_foo_vnode->Close(), ZX_OK);
-  first_foo_vnode = nullptr;
-  ASSERT_EQ(second_foo_vnode->Close(), ZX_OK);
-  second_foo_vnode = nullptr;
-  ASSERT_EQ(child_a_dir->Close(), ZX_OK);
-  child_a_dir = nullptr;
-  ASSERT_EQ(child_b_dir->Close(), ZX_OK);
-  child_b_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *second_foo), 1U);
+  first_foo.Close();
+  second_foo.Close();
+  dir_a.Close();
+  dir_b.Close();
 
   // 6. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 7. Remount
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Mount();
+  dir_a = env.OpenDir(env.root(), "a");
+  ASSERT_TRUE(dir_a);
+  dir_b = env.OpenDir(env.root(), "b");
+  ASSERT_TRUE(dir_b);
 
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  // 8. Check "b/bar"
+  first_foo = env.OpenFile(*dir_b, "bar");
+  ASSERT_TRUE(first_foo);
+  CheckBlocks(*first_foo, kDataPageCount, kFirstSignature);
 
-  FileTester::Lookup(root_dir.get(), "a", &child_a_dir_vn);
-  child_a_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_a_dir_vn));
-
-  FileTester::Lookup(root_dir.get(), "b", &child_b_dir_vn);
-  child_b_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_b_dir_vn));
-
-  // 8. Find "b/bar"
-  fbl::RefPtr<fs::Vnode> first_foo_vn;
-  FileTester::Lookup(child_b_dir.get(), "bar", &first_foo_vn);
-  auto first_foo_file = fbl::RefPtr<File>::Downcast(std::move(first_foo_vn));
-
-  // 9. Find "a/foo"
-  fbl::RefPtr<fs::Vnode> second_foo_vn;
-  FileTester::Lookup(child_a_dir.get(), "foo", &second_foo_vn);
-  auto second_foo_file = fbl::RefPtr<File>::Downcast(std::move(second_foo_vn));
-
-  // 10. Check fsynced file
-  ASSERT_EQ(first_foo_file->GetSize(), data_page_count * kBlockSize);
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(first_foo_file.get(), write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + first_signature);
-  }
-
-  ASSERT_EQ(second_foo_file->GetSize(), data_page_count * kBlockSize);
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(second_foo_file.get(), write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index + second_signature);
-  }
-
-  ASSERT_EQ(first_foo_file->Close(), ZX_OK);
-  first_foo_file = nullptr;
-  ASSERT_EQ(second_foo_file->Close(), ZX_OK);
-  second_foo_file = nullptr;
-  ASSERT_EQ(child_a_dir->Close(), ZX_OK);
-  child_a_dir = nullptr;
-  ASSERT_EQ(child_b_dir->Close(), ZX_OK);
-  child_b_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 11. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 9. Check "a/foo"
+  second_foo = env.OpenFile(*dir_a, "foo");
+  ASSERT_TRUE(second_foo);
+  CheckBlocks(*second_foo, kDataPageCount, kSecondSignature);
 }
 
 TEST(FsyncRecoveryTest, RenameDirectoryWithStrictFsync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions());
 
   // 1. Create "a"
-  FileTester::CreateChild(root_dir.get(), S_IFDIR, "a");
-  fbl::RefPtr<fs::Vnode> child_dir_vn;
-  FileTester::Lookup(root_dir.get(), "a", &child_dir_vn);
-  fbl::RefPtr<Dir> child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
-  ASSERT_EQ(child_dir->SyncFile(false), ZX_OK);
+  OpenVnode<Dir> dir = env.CreateDir(env.root(), "a");
+  ASSERT_TRUE(dir);
+  ASSERT_EQ(dir->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "foo");
-  fbl::RefPtr<fs::Vnode> first_foo_vnode;
-  FileTester::Lookup(child_dir.get(), "foo", &first_foo_vnode);
-  auto first_foo_dir = fbl::RefPtr<Dir>::Downcast(std::move(first_foo_vnode));
-  FileTester::CreateChild(first_foo_dir.get(), S_IFREG, "bar_verification_file");
-  ASSERT_EQ(first_foo_dir->SyncFile(false), ZX_OK);
+  OpenVnode<Dir> first_foo = env.CreateDir(*dir, "foo");
+  ASSERT_TRUE(first_foo);
+  env.CreateFile(*first_foo, "bar_verification_file").Close();
+  ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
 
   // 3. Rename "a/foo" to "a/bar"
-  FileTester::RenameChild(child_dir, child_dir, "foo", "bar");
+  Rename(*dir, "foo", *dir, "bar");
 
   // 4. Create "a/foo"
-  FileTester::CreateChild(child_dir.get(), S_IFDIR, "foo");
-  fbl::RefPtr<fs::Vnode> second_foo_vnode;
-  FileTester::Lookup(child_dir.get(), "foo", &second_foo_vnode);
-  auto second_foo_dir = fbl::RefPtr<Dir>::Downcast(std::move(second_foo_vnode));
-  FileTester::CreateChild(second_foo_dir.get(), S_IFREG, "foo_verification_file");
+  OpenVnode<Dir> second_foo = env.CreateDir(*dir, "foo");
+  ASSERT_TRUE(second_foo);
+  env.CreateFile(*second_foo, "foo_verification_file").Close();
 
   // 5. Fsync "a/foo"
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(second_foo_dir->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   // Checkpoint should be performed instead of fsync in STRICT mode
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
-
-  ASSERT_EQ(first_foo_dir->Close(), ZX_OK);
-  first_foo_dir = nullptr;
-  ASSERT_EQ(second_foo_dir->Close(), ZX_OK);
-  second_foo_dir = nullptr;
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  child_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *second_foo), 1U);
+  first_foo.Close();
+  second_foo.Close();
+  dir.Close();
 
   // 6. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 7. Remount
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-  FileTester::Lookup(root_dir.get(), "a", &child_dir_vn);
-  child_dir = fbl::RefPtr<Dir>::Downcast(std::move(child_dir_vn));
+  env.Mount();
+  dir = env.OpenDir(env.root(), "a");
+  ASSERT_TRUE(dir);
 
   // 8. Find "a/bar"
-  fbl::RefPtr<fs::Vnode> first_foo_vn;
-  FileTester::Lookup(child_dir.get(), "bar", &first_foo_vn);
-  first_foo_dir = fbl::RefPtr<Dir>::Downcast(std::move(first_foo_vn));
-  ASSERT_NE(first_foo_dir, nullptr);
-  fbl::RefPtr<fs::Vnode> bar_verfication_vn;
-  FileTester::Lookup(first_foo_dir.get(), "bar_verification_file", &bar_verfication_vn);
-  ASSERT_NE(bar_verfication_vn, nullptr);
+  first_foo = env.OpenDir(*dir, "bar");
+  ASSERT_TRUE(first_foo);
+  ASSERT_TRUE(env.OpenFile(*first_foo, "bar_verification_file"));
 
   // 9. Find "a/foo"
-  fbl::RefPtr<fs::Vnode> second_foo_vn;
-  FileTester::Lookup(child_dir.get(), "foo", &second_foo_vn);
-  second_foo_dir = fbl::RefPtr<Dir>::Downcast(std::move(second_foo_vn));
-  ASSERT_NE(second_foo_dir, nullptr);
-  fbl::RefPtr<fs::Vnode> foo_verfication_vn;
-  FileTester::Lookup(second_foo_dir.get(), "foo_verification_file", &foo_verfication_vn);
-  ASSERT_NE(foo_verfication_vn, nullptr);
-
-  ASSERT_EQ(bar_verfication_vn->Close(), ZX_OK);
-  bar_verfication_vn = nullptr;
-  ASSERT_EQ(foo_verfication_vn->Close(), ZX_OK);
-  foo_verfication_vn = nullptr;
-  ASSERT_EQ(first_foo_dir->Close(), ZX_OK);
-  first_foo_dir = nullptr;
-  ASSERT_EQ(second_foo_dir->Close(), ZX_OK);
-  second_foo_dir = nullptr;
-  ASSERT_EQ(child_dir->Close(), ZX_OK);
-  child_dir = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 11. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  second_foo = env.OpenDir(*dir, "foo");
+  ASSERT_TRUE(second_foo);
+  ASSERT_TRUE(env.OpenFile(*second_foo, "foo_verification_file"));
 }
 
 TEST(FsyncRecoveryTest, AtomicFsync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file and write data pages.
   const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
-  std::string valid_file_name("valid_fsync_file");
-  auto ret = CreateFileAndWritePages(root_dir.get(), valid_file_name, data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto valid_fsync_vnode = std::move(ret.value());
+  constexpr std::string_view kValidFileName = "valid_fsync_file";
+  constexpr std::string_view kInvalidFileName = "invalid_fsync_file";
+  OpenVnode<File> valid_file = env.CreateFile(env.root(), kValidFileName);
+  ASSERT_TRUE(valid_file);
+  AppendBlocks(*valid_file, data_page_count);
 
-  std::string invalid_file_name("invalid_fsync_file");
-  ret = CreateFileAndWritePages(root_dir.get(), invalid_file_name, data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto invalid_fsync_vnode = std::move(ret.value());
+  OpenVnode<File> invalid_file = env.CreateFile(env.root(), kInvalidFileName);
+  ASSERT_TRUE(invalid_file);
+  AppendBlocks(*invalid_file, data_page_count);
 
   // 2. Fsync file
-  uint64_t pre_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(valid_fsync_vnode->SyncFile(false), ZX_OK);
-  ASSERT_EQ(invalid_fsync_vnode->SyncFile(false), ZX_OK);
-  uint64_t curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
+  const uint64_t checkpoint_ver = CheckpointVer(env.fs());
   // Checkpoint should not be performed instead of fsync
-  ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *valid_file), 0U);
+  ASSERT_EQ(CheckpointsByFsync(env.fs(), *invalid_file), 0U);
 
   // 3. currupt invalid_fsync_file's last dnode page
   block_t last_dnode_blkaddr =
-      fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode) - 1;
+      env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode) - 1;
   BlockBuffer<Node> node_block;
-  fs->GetBc().Readblk(last_dnode_blkaddr, &node_block);
-  ASSERT_EQ(fs->GetSuperblockInfo().GetCheckpointVer(true), LeToCpu(node_block->footer.cp_ver));
-  ASSERT_EQ(node_block->footer.ino, invalid_fsync_vnode->Ino());
+  env.fs().GetBc().Readblk(last_dnode_blkaddr, &node_block);
+  ASSERT_EQ(env.fs().GetSuperblockInfo().GetCheckpointVer(true),
+            LeToCpu(node_block->footer.cp_ver));
+  ASSERT_EQ(node_block->footer.ino, invalid_file->Ino());
   uint32_t mask = 1 << static_cast<uint32_t>(BitShift::kFsyncBitShift);
   ASSERT_NE(mask & node_block->footer.flag, 0U);
 
-  uint32_t dummy_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))] = {0};
-  fs->GetBc().Writeblk(last_dnode_blkaddr, dummy_buf);
-
-  ASSERT_EQ(valid_fsync_vnode->Close(), ZX_OK);
-  valid_fsync_vnode = nullptr;
-  ASSERT_EQ(invalid_fsync_vnode->Close(), ZX_OK);
-  invalid_fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  BlockData dummy_block = {};
+  env.fs().GetBc().Writeblk(last_dnode_blkaddr, dummy_block.data());
+  valid_file.Close();
+  invalid_file.Close();
 
   // 4. SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 5. Remount with roll-forward recovery
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  curr_checkpoint_ver = fs->GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
-  ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);
+  env.Mount();
+  ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver + 1);
 
   // 6. Check fsynced file
-  FileTester::CreateRoot(fs.get(), &root);
-  root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
   // Valid File can be successfully recovered
-  fbl::RefPtr<fs::Vnode> file_fs_vnode;
-  File *fsync_file_ptr;
-  FileTester::Lookup(root_dir.get(), valid_file_name, &file_fs_vnode);
-  valid_fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(std::move(file_fs_vnode));
-  fsync_file_ptr = static_cast<File *>(valid_fsync_vnode.get());
-  ASSERT_EQ(valid_fsync_vnode->GetSize(), data_page_count * kBlockSize);
-
-  for (uint32_t index = 0; index < data_page_count; ++index) {
-    uint32_t write_buf[kBlockSize / (sizeof(uint32_t) / sizeof(uint8_t))];
-    FileTester::ReadFromFile(fsync_file_ptr, write_buf, kBlockSize,
-                             static_cast<size_t>(index) * kBlockSize);
-    ASSERT_EQ(write_buf[0], index);
-  }
+  valid_file = env.OpenFile(env.root(), kValidFileName);
+  ASSERT_TRUE(valid_file);
+  CheckBlocks(*valid_file, data_page_count);
 
   // Currupted invalid file cannot be recovered
-  FileTester::Lookup(root_dir.get(), invalid_file_name, &file_fs_vnode);
-  ASSERT_EQ(file_fs_vnode, nullptr);
-
-  ASSERT_EQ(valid_fsync_vnode->Close(), ZX_OK);
-  valid_fsync_vnode = nullptr;
-  invalid_fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
-
-  // 7. Unmount and check filesystem
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  fbl::RefPtr<fs::Vnode> vnode;
+  ASSERT_EQ(env.root().Lookup(kInvalidFileName, &vnode), ZX_ERR_NOT_FOUND);
 }
 
 TEST(FsyncRecoveryTest, Fdatasync) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file
   const pgoff_t data_page_count = kAddrsPerInode + 1;
-  auto ret = CreateFileAndWritePages(root_dir.get(), "fsync_dnode_file", data_page_count, 0);
-  ASSERT_TRUE(ret.is_ok());
-  auto fsync_vnode = std::move(ret.value());
-  ino_t fsync_file_ino = fsync_vnode->Ino();
+  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_dnode_file");
+  ASSERT_TRUE(file);
+  AppendBlocks(*file, data_page_count);
+  const ino_t ino = file->Ino();
 
-  File *file = static_cast<File *>(fsync_vnode.get());
   size_t out;
   char r_buf[kBlockSize];
-  ASSERT_EQ(FileTester::Read(file, r_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out), ZX_OK);
+  ASSERT_EQ(FileTester::Read(file.get(), r_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out),
+            ZX_OK);
 
   char w_buf[kBlockSize];
   std::memset(w_buf, 0xFF, kBlockSize);
-  ASSERT_EQ(FileTester::Write(file, w_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out), ZX_OK);
+  ASSERT_EQ(FileTester::Write(file.get(), w_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out),
+            ZX_OK);
 
   // 2. Checkpoint
-  fs->SyncFs(true);
+  env.fs().SyncFs(true);
 
   // 3. Write the last block that causes updates on dnode
-  ASSERT_EQ(FileTester::Write(file, r_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out), ZX_OK);
+  ASSERT_EQ(FileTester::Write(file.get(), r_buf, kBlockSize, kAddrsPerInode * kBlockSize, &out),
+            ZX_OK);
 
   // 4. Request fdatasync() to log the dnode
-  ASSERT_EQ(fsync_vnode->SyncFile(true), ZX_OK);
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(file->SyncFile(true), ZX_OK);
+  file.Close();
 
   // 5. SPO and check blocks to be recovered
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  CheckFsyncedFile(fs.get(), fsync_file_ino, 1, 1);
+  env.PowerCut();
+  ASSERT_EQ(env.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
+  env.Mount();
+  CheckFsyncedFile(env.fs(), ino, 1, 1);
 
   // 6. SPO and check the recovery
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  env.PowerCut();
+  ASSERT_EQ(env.mount_options().SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
+  env.Mount();
 }
 
 TEST(FsyncRecoveryTest, DoubleIndirectFsyncRecovery) {
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kSectorCount100MiB);
-
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  // Enable roll-forward recovery
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file and write a block in the double-indirect subtree.
   // The double-indirect subtree (Level 3) starts at block index 2,075,607.
-  zx::result file_fs_vnode = root_dir->Create("fsync_large_file", fs::CreationType::kFile);
-  ASSERT_TRUE(file_fs_vnode.is_ok()) << file_fs_vnode.status_string();
-  fbl::RefPtr<VnodeF2fs> fsync_vnode = fbl::RefPtr<VnodeF2fs>::Downcast(*std::move(file_fs_vnode));
-  File *file = static_cast<File *>(fsync_vnode.get());
+  constexpr std::string_view kFileName = "fsync_large_file";
+  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
 
   // Sync the filesystem to checkpoint the newly created file and parent directory.
   // This ensures that the subsequent SyncFile() executes the fast-path roll-forward recovery
   // rather than falling back to a full checkpoint.
-  fs->SyncFs(true);
+  env.fs().SyncFs(true);
 
   // Write signature data to block 2075607. F2FS supports sparse files, so writing
   // at this offset will allocate the double-indirect path (1 double-indirect,
@@ -1315,69 +714,39 @@ TEST(FsyncRecoveryTest, DoubleIndirectFsyncRecovery) {
   std::vector<uint8_t> w_buf(kBlockSize, 0xAA);
   size_t out;
   const size_t target_offset = 2075607ULL * kBlockSize;
-  ASSERT_EQ(FileTester::Write(file, w_buf.data(), kBlockSize, target_offset, &out), ZX_OK);
+  ASSERT_EQ(FileTester::Write(file.get(), w_buf.data(), kBlockSize, target_offset, &out), ZX_OK);
   ASSERT_EQ(out, kBlockSize);
 
   // 2. Fsync the file to log the node mappings.
-  ASSERT_EQ(fsync_vnode->SyncFile(false), ZX_OK);
-
-  ASSERT_EQ(fsync_vnode->Close(), ZX_OK);
-  fsync_vnode = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  ASSERT_EQ(file->SyncFile(false), ZX_OK);
+  file.Close();
 
   // 3. Trigger Sudden Power Off (SPO) to simulate crash.
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 4. Remount with roll-forward recovery enabled.
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Mount();
 
   // 5. Open the recovered file and verify the signature data at the double-indirect offset.
-  fbl::RefPtr<VnodeF2fs> recovered_root;
-  FileTester::CreateRoot(fs.get(), &recovered_root);
-  fbl::RefPtr<Dir> recovered_root_dir = fbl::RefPtr<Dir>::Downcast(std::move(recovered_root));
-
-  fbl::RefPtr<fs::Vnode> recovered_vn;
-  FileTester::Lookup(recovered_root_dir.get(), "fsync_large_file", &recovered_vn);
-  File *recovered_file = static_cast<File *>(recovered_vn.get());
+  file = env.OpenFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
 
   std::vector<uint8_t> r_buf(kBlockSize, 0);
-  FileTester::ReadFromFile(recovered_file, r_buf.data(), kBlockSize, target_offset);
+  FileTester::ReadFromFile(file.get(), r_buf.data(), kBlockSize, target_offset);
 
   // On the broken codebase, the direct node page was not fsynced due to classification
   // inversion, so the block was never logged and will recover as a sparse hole (all zeroes).
   EXPECT_EQ(std::memcmp(r_buf.data(), w_buf.data(), kBlockSize), 0)
       << "Signature data at double-indirect offset was not recovered!";
-
-  ASSERT_EQ(recovered_vn->Close(), ZX_OK);
-  recovered_vn = nullptr;
-  ASSERT_EQ(recovered_root_dir->Close(), ZX_OK);
-  recovered_root_dir = nullptr;
-
-  // Cleanup
-  FileTester::Unmount(std::move(fs), &bc);
-  EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
 }
 
 TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  MountOptions options;
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
-
-  std::unique_ptr<F2fs> fs;
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  F2fsTestEnv env(RollForwardOptions());
 
   // 1. Create file and write 2 blocks.
-  fbl::RefPtr<fs::Vnode> test_vnode;
-  FileTester::CreateChild(root_dir.get(), S_IFREG, "corrupt_file");
-  FileTester::Lookup(root_dir.get(), "corrupt_file", &test_vnode);
-  fbl::RefPtr<File> file = fbl::RefPtr<File>::Downcast(std::move(test_vnode));
+  constexpr std::string_view kFileName = "corrupt_file";
+  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
 
   char buf0[kBlockSize];
   std::memset(buf0, 0xAA, sizeof(buf0));
@@ -1388,48 +757,79 @@ TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
   ASSERT_EQ(FileTester::Write(file.get(), buf1, sizeof(buf1), kBlockSize, &out), ZX_OK);
 
   // 2. Fsync file to write the warm node page with both data block pointers.
-  block_t fsync_node_blkaddr = fs->GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
+  block_t fsync_node_blkaddr =
+      env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode);
   ASSERT_EQ(file->SyncFile(false), ZX_OK);
-
-  ASSERT_EQ(file->Close(), ZX_OK);
-  file = nullptr;
-  ASSERT_EQ(root_dir->Close(), ZX_OK);
-  root_dir = nullptr;
+  file.Close();
 
   // 3. Trigger SPO
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
   // 4. Corrupt block 0's address pointer with an out-of-bounds block address, leaving block 1
   // valid.
   BlockBuffer block;
-  bc->Readblk(fsync_node_blkaddr, &block);
+  env.device().Readblk(fsync_node_blkaddr, &block);
   Node *corrupt_node = block.get<Node>();
   corrupt_node->i.i_addr[0] = CpuToLe(0xFFFFFFFEu);  // Out of bounds block address
-  bc->Writeblk(fsync_node_blkaddr, &block);
+  env.device().Writeblk(fsync_node_blkaddr, &block);
 
   // 5. Remount with roll-forward recovery enabled. Must not crash or OOB access.
-  ASSERT_EQ(options.SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
+  env.Mount();
 
   // 6. Verify that valid block 1 was recovered successfully despite block 0 being corrupted.
-  fbl::RefPtr<VnodeF2fs> recovered_root;
-  FileTester::CreateRoot(fs.get(), &recovered_root);
-  fbl::RefPtr<Dir> recovered_root_dir = fbl::RefPtr<Dir>::Downcast(std::move(recovered_root));
-  fbl::RefPtr<fs::Vnode> recovered_vn;
-  FileTester::Lookup(recovered_root_dir.get(), "corrupt_file", &recovered_vn);
-  File *recovered_file = static_cast<File *>(recovered_vn.get());
+  file = env.OpenFile(env.root(), kFileName);
+  ASSERT_TRUE(file);
 
   char read_buf[kBlockSize];
-  FileTester::ReadFromFile(recovered_file, read_buf, kBlockSize, kBlockSize);
+  FileTester::ReadFromFile(file.get(), read_buf, kBlockSize, kBlockSize);
   EXPECT_EQ(std::memcmp(read_buf, buf1, kBlockSize), 0);
-
-  ASSERT_EQ(recovered_vn->Close(), ZX_OK);
-  recovered_vn = nullptr;
-  ASSERT_EQ(recovered_root_dir->Close(), ZX_OK);
-  recovered_root_dir = nullptr;
-
-  // 7. Unmount
-  FileTester::Unmount(std::move(fs), &bc);
 }
+
+// The parameter is the number of node blocks in a loop.
+class LoopedNodeChainTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(LoopedNodeChainTest, SkipRecovery) {
+  F2fsTestEnv env(RollForwardOptions());
+
+  // 1. Create files, and fsync each of them to write its node block.
+  std::vector<std::string> names;
+  std::vector<block_t> node_blkaddrs;
+  for (size_t i = 0; i < GetParam(); ++i) {
+    names.push_back("file" + std::to_string(i));
+    OpenVnode<File> file = env.CreateFile(env.root(), names.back());
+    ASSERT_TRUE(file);
+
+    char buf[kBlockSize];
+    std::memset(buf, 0xAA, sizeof(buf));
+    size_t out;
+    ASSERT_EQ(FileTester::Write(file.get(), buf, sizeof(buf), 0, &out), ZX_OK);
+    node_blkaddrs.push_back(
+        env.fs().GetSegmentManager().NextFreeBlkAddr(CursegType::kCursegWarmNode));
+    ASSERT_EQ(file->SyncFile(false), ZX_OK);
+  }
+
+  // 2. Trigger SPO
+  env.PowerCut();
+
+  // 3. Every node block points to the next one. Make the last node block point to the first one.
+  BlockBuffer<Node> node_block;
+  for (size_t i = 0; i + 1 < node_blkaddrs.size(); ++i) {
+    ASSERT_EQ(env.device().Readblk(node_blkaddrs[i], &node_block), ZX_OK);
+    ASSERT_EQ(LeToCpu(node_block->footer.next_blkaddr), node_blkaddrs[i + 1]);
+  }
+  ASSERT_EQ(env.device().Readblk(node_blkaddrs.back(), &node_block), ZX_OK);
+  node_block->footer.next_blkaddr = CpuToLe(node_blkaddrs.front());
+  ASSERT_EQ(env.device().Writeblk(node_blkaddrs.back(), &node_block), ZX_OK);
+
+  // 4. Remount with roll-forward recovery enabled. It finds the loop and recovers no files.
+  env.Mount();
+
+  for (const auto &name : names) {
+    fbl::RefPtr<fs::Vnode> vnode;
+    ASSERT_EQ(env.root().Lookup(name, &vnode), ZX_ERR_NOT_FOUND);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(LoopedNodeChainTest, LoopedNodeChainTest, testing::Values(1, 2));
 }  // namespace
 }  // namespace f2fs

@@ -47,11 +47,12 @@ cc_test_executable("integration_test") {
     "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
     "//sdk/fidl/fuchsia.process.explorer:fuchsia.process.explorer_cpp",
     "//sdk/lib/fdio",
-    "//sdk/lib/sys/component/cpp/testing:cpp_library",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//src/developer/process_explorer:lib",
     "//src/lib/fsl",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
   ]
   testonly = true

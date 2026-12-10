@@ -97,8 +97,9 @@ It is named `review` so that `/review` in a Fuchsia checkout runs it.
 
 Read the commit description(s) and any task context from the conversation, and
 write a short, factual intent summary: the objective and the key logic changes.
-When reviewing code written earlier in the same session, do not include claims
-about correctness or justifications for design choices; they bias the reviewers.
+Do not claim the change is correct, and omit conversation justifications for
+same-session code. Frame commit-message rationale as the author's intent, not a
+verified requirement.
 
 ## Step 3: Filter skip globs and resolve domain skills
 

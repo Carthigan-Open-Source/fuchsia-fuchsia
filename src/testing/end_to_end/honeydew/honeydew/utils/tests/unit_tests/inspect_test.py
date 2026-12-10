@@ -21,7 +21,7 @@ class InspectTests(unittest.TestCase):
 
     def test_show_success(self) -> None:
         """Test case for Inspect.show() success case."""
-        expected_output = [{"path": "a", "contents": {}}]
+        expected_output = [{"path": "a", "contents": {"key": "value"}}]
         self.mock_ffx.run.return_value = json.dumps(expected_output)
 
         # "test_selector" isn't real selector format. We just want to make
@@ -43,7 +43,7 @@ class InspectTests(unittest.TestCase):
 
     def test_show_from_component_success(self) -> None:
         """Test case for Inspect.show_from_component() success case."""
-        expected_output = [{"path": "a", "contents": {}}]
+        expected_output = [{"path": "a", "contents": {"key": "value"}}]
         self.mock_ffx.run.return_value = json.dumps(expected_output)
 
         self.assertEqual(

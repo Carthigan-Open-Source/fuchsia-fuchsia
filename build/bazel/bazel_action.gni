@@ -737,10 +737,10 @@ template("bazel_action") {
         "//build/python/modules/depfile/depfile.py",
 
         # LINT.ThenChange(
-        #   //build/bazel/scripts/bazel_action_impl.py:imports,
-        #   //build/bazel/scripts/bazel_ninja_delayed_actions.py:imports,
-        #   //build/bazel/scripts/BUILD.bazel:bazel_action_impl_imports,
-        #   //build/bazel/scripts/BUILD.bazel:delayed_action_imports,
+        #   //build/bazel/scripts/bazel_action_impl.py:imports |
+        #   //build/bazel/scripts/bazel_ninja_delayed_actions.py:imports |
+        #   //build/bazel/scripts/BUILD.bazel:bazel_action_impl_imports |
+        #   //build/bazel/scripts/BUILD.bazel:delayed_action_imports
         # )
 
         # The shell script used to execute Bazel itself.

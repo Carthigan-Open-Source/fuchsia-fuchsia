@@ -79,5 +79,4 @@ fx_package(
 fx_unittest_package(
     name = "calculator-server-rust-unittests",
     unit_tests = [":bin_test"],
-    visibility = ["//examples/fidl/calculator:__pkg__"],
 )

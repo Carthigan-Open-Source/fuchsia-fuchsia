@@ -7,7 +7,6 @@
 load("@bazel_skylib//rules:copy_file.bzl", "copy_file")
 load("@rules_python//python:defs.bzl", "py_library")
 load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
-load("//build/bazel/rules/cc:instrumentation.bzl", "DISABLE_INSTRUMENTATION_FEATURES")
 
 visibility(["//..."])
 
@@ -126,10 +125,10 @@ def python_c_extension(
         linkopts = [
             "-Wl,-T,$(location //build/config/python:generate_python_api_symbols)",
         ],
+        exclude_toolchain_tags = ["instrumented"],
         linkshared = True,
         target_compatible_with = target_compatible_with,
         testonly = testonly,
-        transitive_features = DISABLE_INSTRUMENTATION_FEATURES,
         visibility = ["//visibility:private"],
         deps = (deps or []) + [
             "@prebuilt_python//:headers",

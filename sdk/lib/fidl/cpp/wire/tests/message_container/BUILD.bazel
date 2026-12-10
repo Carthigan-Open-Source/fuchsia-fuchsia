@@ -95,7 +95,6 @@ fx_package(
 fx_test(
     name = "fidl_cpp_wire_message_container_tests_test",
     package = ":fidl_cpp_wire_message_container_tests",
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -110,14 +109,12 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_status_types_tests",
     unit_tests = [":fidl_cpp_wire_status_types_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 host_test(
     name = "fidl_cpp_wire_status_types_tests_host_test",
     binary = ":fidl_cpp_wire_status_types_tests_bin",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//sdk/lib:__pkg__"],
 )
 
 fx_cc_test_binary(
@@ -137,5 +134,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "fidl_cpp_wire_message_storage_tests",
     unit_tests = [":fidl_cpp_wire_message_storage_tests_bin"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

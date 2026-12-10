@@ -71,9 +71,5 @@ if (is_host) {
       "//third_party/rust_crates:schemars",
       "//third_party/rust_crates:serde",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

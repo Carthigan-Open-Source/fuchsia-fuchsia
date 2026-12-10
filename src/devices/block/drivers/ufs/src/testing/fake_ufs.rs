@@ -400,6 +400,13 @@ pub fn map_vmo(vmo: &zx::Vmo, size: usize) -> MmioRegion<VmoMemory> {
     VmoMapping::map_with_cache_policy(0, size, vmo, policy).unwrap()
 }
 
+/// Maps `size` bytes of a DMA buffer `vmo` using the cache policy already configured on it.
+fn map_dma_vmo(vmo: &zx::Vmo, size: usize) -> MmioRegion<VmoMemory> {
+    let vmo = vmo.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap();
+    let policy = vmo.info().unwrap().cache_policy();
+    VmoMapping::map_with_cache_policy(0, size, vmo, policy).unwrap()
+}
+
 /// Reads a `T` at `base` with 32-bit loads, as the controller would.
 fn load_struct<T: FromBytes + IntoBytes>(region: &MmioRegion<VmoMemory>, base: usize) -> T {
     let mut value = T::new_zeroed();
@@ -426,12 +433,12 @@ impl FakeUtp {
         let list = processor.request_list().lock();
         Self {
             regs: map_vmo(mmio_vmo, mmio_size),
-            utrl: map_vmo(list.io_buffer().vmo(), list.io_buffer().size()),
+            utrl: map_dma_vmo(list.io_buffer().vmo(), list.io_buffer().size()),
             ucds: list
                 .request_slots()
                 .iter()
                 .map(|slot| {
-                    map_vmo(slot.command_descriptor_io.vmo(), slot.command_descriptor_io.size())
+                    map_dma_vmo(slot.command_descriptor_io.vmo(), slot.command_descriptor_io.size())
                 })
                 .collect(),
             on_interrupt,

@@ -48,7 +48,6 @@ host_go_test(
     ],
     embed = [":build"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/testing/host-target-testing:__pkg__"],
     deps = [
         # GN bundles subpackages into //third_party/golibs:github.com/google/go-cmp;
         # Bazel requires the :github.com/google/go-cmp/cmp subpackage target.

@@ -25,7 +25,7 @@ use fxfs::blob_metadata::{
     BlobFormat, BlobMetadata, BlobMetadataLeafHashCollector, FxfsBlobMetadataExt, MerkleLeaves,
 };
 use fxfs::errors::FxfsError;
-use fxfs::object_handle::ObjectHandle;
+use fxfs::object_handle::{ObjectHandle, ReadObjectHandle};
 use fxfs::object_store::allocator::Preallocation;
 use fxfs::object_store::directory::{ReplacedChild, replace_child_with_object};
 use fxfs::object_store::transaction::{LockKey, lock_keys};
@@ -442,50 +442,55 @@ impl DeliveryBlobWriter {
         res
     }
 
-    fn generate_metadata(&mut self, hashes: MerkleLeaves) -> Result<BlobMetadata, Error> {
+    fn generate_metadata(&mut self, hashes: MerkleLeaves) -> Result<(BlobMetadata, u64), Error> {
         if !self.header().is_compressed || self.storage_format == BlobStorageFormat::Uncompressed {
-            return Ok(BlobMetadata { merkle_leaves: hashes, format: BlobFormat::Uncompressed });
+            let uncompressed_size = self.stage.handle().get_size();
+            return Ok((
+                BlobMetadata { merkle_leaves: hashes, format: BlobFormat::Uncompressed },
+                uncompressed_size,
+            ));
         }
         let decompressor = self.decompressor.as_ref().unwrap();
         if decompressor.seek_table().is_empty() {
-            return Ok(BlobMetadata::empty());
+            return Ok((BlobMetadata::empty(), 0));
         }
-        let format = match self.storage_format {
+        let (format, uncompressed_size) = match self.storage_format {
             BlobStorageFormat::Uncompressed => unreachable!(),
             BlobStorageFormat::Zstd => {
                 let recompressor = self.recompressor.take().unwrap();
-                BlobFormat::ChunkedZstd {
-                    uncompressed_size: recompressor.uncompressed_size,
-                    chunk_size: ChunkedArchiveOptions::V3_CHUNK_SIZE as u64,
-                    compressed_offsets: recompressor.compressed_offsets,
-                }
+                (
+                    BlobFormat::ChunkedZstd {
+                        chunk_size: ChunkedArchiveOptions::V3_CHUNK_SIZE as u64,
+                        compressed_offsets: recompressor.compressed_offsets,
+                    },
+                    recompressor.uncompressed_size,
+                )
             }
             BlobStorageFormat::Lz4 => {
                 let recompressor = self.recompressor.take().unwrap();
-                BlobFormat::ChunkedLz4WithRawChunks {
-                    uncompressed_size: recompressor.uncompressed_size,
-                    chunk_size: ChunkedArchiveOptions::V3_CHUNK_SIZE as u64,
-                    compressed_offsets: recompressor.compressed_offsets,
-                }
+                (
+                    BlobFormat::ChunkedLz4WithRawChunks {
+                        chunk_size: ChunkedArchiveOptions::V3_CHUNK_SIZE as u64,
+                        compressed_offsets: recompressor.compressed_offsets,
+                    },
+                    recompressor.uncompressed_size,
+                )
             }
             BlobStorageFormat::DeliveryBlob => {
                 let ParsedSeekTable { uncompressed_size, chunk_size, compressed_offsets } =
                     self.parsed_seek_table.take().unwrap();
-                match decompressor.algorithm() {
-                    CompressionAlgorithm::Zstd => BlobFormat::ChunkedZstd {
-                        uncompressed_size,
-                        chunk_size,
-                        compressed_offsets,
-                    },
-                    CompressionAlgorithm::Lz4 => BlobFormat::ChunkedLz4WithRawChunks {
-                        uncompressed_size,
-                        chunk_size,
-                        compressed_offsets,
-                    },
-                }
+                let format = match decompressor.algorithm() {
+                    CompressionAlgorithm::Zstd => {
+                        BlobFormat::ChunkedZstd { chunk_size, compressed_offsets }
+                    }
+                    CompressionAlgorithm::Lz4 => {
+                        BlobFormat::ChunkedLz4WithRawChunks { chunk_size, compressed_offsets }
+                    }
+                };
+                (format, uncompressed_size)
             }
         };
-        Ok(BlobMetadata { merkle_leaves: hashes, format })
+        Ok((BlobMetadata { merkle_leaves: hashes, format }, uncompressed_size))
     }
 
     async fn complete(&mut self) -> Result<(), Error> {
@@ -534,12 +539,12 @@ impl DeliveryBlobWriter {
         self.write_buffer = Vec::new();
 
         // Write metadata to disk.
-        let metadata =
+        let (metadata, uncompressed_size) =
             self.generate_metadata(hashes).context("Failed to generate metadata for blob.")?;
         self.decompressor = None;
         self.recompressor = None;
         metadata
-            .write_to(self.stage.handle())
+            .write_to(self.stage.handle(), uncompressed_size)
             .trace(trace_future_args!("BlobWriter::write_metadata"))
             .await
             .context("Failed to write blob metadata")?;
@@ -1868,7 +1873,7 @@ mod tests {
                 BlobMetadata::read_from(&blob_object).await.expect("Failed to read blob metadata");
             match &mut metadata.format {
                 BlobFormat::Uncompressed => panic!("The blob should be compressed"),
-                BlobFormat::ChunkedZstd { chunk_size, compressed_offsets, .. } => {
+                BlobFormat::ChunkedZstd { chunk_size, compressed_offsets } => {
                     assert!(compressed_offsets.len() > 1);
                     *chunk_size = BLOB_SIZE as u64;
                     compressed_offsets.truncate(1);
@@ -1877,7 +1882,10 @@ mod tests {
                     panic!("Expected Zstd")
                 }
             }
-            metadata.write_to(&blob_object).await.expect("Failed to write blob metadata");
+            metadata
+                .write_to(&blob_object, BLOB_SIZE as u64)
+                .await
+                .expect("Failed to write blob metadata");
         };
         // A VMO from the original blob must be held to get `overwrite_me` to be called.
         let old_blob_vmo = fixture.get_blob_vmo(hash).await;

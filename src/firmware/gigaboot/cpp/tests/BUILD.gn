@@ -28,6 +28,7 @@ test("gigaboot_unittests") {
     "//sdk/lib/fit",
     "//src/firmware/gigaboot/lib:shared",
     "//src/firmware/lib/abr:in_tree",
+    "//src/firmware/lib/efi/testing",
     "//src/firmware/lib/fastboot/test:utils",
     "//src/firmware/lib/zircon_boot:in_tree",
     "//src/firmware/lib/zircon_boot/test:mock_zircon_boot_lib",
@@ -35,7 +36,6 @@ test("gigaboot_unittests") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/zbitl",
     "//zircon/kernel/lib/efi",
-    "//zircon/kernel/lib/efi/testing",
     "//zircon/system/ulib/fbl",
     "//zircon/third_party/ulib/cksum",
   ]

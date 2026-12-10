@@ -36,5 +36,4 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_version_test",
     crate = ":ffx_version",
-    visibility = ["//src/developer/ffx:__pkg__"],
 )

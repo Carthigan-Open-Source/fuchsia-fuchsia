@@ -33,6 +33,7 @@ fuchsia_cc_driver("ddk-fallback-test-driver-module") {
     "//src/lib/ddk",
     "//src/lib/ddktl",
     "//src/lib/files",
+    "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/sync",
   ]
 }

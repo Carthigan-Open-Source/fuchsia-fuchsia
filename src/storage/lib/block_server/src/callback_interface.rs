@@ -869,8 +869,15 @@ impl<I: Interface + ?Sized> Drop for MapperSession<I> {
     }
 }
 
+/// Wraps a [`BlockService`] to tie a mapper session's lifetime in `SessionManager::open_sessions`
+/// to both in-flight reads and detached worker threads (`PagerThread` / `MapperVmoThread`,
+/// including child sessions), which retain `Arc<Files>` -> `Arc<GuardedMapperService>` until they
+/// exit. Because `SessionManager::terminate()` blocks until `open_sessions` is empty, it waits
+/// for all detached threads and callbacks to finish without needing a separate drop signal.
 struct GuardedMapperService<I: Interface + ?Sized> {
     inner: Arc<dyn BlockService>,
+    // Must remain the last field so `inner` drops before `MapperSession::drop` removes the
+    // session and wakes `SessionManager::terminate()`.
     session: Arc<MapperSession<I>>,
 }
 
@@ -916,7 +923,7 @@ struct MapperSessionFuture<I: Interface + ?Sized> {
 
 impl<I: Interface + ?Sized> Drop for MapperSessionFuture<I> {
     fn drop(&mut self) {
-        // Runs before `fut` drops and joins `PagerThread` / `MapperVmoThread`, so any
+        // Runs before `fut` drops and signals `PagerThread` / `MapperVmoThread` to stop, so any
         // remaining queued requests fail fast with `CANCELED` even if dropped before poll.
         self.session.terminated.store(true, Ordering::Release);
     }

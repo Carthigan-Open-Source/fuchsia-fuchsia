@@ -96,7 +96,7 @@ func TestSplitOutMultipliers(t *testing.T) {
 			Tests:       tests,
 			Env:         populateEnvDefaults(env, "x64", false),
 			ExpectsSSH:  true,
-			TimeoutSecs: int(computeShardTimeout(subshard{time.Duration(timeoutSecs) * time.Second, tests, getTargetStartupDuration(env)}).Seconds()),
+			TimeoutSecs: int(computeShardTimeout(subshard{duration: time.Duration(timeoutSecs) * time.Second, tests: tests, targetStartupDuration: getTargetStartupDuration(env)}).Seconds()),
 			HostCPU:     GetHostCPU(env, false),
 			EnvName:     makeEnvName(env.Dimensions.DeviceType(), env.Dimensions.OS(), "x64"),
 		}
@@ -113,7 +113,7 @@ func TestSplitOutMultipliers(t *testing.T) {
 		shard.Tests[0].Runs = 1
 		shard.Tests[0].RunAlgorithm = StopOnFailure
 		shard.Name = fmt.Sprintf("%s-(%d)", shard.Name, shardIndex)
-		shard.TimeoutSecs = int(computeShardTimeout(subshard{time.Duration(timeoutSecs) * time.Second, shard.Tests, getTargetStartupDuration(env)}).Seconds())
+		shard.TimeoutSecs = int(computeShardTimeout(subshard{duration: time.Duration(timeoutSecs) * time.Second, tests: shard.Tests, targetStartupDuration: getTargetStartupDuration(env)}).Seconds())
 		return shard
 	}
 
@@ -1347,17 +1347,17 @@ func TestWithTargetDuration(t *testing.T) {
 	}
 
 	t.Run("does nothing if test count and duration are 0", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, 0, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, 0, 0, 0, 0, defaultDurations, 0, 0)
 		assertEqual(t, defaultInput, actual)
 	})
 
 	t.Run("does nothing if test count and duration are < 0", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, -5, -7, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, -5, -7, 0, 0, defaultDurations, 0, 0)
 		assertEqual(t, defaultInput, actual)
 	})
 
 	t.Run("returns one shard if target test count is greater than test count", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, 0, 20, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, 0, 20, 0, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(2), test(3), test(4), test(5), test(6)},
 		}
@@ -1369,14 +1369,14 @@ func TestWithTargetDuration(t *testing.T) {
 			{test(1), test(2), test(3), test(4), test(5), test(6)},
 		}
 		targetDuration := time.Duration(len(expectedTests[0]) + 1)
-		actual, _ := WithTargetDuration(defaultInput, targetDuration, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, targetDuration, 0, 0, 0, defaultDurations, 0, 0)
 		assertShardsContainTests(t, actual, expectedTests)
 	})
 
 	t.Run("obeys max-shards-per-env", func(t *testing.T) {
 		input := []*Shard{shard(env1, "fuchsia", 1, 2, 3)}
 		maxShardsPerEnvironment := 1
-		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations)
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(2), test(3)},
 		}
@@ -1384,7 +1384,7 @@ func TestWithTargetDuration(t *testing.T) {
 	})
 
 	t.Run("evenly distributes equal-duration tests", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, 4, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 0, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(3), test(5)},
 			{test(2), test(4), test(6)},
@@ -1393,7 +1393,7 @@ func TestWithTargetDuration(t *testing.T) {
 	})
 
 	t.Run("prioritizes max-shard-size over target duration", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 0, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(6)},
 			{test(2), test(4)},
@@ -1403,7 +1403,7 @@ func TestWithTargetDuration(t *testing.T) {
 	})
 
 	t.Run("prioritizes max-shards-per-env over max-shard-size", func(t *testing.T) {
-		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 2, defaultDurations)
+		actual, _ := WithTargetDuration(defaultInput, 4, 0, 2, 2, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(3), test(5)},
 			{test(2), test(4), test(6)},
@@ -1416,7 +1416,7 @@ func TestWithTargetDuration(t *testing.T) {
 			"*":     {MedianDuration: 1},
 			test(1): {MedianDuration: 10},
 		}
-		actual, _ := WithTargetDuration(defaultInput, 5, 0, 2, 0, durations)
+		actual, _ := WithTargetDuration(defaultInput, 5, 0, 2, 0, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1)},
 			{test(2), test(3), test(4), test(5), test(6)},
@@ -1435,7 +1435,7 @@ func TestWithTargetDuration(t *testing.T) {
 		// splitting the other tests into shards of duration < 10, so they
 		// should all go in the same shard, even if its duration is greater than
 		// the given target.
-		actual, _ := WithTargetDuration(defaultInput, 2, 0, 0, 0, durations)
+		actual, _ := WithTargetDuration(defaultInput, 2, 0, 0, 0, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1)},
 			{test(2), test(3), test(4), test(5), test(6)},
@@ -1452,7 +1452,7 @@ func TestWithTargetDuration(t *testing.T) {
 			test(4): {MedianDuration: 2},
 			test(5): {MedianDuration: 5},
 		}
-		actual, _ := WithTargetDuration(input, 7, 0, 0, 0, durations)
+		actual, _ := WithTargetDuration(input, 7, 0, 0, 0, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(5)},          // total duration: 1 + 5 = 6
 			{test(2), test(3), test(4)}, // total duration: 2 + 2 + 2 = 6
@@ -1465,7 +1465,7 @@ func TestWithTargetDuration(t *testing.T) {
 			shard(env1, "fuchsia", 1),
 			shard(env2, "fuchsia", 2, 3, 4, 5, 6, 7),
 		}
-		actual, _ := WithTargetDuration(input, 4, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(input, 4, 0, 0, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1)},
 			{test(2), test(4), test(6)},
@@ -1481,7 +1481,7 @@ func TestWithTargetDuration(t *testing.T) {
 		durations := TestDurationsMap{
 			"*": {MedianDuration: 0},
 		}
-		actual, _ := WithTargetDuration(input, 4, 0, 0, 2, durations)
+		actual, _ := WithTargetDuration(input, 4, 0, 0, 2, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(3), test(5)},
 			{test(2), test(4), test(6)},
@@ -1495,7 +1495,7 @@ func TestWithTargetDuration(t *testing.T) {
 		durations := TestDurationsMap{
 			"*": {MedianDuration: 0},
 		}
-		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, durations)
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1)}, {test(2)}, {test(3)},
 		}
@@ -1512,7 +1512,7 @@ func TestWithTargetDuration(t *testing.T) {
 			shard(env1, "fuchsia", 1, 2),
 			shard(env2, "fuchsia", env2Tests...),
 		}
-		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations)
+		actual, _ := WithTargetDuration(input, 1, 0, 0, maxShardsPerEnvironment, defaultDurations, 0, 0)
 		// The subshards created for env2 must each have two tests and take
 		// twice the target duration, since there are 2 *
 		// maxShardsPerEnvironment tests that each take 1ns (which is the target
@@ -1541,7 +1541,7 @@ func TestWithTargetDuration(t *testing.T) {
 		input := []*Shard{
 			shard(env1, "fuchsia", 3, 2, 1, 4, 0),
 		}
-		actual, _ := WithTargetDuration(input, 1, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(input, 1, 0, 0, 0, defaultDurations, 0, 0)
 		if len(actual) != len(input[0].Tests) {
 			t.Fatalf("expected %d shards but got %d", len(actual), len(input[0].Tests))
 		}
@@ -1563,7 +1563,7 @@ func TestWithTargetDuration(t *testing.T) {
 				RunAlgorithm: KeepGoing,
 			}},
 		}}
-		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(1)},
 			{test(1), test(1)},
@@ -1601,7 +1601,7 @@ func TestWithTargetDuration(t *testing.T) {
 				},
 			},
 		}
-		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations)
+		actual, _ := WithTargetDuration(input, 2, 0, 0, 0, defaultDurations, 0, 0)
 		expectedTests := [][]string{
 			{test(1), test(2)},
 			{test(1), test(1)},
@@ -1623,7 +1623,7 @@ func TestWithTargetDuration(t *testing.T) {
 			"*":     {MedianDuration: 1 * time.Minute},
 			test(1): {MedianDuration: 5 * time.Minute},
 		}
-		actual, _ := WithTargetDuration(defaultInput, 5, 0, 0, 0, durations)
+		actual, _ := WithTargetDuration(defaultInput, 5, 0, 0, 0, durations, 0, 0)
 		expectedTests := [][]string{
 			{test(1)},
 			{test(2), test(3), test(4), test(5), test(6)},
@@ -1907,6 +1907,85 @@ func TestRandomizeTestOrder(t *testing.T) {
 		RandomizeTestOrder([]*Shard{s1, s2}, 11111)
 		if reflect.DeepEqual(s1.Tests, s2.Tests) {
 			t.Fatalf("different shards got identical orders: %v", s1.Tests)
+		}
+	})
+}
+
+func TestWithTargetDuration_RandomShardPartitioning(t *testing.T) {
+	env1 := build.Environment{
+		Dimensions: build.DimensionSet{"device_type": "env1"},
+		Tags:       []string{"env1"},
+	}
+	makeInput := func(shardName string) (*Shard, TestDurationsMap) {
+		durations := TestDurationsMap{}
+		var tests []Test
+		durationsList := []int{30, 28, 26, 24, 22, 20, 18, 16}
+		for i, d := range durationsList {
+			name := fmt.Sprintf("test%02d", i)
+			tests = append(tests, Test{Test: build.Test{Name: name}})
+			durations[name] = build.TestDuration{MedianDuration: time.Duration(d) * time.Second}
+		}
+		return &Shard{Name: shardName, Tests: tests, Env: env1}, durations
+	}
+
+	getShardTestNames := func(shards []*Shard) [][]string {
+		var res [][]string
+		for _, s := range shards {
+			var names []string
+			for _, test := range s.Tests {
+				names = append(names, test.Name)
+			}
+			sort.Strings(names)
+			res = append(res, names)
+		}
+		return res
+	}
+
+	t.Run("same seed produces deterministic shard partitioning", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 12345, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 12345, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if diff := cmp.Diff(names1, names2); diff != "" {
+			t.Fatalf("unexpected diff with same seed:\n%s", diff)
+		}
+	})
+
+	t.Run("different seeds produce different shard partitions", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 11111, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 99999, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if reflect.DeepEqual(names1, names2) {
+			t.Fatalf("different seeds produced identical partitionings: %v", names1)
+		}
+	})
+
+	t.Run("seed 0 produces unrandomized result", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard1")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 0, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 0, 0)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if diff := cmp.Diff(names1, names2); diff != "" {
+			t.Fatalf("seed 0 produced different result from jitter 0:\n%s", diff)
+		}
+	})
+
+	t.Run("different shard names get different partitions with same seed", func(t *testing.T) {
+		s1, d1 := makeInput("shard1")
+		s2, d2 := makeInput("shard2")
+		actual1, _ := WithTargetDuration([]*Shard{s1}, 60*time.Second, 0, 0, 0, d1, 12345, 20)
+		actual2, _ := WithTargetDuration([]*Shard{s2}, 60*time.Second, 0, 0, 0, d2, 12345, 20)
+		names1 := getShardTestNames(actual1)
+		names2 := getShardTestNames(actual2)
+		if reflect.DeepEqual(names1, names2) {
+			t.Fatalf("different shard names produced identical partitionings: %v", names1)
 		}
 	})
 }

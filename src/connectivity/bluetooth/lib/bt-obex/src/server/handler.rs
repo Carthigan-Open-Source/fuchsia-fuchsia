@@ -21,6 +21,7 @@ pub type ObexResult<T> = Result<T, ObexOperationError>;
 
 /// An interface that implements the OBEX Server role.
 /// This interface roughly corresponds to the operations defined in OBEX v1.5.
+/// `ObexServer` only invokes non-`connect` methods after a `CONNECT` operation has been accepted.
 #[async_trait]
 pub trait ObexServerHandler {
     /// A request to initiate the CONNECT operation.
@@ -97,6 +98,7 @@ pub(crate) mod test_utils {
         get_response: Option<Result<(Vec<u8>, HeaderSet), ObexOperationError>>,
         put_response: Option<Result<(), ObexOperationError>>,
         received_put_data: Option<(Vec<u8>, HeaderSet)>,
+        request_count: usize,
     }
 
     #[derive(Clone)]
@@ -124,14 +126,19 @@ pub(crate) mod test_utils {
         pub fn put_data(&self) -> (Vec<u8>, HeaderSet) {
             (*self.inner.lock()).received_put_data.take().expect("expect data")
         }
+
+        pub fn request_count(&self) -> usize {
+            self.inner.lock().request_count
+        }
     }
 
     #[async_trait]
     impl ObexServerHandler for TestApplicationProfile {
         async fn connect(&mut self, _headers: HeaderSet) -> ObexResult<HeaderSet> {
             // Defaults to rejecting with `MethodNotAllowed`.
-            self.inner
-                .lock()
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            inner
                 .generic_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::MethodNotAllowed, HeaderSet::new())))
@@ -140,7 +147,9 @@ pub(crate) mod test_utils {
         async fn disconnect(&mut self, _headers: HeaderSet) -> HeaderSet {
             // Disconnect cannot be rejected so just take the response headers if they exist or
             // default to returning an empty HeaderSet.
-            match self.inner.lock().generic_response.take() {
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            match inner.generic_response.take() {
                 Some(Ok(headers)) => headers,
                 _ => HeaderSet::new(),
             }
@@ -153,24 +162,27 @@ pub(crate) mod test_utils {
             _create: bool,
         ) -> ObexResult<HeaderSet> {
             // Defaults to rejecting with `Forbidden`.
-            self.inner
-                .lock()
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            inner
                 .generic_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::Forbidden, HeaderSet::new())))
         }
 
         async fn get_info(&mut self, _headers: HeaderSet) -> ObexResult<HeaderSet> {
-            self.inner
-                .lock()
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            inner
                 .generic_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::NotFound, HeaderSet::new())))
         }
 
         async fn get_data(&mut self, _headers: HeaderSet) -> ObexResult<(Vec<u8>, HeaderSet)> {
-            self.inner
-                .lock()
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            inner
                 .get_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::NotImplemented, HeaderSet::new())))
@@ -178,6 +190,7 @@ pub(crate) mod test_utils {
 
         async fn put(&mut self, data: Vec<u8>, headers: HeaderSet) -> ObexResult<()> {
             let mut inner = self.inner.lock();
+            inner.request_count += 1;
             inner.received_put_data = Some((data, headers));
             inner
                 .put_response
@@ -186,8 +199,9 @@ pub(crate) mod test_utils {
         }
 
         async fn delete(&mut self, _headers: HeaderSet) -> ObexResult<()> {
-            self.inner
-                .lock()
+            let mut inner = self.inner.lock();
+            inner.request_count += 1;
+            inner
                 .put_response
                 .take()
                 .unwrap_or_else(|| Err((ResponseCode::NotImplemented, HeaderSet::new())))

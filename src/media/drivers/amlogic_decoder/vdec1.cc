@@ -5,10 +5,13 @@
 #include "vdec1.h"
 
 #include <lib/ddk/io-buffer.h>
+#include <lib/fit/defer.h>
 #include <lib/memory_barriers/memory_barriers.h>
 #include <lib/trace/event.h>
 
 #include <algorithm>
+
+#include <soc/aml-common/aml-registers.h>
 
 #include "device_type.h"
 #include "macros.h"
@@ -31,9 +34,9 @@ uint32_t Vdec1::vdec_sleep_bits() {
     case DeviceType::kGXM:
     case DeviceType::kG12A:
     case DeviceType::kG12B:
-      return 0xc;
+      return aml_registers::VDEC_AO_RTI_VDEC1_SLEEP_G12_MASK;
     case DeviceType::kSM1:
-      return 0x2;
+      return aml_registers::VDEC_AO_RTI_VDEC1_SM1_MASK;
   }
 }
 
@@ -42,9 +45,9 @@ uint32_t Vdec1::vdec_iso_bits() {
     case DeviceType::kGXM:
     case DeviceType::kG12A:
     case DeviceType::kG12B:
-      return 0xc0;
+      return aml_registers::VDEC_AO_RTI_VDEC1_ISO_G12_MASK;
     case DeviceType::kSM1:
-      return 0x2;
+      return aml_registers::VDEC_AO_RTI_VDEC1_SM1_MASK;
   }
 }
 
@@ -128,12 +131,21 @@ zx_status_t Vdec1::PowerOn() {
     DECODE_ERROR("Failed to ungate clocks: %s", zx_status_get_string(status));
     return status;
   }
+  auto gate_clocks = fit::defer([this] { owner_->GateClocks(); });
 
-  {
-    auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() & ~vdec_sleep_bits());
-    temp.WriteTo(mmio()->aobus);
+  if (zx::result ao_status =
+          UpdateAoRegisterBits<AoRtiGenPwrSleep0>(*mmio()->aobus, vdec_sleep_bits(), /*set=*/false);
+      ao_status.is_error()) {
+    DECODE_ERROR("Failed to clear VDEC power sleep: %s", ao_status.status_string());
+    return ao_status.status_value();
   }
+  auto restore_sleep = fit::defer([this] {
+    if (zx::result ao_status = UpdateAoRegisterBits<AoRtiGenPwrSleep0>(
+            *mmio()->aobus, vdec_sleep_bits(), /*set=*/true);
+        ao_status.is_error()) {
+      DECODE_ERROR("Failed to restore VDEC power sleep: %s", ao_status.status_string());
+    }
+  });
   zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
 
   DosSwReset0::Get().FromValue(0xfffffffc).WriteTo(mmio()->dosbus);
@@ -144,15 +156,20 @@ zx_status_t Vdec1::PowerOn() {
   status = owner_->ToggleClock(ClockType::kGclkVdec, true);
   if (status != ZX_OK) {
     DECODE_ERROR("Failed to toggle clock: %s", zx_status_get_string(status));
-    owner_->GateClocks();
     return status;
   }
-  DosMemPdVdec::Get().FromValue(0).WriteTo(mmio()->dosbus);
+  auto disable_vdec_clock =
+      fit::defer([this] { owner_->ToggleClock(ClockType::kGclkVdec, false); });
 
-  {
-    auto temp = AoRtiGenPwrIso0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() & ~vdec_iso_bits());
-    temp.WriteTo(mmio()->aobus);
+  DosMemPdVdec::Get().FromValue(0).WriteTo(mmio()->dosbus);
+  auto power_down_mem_pd =
+      fit::defer([this] { DosMemPdVdec::Get().FromValue(~0u).WriteTo(mmio()->dosbus); });
+
+  if (zx::result ao_status =
+          UpdateAoRegisterBits<AoRtiGenPwrIso0>(*mmio()->aobus, vdec_iso_bits(), /*set=*/false);
+      ao_status.is_error()) {
+    DECODE_ERROR("Failed to clear VDEC power isolation: %s", ao_status.status_string());
+    return ao_status.status_value();
   }
   DosVdecMcrccStallCtrl::Get().FromValue(0).WriteTo(mmio()->dosbus);
   if (IsDeviceAtLeast(owner_->device_type(), DeviceType::kG12A)) {
@@ -170,6 +187,10 @@ zx_status_t Vdec1::PowerOn() {
   DosSwReset0::Get().FromValue(0).WriteTo(mmio()->dosbus);
 
   powered_on_ = true;
+  power_down_mem_pd.cancel();
+  disable_vdec_clock.cancel();
+  restore_sleep.cancel();
+  gate_clocks.cancel();
 
   return ZX_OK;
 }
@@ -183,10 +204,10 @@ zx_status_t Vdec1::PowerOff() {
     DmcReqCtrl::Get().ReadFrom(mmio()->dmc).set_vdec(false).WriteTo(mmio()->dmc);
   }
   zx_nanosleep(zx_deadline_after(ZX_USEC(10)));
-  {
-    auto temp = AoRtiGenPwrIso0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() | vdec_iso_bits());
-    temp.WriteTo(mmio()->aobus);
+  zx::result<> iso_status =
+      UpdateAoRegisterBits<AoRtiGenPwrIso0>(*mmio()->aobus, vdec_iso_bits(), /*set=*/true);
+  if (iso_status.is_error()) {
+    DECODE_ERROR("Failed to set VDEC power isolation: %s", iso_status.status_string());
   }
   DosMemPdVdec::Get().FromValue(~0u).WriteTo(mmio()->dosbus);
 
@@ -195,10 +216,10 @@ zx_status_t Vdec1::PowerOff() {
     DECODE_ERROR("Failed to toggle clock: %s", zx_status_get_string(status));
   }
 
-  {
-    auto temp = AoRtiGenPwrSleep0::Get().ReadFrom(mmio()->aobus);
-    temp.set_reg_value(temp.reg_value() | vdec_sleep_bits());
-    temp.WriteTo(mmio()->aobus);
+  zx::result<> sleep_status =
+      UpdateAoRegisterBits<AoRtiGenPwrSleep0>(*mmio()->aobus, vdec_sleep_bits(), /*set=*/true);
+  if (sleep_status.is_error()) {
+    DECODE_ERROR("Failed to set VDEC power sleep: %s", sleep_status.status_string());
   }
 
   zx_status_t gate_status = owner_->GateClocks();
@@ -206,7 +227,16 @@ zx_status_t Vdec1::PowerOff() {
     DECODE_ERROR("Failed to gate clocks: %s", zx_status_get_string(gate_status));
   }
 
-  return (status != ZX_OK) ? status : gate_status;
+  if (iso_status.is_error()) {
+    return iso_status.status_value();
+  }
+  if (status != ZX_OK) {
+    return status;
+  }
+  if (sleep_status.is_error()) {
+    return sleep_status.status_value();
+  }
+  return gate_status;
 }
 
 void Vdec1::StartDecoding() {

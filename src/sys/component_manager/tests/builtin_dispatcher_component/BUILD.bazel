@@ -53,5 +53,4 @@ fx_package(
 fx_test(
     name = "builtin_dispatcher_component_test",
     package = ":builtin_dispatcher_component_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

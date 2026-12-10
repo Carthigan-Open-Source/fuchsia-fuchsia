@@ -5,9 +5,19 @@
 """A macro for defining a Rust cdylib shared library."""
 
 load(
+    "@fuchsia_rules_common//:transition_utils.bzl",
+    "EXCLUDE_TOOLCHAIN_TAGS_ATTRS",
+    "TRANSITIVE_FEATURES_ATTRS",
+    "resolve_exclude_toolchain_tags",
+)
+load(
     "@fuchsia_rules_common//build_flags:rust.bzl",
     "BUILD_FLAGS_RUST_MACRO_ATTRS",
     "wrap_rust_macro_args_with_build_flags",
+)
+load(
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "TransitionedBinaryInfo",
 )
 load("@rules_cc//cc/common:cc_common.bzl", "cc_common")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
@@ -20,6 +30,11 @@ load(
     "with_fuchsia_rust_tags",
     "with_fuchsia_rustc_flags",
 )
+load(
+    "//build/bazel/rules/rust:transition.bzl",
+    "add_manual_tag",
+    "wrap_rust_target_with_transition",
+)
 
 visibility(["//..."])
 
@@ -28,9 +43,9 @@ def _cdylib_with_hdrs_impl(ctx):
     providers = [
         cdylib[DefaultInfo],
         # Pass only `headers`'s `compilation_context` via `direct_cc_infos` so
-        # its public headers are re-exported as direct headers on the merged
-        # `CcInfo` without leaking its `linking_context`, and pass `cdylib`
-        # via `cc_infos` to merge its filtered linking context.
+        # its public headers are re-exported as direct headers without mixing
+        # outer-configuration `public_deps` `linking_context` with `cdylib`'s
+        # post-transition `linking_context`.
         cc_common.merge_cc_infos(
             direct_cc_infos = [
                 CcInfo(
@@ -48,6 +63,8 @@ def _cdylib_with_hdrs_impl(ctx):
     ]
     if OutputGroupInfo in cdylib:
         providers.append(cdylib[OutputGroupInfo])
+    if TransitionedBinaryInfo in cdylib:
+        providers.append(cdylib[TransitionedBinaryInfo])
     return providers
 
 _cdylib_with_hdrs = rule(
@@ -72,7 +89,11 @@ _cdylib_with_hdrs = rule(
             default = [],
         ),
     },
-    provides = [CcInfo, rust_common.test_crate_info, rust_common.dep_info],
+    provides = [
+        CcInfo,
+        rust_common.test_crate_info,
+        rust_common.dep_info,
+    ],
 )
 
 def _rustc_cdylib_impl(
@@ -81,6 +102,9 @@ def _rustc_cdylib_impl(
         disable_clippy,
         rustc_flags,
         build_flags,
+        disable_instrumentation,
+        exclude_toolchain_tags,
+        transitive_features,
         output_name,
         public_deps,
         hdrs,
@@ -121,34 +145,67 @@ def _rustc_cdylib_impl(
     kwargs["tags"] = with_fuchsia_rust_tags(kwargs.get("tags"), disable_clippy)
     kwargs["rustc_flags"] = with_fuchsia_rustc_flags(rustc_flags)
 
+    resolved_exclude_tags = resolve_exclude_toolchain_tags(
+        exclude_toolchain_tags = exclude_toolchain_tags,
+        disable_instrumentation = disable_instrumentation,
+    )
+    transitive_features = transitive_features or []
+
     rust_target_name = (name + "_rustc") if hdrs else name
+    rust_target_visibility = ["//visibility:private"] if hdrs else visibility
+    is_transitioned = bool(transitive_features or resolved_exclude_tags)
+
+    if is_transitioned:
+        kwargs["crate_name"] = kwargs.get("crate_name") or name.replace("-", "_")
+        outer_tags = kwargs.get("tags")
+        inner_name = rust_target_name + ".actual"
+        library_raw_kwargs = kwargs | {"tags": add_manual_tag(outer_tags)}
+        actual_name = inner_name
+        actual_visibility = ["//visibility:private"]
+    else:
+        outer_tags = None
+        library_raw_kwargs = kwargs
+        actual_name = rust_target_name
+        actual_visibility = rust_target_visibility
 
     library_kwargs = wrap_rust_macro_args_with_build_flags(
-        kwargs = kwargs,
-        name = rust_target_name,
+        kwargs = library_raw_kwargs,
+        name = actual_name,
         rust_rule_name = "rust_shared_library",
         build_flags = build_flags,
         target_type = "rust_shared_library",
         fast_path_link_dep = Label("//build/bazel/rules/rust:default_rust_shared_library_link_deps"),
     )
 
-    if hdrs:
+    if hdrs or is_transitioned:
         # Preserve `CARGO_PKG_NAME` as the public target `name` rather than
-        # `<name>_rustc`, while still allowing callers to override it.
+        # `<name>_rustc` / `<name>.actual`, while still allowing callers to override it.
         existing_rustc_env = library_kwargs.get("rustc_env")
         library_kwargs["rustc_env"] = (
             {"CARGO_PKG_NAME": name} if existing_rustc_env == None else {"CARGO_PKG_NAME": name} | existing_rustc_env
         )
 
     rust_shared_library(
-        name = rust_target_name,
+        name = actual_name,
         lint_config = lint_config,
-        visibility = ["//visibility:private"] if hdrs else visibility,
+        visibility = actual_visibility,
         **(library_kwargs | {
             "exec_properties": with_fuchsia_rust_link_exec_properties(library_kwargs.get("exec_properties")),
             "link_deps": with_fuchsia_rust_stdlib_link_deps(library_kwargs.get("link_deps")),
         })
     )
+
+    if is_transitioned:
+        wrap_rust_target_with_transition(
+            kind = "cdylib",
+            name = rust_target_name,
+            actual = ":" + actual_name,
+            feature_names = transitive_features,
+            exclude_toolchain_tags = resolved_exclude_tags,
+            kwargs = kwargs,
+            tags = outer_tags,
+            visibility = rust_target_visibility,
+        )
 
     if hdrs:
         headers_target_name = name + "_cdylib_headers"
@@ -227,5 +284,5 @@ Defaults to `crate_name` if specified, or `name` otherwise.""",
             default = "",
             configurable = False,
         ),
-    } | BUILD_FLAGS_RUST_MACRO_ATTRS,
+    } | BUILD_FLAGS_RUST_MACRO_ATTRS | EXCLUDE_TOOLCHAIN_TAGS_ATTRS | TRANSITIVE_FEATURES_ATTRS,
 )

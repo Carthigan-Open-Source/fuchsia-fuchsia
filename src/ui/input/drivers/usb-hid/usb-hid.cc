@@ -11,9 +11,12 @@
 #include <lib/async/cpp/task.h>
 #include <lib/driver/compat/cpp/compat.h>
 #include <lib/driver/component/cpp/driver_export.h>
+#include <lib/driver/logging/cpp/logger.h>
 #include <lib/sync/completion.h>
+#include <lib/zx/result.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/types.h>
 
@@ -46,10 +49,12 @@ namespace {
 
 constexpr uint16_t kLanguageEnglishUnitedStates = 0x0409;
 
-zx::result<std::string> GetUsbStringDescriptor(const ddk::UsbProtocolClient& usb,
-                                               uint8_t descriptor_id) {
+}  // namespace
+
+zx::result<std::optional<std::string>> UsbHidbus::GetUsbStringDescriptor(
+    const ddk::UsbProtocolClient& usb, uint8_t descriptor_id) {
   if (descriptor_id == 0) {
-    return zx::error(ZX_ERR_NOT_FOUND);
+    return zx::ok(std::nullopt);
   }
   std::array<uint8_t, fuchsia_hardware_hidbus::wire::kMaxNameLength> bytes;
   size_t actual_size = 0;
@@ -63,10 +68,39 @@ zx::result<std::string> GetUsbStringDescriptor(const ddk::UsbProtocolClient& usb
   if (actual_size == 0) {
     return zx::error(ZX_ERR_UNAVAILABLE);
   }
+  if (actual_size > bytes.size()) {
+    return zx::error(ZX_ERR_IO);
+  }
   return zx::ok(std::string(reinterpret_cast<char*>(bytes.data()), actual_size));
 }
 
-}  // namespace
+void UsbHidbus::PopulateOptionalStringDescriptors(
+    const ddk::UsbProtocolClient& usb, const usb_device_descriptor_t& device_desc,
+    fidl::AnyArena& arena, fidl::WireTableBuilder<fhidbus::wire::HidInfo>& info_builder,
+    fit::function<void(std::string_view, zx_status_t)> on_error) {
+  auto fetch_optional_string = [&](uint8_t descriptor_id,
+                                   std::string_view name) -> std::optional<std::string> {
+    zx::result<std::optional<std::string>> result = GetUsbStringDescriptor(usb, descriptor_id);
+    if (result.is_error()) {
+      on_error(name, result.status_value());
+      return std::nullopt;
+    }
+    return std::move(result.value());
+  };
+
+  if (std::optional<std::string> manufacturer =
+          fetch_optional_string(device_desc.i_manufacturer, "manufacturer name")) {
+    info_builder.manufacturer_name(arena, *manufacturer);
+  }
+  if (std::optional<std::string> product =
+          fetch_optional_string(device_desc.i_product, "product name")) {
+    info_builder.product_name(arena, *product);
+  }
+  if (std::optional<std::string> serial =
+          fetch_optional_string(device_desc.i_serial_number, "serial number")) {
+    info_builder.serial_number(arena, *serial);
+  }
+}
 
 UsbHidbus::UsbHidbus() : fdf::DriverBase2(kDriverName) {}
 
@@ -460,30 +494,10 @@ zx::result<> UsbHidbus::Start(fdf::DriverContext context) {
       .product_id(le16toh(device_desc.id_product))
       .version(0);
 
-  zx::result<std::string> manufacturer_result =
-      GetUsbStringDescriptor(usb_, device_desc.i_manufacturer);
-  if (manufacturer_result.is_ok()) {
-    info_builder.manufacturer_name(arena_, manufacturer_result.value());
-  } else {
-    zxlogf(WARNING, "Failed to get manufacturer name: %s",
-           zx_status_get_string(manufacturer_result.status_value()));
-  }
-
-  zx::result<std::string> product_result = GetUsbStringDescriptor(usb_, device_desc.i_product);
-  if (product_result.is_ok()) {
-    info_builder.product_name(arena_, product_result.value());
-  } else {
-    zxlogf(WARNING, "Failed to get product name: %s",
-           zx_status_get_string(product_result.status_value()));
-  }
-
-  zx::result<std::string> serial_result = GetUsbStringDescriptor(usb_, device_desc.i_serial_number);
-  if (serial_result.is_ok()) {
-    info_builder.serial_number(arena_, serial_result.value());
-  } else {
-    zxlogf(WARNING, "Failed to get serial number: %s",
-           zx_status_get_string(serial_result.status_value()));
-  }
+  PopulateOptionalStringDescriptors(
+      usb_, device_desc, arena_, info_builder, [](std::string_view name, zx_status_t err) {
+        fdf::warn("Failed to get {}: {}", name, zx_status_get_string(err));
+      });
 
   parent_req_size_ = usb_.GetRequestSize();
   status = usb::InterfaceList::Create(usb_, true, &usb_interface_list_);

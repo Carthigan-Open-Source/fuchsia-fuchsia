@@ -42,7 +42,10 @@ def _discover_repos(
     )
 
 
-def _clean_gitignored_files(vendor_dir: pathlib.Path):
+def _clean_gitignored_files(
+    vendor_dir: pathlib.Path,
+    paths: Sequence[pathlib.Path] = (),
+):
     """Removes gitignored files in vendor_dir when vendor_dir itself is tracked."""
     resolved_vendor_dir = vendor_dir.resolve()
     # Probe a non-gitignored filename inside vendor_dir before running
@@ -60,8 +63,13 @@ def _clean_gitignored_files(vendor_dir: pathlib.Path):
         text=True,
     )
     if ignore_probe.returncode == 1:
+        clean_targets = (
+            tuple(str(p.resolve()) for p in paths)
+            if paths
+            else (str(resolved_vendor_dir),)
+        )
         subprocess.run(
-            ("git", "clean", "-fdX", str(resolved_vendor_dir)),
+            ("git", "clean", "-fdX", *clean_targets),
             cwd=resolved_vendor_dir,
             stdout=subprocess.DEVNULL,
             check=True,
@@ -106,8 +114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repo",
         action="append",
         help=(
-            "Canonical Bazel repository name to vendor (defaults to all"
-            " +third_party+* repositories in MODULE.bazel)"
+            "Canonical Bazel repository name to vendor. When specified, only"
+            " the requested repositories are updated in the vendor directory"
+            " and all other vendored repositories are left untouched (defaults"
+            " to replacing all +third_party+* repositories discovered from"
+            " MODULE.bazel)"
         ),
     )
     args = parser.parse_args(argv)
@@ -145,6 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"No {_THIRD_PARTY_PREFIX}* repositories found in {workspace}"
             )
 
+    updated_paths: list[pathlib.Path] = []
     with tempfile.TemporaryDirectory() as tmp:
         temp_dir = pathlib.Path(tmp) / "vendor"
         temp_dir.mkdir(parents=True, exist_ok=True)
@@ -165,16 +177,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         for marker in sorted(temp_dir.glob("@*.marker")):
             marker.unlink()
 
-        for filename in _PRESERVED_FILENAMES:
-            existing_file = vendor_dir / filename
-            if existing_file.exists():
-                shutil.move(existing_file, temp_dir / filename)
+        if args.repo:
+            vendor_dir.mkdir(parents=True, exist_ok=True)
+            for entry in sorted(temp_dir.iterdir()):
+                dest = vendor_dir / entry.name
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                elif dest.exists():
+                    shutil.rmtree(dest)
+                shutil.move(entry, dest)
+                updated_paths.append(dest)
+        else:
+            for filename in _PRESERVED_FILENAMES:
+                existing_file = vendor_dir / filename
+                if existing_file.exists():
+                    shutil.move(existing_file, temp_dir / filename)
 
-        shutil.rmtree(vendor_dir, ignore_errors=True)
-        vendor_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(temp_dir, vendor_dir)
+            shutil.rmtree(vendor_dir, ignore_errors=True)
+            vendor_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(temp_dir, vendor_dir)
 
-    _clean_gitignored_files(vendor_dir)
+    if args.repo:
+        if updated_paths:
+            _clean_gitignored_files(vendor_dir, updated_paths)
+    else:
+        _clean_gitignored_files(vendor_dir)
     return 0
 
 

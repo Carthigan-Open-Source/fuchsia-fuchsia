@@ -1287,6 +1287,8 @@ TEST_F(Dwc3EndpointsTestBase, EndpointConfiguration) {
   auto depxfercfg_called = std::make_shared<std::atomic<bool>>(false);
   auto dalepena_called = std::make_shared<std::atomic<bool>>(false);
 
+  SetUpAndPowerOnEndpoints();
+
   auto cleanup_depcmd = DeferClearDepcmdCallbacks(2);
   auto cleanup_dalepena = fit::defer([this]() {
     dut_.RunInEnvironmentTypeContext([](Environment& env) {
@@ -4828,16 +4830,18 @@ TEST_P(Dwc3EndpointsTest, OngoingBulk_UpdateTransferTimeoutIsCountedAndNotOverwr
     EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
   });
 
-  // A bus reset ends the transfer in software and returns both requests; CmdEpEndTransfer() also
-  // hits the stuck CMDACT timeout and increments command_failures to 3.
+  // A bus reset ends the transfer in software and returns both requests. Because CMDACT is still
+  // set, CmdEpEndTransfer() skips writing DEPENDXFER, increments command_failures to 3 without
+  // adding another CMDACT timeout, and marks deferred pinned VMOs for retention.
   dut_.RunInDriverContext([](Dwc3& drv) { Dwc3TestHelper::HandleResetEvent(drv); });
   dut_.runtime().RunUntilIdle();
-  EXPECT_EQ(end_writes->load(), 1u);
+  EXPECT_EQ(end_writes->load(), 0u);
   dut_.RunInDriverContext([&](Dwc3& drv) {
     EXPECT_TRUE(Dwc3TestHelper::IsXferIdle(drv, ep_num));
     EXPECT_FALSE(Dwc3TestHelper::IsEpEnabled(drv, ep_num));
     EXPECT_EQ(GetUserEndpoint(drv, ep_num).ep.command_failures, 3u);
-    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 2);
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before + 1);
+    EXPECT_TRUE(GetUserEndpoint(drv, ep_num).ep.dma_quiesce_uncertain);
   });
   std::vector<CompletionResult> reset_completions = event_handler_.WaitForCompletions(2);
   ASSERT_EQ(reset_completions.size(), 2u);
@@ -8736,10 +8740,16 @@ TEST_P(Dwc3EndpointsTest, UserEpStartTransferTimeoutKeepsStartingStateAndActiveR
   const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
       [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
 
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
   dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck](Environment& env) {
     auto& reg = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    reg.SetWriteCallback([ep_num, cmdact_stuck](uint64_t val_raw) {
+      if (DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(val_raw)).CMDTYP() ==
+          DEPCMD::DEPSTRTXFER) {
+        cmdact_stuck->store(true);
+      }
+    });
     reg.SetReadCallback([ep_num, cmdact_stuck]() -> uint32_t {
       return DEPCMD::Get(ep_num).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
     });
@@ -8799,13 +8809,16 @@ TEST_P(Dwc3EndpointsTest, UserEpStartTransferTimeoutThenDelayedFailureRollsBackT
   const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
       [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
 
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
   dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck, dependxfer_count](Environment& env) {
     auto& reg = env.reg_region()[DEPCMD::Get(ep_num).addr()];
-    reg.SetWriteCallback([ep_num, dependxfer_count](uint64_t v) {
-      if (DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPENDXFER) {
+    reg.SetWriteCallback([ep_num, cmdact_stuck, dependxfer_count](uint64_t v) {
+      const uint32_t cmdtyp = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP();
+      if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+        cmdact_stuck->store(true);
+      } else if (cmdtyp == DEPCMD::DEPENDXFER) {
         dependxfer_count->fetch_add(1);
       }
     });
@@ -8868,13 +8881,16 @@ TEST_P(Dwc3EndpointsTest, UserEpStartTransferTimeoutThenCancelAllAndDelayedFailu
   const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
       [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
 
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
   auto dependxfer_count = std::make_shared<std::atomic<uint32_t>>(0);
   auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
   dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck, dependxfer_count](Environment& env) {
     auto& reg = env.reg_region()[DEPCMD::Get(ep_num).addr()];
-    reg.SetWriteCallback([ep_num, dependxfer_count](uint64_t v) {
-      if (DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPENDXFER) {
+    reg.SetWriteCallback([ep_num, cmdact_stuck, dependxfer_count](uint64_t v) {
+      const uint32_t cmdtyp = DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP();
+      if (cmdtyp == DEPCMD::DEPSTRTXFER) {
+        cmdact_stuck->store(true);
+      } else if (cmdtyp == DEPCMD::DEPENDXFER) {
         dependxfer_count->fetch_add(1);
       }
     });
@@ -8957,10 +8973,17 @@ TEST_P(Dwc3EndpointsTest,
   const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
       [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
 
-  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(false);
+  auto latch_next_start = std::make_shared<std::atomic<bool>>(true);
   auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
-  dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck](Environment& env) {
+  dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck, latch_next_start](Environment& env) {
     auto& reg = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    reg.SetWriteCallback([ep_num, cmdact_stuck, latch_next_start](uint64_t v) {
+      if (DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPSTRTXFER &&
+          latch_next_start->exchange(false)) {
+        cmdact_stuck->store(true);
+      }
+    });
     reg.SetReadCallback([ep_num, cmdact_stuck]() -> uint32_t {
       return DEPCMD::Get(ep_num).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
     });
@@ -9115,6 +9138,88 @@ TEST_P(Dwc3EndpointsTest, UserEpSyncStartFailureEventDoesNotAbortSubsequentStart
   std::vector<CompletionResult> second_completions = event_handler_.WaitForCompletions(1);
   ASSERT_EQ(second_completions.size(), 1u);
   EXPECT_OK(second_completions[0].status);
+}
+
+TEST_P(Dwc3EndpointsTest, UserEpSkippedStartTransferDoesNotIncrementSyncFailedStartEvents) {
+  const bool enqueue_many = GetParam();
+  TriggerConnection();
+
+  const uint8_t ep_address = 0x82;
+  const uint8_t ep_num = UsbAddressToEpNum(ep_address);
+  SetupEndpoint(ep_address, fdescriptor::EndpointType::kBulk, 512);
+  RegisterVmo(1, 4096);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) { TriggerEpTransferNotReady(drv, ep_num, 0); });
+  dut_.runtime().RunUntilIdle();
+
+  const uint64_t timeouts_before = dut_.RunInDriverContext<uint64_t>(
+      [](Dwc3& drv) { return Dwc3TestHelper::GetCmdActTimeouts(drv); });
+
+  auto cmdact_stuck = std::make_shared<std::atomic<bool>>(true);
+  auto latch_next_start = std::make_shared<std::atomic<bool>>(false);
+  auto depstartxfer_writes = std::make_shared<std::atomic<uint32_t>>(0);
+  auto cleanup_depcmd = DeferClearDepcmdCallbacks(ep_num);
+  dut_.RunInEnvironmentTypeContext([ep_num, cmdact_stuck, latch_next_start,
+                                    depstartxfer_writes](Environment& env) {
+    auto& reg = env.reg_region()[DEPCMD::Get(ep_num).addr()];
+    reg.SetWriteCallback([ep_num, cmdact_stuck, latch_next_start, depstartxfer_writes](uint64_t v) {
+      if (DEPCMD::Get(ep_num).FromValue(static_cast<uint32_t>(v)).CMDTYP() == DEPCMD::DEPSTRTXFER) {
+        depstartxfer_writes->fetch_add(1);
+        if (latch_next_start->exchange(false)) {
+          cmdact_stuck->store(true);
+        }
+      }
+    });
+    reg.SetReadCallback([ep_num, cmdact_stuck]() -> uint32_t {
+      return DEPCMD::Get(ep_num).FromValue(0).set_CMDACT(cmdact_stuck->load() ? 1 : 0).reg_value();
+    });
+  });
+
+  // With CMDACT already set, CheckEpCmdIdle() skips DEPSTRTXFER with ZX_ERR_BAD_STATE. Hardware
+  // emits no DEPEVT_CMD_CMPLT, so sync_failed_start_events must stay 0.
+  QueueRequest(1, 0, 512, fdescriptor::EndpointType::kBulk);
+  std::vector<CompletionResult> skipped_completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(skipped_completions.size(), 1u);
+  EXPECT_STATUS(skipped_completions[0].status, ZX_ERR_BAD_STATE);
+  EXPECT_EQ(depstartxfer_writes->load(), 0u);
+
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.ep.sync_failed_start_events, 0u);
+    EXPECT_EQ(uep.ep.queued_trbs, 0u);
+    EXPECT_TRUE(uep.fifo.IsEmpty());
+    EXPECT_EQ(uep.ep.command_failures, 1u);
+    EXPECT_EQ(Dwc3TestHelper::GetCmdActTimeouts(drv), timeouts_before);
+  });
+
+  // A subsequent timed-out DEPSTRTXFER must still roll back on its delayed DEPEVT_CMD_CMPLT
+  // failure event rather than having that event swallowed by a stale sync_failed_start_events.
+  cmdact_stuck->store(false);
+  latch_next_start->store(true);
+  QueueRequest(1, 512, 512, fdescriptor::EndpointType::kBulk);
+  dut_.runtime().RunUntil([&]() {
+    return dut_.RunInDriverContext<uint64_t>([](Dwc3& drv) {
+      return Dwc3TestHelper::GetCmdActTimeouts(drv);
+    }) == timeouts_before + 1;
+  });
+  WaitForState(ep_num,
+               enqueue_many ? TransferState::kStartingOngoing : TransferState::kStartingSingle);
+  EXPECT_EQ(depstartxfer_writes->load(), 1u);
+
+  cmdact_stuck->store(false);
+  dut_.RunInDriverContext([&](Dwc3& drv) {
+    Dwc3TestHelper::HandleEvent(
+        drv, Dwc3TestHelper::MakeDepCmdCmpltEvent(ep_num, DEPCMD::DEPSTRTXFER, /*status=*/1));
+    UserEndpoint& uep = GetUserEndpoint(drv, ep_num);
+    EXPECT_EQ(uep.ep.transfer_state, TransferState::kIdle);
+    EXPECT_EQ(uep.ep.sync_failed_start_events, 0u);
+    EXPECT_EQ(uep.ep.queued_trbs, 0u);
+    EXPECT_TRUE(uep.fifo.IsEmpty());
+  });
+  std::vector<CompletionResult> delayed_completions = event_handler_.WaitForCompletions(1);
+  ASSERT_EQ(delayed_completions.size(), 1u);
+  EXPECT_STATUS(delayed_completions[0].status, ZX_ERR_NO_RESOURCES);
 }
 
 namespace {

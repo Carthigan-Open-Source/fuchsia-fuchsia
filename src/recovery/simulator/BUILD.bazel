@@ -1,0 +1,60 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+# An eng FDR recovery product whose filesystem is a ramdisk in the ZBI.
+emulator_test_product_bundle(
+    name = "recovery_fdr_product_bundle",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "feature_set_level": "utility",
+            "graphics": {
+                "virtual_console": {
+                    "enable": False,
+                },
+            },
+            "recovery": {
+                "check_for_managed_mode": True,
+                "instructions": "LABEL(//src/recovery/system:res/instructions.txt)",
+                "system_recovery": "fdr",
+            },
+            "storage": {
+                "filesystems": {
+                    "image_mode": "ramdisk",
+                },
+            },
+        },
+    },
+)
+
+# These take >5m (the infra timeout) if they're all in one binary, so they
+# need to be split into multiple binaries.
+
+emulator_go_test(
+    name = "recovery_simulator_boot_test",
+    srcs = ["boot_test/boot_test.go"],
+    product_bundle = ":recovery_fdr_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)
+
+emulator_go_test(
+    name = "recovery_simulator_serial_test",
+    srcs = ["serial_test/serial_test.go"],
+    product_bundle = ":recovery_fdr_product_bundle",
+    deps = [
+        "//tools/emulator",
+        "//tools/emulator/emulatortest",
+    ],
+)

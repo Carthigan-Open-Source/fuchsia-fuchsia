@@ -20,6 +20,39 @@ def get_fuchsia_dir(ctx):
         return ctx.scm.root
     return ctx.scm.root + "/" + rel_fuchsia_dir
 
+def _normalize_path(path):
+    parts = []
+    for part in path.split("/"):
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(part)
+    return "/" + "/".join(parts)
+
+def get_subrepo_prefix(ctx):
+    """Returns ctx.scm.root relative to fuchsia_dir, or '' at the Fuchsia root.
+
+    Args:
+      ctx: A shac check context.
+
+    Returns:
+      The POSIX path of `ctx.scm.root` relative to `fuchsia_dir`, or `""` when
+      running at the Fuchsia root.
+    """
+    if not ctx.vars.get("fuchsia_dir"):
+        return ""
+    scm_root = _normalize_path(ctx.scm.root)
+    fuchsia_dir = _normalize_path(get_fuchsia_dir(ctx))
+    if scm_root == fuchsia_dir:
+        return ""
+    prefix = "/" if fuchsia_dir == "/" else fuchsia_dir + "/"
+    if scm_root.startswith(prefix):
+        return scm_root[len(prefix):]
+    fail("Repository root %s is not inside fuchsia_dir %s" % (scm_root, fuchsia_dir))
+
 def cipd_platform_name(ctx):
     """Returns CIPD's name for the current host platform.
 

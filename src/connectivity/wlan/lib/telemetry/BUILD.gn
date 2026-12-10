@@ -147,10 +147,6 @@ fuchsia_unittest_package("wlan-telemetry-tests") {
   package_name = "wlan-telemetry-tests-gn"
   component_name = "wlan-telemetry-tests"
   deps = [ ":wlan-telemetry_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }
 
 metrics_registry("wlan_legacy_metrics_registry") {

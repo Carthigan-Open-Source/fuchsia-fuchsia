@@ -4,7 +4,6 @@
 
 use crate::subsystems::prelude::*;
 use anyhow::{Context, Result};
-use assembly_config_schema::board_config::Architecture;
 use assembly_config_schema::platform_settings::development_support_config::DevelopmentSupportConfig;
 use assembly_config_schema::platform_settings::graphics_config::GraphicsConfig;
 use assembly_config_schema::platform_settings::health_check_config::HealthCheckConfig;
@@ -84,10 +83,8 @@ impl DefineSubsystemConfiguration<ComponentConfig<'_>> for ComponentSubsystem {
         }
 
         // LINT.IfChange(vulkan_loader_lavapipe)
-        let default_lavapipe = matches!(
-            (&context.board_config.arch, context.build_type),
-            (Architecture::X64, BuildType::Eng)
-        );
+        let default_lavapipe = *context.build_type == BuildType::Eng
+            && context.board_config.provides_feature(BoardFeature::VulkanLavapipe);
         // LINT.ThenChange(//src/lib/assembly/platform_configuration/src/subsystems/graphics.rs:vulkan_loader_lavapipe)
         let allow_lavapipe = config.graphics.vulkan_icd.allow_lavapipe.unwrap_or(default_lavapipe);
         if allow_lavapipe {

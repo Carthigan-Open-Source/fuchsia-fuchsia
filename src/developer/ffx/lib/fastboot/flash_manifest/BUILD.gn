@@ -86,9 +86,5 @@ if (is_host) {
              "//third_party/rust_crates:anyhow",
            ]
     output_name = "ffx_flash_manifest_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

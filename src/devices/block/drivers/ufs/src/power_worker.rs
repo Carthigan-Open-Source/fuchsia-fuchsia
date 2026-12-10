@@ -44,6 +44,7 @@ pub struct PowerWorkerParams<M: Mmio, H: PowerHooks> {
 /// Handle to the serialized background power management worker task.
 pub struct PowerWorker {
     tx: UnboundedSender<PowerCommand>,
+    request_stop: Box<dyn Fn() + Send + Sync>,
 }
 
 impl fmt::Debug for PowerWorker {
@@ -60,6 +61,8 @@ impl PowerWorker {
     {
         let (tx, power_rx) = mpsc::unbounded();
         let PowerWorkerParams { power, link_idle_timeout, runtime_sleep_timeout } = params;
+        let processor = Arc::clone(&power.processor);
+        let request_stop = Box::new(move || processor.request_stop());
         scope.spawn(async move {
             let task = PowerWorkerTask {
                 power,
@@ -73,7 +76,7 @@ impl PowerWorker {
             };
             task.run().await;
         });
-        Self { tx }
+        Self { tx, request_stop }
     }
 
     pub async fn suspend(&self) -> Result<(), zx::Status> {
@@ -90,9 +93,13 @@ impl PowerWorker {
         armed_rx.await.map_err(|_| zx::Status::CANCELED)
     }
 
+    /// Enqueues `Shutdown` and then signals `request_stop()` so an interrupted suspend drain
+    /// always observes `Shutdown` already queued in `power_rx` before looping.
     pub async fn shutdown(&self) {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.unbounded_send(PowerCommand::Shutdown(done_tx)).is_ok() {
+        let sent = self.tx.unbounded_send(PowerCommand::Shutdown(done_tx)).is_ok();
+        (self.request_stop)();
+        if sent {
             let _ = done_rx.await;
         }
     }

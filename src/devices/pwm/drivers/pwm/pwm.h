@@ -19,8 +19,6 @@ namespace pwm {
 
 class PwmChannel : public fidl::WireServer<fuchsia_hardware_pwm::Pwm> {
  public:
-  static constexpr std::string_view kClassName = "pwm";
-
   explicit PwmChannel(uint32_t id, std::optional<uint32_t> global_id,
                       std::optional<std::string> name, async_dispatcher_t* dispatcher,
                       fdf::ClientEnd<fuchsia_hardware_pwmimpl::PwmImpl> pwm_impl)

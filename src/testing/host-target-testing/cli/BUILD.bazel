@@ -42,5 +42,4 @@ host_go_test(
     srcs = ["build_test.go"],
     embed = [":cli"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/testing/host-target-testing:__pkg__"],
 )

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::analytics::PointOfFailure;
-use crate::helpers::rediscover_helper;
+use crate::helpers::{has_specific_target_query, rediscover_helper, wait_and_rediscover};
 use anyhow::{Context as _, Result};
 use discovery::{FastbootConnectionState, TargetHandle, TargetState};
 use ffx_config::EnvironmentContext;
@@ -12,7 +12,6 @@ use ffx_fastboot_interface::interface_factory::{
     InterfaceFactory, InterfaceFactoryBase, InterfaceFactoryError,
 };
 use ffx_fastboot_transport_interface::udp::{UdpNetworkInterface, open};
-use fuchsia_async::Timer;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -88,9 +87,16 @@ impl InterfaceFactoryBase<UdpNetworkInterface> for UdpFactory {
                         try_count - 1,
                         e,
                     );
-                    Timer::new(wait_duration).await;
                 }
             }
+            wait_and_rediscover(
+                try_count,
+                self.open_retries,
+                wait_duration,
+                has_specific_target_query(&self.target_name),
+                || self.rediscover(),
+            )
+            .await;
         }
     }
 

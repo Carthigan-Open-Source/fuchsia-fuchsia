@@ -53,8 +53,4 @@ fuchsia_unittest_package("watch-handler-tests") {
   package_name = "watch-handler-tests-gn"
   component_name = "watch-handler-tests"
   deps = [ ":watch_handler_test" ]
-  visibility = [
-    ":*",
-    "//src/lib:*",
-  ]
 }

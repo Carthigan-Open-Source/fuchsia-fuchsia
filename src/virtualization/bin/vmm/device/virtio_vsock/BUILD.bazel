@@ -70,7 +70,6 @@ fx_unittest_package(
     name = "virtio_vsock_unittests",
     max_log_severity = "ERROR",
     unit_tests = [":virtio_vsock_bin_test"],
-    visibility = ["//src/virtualization:__pkg__"],
 )
 
 fx_packaged_binary(

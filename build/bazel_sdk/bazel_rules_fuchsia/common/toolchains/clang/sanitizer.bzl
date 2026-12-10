@@ -7,6 +7,11 @@ Sanitizers definitions for Clang.
 """
 
 load("@bazel_skylib//lib:selects.bzl", "selects")
+load(
+    "@fuchsia_rules_common//build_flags:variant_defs.bzl",
+    "CLANG_RUNTIME_FEATURE_FLAGS",
+    "CLANG_RUNTIME_VARIANTS",
+)
 load("@rules_cc//cc:action_names.bzl", "ALL_CC_COMPILE_ACTION_NAMES", "ALL_CC_LINK_ACTION_NAMES")
 load(
     "@rules_cc//cc:cc_toolchain_config_lib.bzl",
@@ -22,7 +27,6 @@ load(
 
 # This feature should only be enabled by one of the features below
 # and will drop the optimization level and raise the debug info detail.
-# LINT.IfChange(clang_sanitizer)
 def _get_clang_sanitizer_feature(use_default_build_flags = False):
     """Define the common clang_sanitizer feature implied by all sanitizer features."""
 
@@ -34,13 +38,16 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
             name = "clang_sanitizer",
         )
 
+    # LINT.IfChange(clang_sanitizer_frame_pointers)
     # Frame pointers are required for sanitizers to capture stack traces on
     # allocations and errors (matching //build/config:frame_pointers).
     frame_pointer_flags = [
         "-fno-omit-frame-pointer",
         "-momit-leaf-frame-pointer",
     ]
+    # LINT.ThenChange(//build/config/BUILD.gn:frame_pointers)
 
+    # LINT.IfChange(clang_sanitizer_optimize)
     compile_flags = frame_pointer_flags + [
         "-O1",
         "-g3",
@@ -48,6 +55,7 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
     link_flags = frame_pointer_flags + [
         "-O1",
     ]
+    # LINT.ThenChange(//build/config/BUILD.gn:optimize_sanitizer)
 
     return feature(
         name = "clang_sanitizer",
@@ -70,11 +78,6 @@ def _get_clang_sanitizer_feature(use_default_build_flags = False):
             ),
         ],
     )
-
-# LINT.ThenChange(
-#   //build/config/BUILD.gn:frame_pointers,
-#   //build/config/BUILD.gn:optimize_sanitizer,
-# )
 
 def _sanitizer_mode_feature(
         name,
@@ -254,7 +257,7 @@ def get_sanitizer_features(
     lsan_flag_sets = [
         flag_set(
             actions = ALL_CC_LINK_ACTION_NAMES,
-            flag_groups = [flag_group(flags = ["-fsanitize=leak"] + (frame_pointer_flags if use_default_build_flags else []))],
+            flag_groups = [flag_group(flags = ["-fsanitize=leak"] + (["-lzircon"] if is_fuchsia else []) + (frame_pointer_flags if use_default_build_flags else []))],
             with_features = [
                 with_feature_set(
                     not_features = ["asan", "hwasan"],
@@ -348,11 +351,47 @@ def get_sanitizer_features(
     )
     # LINT.ThenChange(//build/config/sanitizers/BUILD.gn:sancov)
 
-    # Note: _INSTRUMENTATION_FEATURES in instrumentation.bzl includes these sanitizer
-    # features plus "coverage", "coverage-rust", "profile", and "profile-rust"
-    # (defined in toolchain_utils.bzl).
+    # LINT.IfChange(cfi)
+    cfi_feature = feature(
+        name = "cfi",
+        enabled = "cfi" in enabled_features,
+        flag_sets = [
+            flag_set(
+                actions = ALL_CC_COMPILE_ACTION_NAMES + ALL_CC_LINK_ACTION_NAMES,
+                flag_groups = [
+                    flag_group(flags = ["-fsanitize=cfi"]),
+                ],
+            ),
+        ],
+    )
+    # LINT.ThenChange(//build/config/sanitizers/BUILD.gn:cfi)
+
+    # LINT.IfChange(fuzzer)
+    fuzzer_flag_sets = [
+        flag_set(
+            actions = ALL_CC_COMPILE_ACTION_NAMES + ALL_CC_LINK_ACTION_NAMES,
+            flag_groups = [
+                flag_group(flags = ["-fsanitize=fuzzer-no-link"]),
+            ],
+        ),
+        flag_set(
+            actions = ALL_CC_COMPILE_ACTION_NAMES,
+            flag_groups = [
+                flag_group(flags = ["-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION"]),
+            ],
+        ),
+    ]
+    fuzzer_feature = feature(
+        name = "fuzzer",
+        enabled = "fuzzer" in enabled_features,
+        flag_sets = fuzzer_flag_sets,
+        implies = ["clang_sanitizer"],
+    )
+    # LINT.ThenChange(//build/config/fuzzer/BUILD.gn:fuzzer)
+
+    # Note: Canonical variant feature lists live in variant_defs.bzl.
     # LINT.IfChange(sanitizer_features)
-    return [
+    instrumented_sanitizer_features = [
         clang_sanitizer_feature,
         asan_feature,
         hwasan_feature,
@@ -361,12 +400,14 @@ def get_sanitizer_features(
         lsan_feature,
         ubsan_feature,
         sancov_feature,
+        fuzzer_feature,
     ]
-    # LINT.ThenChange(//build/bazel/rules/cc/instrumentation.bzl:instrumentation_features)
+    # LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/variant_defs.bzl)
+
+    return instrumented_sanitizer_features + [cfi_feature]
 
 sanitizer_features = get_sanitizer_features("fuchsia", False)
 
-# LINT.IfChange(variant_config_settings)
 # buildifier: disable=unnamed-macro
 def define_clang_sanitizer_config_settings():
     """Create sanitizer-related feature_flag() and config_setting() targets.
@@ -376,212 +417,21 @@ def define_clang_sanitizer_config_settings():
     targets that other rules or functions depend on (e.g. package_resources.bzl)
     """
 
-    # Holds True if --features=asan is used in the current build configuration
-    # or through a target-specific `features = [...]` definition.
-    feature_flag(
-        name = "asan_feature_flag",
-        feature_name = "asan",
-        visibility = ["//visibility:private"],
-    )
+    for flag_name in CLANG_RUNTIME_FEATURE_FLAGS:
+        feature_flag(
+            name = "%s_feature_flag" % flag_name,
+            feature_name = flag_name,
+            visibility = ["//visibility:private"],
+        )
 
-    feature_flag(
-        name = "hwasan_feature_flag",
-        feature_name = "hwasan",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "ubsan_feature_flag",
-        feature_name = "ubsan",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "coverage_feature_flag",
-        feature_name = "coverage",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "coverage-rust_feature_flag",
-        feature_name = "coverage-rust",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "sancov_feature_flag",
-        feature_name = "sancov",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "profile_feature_flag",
-        feature_name = "profile",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "profile-rust_feature_flag",
-        feature_name = "profile-rust",
-        visibility = ["//visibility:private"],
-    )
-
-    feature_flag(
-        name = "heapdump_feature_flag",
-        feature_name = "heapdump",
-        visibility = ["//visibility:private"],
-    )
-
-    _ALL_VARIANTS = {
-        # Note: :sancov_feature_flag is intentionally omitted from novariant so
-        # standalone `--features=sancov` (which has no separate runtime/sysroot
-        # directory) still matches novariant.
-        "novariant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-        },
-        "asan_variant": {
-            ":asan_feature_flag": "True",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "asan-ubsan_variant": {
-            ":asan_feature_flag": "True",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "True",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "asan-sancov_variant": {
-            ":asan_feature_flag": "True",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "True",
-        },
-        "hwasan_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "True",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "hwasan-ubsan_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "True",
-            ":ubsan_feature_flag": "True",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "ubsan_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "True",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "ubsan-sancov_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "True",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "True",
-        },
-        "coverage_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "True",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "coverage-rust_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "True",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "profile_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "True",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "profile-rust_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "True",
-            ":heapdump_feature_flag": "False",
-            ":sancov_feature_flag": "False",
-        },
-        "heapdump_variant": {
-            ":asan_feature_flag": "False",
-            ":hwasan_feature_flag": "False",
-            ":ubsan_feature_flag": "False",
-            ":coverage_feature_flag": "False",
-            ":coverage-rust_feature_flag": "False",
-            ":profile_feature_flag": "False",
-            ":profile-rust_feature_flag": "False",
-            ":heapdump_feature_flag": "True",
-            ":sancov_feature_flag": "False",
-        },
-    }
-    for variant_name, flag_values in _ALL_VARIANTS.items():
+    for variant in CLANG_RUNTIME_VARIANTS:
+        flag_values = {
+            ":%s_feature_flag" % flag_name: ("True" if flag_name in variant.enabled_flags else "False")
+            for flag_name in CLANG_RUNTIME_FEATURE_FLAGS
+            if flag_name not in variant.ignored_flags
+        }
         native.config_setting(
-            name = variant_name,
+            name = variant.name,
             flag_values = flag_values,
             visibility = ["//visibility:public"],
         )
@@ -600,18 +450,12 @@ def define_clang_sanitizer_config_settings():
         constraint_values = ["@platforms//cpu:riscv64"],
     )
     for arch in ("arm64", "x64", "riscv64"):
-        for variant_name in _ALL_VARIANTS.keys():
+        for variant in CLANG_RUNTIME_VARIANTS:
             selects.config_setting_group(
-                name = "%s_%s" % (arch, variant_name),
+                name = "%s_%s" % (arch, variant.name),
                 match_all = [
                     ":%s_build" % arch,
-                    ":%s" % variant_name,
+                    ":%s" % variant.name,
                 ],
                 visibility = ["//visibility:public"],
             )
-
-# LINT.ThenChange(
-#   //build/bazel/toolchains/clang/BUILD.bazel:sysroot_variants,
-#   //build/bazel_sdk/bazel_rules_fuchsia/fuchsia/workspace/sdk_templates/generate_sdk_build_rules.bzl:sysroot_variants,
-#   //build/bazel_sdk/fuchsia_rules_common/packages/clang_package_resources.bzl:variant_config_settings,
-# )

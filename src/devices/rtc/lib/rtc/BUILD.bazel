@@ -62,5 +62,4 @@ rustc_test(
 fx_unittest_package(
     name = "fuchsia-rtc-test",
     unit_tests = [":fuchsia_rtc_test"],
-    visibility = ["//src/devices:__pkg__"],
 )

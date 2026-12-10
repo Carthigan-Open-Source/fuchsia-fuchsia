@@ -62,7 +62,6 @@ fx_package(
 fx_test(
     name = "driver-restricted-symbols-tests_test",
     package = ":driver-restricted-symbols-tests",
-    visibility = ["//src/lib:__pkg__"],
 )
 
 # driver_symbols is C++, so Rust binaries that link driver_symbols_rust in GN

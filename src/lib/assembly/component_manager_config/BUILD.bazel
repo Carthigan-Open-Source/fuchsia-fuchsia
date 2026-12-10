@@ -38,7 +38,6 @@ host_rustc_test(
     name = "component_manager_config_test",
     crate = ":component_manager_config",
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_rust_common",
         "//third_party/rust_crates/vendor:assert_matches",

@@ -273,5 +273,4 @@ fx_package(
 fx_test(
     name = "stop_with_escrow_integration_test",
     package = ":stop_with_escrow_integration_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

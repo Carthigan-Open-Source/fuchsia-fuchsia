@@ -40,6 +40,5 @@ host_rustc_test(
     name = "ffx_emulator_common_test",
     crate = ":ffx_emulator_common",
     edition = "2024",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:libc"],
 )

@@ -70,10 +70,6 @@ if (is_host) {
       "server_test.go",
     ]
     embed = [ ":serial" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [
       "//third_party/golibs:github.com/creack/pty",
       "//third_party/golibs:github.com/google/go-cmp/cmp",

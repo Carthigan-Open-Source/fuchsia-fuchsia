@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::status::FakeStatus;
-use fidl::endpoints::create_proxy_and_stream;
+use fidl::endpoints::{ClientEnd, create_proxy_and_stream, create_request_stream};
 use fidl_fuchsia_power_broker as fpb;
 use fuchsia_async as fasync;
 use futures::StreamExt;
@@ -96,8 +96,7 @@ struct ElementControlState {
     added_dependencies: Vec<RecordedLevelDependency>,
     removed_dependencies: Vec<RecordedLevelDependency>,
 
-    status_channels: Vec<FakeStatus>,
-    status_scope: Option<fasync::Scope>,
+    status: Option<FakeStatus>,
 
     // Optional returned errors
     register_token_error: Option<fpb::RegisterDependencyTokenError>,
@@ -208,19 +207,21 @@ impl Drop for ElementControlStreamGuard {
         // Drop the request stream before waking `wait_until_closed` waiters so the client channel
         // observes `PEER_CLOSED` even when the server task is aborted at an `.await` point.
         drop(self.stream.take());
-        let (closed_status_scope, wakers) = match self.weak.upgrade() {
+        let (closed_status, wakers) = match self.weak.upgrade() {
             Some(state) => {
                 let mut state = state.lock();
                 state.active_streams = state.active_streams.saturating_sub(1);
                 if state.ever_served && state.active_streams == 0 {
-                    (state.status_scope.take(), state.drain_wakers().collect::<Vec<_>>())
+                    (state.status.take(), state.drain_wakers().collect::<Vec<_>>())
                 } else {
                     (None, Vec::new())
                 }
             }
             None => (None, Vec::new()),
         };
-        drop(closed_status_scope);
+        if let Some(status) = closed_status {
+            status.close();
+        }
         for waker in wakers {
             waker.wake();
         }
@@ -238,8 +239,10 @@ impl Drop for ElementControlStreamGuard {
 /// called. Call `set_status_level` beforehand when testing clients that expect an immediate initial
 /// level response.
 ///
-/// Dropping all clones of a `FakeElementControl` aborts its server tasks and closes its
-/// `ElementControl` and opened `Status` channels.
+/// Dropping all clones of a `FakeElementControl` (or cancelling its enclosing `Scope`) aborts its
+/// server tasks and closes its `ElementControl` and opened `Status` channels. Closing all
+/// connected `ElementControl` client channels also closes any `Status` channels opened through
+/// this `FakeElementControl`.
 #[must_use = "dropping FakeElementControl aborts its server tasks and closes its channels"]
 #[derive(Clone)]
 pub struct FakeElementControl {
@@ -261,7 +264,7 @@ impl fmt::Debug for FakeElementControl {
             .field("dependencies", &state.dependencies)
             .field("added_dependencies", &state.added_dependencies)
             .field("removed_dependencies", &state.removed_dependencies)
-            .field("status_channel_count", &state.status_channels.len())
+            .field("status", &state.status)
             .finish()
     }
 }
@@ -272,28 +275,30 @@ impl FakeElementControl {
     /// Server tasks run on a child of [`fuchsia_async::Scope::current`] captured at construction
     /// time; dropping all clones of this `FakeElementControl` or cancelling that enclosing scope
     /// aborts its server tasks and closes its `ElementControl` and opened `Status` channels.
+    /// Closing all connected `ElementControl` client channels also closes its opened `Status`
+    /// channels.
     ///
     /// # Panics
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn new() -> Self {
-        Self::with_initial_state(None, Vec::new())
+        Self::with_initial_state(fasync::Scope::new(), None, Vec::new())
     }
 
     pub(crate) fn with_initial_state(
+        scope: fasync::Scope,
         initial_status_level: Option<fpb::PowerLevel>,
         initial_dependencies: Vec<RecordedLevelDependency>,
     ) -> Self {
         Self {
             state: Arc::new(fasync::condition::Condition::new(ElementControlState {
-                scope: fasync::Scope::new(),
+                scope,
                 initial_status_level,
                 registered_tokens: Vec::new(),
                 dependencies: initial_dependencies,
                 added_dependencies: Vec::new(),
                 removed_dependencies: Vec::new(),
-                status_channels: Vec::new(),
-                status_scope: None,
+                status: None,
                 register_token_error: None,
                 unregister_token_error: None,
                 add_dependency_error: None,
@@ -316,19 +321,31 @@ impl FakeElementControl {
     }
 
     /// Creates a new `ElementControlProxy` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn create_proxy(&self) -> fpb::ElementControlProxy {
         let (proxy, stream) = create_proxy_and_stream::<fpb::ElementControlMarker>();
         self.serve_stream(stream);
         proxy
     }
 
+    /// Creates a new `ClientEnd<ElementControlMarker>` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn create_client_end(&self) -> ClientEnd<fpb::ElementControlMarker> {
+        let (client_end, stream) = create_request_stream::<fpb::ElementControlMarker>();
+        self.serve_stream(stream);
+        client_end
+    }
+
     /// Serves an `ElementControlRequestStream` on this fake's internal `Scope`.
     pub fn serve_stream(&self, stream: fpb::ElementControlRequestStream) {
         let scope = {
             let mut state = self.state.lock();
-            if state.status_scope.is_none() {
-                state.status_scope = Some(state.scope.new_child());
-            }
             state.active_streams += 1;
             state.ever_served = true;
             state.scope.to_handle()
@@ -355,15 +372,17 @@ impl FakeElementControl {
                     fpb::ElementControlRequest::OpenStatusChannel { status_channel, .. } => {
                         let status = {
                             let mut state = state.lock();
-                            let channel_scope = state
-                                .status_scope
-                                .as_ref()
-                                .expect("status_scope stays Some while a stream is active")
-                                .new_child();
-                            let fake_status =
-                                FakeStatus::new_in_scope(channel_scope, state.initial_status_level);
-                            state.status_channels.push(fake_status.clone());
-                            fake_status
+                            let initial_level = state.initial_status_level;
+                            let parent_scope = state.scope.to_handle();
+                            state
+                                .status
+                                .get_or_insert_with(|| {
+                                    FakeStatus::new_in_scope(
+                                        parent_scope.new_child(),
+                                        initial_level,
+                                    )
+                                })
+                                .clone()
                         };
                         status.serve_stream(status_channel.into_stream());
                     }
@@ -397,12 +416,12 @@ impl FakeElementControl {
     /// `Status` channels opened before the first call to `set_status_level` start uninitialized and
     /// park their first `WatchPowerLevel` request until `set_status_level` is called.
     pub fn set_status_level(&self, level: fpb::PowerLevel) {
-        let channels = {
+        let status = {
             let mut state = self.state.lock();
             state.initial_status_level = Some(level);
-            state.status_channels.clone()
+            state.status.clone()
         };
-        for status in channels {
+        if let Some(status) = status {
             status.set_level(level);
         }
     }
@@ -451,13 +470,9 @@ impl FakeElementControl {
         }
     }
 
-    /// Returns all [`FakeStatus`] instances opened via `ElementControl::OpenStatusChannel`.
-    ///
-    /// Opened `Status` server tasks are parented under this `FakeElementControl` and close when all
-    /// connected `ElementControl` channels close (or all `FakeElementControl` clones are dropped),
-    /// even if a `FakeStatus` clone is retained.
-    pub fn status_channels(&self) -> Vec<FakeStatus> {
-        self.state.lock().status_channels.clone()
+    #[cfg(test)]
+    fn status(&self) -> Option<FakeStatus> {
+        self.state.lock().status.clone()
     }
 
     /// Waits until all connected `ElementControl` channels have closed.
@@ -480,8 +495,21 @@ impl FakeElementControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use assert_matches::assert_matches;
     use fidl::endpoints::create_endpoints;
     use std::pin::pin;
+
+    // Opens a Status channel on `proxy` and synchronizes via a two-way call so OpenStatusChannel
+    // has created (or reused) the shared, possibly uninitialized FakeStatus before returning.
+    async fn open_status_proxy(proxy: &fpb::ElementControlProxy) -> fpb::StatusProxy {
+        let (status_client, status_server) = create_endpoints::<fpb::StatusMarker>();
+        proxy.open_status_channel(status_server).unwrap();
+        assert_eq!(
+            proxy.unregister_dependency_token(fpb::DependencyToken::create()).await.unwrap(),
+            Err(fpb::UnregisterDependencyTokenError::NotFound)
+        );
+        status_client.into_proxy()
+    }
 
     // Verify FakeElementControl dependency token registration and unregistration tracking.
     #[fuchsia::test]
@@ -522,6 +550,17 @@ mod tests {
                 .unwrap(),
             Err(fpb::UnregisterDependencyTokenError::NotFound)
         );
+    }
+
+    // Verify FakeElementControl::create_client_end connects to the same FakeElementControl instance.
+    #[fuchsia::test]
+    async fn element_control_create_client_end() {
+        let ctrl = FakeElementControl::new();
+        let proxy = ctrl.create_client_end().into_proxy();
+        let token = fpb::DependencyToken::create();
+        let koid = token.koid().unwrap();
+        proxy.register_dependency_token(token).await.unwrap().unwrap();
+        assert_eq!(ctrl.registered_token_koids(), vec![koid]);
     }
 
     // Verify FakeElementControl dependency tracking, first-level matching, removal recording, and
@@ -720,25 +759,11 @@ mod tests {
     #[fuchsia::test]
     async fn element_control_status_channels() {
         let (ctrl, proxy) = FakeElementControl::spawn();
-        let token = fpb::DependencyToken::create();
-
-        let (status_client, status_server) = create_endpoints::<fpb::StatusMarker>();
-        proxy.open_status_channel(status_server).unwrap();
-        // Synchronize with a two-way call so OpenStatusChannel has spawned its uninitialized FakeStatus.
-        assert_eq!(
-            proxy
-                .unregister_dependency_token(
-                    token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
-                )
-                .await
-                .unwrap(),
-            Err(fpb::UnregisterDependencyTokenError::NotFound)
-        );
-        assert_eq!(ctrl.status_channels().len(), 1);
-        let status_proxy = status_client.into_proxy();
+        let status_proxy = open_status_proxy(&proxy).await;
+        let status = ctrl.status().expect("OpenStatusChannel creates FakeStatus");
         let mut parked_status = status_proxy.watch_power_level();
         assert!(futures::poll!(&mut parked_status).is_pending());
-        ctrl.status_channels()[0].wait_for_watches(1).await;
+        status.wait_for_watches(1).await;
 
         ctrl.set_status_level(3);
         assert_eq!(parked_status.await.unwrap(), Ok(3));
@@ -751,7 +776,6 @@ mod tests {
         proxy.open_status_channel(seeded_server).unwrap();
         let seeded_proxy = seeded_client.into_proxy();
         assert_eq!(seeded_proxy.watch_power_level().await.unwrap(), Ok(4));
-        assert_eq!(ctrl.status_channels().len(), 2);
 
         // Verify set_status_level broadcasts updates to all currently open Status channels.
         ctrl.set_status_level(5);
@@ -768,36 +792,25 @@ mod tests {
         // Verify dropping the ElementControl proxy closes both ElementControl and opened Status
         // channels.
         let (ctrl, proxy) = FakeElementControl::spawn();
-        let (status_client, status_server) = create_endpoints::<fpb::StatusMarker>();
-        proxy.open_status_channel(status_server).unwrap();
-        assert_eq!(
-            proxy
-                .unregister_dependency_token(
-                    token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
-                )
-                .await
-                .unwrap(),
-            Err(fpb::UnregisterDependencyTokenError::NotFound)
-        );
+        let status_proxy = open_status_proxy(&proxy).await;
         ctrl.set_status_level(2);
-        let status_proxy = status_client.into_proxy();
         assert_eq!(status_proxy.watch_power_level().await.unwrap(), Ok(2));
         let mut parked_status = status_proxy.watch_power_level();
         assert!(futures::poll!(&mut parked_status).is_pending());
-        ctrl.status_channels()[0].wait_for_watches(2).await;
+        ctrl.status().unwrap().wait_for_watches(2).await;
 
         drop(proxy);
         ctrl.wait_until_closed().await;
         ctrl.set_status_level(9);
-        assert!(
-            matches!(futures::poll!(&mut parked_status), std::task::Poll::Ready(Err(err)) if err.is_closed())
-        );
+        assert_matches!(parked_status.await, Err(err) if err.is_closed());
         assert!(status_proxy.watch_power_level().await.unwrap_err().is_closed());
 
-        // Verify cancelling an enclosing Scope closes ElementControl and wakes wait_until_closed.
+        // Verify cancelling an enclosing Scope closes ElementControl and opened Status channels and
+        // wakes wait_until_closed.
         let parent_scope = fasync::Scope::new();
         let (scoped_ctrl, scoped_proxy) =
             parent_scope.compute(async { FakeElementControl::spawn() }).await;
+        let scoped_status_proxy = open_status_proxy(&scoped_proxy).await;
         let mut wait_closed = pin!(scoped_ctrl.wait_until_closed());
         assert!(futures::poll!(&mut wait_closed).is_pending());
         parent_scope.cancel().await;
@@ -808,6 +821,7 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(scoped_status_proxy.watch_power_level().await.unwrap_err().is_closed());
 
         // Verify creating a proxy on a cancelled Scope cleans up and wakes wait_until_closed.
         let late_proxy = scoped_ctrl.create_proxy();
@@ -822,18 +836,7 @@ mod tests {
         // Verify dropping all FakeElementControl clones closes both ElementControl and opened
         // Status channels.
         let (drop_ctrl, drop_proxy) = FakeElementControl::spawn();
-        let (drop_status_client, drop_status_server) = create_endpoints::<fpb::StatusMarker>();
-        drop_proxy.open_status_channel(drop_status_server).unwrap();
-        assert_eq!(
-            drop_proxy
-                .unregister_dependency_token(
-                    token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap()
-                )
-                .await
-                .unwrap(),
-            Err(fpb::UnregisterDependencyTokenError::NotFound)
-        );
-        let drop_status_proxy = drop_status_client.into_proxy();
+        let drop_status_proxy = open_status_proxy(&drop_proxy).await;
         drop(drop_ctrl);
         assert!(
             drop_proxy
@@ -851,15 +854,23 @@ mod tests {
 
         let proxy_a = multi_ctrl.create_proxy();
         let proxy_b = multi_ctrl.create_proxy();
+        let (multi_status_client, multi_status_server) = create_endpoints::<fpb::StatusMarker>();
+        proxy_a.open_status_channel(multi_status_server).unwrap();
+        multi_ctrl.set_status_level(4);
+        let multi_status_proxy = multi_status_client.into_proxy();
+        assert_eq!(multi_status_proxy.watch_power_level().await.unwrap(), Ok(4));
         let mut multi_wait = pin!(multi_ctrl.wait_until_closed());
         assert!(fasync::TestExecutor::poll_until_stalled(&mut multi_wait).await.is_pending());
         drop(proxy_a);
         assert!(fasync::TestExecutor::poll_until_stalled(&mut multi_wait).await.is_pending());
+        multi_ctrl.set_status_level(5);
+        assert_eq!(multi_status_proxy.watch_power_level().await.unwrap(), Ok(5));
         drop(proxy_b);
         multi_wait.await;
+        assert!(multi_status_proxy.watch_power_level().await.unwrap_err().is_closed());
 
-        // Verify creating a new proxy after all streams closed recreates status_scope so newly
-        // opened Status channels serve levels and close with the new ElementControl stream.
+        // Verify a new proxy after all streams closed lazily creates a fresh FakeStatus, so newly
+        // opened Status channels serve the latest level and close with the new stream.
         multi_ctrl.set_status_level(6);
         let reopened_proxy = multi_ctrl.create_proxy();
         let (reopened_status_client, reopened_status_server) =
@@ -870,5 +881,21 @@ mod tests {
         drop(reopened_proxy);
         multi_ctrl.wait_until_closed().await;
         assert!(reopened_status_proxy.watch_power_level().await.unwrap_err().is_closed());
+
+        // Verify a retained FakeStatus clone (such as during a concurrent set_status_level) does
+        // not keep opened Status channels open once all ElementControl connections close.
+        let (retained_ctrl, retained_proxy) = FakeElementControl::spawn();
+        let retained_status_proxy = open_status_proxy(&retained_proxy).await;
+        let retained_status = retained_ctrl.status().expect("OpenStatusChannel creates FakeStatus");
+        let mut retained_parked = retained_status_proxy.watch_power_level();
+        assert!(futures::poll!(&mut retained_parked).is_pending());
+        retained_status.wait_for_watches(1).await;
+        drop(retained_proxy);
+        retained_ctrl.wait_until_closed().await;
+        retained_ctrl.set_status_level(10);
+        retained_status.set_level(11);
+        assert_matches!(retained_parked.await, Err(err) if err.is_closed());
+        assert!(retained_status_proxy.watch_power_level().await.unwrap_err().is_closed());
+        drop(retained_status);
     }
 }

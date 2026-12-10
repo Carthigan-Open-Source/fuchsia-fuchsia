@@ -197,8 +197,9 @@ pub mod socket {
         DefaultIpSocketOptions, DelegatedRouteResolutionOptions, DelegatedSendOptions,
         DeviceIpSocketHandler, IpSock, IpSockCreateAndSendError, IpSockCreationError,
         IpSockDefinition, IpSockSendError, IpSocketArgs, IpSocketBindingsContext, IpSocketContext,
-        IpSocketHandler, MmsError, RouteResolutionOptions, SendAndRouteOptions,
-        SendOneShotIpPacketError, SendOptions, SocketHopLimits, TransportGsoInfo,
+        IpSocketCreator, IpSocketHandler, IpSocketRouteContext, MmsError, RouteResolutionOptions,
+        SendAndRouteOptions, SendOneShotIpPacketError, SendOptions, SocketHopLimits,
+        TransportGsoInfo,
     };
 
     /// IP Socket test utilities.

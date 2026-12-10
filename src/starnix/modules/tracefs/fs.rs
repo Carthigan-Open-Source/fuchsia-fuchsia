@@ -3,7 +3,6 @@
 // found in the LICENSE file.
 
 use super::tracing_directory::TraceMarkerFile;
-use starnix_core::perf::{TraceEventQueue, TraceEventQueueList};
 use starnix_core::task::CurrentTask;
 use starnix_core::vfs::pseudo::dynamic_file::ConstFile;
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
@@ -15,6 +14,7 @@ use starnix_core::vfs::{
 use starnix_core::{fileops_impl_nonseekable, fileops_impl_noop_sync};
 use starnix_logging::{CATEGORY_TRACE_META, track_stub};
 use starnix_sync::{LockDepMutex, TraceFsDataLock};
+use starnix_trace_events::{TraceEventQueue, TraceEventQueueList};
 use starnix_types::PAGE_SIZE;
 use starnix_types::vfs::default_statfs;
 use starnix_uapi::errors::Errno;

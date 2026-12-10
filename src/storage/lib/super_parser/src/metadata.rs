@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 use crate::format::{
-    AdjustSlotSuffix, METADATA_GEOMETRY_RESERVED_SIZE, MetadataBlockDevice, MetadataExtent,
-    MetadataGeometry, MetadataHeader, MetadataPartition, MetadataPartitionGroup,
-    MetadataTableDescriptor, PARTITION_RESERVED_BYTES, ValidateTable,
+    AdjustSlotSuffix, METADATA_GEOMETRY_MAGIC, METADATA_GEOMETRY_RESERVED_SIZE,
+    METADATA_HEADER_MAGIC, METADATA_HEADER_V1_SIZE, METADATA_VERSION_FOR_EXPANDED_HEADER_MIN,
+    MetadataBlockDevice, MetadataExtent, MetadataGeometry, MetadataHeader, MetadataPartition,
+    MetadataPartitionGroup, MetadataTableDescriptor, PARTITION_RESERVED_BYTES,
+    RESERVED_AND_GEOMETRIES_SIZE, ValidateTable,
 };
 use anyhow::{Error, anyhow, ensure};
 use sha2::Digest;
@@ -66,6 +68,40 @@ pub(crate) fn round_up_to_alignment(x: u64, alignment: u64) -> Result<u64, Error
         .ok_or_else(|| anyhow!("overflow occurred when rounding up to nearest alignment"))
 }
 
+/// Reads `len` bytes from `device` starting at arbitrary byte `offset`, aligning the underlying
+/// block-device transfer to `device.block_size()`.
+async fn read_device_bytes(device: &dyn Device, offset: u64, len: usize) -> Result<Vec<u8>, Error> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let block_size = u64::from(device.block_size());
+    ensure!(block_size > 0, "device block_size must be non-zero");
+    let end =
+        offset.checked_add(len as u64).ok_or_else(|| anyhow!("device read offset overflow"))?;
+    ensure!(
+        end <= device.size(),
+        "device read [{offset}..{end}) exceeds device size {}",
+        device.size()
+    );
+
+    let aligned_start = (offset / block_size) * block_size;
+    let aligned_end = end
+        .div_ceil(block_size)
+        .checked_mul(block_size)
+        .ok_or_else(|| anyhow!("aligned device read end overflow"))?;
+    ensure!(
+        aligned_end <= device.size(),
+        "aligned device read [{aligned_start}..{aligned_end}) exceeds device size {}",
+        device.size()
+    );
+    let aligned_len = usize::try_from(aligned_end - aligned_start)
+        .map_err(|_| anyhow!("aligned device read length exceeds usize"))?;
+    let mut buffer = device.allocate_buffer(aligned_len).await;
+    device.read(aligned_start, buffer.as_mut()).await?;
+    let head = (offset - aligned_start) as usize;
+    Ok(buffer.subslice(head..head + len).to_vec())
+}
+
 // TODO(https://fxbug.dev/404952286): Add fuzzer to check for arithmetic overflows.
 
 /// Struct to help interpret the deserialized "super" metadata region. "metadata" is an overloaded
@@ -114,43 +150,82 @@ impl SuperMetadata {
         self.geometry.logical_block_size
     }
 
+    /// Parses and validates a [`MetadataGeometry`] from the leading bytes of `bytes`.
+    pub fn load_geometry_from_bytes(bytes: &[u8]) -> Result<MetadataGeometry, Error> {
+        let (metadata_geometry, _) = MetadataGeometry::read_from_prefix(bytes)
+            .map_err(|_| anyhow!("Failed to read metadata geometry"))?;
+        metadata_geometry.validate()?;
+        Ok(metadata_geometry)
+    }
+
+    fn classify_geometry_slot(
+        read: Result<Vec<u8>, Error>,
+        label: &str,
+    ) -> Result<Option<MetadataGeometry>, Error> {
+        let bytes = read.map_err(|err| anyhow!("{label} geometry read failed: {err:#}"))?;
+        if bytes.starts_with(&METADATA_GEOMETRY_MAGIC.to_le_bytes()) {
+            Self::load_geometry_from_bytes(&bytes).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Probes `device` for Android `super` partition geometry at the primary (`4 KiB`) and backup
+    /// (`8 KiB`) geometry offsets.
+    ///
+    /// Reads the primary and backup geometry slots independently so an unreadable primary slot
+    /// still falls back to a valid backup copy.
+    ///
+    /// - Returns `Ok(Some(geometry))` if a valid primary or backup geometry is present.
+    /// - Returns `Ok(None)` if the device is too small or both geometry slots read cleanly without
+    ///   [`METADATA_GEOMETRY_MAGIC`].
+    /// - Returns `Err(_)` if a geometry slot read fails (without the other slot yielding a valid
+    ///   geometry) or if geometry magic is present but both copies fail validation.
+    pub async fn probe_geometry_from_device(
+        device: &dyn Device,
+    ) -> Result<Option<MetadataGeometry>, Error> {
+        if device.size() < RESERVED_AND_GEOMETRIES_SIZE {
+            return Ok(None);
+        }
+        let geom_slot_len = METADATA_GEOMETRY_RESERVED_SIZE as usize;
+        let primary_offset = PARTITION_RESERVED_BYTES as u64;
+        let backup_offset = primary_offset + METADATA_GEOMETRY_RESERVED_SIZE as u64;
+
+        let primary = Self::classify_geometry_slot(
+            read_device_bytes(device, primary_offset, geom_slot_len).await,
+            "primary",
+        );
+        if let Ok(Some(geometry)) = primary {
+            return Ok(Some(geometry));
+        }
+
+        let backup = Self::classify_geometry_slot(
+            read_device_bytes(device, backup_offset, geom_slot_len).await,
+            "backup",
+        );
+        if let Ok(Some(geometry)) = backup {
+            return Ok(Some(geometry));
+        }
+
+        match (primary, backup) {
+            (Ok(None), Ok(None)) => Ok(None),
+            (Err(p_err), Err(b_err)) => Err(anyhow!(
+                "failed to load super geometry: primary ({p_err:#}); backup ({b_err:#})"
+            )),
+            (Err(err), Ok(None)) | (Ok(None), Err(err)) => {
+                Err(anyhow!("failed to load super geometry (other copy absent): {err:#}"))
+            }
+            (Ok(Some(_)), _) | (_, Ok(Some(_))) => unreachable!(),
+        }
+    }
+
     // Load and validate geometry information from a block device that holds logical partitions.
     async fn load_metadata_geometry_from_device(
         device: &dyn Device,
     ) -> Result<MetadataGeometry, Error> {
-        // Read the primary geometry
-        match Self::parse_metadata_geometry(device, PARTITION_RESERVED_BYTES as u64).await {
-            Ok(geometry) => Ok(geometry),
-            Err(_) => {
-                // Try the backup geometry if the primary geometry fails.
-                Self::parse_metadata_geometry(
-                    device,
-                    PARTITION_RESERVED_BYTES as u64 + METADATA_GEOMETRY_RESERVED_SIZE as u64,
-                )
-                .await
-            }
-        }
-    }
-
-    // Read and validates the metadata geometry. The offset provided will be rounded up to the
-    // nearest block alignment.
-    async fn parse_metadata_geometry(
-        device: &dyn Device,
-        offset: u64,
-    ) -> Result<MetadataGeometry, Error> {
-        let buffer_len = round_up_to_alignment(
-            METADATA_GEOMETRY_RESERVED_SIZE as u64,
-            device.block_size() as u64,
-        )?;
-        let mut buffer = device.allocate_buffer(buffer_len.try_into()?).await;
-        let aligned_offset = round_up_to_alignment(offset, device.block_size() as u64)?;
-        device.read(aligned_offset, buffer.as_mut()).await?;
-        let metadata_geometry: MetadataGeometry = buffer
-            .as_ptr_slice()
-            .read()
-            .ok_or_else(|| anyhow!("Failed to read metadata geometry"))?;
-        metadata_geometry.validate()?;
-        Ok(metadata_geometry)
+        Self::probe_geometry_from_device(device)
+            .await?
+            .ok_or_else(|| anyhow!("No super partition metadata geometry found."))
     }
 }
 
@@ -173,6 +248,111 @@ impl Metadata {
         &self.partitions
     }
 
+    pub fn extents(&self) -> &[MetadataExtent] {
+        &self.extents
+    }
+
+    pub fn partition_groups(&self) -> &[MetadataPartitionGroup] {
+        &self.partition_groups
+    }
+
+    pub fn block_devices(&self) -> &[MetadataBlockDevice] {
+        &self.block_devices
+    }
+
+    /// Parses and validates a [`MetadataHeader`] from the leading bytes of `bytes` (accepting both
+    /// v1.0 128-byte and v1.2 256-byte headers).
+    pub fn parse_header_from_bytes(bytes: &[u8]) -> Result<MetadataHeader, Error> {
+        ensure!(
+            bytes.len() >= METADATA_HEADER_V1_SIZE,
+            "Metadata header buffer too small ({} < {METADATA_HEADER_V1_SIZE}).",
+            bytes.len()
+        );
+        let mut hdr_buf = [0u8; std::mem::size_of::<MetadataHeader>()];
+        let copy_len = bytes.len().min(hdr_buf.len());
+        hdr_buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        let (mut metadata_header, _) = MetadataHeader::read_from_prefix(&hdr_buf)
+            .map_err(|_| anyhow!("Failed to read metadata header"))?;
+        ensure!(metadata_header.magic == METADATA_HEADER_MAGIC, "Invalid metadata header magic.");
+        let required_len =
+            if metadata_header.minor_version < METADATA_VERSION_FOR_EXPANDED_HEADER_MIN {
+                METADATA_HEADER_V1_SIZE
+            } else {
+                std::mem::size_of::<MetadataHeader>()
+            };
+        ensure!(
+            bytes.len() >= required_len,
+            "Metadata buffer shorter than required header_size ({} < {required_len}).",
+            bytes.len(),
+        );
+        // Validation will also check if the header is an older version, and if so, will zero the
+        // fields in `MetadataHeader` that did not exist in the older version.
+        metadata_header
+            .validate()
+            .map_err(|e| anyhow!("failed metadata header validation: {e}"))?;
+        Ok(metadata_header)
+    }
+
+    /// Parses and validates a single metadata slot (header + SHA-256 verified tables) from `bytes`
+    /// without checking physical `super` layout overlap (making it suitable for standalone image
+    /// metadata blobs as well as in-band `super` slots).
+    pub fn from_bytes(bytes: &[u8], geometry: &MetadataGeometry) -> Result<Self, Error> {
+        let header = Self::parse_header_from_bytes(bytes)?;
+        let header_and_tables_size = header
+            .header_size
+            .checked_add(header.tables_size)
+            .ok_or_else(|| anyhow!("calculate header and tables size: arithmetic overflow"))?;
+        ensure!(
+            header_and_tables_size <= geometry.metadata_max_size,
+            "Metadata slot size ({header_and_tables_size}) exceeds metadata_max_size ({}).",
+            { geometry.metadata_max_size }
+        );
+        ensure!(
+            bytes.len() >= header_and_tables_size as usize,
+            "Metadata buffer too small ({} < {header_and_tables_size}).",
+            bytes.len()
+        );
+        let tables_bytes =
+            &bytes[header.header_size.try_into()?..header_and_tables_size.try_into()?];
+
+        let computed_tables_checksum: [u8; 32] = sha2::Sha256::digest(tables_bytes).into();
+        ensure!(
+            computed_tables_checksum == header.tables_checksum,
+            "Invalid metadata tables checksum"
+        );
+
+        let partitions: HashMap<String, MetadataPartition> =
+            Self::parse_table::<MetadataPartition>(
+                tables_bytes,
+                header.partitions.offset,
+                &header,
+                &header.partitions,
+            )?
+            .into_iter()
+            .map(|p| Ok((p.trimmed_name()?, p)))
+            .collect::<Result<HashMap<_, _>, Error>>()?;
+        let extents = Self::parse_table::<MetadataExtent>(
+            tables_bytes,
+            header.extents.offset,
+            &header,
+            &header.extents,
+        )?;
+        let partition_groups = Self::parse_table::<MetadataPartitionGroup>(
+            tables_bytes,
+            header.groups.offset,
+            &header,
+            &header.groups,
+        )?;
+        let block_devices = Self::parse_table::<MetadataBlockDevice>(
+            tables_bytes,
+            header.block_devices.offset,
+            &header,
+            &header.block_devices,
+        )?;
+
+        Ok(Self { header, partitions, extents, partition_groups, block_devices })
+    }
+
     /// Caller should indicate which slot_number to read from. For example, for an A/B device, there
     /// will be two variants of metadata: "slot_a" is stored at slot 0 and "slot_b" is stored at
     /// slot 1. For devices where there slot count is 0, metadata will be stored at slot 0.
@@ -181,6 +361,11 @@ impl Metadata {
         geometry: &MetadataGeometry,
         slot_number: u32,
     ) -> Result<Self, Error> {
+        ensure!(
+            slot_number < geometry.metadata_slot_count,
+            "Invalid slot number {slot_number} (slot count: {}).",
+            { geometry.metadata_slot_count }
+        );
         let mut metadata = match Self::load_metadata_from_device(
             device,
             geometry,
@@ -189,14 +374,18 @@ impl Metadata {
         .await
         {
             Ok(metadata) => metadata,
-            Err(_) => {
-                Self::load_metadata_from_device(
-                    device,
-                    geometry,
-                    geometry.get_backup_metadata_offset(slot_number)?,
+            Err(primary_err) => Self::load_metadata_from_device(
+                device,
+                geometry,
+                geometry.get_backup_metadata_offset(slot_number)?,
+            )
+            .await
+            .map_err(|backup_err| {
+                anyhow!(
+                    "failed to load metadata slot {slot_number}: primary ({primary_err:#}); \
+                     backup ({backup_err:#})"
                 )
-                .await?
-            }
+            })?,
         };
 
         // Need to update names for slot suffix before returning metadata.
@@ -247,85 +436,24 @@ impl Metadata {
     ) -> Result<Self, Error> {
         let header = Self::parse_metadata_header(device, offset).await?;
 
-        // Now that we have more information on the tables, validate table-specific fields.
-        ensure!(header.tables_size <= geometry.metadata_max_size, "Invalid tables size.");
-
-        // Read tables bytes from device
-        ensure!(offset % device.block_size() as u64 == 0, "Reads must be block aligned.");
         let header_and_tables_size = header
             .header_size
             .checked_add(header.tables_size)
             .ok_or_else(|| anyhow!("calculate header and tables size: arithmetic overflow"))?;
-        let buffer_len =
-            round_up_to_alignment(header_and_tables_size as u64, device.block_size() as u64)?;
-        let mut buffer = device.allocate_buffer(buffer_len.try_into()?).await;
-        device.read(offset, buffer.as_mut()).await?;
-        let data = buffer.to_vec();
-        let tables_bytes =
-            &data[header.header_size.try_into()?..header_and_tables_size.try_into()?];
-
-        // Read tables to verify `table_checksum` in metadata_header.
-        let computed_tables_checksum: [u8; 32] = sha2::Sha256::digest(tables_bytes).into();
         ensure!(
-            computed_tables_checksum == header.tables_checksum,
-            "Invalid metadata tables checksum"
+            header_and_tables_size <= geometry.metadata_max_size,
+            "Metadata slot size ({header_and_tables_size}) exceeds metadata_max_size ({}).",
+            { geometry.metadata_max_size }
         );
 
-        // Parse partition table entries.
-        let read_cursor = 0;
-        let partitions: HashMap<String, MetadataPartition> =
-            Self::parse_table::<MetadataPartition>(
-                tables_bytes,
-                read_cursor,
-                &header,
-                &header.partitions,
-            )?
-            .iter()
-            // Calling `unwrap` on `trimmed_name` should be fine as the partition metadata has
-            // already been validated and checked that calling `trimmed_name` will not return an
-            // error.
-            .map(|p| (p.trimmed_name().unwrap(), *p))
-            .collect();
+        let data = read_device_bytes(device, offset, header_and_tables_size.try_into()?).await?;
+        let metadata = Self::from_bytes(&data, geometry)?;
 
-        // Parse extent table entries.
-        let read_cursor =
-            read_cursor.checked_add(header.partitions.get_table_size()?).ok_or_else(|| {
-                anyhow!("calculate cursor to read extent entries: arithmetic overflow")
-            })?;
-        let extents = Self::parse_table::<MetadataExtent>(
-            tables_bytes,
-            read_cursor,
-            &header,
-            &header.extents,
-        )?;
-
-        // Parse partition group table entries.
-        let read_cursor =
-            read_cursor.checked_add(header.extents.get_table_size()?).ok_or_else(|| {
-                anyhow!("calculate cursor to read group entries: arithmetic overflow")
-            })?;
-        let partition_groups = Self::parse_table::<MetadataPartitionGroup>(
-            tables_bytes,
-            read_cursor,
-            &header,
-            &header.groups,
-        )?;
-
-        // Parse block device table entries.
-        let read_cursor =
-            read_cursor.checked_add(header.groups.get_table_size()?).ok_or_else(|| {
-                anyhow!("calculate cursor to read block devices entries: arithmetic overflow")
-            })?;
-        let block_devices = Self::parse_table::<MetadataBlockDevice>(
-            tables_bytes,
-            read_cursor,
-            &header,
-            &header.block_devices,
-        )?;
-
-        // Expect there to be at least be one block device: "super".
-        ensure!(block_devices.len() > 0, "Metadata did not specify a super device.");
-        let super_device = block_devices[0];
+        // Expect there to be at least one block device: "super".
+        let super_device = metadata
+            .block_devices
+            .first()
+            .ok_or_else(|| anyhow!("Metadata did not specify a super device."))?;
         let logical_partition_offset = super_device.get_first_logical_sector_in_bytes()?;
         let metadata_region = geometry.get_total_metadata_size()?;
         ensure!(
@@ -333,32 +461,17 @@ impl Metadata {
             "Logical partition metadata overlaps with logical partition contents."
         );
 
-        Ok(Self { header, partitions, extents, partition_groups, block_devices })
+        Ok(metadata)
     }
 
     async fn parse_metadata_header(
         device: &dyn Device,
         offset: u64,
     ) -> Result<MetadataHeader, Error> {
-        // Reads must be block aligned.
-        ensure!(offset % device.block_size() as u64 == 0, "Reads must be block aligned.");
-        let buffer_len = round_up_to_alignment(
-            std::mem::size_of::<MetadataHeader>() as u64,
-            device.block_size() as u64,
-        )?;
-        let mut buffer = device.allocate_buffer(buffer_len.try_into()?).await;
-        device.read(offset, buffer.as_mut()).await?;
-
-        let mut metadata_header: MetadataHeader = buffer
-            .as_ptr_slice()
-            .read()
-            .ok_or_else(|| anyhow!("Failed to read metadata header"))?;
-        // Validation will also check if the header is an older version, and if so, will zero the
-        // fields in `MetadataHeader` that did not exist in the older version.
-        metadata_header
-            .validate()
-            .map_err(|e| anyhow!("failed metadata header validation: {e}"))?;
-        Ok(metadata_header)
+        let available = device.size().saturating_sub(offset);
+        let read_len = available.min(std::mem::size_of::<MetadataHeader>() as u64) as usize;
+        let raw = read_device_bytes(device, offset, read_len).await?;
+        Self::parse_header_from_bytes(&raw)
     }
 
     fn parse_table<T: ValidateTable + FromBytes + KnownLayout>(
@@ -411,14 +524,17 @@ impl Metadata {
 #[cfg(test)]
 mod tests {
     use crate::format::{
-        BlockDeviceFlags, MetadataHeaderFlags, PartitionAttributes, PartitionGroupFlags,
-        RESERVED_AND_GEOMETRIES_SIZE, SECTOR_SIZE,
+        BlockDeviceFlags, METADATA_GEOMETRY_MAGIC, METADATA_HEADER_MAGIC, METADATA_MAJOR_VERSION,
+        METADATA_VERSION_FOR_EXPANDED_HEADER_MIN, MetadataHeaderFlags, PartitionAttributes,
+        PartitionGroupFlags, RESERVED_AND_GEOMETRIES_SIZE, SECTOR_SIZE, TARGET_TYPE_LINEAR,
     };
 
     use super::*;
     use std::path::Path;
     use std::sync::Arc;
-    use storage_device::fake_device::FakeDevice;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use storage_device::fake_device::{FakeDevice, Op};
+    use zerocopy::IntoBytes;
 
     const BLOCK_SIZE: u32 = 4096;
     const IMAGE_PATH: &str = "/pkg/data/simple_super.img.zstd";
@@ -699,5 +815,354 @@ mod tests {
             .await
             .expect_err("passed loading super metadata unexpectedly");
         device.close().await.expect("failed to close device");
+    }
+
+    fn make_valid_geometry(slot_count: u32) -> MetadataGeometry {
+        let mut geom = MetadataGeometry {
+            magic: METADATA_GEOMETRY_MAGIC,
+            struct_size: std::mem::size_of::<MetadataGeometry>() as u32,
+            checksum: [0; 32],
+            metadata_max_size: 4096,
+            metadata_slot_count: slot_count,
+            logical_block_size: 4096,
+        };
+        geom.checksum = geom.compute_checksum();
+        geom
+    }
+
+    fn make_reordered_v1_2_slot_blob(first_logical_sector: u64) -> (MetadataHeader, Vec<u8>) {
+        let mut bdev_name = [0u8; 36];
+        bdev_name[..5].copy_from_slice(b"super");
+        let bdev = MetadataBlockDevice {
+            first_logical_sector,
+            alignment: 4096,
+            alignment_offset: 0,
+            size: 1024 * 1024,
+            partition_name: bdev_name,
+            flags: BlockDeviceFlags::empty(),
+        };
+        let mut grp_name = [0u8; 36];
+        grp_name[..7].copy_from_slice(b"default");
+        let grp = MetadataPartitionGroup {
+            name: grp_name,
+            flags: PartitionGroupFlags::empty(),
+            maximum_size: 0,
+        };
+        let mut part_name = [0u8; 36];
+        part_name[..4].copy_from_slice(b"part");
+        let part = MetadataPartition {
+            name: part_name,
+            attributes: PartitionAttributes::READONLY,
+            first_extent_index: 0,
+            num_extents: 1,
+            group_index: 0,
+        };
+        let ext = MetadataExtent {
+            num_sectors: 8,
+            target_type: TARGET_TYPE_LINEAR,
+            target_data: first_logical_sector.max(16),
+            target_source: 0,
+        };
+        let mut tables = Vec::new();
+        let b_off = tables.len() as u32;
+        tables.extend_from_slice(bdev.as_bytes());
+        let g_off = tables.len() as u32;
+        tables.extend_from_slice(grp.as_bytes());
+        let e_off = tables.len() as u32;
+        tables.extend_from_slice(ext.as_bytes());
+        let p_off = tables.len() as u32;
+        tables.extend_from_slice(part.as_bytes());
+
+        let mut hdr = MetadataHeader {
+            magic: METADATA_HEADER_MAGIC,
+            major_version: METADATA_MAJOR_VERSION,
+            minor_version: METADATA_VERSION_FOR_EXPANDED_HEADER_MIN,
+            header_size: std::mem::size_of::<MetadataHeader>() as u32,
+            header_checksum: [0; 32],
+            tables_size: tables.len() as u32,
+            tables_checksum: sha2::Sha256::digest(&tables).into(),
+            partitions: MetadataTableDescriptor {
+                offset: p_off,
+                num_entries: 1,
+                entry_size: std::mem::size_of::<MetadataPartition>() as u32,
+            },
+            extents: MetadataTableDescriptor {
+                offset: e_off,
+                num_entries: 1,
+                entry_size: std::mem::size_of::<MetadataExtent>() as u32,
+            },
+            groups: MetadataTableDescriptor {
+                offset: g_off,
+                num_entries: 1,
+                entry_size: std::mem::size_of::<MetadataPartitionGroup>() as u32,
+            },
+            block_devices: MetadataTableDescriptor {
+                offset: b_off,
+                num_entries: 1,
+                entry_size: std::mem::size_of::<MetadataBlockDevice>() as u32,
+            },
+            flags: MetadataHeaderFlags::empty(),
+            reserved: [0; 124],
+        };
+        hdr.header_checksum = hdr.compute_checksum();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(hdr.as_bytes());
+        blob.extend_from_slice(&tables);
+        (hdr, blob)
+    }
+
+    #[fuchsia::test]
+    async fn test_from_bytes_v1_0_standalone() {
+        let geom = make_valid_geometry(1);
+        let parsed_geom = SuperMetadata::load_geometry_from_bytes(geom.as_bytes()).unwrap();
+        let parsed_max_size = parsed_geom.metadata_max_size;
+        assert_eq!(parsed_max_size, 4096);
+
+        // Standalone v1.0 (128-byte) metadata with first_logical_sector = 0 and empty trailing
+        // tables at offset == tables_size.
+        let mut bdev_name = [0u8; 36];
+        bdev_name[..8].copy_from_slice(b"userdata");
+        let bdev = MetadataBlockDevice {
+            first_logical_sector: 0,
+            alignment: 4096,
+            alignment_offset: 0,
+            size: 1024 * 1024,
+            partition_name: bdev_name,
+            flags: BlockDeviceFlags::empty(),
+        };
+        let tables = bdev.as_bytes().to_vec();
+        let trailing_offset = tables.len() as u32;
+
+        let mut hdr_v1 = MetadataHeader {
+            magic: METADATA_HEADER_MAGIC,
+            major_version: METADATA_MAJOR_VERSION,
+            minor_version: 0,
+            header_size: METADATA_HEADER_V1_SIZE as u32,
+            header_checksum: [0; 32],
+            tables_size: tables.len() as u32,
+            tables_checksum: sha2::Sha256::digest(&tables).into(),
+            partitions: MetadataTableDescriptor {
+                offset: trailing_offset,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataPartition>() as u32,
+            },
+            extents: MetadataTableDescriptor {
+                offset: trailing_offset,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataExtent>() as u32,
+            },
+            groups: MetadataTableDescriptor {
+                offset: trailing_offset,
+                num_entries: 0,
+                entry_size: std::mem::size_of::<MetadataPartitionGroup>() as u32,
+            },
+            block_devices: MetadataTableDescriptor {
+                offset: 0,
+                num_entries: 1,
+                entry_size: std::mem::size_of::<MetadataBlockDevice>() as u32,
+            },
+            flags: MetadataHeaderFlags::empty(),
+            reserved: [0; 124],
+        };
+        hdr_v1.header_checksum = hdr_v1.compute_checksum();
+
+        let mut v1_blob = Vec::new();
+        v1_blob.extend_from_slice(&hdr_v1.as_bytes()[..METADATA_HEADER_V1_SIZE]);
+        v1_blob.extend_from_slice(&tables);
+
+        let parsed = Metadata::from_bytes(&v1_blob, &parsed_geom).expect("parse v1.0 standalone");
+        assert_eq!(parsed.block_devices().len(), 1);
+        assert_eq!(parsed.block_devices()[0].trimmed_name().unwrap(), "userdata");
+        assert!(parsed.partitions().is_empty());
+        assert!(parsed.extents().is_empty());
+        assert!(parsed.partition_groups().is_empty());
+    }
+
+    #[fuchsia::test]
+    async fn test_from_bytes_v1_2_reordered_descriptors() {
+        let geom = make_valid_geometry(1);
+        let (_, v2_blob) = make_reordered_v1_2_slot_blob(0);
+
+        let parsed = Metadata::from_bytes(&v2_blob, &geom).expect("parse v1.2 reordered");
+        assert!(parsed.partitions().contains_key("part"));
+        assert_eq!(parsed.extents().len(), 1);
+        assert_eq!(parsed.partition_groups().len(), 1);
+        assert_eq!(parsed.partition_groups()[0].trimmed_name().unwrap(), "default");
+        assert_eq!(parsed.block_devices()[0].trimmed_name().unwrap(), "super");
+    }
+
+    #[fuchsia::test]
+    async fn test_from_bytes_validation_errors() {
+        let geom = make_valid_geometry(1);
+        let (hdr_v2, v2_blob) = make_reordered_v1_2_slot_blob(0);
+
+        // Short v1.2 header buffer reports required header_size rather than checksum failure.
+        let err = Metadata::parse_header_from_bytes(&v2_blob[..METADATA_HEADER_V1_SIZE])
+            .expect_err("short v1.2 header must fail");
+        assert!(err.to_string().contains("shorter than required header_size"), "got: {err:#}");
+
+        // Out-of-bounds table descriptor (offset + size > tables_size) must be rejected.
+        let mut bad_hdr = hdr_v2;
+        bad_hdr.extents = MetadataTableDescriptor {
+            offset: hdr_v2.tables_size.saturating_sub(8),
+            num_entries: 1,
+            entry_size: std::mem::size_of::<MetadataExtent>() as u32,
+        };
+        bad_hdr.header_checksum = bad_hdr.compute_checksum();
+        let mut bad_blob = Vec::new();
+        bad_blob.extend_from_slice(bad_hdr.as_bytes());
+        bad_blob.extend_from_slice(&v2_blob[std::mem::size_of::<MetadataHeader>()..]);
+        let err = Metadata::from_bytes(&bad_blob, &geom).expect_err("oob descriptor must fail");
+        assert!(err.to_string().contains("Invalid table bounds"), "got: {err:#}");
+
+        // Valid tables checksum, but header_size + tables_size > metadata_max_size must fail
+        // specifically on the slot size check.
+        let mut small_geom = geom;
+        small_geom.metadata_max_size = SECTOR_SIZE;
+        small_geom.checksum = small_geom.compute_checksum();
+        let mut oversized_tables = v2_blob[std::mem::size_of::<MetadataHeader>()..].to_vec();
+        oversized_tables.resize(SECTOR_SIZE as usize, 0);
+        let mut oversized_hdr = hdr_v2;
+        oversized_hdr.tables_size = oversized_tables.len() as u32;
+        oversized_hdr.tables_checksum = sha2::Sha256::digest(&oversized_tables).into();
+        oversized_hdr.header_checksum = oversized_hdr.compute_checksum();
+        let mut oversized_blob = Vec::new();
+        oversized_blob.extend_from_slice(oversized_hdr.as_bytes());
+        oversized_blob.extend_from_slice(&oversized_tables);
+        let err =
+            Metadata::from_bytes(&oversized_blob, &small_geom).expect_err("oversized must fail");
+        assert!(err.to_string().contains("exceeds metadata_max_size"), "got: {err:#}");
+
+        // Truncated buffer must be rejected.
+        let err = Metadata::from_bytes(&v2_blob[..v2_blob.len() - 1], &geom)
+            .expect_err("truncated buffer must fail");
+        assert!(err.to_string().contains("buffer too small"), "got: {err:#}");
+    }
+
+    #[fuchsia::test]
+    async fn test_probe_geometry_from_device() {
+        // Too-small device returns Ok(None).
+        let tiny = FakeDevice::new(2, 4096);
+        assert!(SuperMetadata::probe_geometry_from_device(&tiny).await.unwrap().is_none());
+
+        // Blank device with no geometry magic returns Ok(None).
+        let blank = FakeDevice::new(16, 4096);
+        assert!(SuperMetadata::probe_geometry_from_device(&blank).await.unwrap().is_none());
+
+        // Valid primary geometry returns Ok(Some(geom)).
+        let geom = make_valid_geometry(2);
+        let dev = FakeDevice::new(16, 4096);
+        let mut buf = dev.allocate_buffer(4096).await;
+        buf.fill(0);
+        buf.subslice_mut(..geom.as_bytes().len()).copy_from_slice(geom.as_bytes());
+        dev.write(PARTITION_RESERVED_BYTES as u64, buf.as_ref()).await.unwrap();
+        let probed = SuperMetadata::probe_geometry_from_device(&dev).await.unwrap().unwrap();
+        assert_eq!(probed.as_bytes(), geom.as_bytes());
+
+        // Corrupt primary WITH magic and valid backup falls back to backup.
+        let mut bad_geom = geom;
+        bad_geom.checksum[0] ^= 0xff;
+        buf.fill(0);
+        buf.subslice_mut(..bad_geom.as_bytes().len()).copy_from_slice(bad_geom.as_bytes());
+        dev.write(PARTITION_RESERVED_BYTES as u64, buf.as_ref()).await.unwrap();
+        buf.fill(0);
+        buf.subslice_mut(..geom.as_bytes().len()).copy_from_slice(geom.as_bytes());
+        dev.write(
+            PARTITION_RESERVED_BYTES as u64 + METADATA_GEOMETRY_RESERVED_SIZE as u64,
+            buf.as_ref(),
+        )
+        .await
+        .unwrap();
+        let probed = SuperMetadata::probe_geometry_from_device(&dev).await.unwrap().unwrap();
+        assert_eq!(probed.as_bytes(), geom.as_bytes());
+
+        // Corrupt primary WITH magic and blank backup returns Err (never Ok(None)).
+        buf.fill(0);
+        dev.write(
+            PARTITION_RESERVED_BYTES as u64 + METADATA_GEOMETRY_RESERVED_SIZE as u64,
+            buf.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(SuperMetadata::probe_geometry_from_device(&dev).await.is_err());
+
+        // Block size larger than 4 KiB (8 KiB): primary geometry at offset 4096 must still be
+        // read from byte 4096 (not rounded up to 8192).
+        let large_bs = FakeDevice::new(8, 8192);
+        let mut block0 = large_bs.allocate_buffer(8192).await;
+        block0.fill(0);
+        block0.subslice_mut(4096..4096 + geom.as_bytes().len()).copy_from_slice(geom.as_bytes());
+        large_bs.write(0, block0.as_ref()).await.unwrap();
+        let probed = SuperMetadata::probe_geometry_from_device(&large_bs).await.unwrap().unwrap();
+        assert_eq!(probed.as_bytes(), geom.as_bytes());
+    }
+
+    #[fuchsia::test]
+    async fn test_probe_geometry_primary_io_error_fallback_and_failure() {
+        let geom = make_valid_geometry(2);
+
+        // Primary read I/O error with a valid backup geometry falls back to backup.
+        let mut dev = FakeDevice::new(16, 4096);
+        let mut buf = dev.allocate_buffer(4096).await;
+        buf.fill(0);
+        buf.subslice_mut(..geom.as_bytes().len()).copy_from_slice(geom.as_bytes());
+        dev.write(
+            PARTITION_RESERVED_BYTES as u64 + METADATA_GEOMETRY_RESERVED_SIZE as u64,
+            buf.as_ref(),
+        )
+        .await
+        .unwrap();
+        drop(buf);
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = read_calls.clone();
+        dev.set_op_callback(move |op| {
+            if matches!(op, Op::Read) && calls_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(anyhow!("simulated primary geometry I/O error"));
+            }
+            Ok(())
+        });
+        let probed = SuperMetadata::probe_geometry_from_device(&dev).await.unwrap().unwrap();
+        assert_eq!(probed.as_bytes(), geom.as_bytes());
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
+
+        // Primary read I/O error with a blank backup must return Err (never Ok(None)).
+        let mut blank_dev = FakeDevice::new(16, 4096);
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = read_calls.clone();
+        blank_dev.set_op_callback(move |op| {
+            if matches!(op, Op::Read) && calls_clone.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(anyhow!("simulated primary geometry I/O error"));
+            }
+            Ok(())
+        });
+        assert!(SuperMetadata::probe_geometry_from_device(&blank_dev).await.is_err());
+    }
+
+    #[fuchsia::test]
+    async fn test_load_from_device_unaligned_8k_blocks_and_slot_bounds() {
+        // With 8 KiB device blocks, primary geometry (offset 4096) and primary slot 0 metadata
+        // (offset 12288) are both unaligned to the device block size.
+        let geom = make_valid_geometry(1);
+        let total_meta_bytes = geom.get_total_metadata_size().unwrap();
+        let first_logical_sector = total_meta_bytes.div_ceil(SECTOR_SIZE as u64);
+        let (_, slot0_blob) = make_reordered_v1_2_slot_blob(first_logical_sector);
+
+        let mut image = vec![0u8; 8 * 8192];
+        let geom_off = PARTITION_RESERVED_BYTES as usize;
+        image[geom_off..geom_off + geom.as_bytes().len()].copy_from_slice(geom.as_bytes());
+        let slot0_off = geom.get_primary_metadata_offset(0).unwrap() as usize;
+        assert_ne!(slot0_off % 8192, 0);
+        image[slot0_off..slot0_off + slot0_blob.len()].copy_from_slice(&slot0_blob);
+
+        let dev = FakeDevice::from_vec(image, 8192);
+        let loaded = SuperMetadata::load_from_device(&dev).await.expect("load on 8 KiB device");
+        assert_eq!(loaded.metadata_slots.len(), 1);
+        assert!(loaded.metadata_slots[0].partitions().contains_key("part"));
+
+        // Out-of-range slot_number must fail immediately on the slot bounds check.
+        let err = Metadata::load_from_device(&dev, &geom, 1)
+            .await
+            .expect_err("slot_number >= metadata_slot_count must fail");
+        assert!(err.to_string().contains("Invalid slot number"), "got: {err:#}");
     }
 }

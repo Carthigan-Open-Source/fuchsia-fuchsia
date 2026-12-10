@@ -54,8 +54,4 @@ fuchsia_unittest_package("crash-throttling-tests") {
   package_name = "crash-throttling-tests-gn"
   component_name = "crash-throttling-tests"
   deps = [ ":crash_throttling_test" ]
-  visibility = [
-    ":*",
-    "//src/starnix/lib:*",
-  ]
 }

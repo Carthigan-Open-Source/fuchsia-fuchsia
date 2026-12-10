@@ -5,69 +5,25 @@
 """Cycle-free feature_flag() rule for C++ and Rust toolchain features."""
 
 load("@bazel_skylib//rules:common_settings.bzl", "BuildSettingInfo")
+load(":toolchain.bzl", "is_exec_configuration")
+load(
+    ":variant_defs.bzl",
+    "INSTRUMENTED_TAG_FEATURES",
+    "SUPPORTED_VARIANT_FEATURES",
+)
 
 visibility("public")
 
-# Supported toolchain features that can be queried via feature_flag().
-# Because feature_flag() does not depend on cc_toolchain (to avoid dependency
-# cycles when used in default_build_flags), it does not evaluate C++ toolchain
-# `feature(implies = ...)` relationships and instead derives composite variant
-# features (`instrumented`, `lto`, `lsan`) directly from active leaf features.
-#
-# NOTE: "thinlto" is intentionally spelled without an underscore to avoid
-# colliding with upstream Bazel / @rules_cc / @rules_rust / @rules_go's
-# built-in "thin_lto" feature, which triggers hardcoded LTO indexing and
-# backend actions that Fuchsia does not use.
-#
-# LINT.IfChange(supported_variant_features)
-_SUPPORTED_FEATURES = [
-    "asan",
-    "cfi",
-    "coverage",
-    "coverage-cts",
-    "coverage-rust",
-    "fuzzer",
-    "heapdump",
-    "hwasan",
-    "instrumented",
-    "lsan",
-    "lto",
-    "msan",
-    "profile",
-    "profile-rust",
-    "profile-use",
-    "profile-use-rust",
-    "sancov",
-    "thinlto",
-    "tsan",
-    "ubsan",
-]
-# LINT.ThenChange(//build/bazel/config/variant_features/BUILD.bazel:supported_variant_features)
-
-# Leaf variant features that imply the composite `instrumented` feature.
-_INSTRUMENTED_LEAF_FEATURES = (
-    "asan",
-    "coverage",
-    "coverage-cts",
-    "coverage-rust",
-    "fuzzer",
-    "heapdump",
-    "hwasan",
-    "lsan",
-    "msan",
-    "profile",
-    "profile-rust",
-    "profile-use",
-    "profile-use-rust",
-    "sancov",
-    "tsan",
-    "ubsan",
-)
-
-def _is_leaf_enabled(name, enabled_features, features, disabled_features):
+def _is_leaf_enabled(name, features, disabled_features, enabled_features):
     return (name not in disabled_features) and (
         name in enabled_features or name in features
     )
+
+def _is_any_leaf_enabled(leaf_list, features, disabled_features, enabled_features):
+    for f in leaf_list:
+        if _is_leaf_enabled(f, features, disabled_features, enabled_features):
+            return True
+    return False
 
 def _feature_flag_impl(ctx):
     """Evaluate whether a toolchain feature is enabled in the current configuration.
@@ -79,29 +35,46 @@ def _feature_flag_impl(ctx):
         List of providers (FeatureFlagInfo and BuildSettingInfo).
     """
     feature_name = ctx.attr.feature_name
-    enabled_features = ctx.attr._enabled_features[BuildSettingInfo].value
+
+    # Exec-configured build tools and proc-macros must not inherit host platform
+    # variant features (e.g. `host_asan` on `--host_platform=//build/bazel/platforms:host`).
+    # Analysis tests wrapped in `build_for_host` (`cfg = "exec"`) retain `-exec-`
+    # in `ctx.bin_dir.path` even after transitioning `--platforms` to a Fuchsia
+    # test platform, so do not suppress `enabled_features` when targeting Fuchsia.
+    is_host_exec = is_exec_configuration(ctx) and not ctx.target_platform_has_constraint(
+        ctx.attr._fuchsia_os[platform_common.ConstraintValueInfo],
+    )
+    enabled_features = [] if is_host_exec else ctx.attr._enabled_features[BuildSettingInfo].value
     disabled_features = ctx.disabled_features
     features = ctx.features
 
     if feature_name in disabled_features:
         is_enabled = False
-    elif _is_leaf_enabled(feature_name, enabled_features, features, disabled_features):
+    elif feature_name in enabled_features or feature_name in features:
         is_enabled = True
     elif feature_name == "instrumented":
-        is_enabled = any([
-            _is_leaf_enabled(f, enabled_features, features, disabled_features)
-            for f in _INSTRUMENTED_LEAF_FEATURES
-        ])
+        is_enabled = _is_any_leaf_enabled(
+            INSTRUMENTED_TAG_FEATURES,
+            features,
+            disabled_features,
+            enabled_features,
+        )
     elif feature_name == "lto":
-        is_enabled = any([
-            _is_leaf_enabled(f, enabled_features, features, disabled_features)
-            for f in ("thinlto", "cfi")
-        ])
+        is_enabled = _is_any_leaf_enabled(
+            ("thinlto", "cfi"),
+            features,
+            disabled_features,
+            enabled_features,
+        )
     elif feature_name == "lsan":
-        is_enabled = any([
-            _is_leaf_enabled(f, enabled_features, features, disabled_features)
-            for f in ("asan", "hwasan")
-        ])
+        # ASan and HWASan runtimes bundle LSan support, so "lsan" is implied
+        # whenever "asan" or "hwasan" is active unless explicitly disabled.
+        is_enabled = _is_any_leaf_enabled(
+            ("asan", "hwasan"),
+            features,
+            disabled_features,
+            enabled_features,
+        )
     else:
         is_enabled = False
 
@@ -116,11 +89,15 @@ feature_flag = rule(
     attrs = {
         "feature_name": attr.string(
             mandatory = True,
-            values = _SUPPORTED_FEATURES,
+            values = list(SUPPORTED_VARIANT_FEATURES),
         ),
         "_enabled_features": attr.label(
             default = "@fuchsia_rules_common//build_flags:enabled_features",
             providers = [BuildSettingInfo],
+        ),
+        "_fuchsia_os": attr.label(
+            default = "@platforms//os:fuchsia",
+            providers = [platform_common.ConstraintValueInfo],
         ),
     },
 )

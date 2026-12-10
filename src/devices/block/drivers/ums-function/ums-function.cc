@@ -65,7 +65,7 @@ void UmsFunction::Control(ControlRequest& req, ControlCompleter::Sync& completer
       fdf::error("Error canceling existing out-type requests: {}", result);
     }
 
-    csw_in_flight_ = false;
+    ResetTransferState();
     completer.Reply(zx::ok(std::vector<uint8_t>{}));
     return;
   }
@@ -133,8 +133,7 @@ void UmsFunction::SetConfigured(SetConfiguredRequest& req,
                                                             : ZX_ERR_INTERNAL);
     }
 
-    // Reset state flags on disconnect.
-    csw_in_flight_ = false;
+    ResetTransferState();
   }
 
   if (result.is_error()) {
@@ -143,7 +142,7 @@ void UmsFunction::SetConfigured(SetConfiguredRequest& req,
     return;
   }
 
-  if (req.configured()) {
+  if (req.configured() && configured_ && active_ && !cbw_in_flight_) {
     RequestQueue(&cbw_req_.value());
   }
 
@@ -154,11 +153,21 @@ void UmsFunction::SetInterface(SetInterfaceRequest& req, SetInterfaceCompleter::
   completer.Reply(zx::error(ZX_ERR_NOT_SUPPORTED));
 }
 
+void UmsFunction::ResetTransferState() {
+  csw_q_ = {};
+  data_state_ = DATA_STATE_NONE;
+  data_remaining_ = 0;
+}
+
 void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   usb::EndpointClient<UmsFunction>* ep = nullptr;
   int* pending_count = nullptr;
 
-  if (req == &cbw_req_.value() || req == &data_out_req_.value()) {
+  if (req == &cbw_req_.value()) {
+    ep = &out_ep_;
+    pending_count = &out_ep_pending_;
+    cbw_in_flight_ = true;
+  } else if (req == &data_out_req_.value()) {
     ep = &out_ep_;
     pending_count = &out_ep_pending_;
   } else if (req == &csw_req_.value()) {
@@ -175,49 +184,57 @@ void UmsFunction::RequestQueue(usb::FidlRequest* req) {
   ZX_ASSERT(ep->QueueRequest(std::move(*req)).ok());
 }
 
-void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completion) {
+void UmsFunction::InEpCallback(std::vector<fendpoint::Completion> completions) {
   // CSW and in-data.
-  ZX_ASSERT(completion.size() == 1);
-  ZX_ASSERT(completion[0].transfer_size().has_value());
-  ZX_ASSERT(completion[0].request().has_value());
+  for (auto& completion : completions) {
+    ZX_ASSERT(completion.transfer_size().has_value());
+    ZX_ASSERT(completion.request().has_value());
 
-  ZX_ASSERT(in_ep_pending_ > 0);
-  in_ep_pending_--;
+    ZX_ASSERT(in_ep_pending_ > 0);
+    in_ep_pending_--;
 
-  // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).vmo_id().value() == csw_vmo_id_) {
-    csw_req_.emplace(std::move(*completion[0].request()));
-    csw_in_flight_ = false;
+    // Identify if this is a CSW or Data IN completion by comparing the VMO ID.
+    if (completion.request()->data()->at(0).vmo_id().value() == csw_vmo_id_) {
+      csw_req_.emplace(std::move(*completion.request()));
+      csw_in_flight_ = false;
 
-    if (active_ && !csw_q_.empty()) {
-      QueueCsw(csw_q_.front(), false);
-      csw_q_.pop();
+      const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+      const bool teardown = status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+                            status == ZX_ERR_BAD_STATE;
+      if (!configured_ || !active_ || teardown) {
+        csw_q_ = {};
+      } else if (!csw_q_.empty()) {
+        QueueCsw(csw_q_.front(), false);
+        csw_q_.pop();
+      }
+      CswComplete(std::move(completion));
+    } else {
+      data_in_req_.emplace(std::move(*completion.request()));
+      DataComplete(std::move(completion));
     }
-    CswComplete(std::move(completion[0]));
-  } else {
-    data_in_req_.emplace(std::move(*completion[0].request()));
-    DataComplete(std::move(completion[0]));
   }
 
   CheckStopComplete();
 }
 
-void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completion) {
+void UmsFunction::OutEpCallback(std::vector<fendpoint::Completion> completions) {
   // CBW and out-data.
-  ZX_ASSERT(completion.size() == 1);
-  ZX_ASSERT(completion[0].transfer_size().has_value());
-  ZX_ASSERT(completion[0].request().has_value());
+  for (auto& completion : completions) {
+    ZX_ASSERT(completion.transfer_size().has_value());
+    ZX_ASSERT(completion.request().has_value());
 
-  ZX_ASSERT(out_ep_pending_ > 0);
-  out_ep_pending_--;
+    ZX_ASSERT(out_ep_pending_ > 0);
+    out_ep_pending_--;
 
-  // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
-  if (completion[0].request()->data()->at(0).vmo_id().value() == cbw_vmo_id_) {
-    cbw_req_.emplace(std::move(*completion[0].request()));
-    CbwComplete(std::move(completion[0]));
-  } else {
-    data_out_req_.emplace(std::move(*completion[0].request()));
-    DataComplete(std::move(completion[0]));
+    // Identify if this is a CBW or Data OUT completion by comparing the VMO ID.
+    if (completion.request()->data()->at(0).vmo_id().value() == cbw_vmo_id_) {
+      cbw_req_.emplace(std::move(*completion.request()));
+      cbw_in_flight_ = false;
+      CbwComplete(std::move(completion));
+    } else {
+      data_out_req_.emplace(std::move(*completion.request()));
+      DataComplete(std::move(completion));
+    }
   }
 
   CheckStopComplete();
@@ -229,7 +246,7 @@ void UmsFunction::QueueData(usb::FidlRequest* req) {
 }
 
 void UmsFunction::QueueCsw(uint8_t status, bool also_cbw) {
-  if (also_cbw) {
+  if (also_cbw && !cbw_in_flight_) {
     // first queue next cbw so it is ready to go
     RequestQueue(&cbw_req_.value());
   }
@@ -239,26 +256,19 @@ void UmsFunction::QueueCsw(uint8_t status, bool also_cbw) {
     return;
   }
 
-  ums_csw_t* csw;
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(csw_req_->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("QueueCsw: GetMappedAddr failed");
-    return;
-  }
-  csw = reinterpret_cast<ums_csw_t*>(*vaddr);
-
-  csw->dCSWSignature = htole32(CSW_SIGNATURE);
-  csw->dCSWTag = current_cbw_.dCBWTag;
+  ums_csw_t csw = {};
+  csw.dCSWSignature = htole32(CSW_SIGNATURE);
+  csw.dCSWTag = current_cbw_.dCBWTag;
   uint32_t cbw_len = le32toh(current_cbw_.dCBWDataTransferLength);
   uint32_t residue = 0;
   if (cbw_len > data_length_) {
     residue = static_cast<uint32_t>(cbw_len - data_length_);
   }
-  csw->dCSWDataResidue = htole32(residue);
-  csw->bmCSWStatus = status;
+  csw.dCSWDataResidue = htole32(residue);
+  csw.bmCSWStatus = status;
 
   zx::result<std::vector<size_t>> actual =
-      csw_req_->CachedCopyTo(0, csw, sizeof(ums_csw_t), in_ep_.GetMapped());
+      csw_req_->CachedCopyTo(0, &csw, sizeof(ums_csw_t), in_ep_.GetMapped());
   if (actual.is_error() || actual->size() != 1 || (*actual)[0] != sizeof(ums_csw_t)) {
     fdf::error("QueueCsw: failed to copy CSW data");
     return;
@@ -330,13 +340,13 @@ void UmsFunction::HandleInquiry(ums_cbw_t* cbw) {
 
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<void*>(*vaddr);
+  auto* data = reinterpret_cast<void*>(mapped->addr);
 
   uint32_t length = std::min(static_cast<uint32_t>(UMS_INQUIRY_TRANSFER_LENGTH),
                              le32toh(cbw->dCBWDataTransferLength));
@@ -390,13 +400,13 @@ void UmsFunction::HandleTestUnitReady(ums_cbw_t* cbw) {
 void UmsFunction::HandleRequestSense(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::SenseDataHeader*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::SenseDataHeader*>(mapped->addr);
 
   uint32_t length = std::min(static_cast<uint32_t>(UMS_REQUEST_SENSE_TRANSFER_LENGTH),
                              le32toh(cbw->dCBWDataTransferLength));
@@ -415,13 +425,13 @@ void UmsFunction::HandleRequestSense(ums_cbw_t* cbw) {
 void UmsFunction::HandleReadCapacity10(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::ReadCapacity10ParameterData*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::ReadCapacity10ParameterData*>(mapped->addr);
 
   uint64_t lba = kBlockCount - 1;
   if (lba > UINT32_MAX) {
@@ -441,13 +451,13 @@ void UmsFunction::HandleReadCapacity10(ums_cbw_t* cbw) {
 void UmsFunction::HandleReadCapacity16(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::ReadCapacity16ParameterData*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::ReadCapacity16ParameterData*>(mapped->addr);
 
   memset(data, 0, sizeof(*data));
   data->returned_logical_block_address = htobe64(kBlockCount - 1);
@@ -464,13 +474,13 @@ void UmsFunction::HandleReadCapacity16(ums_cbw_t* cbw) {
 void UmsFunction::HandleModeSense6(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::Mode6ParameterHeader*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::Mode6ParameterHeader*>(mapped->addr);
 
   if (le32toh(cbw->dCBWDataTransferLength) < sizeof(scsi::Mode6ParameterHeader)) {
     fdf::error("HandleModeSense6: buffer too small");
@@ -637,8 +647,15 @@ void UmsFunction::CbwComplete(fendpoint::Completion completion) {
     return;
   }
 
-  if (*completion.status() != ZX_OK) {
-    fdf::error("UmsFunction: CBW receive failed: {}", zx_status_get_string(*completion.status()));
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status == ZX_ERR_IO_REFUSED) {
+    fdf::warn("UmsFunction: CBW aborted by endpoint halt/reset (ZX_ERR_IO_REFUSED); re-queuing");
+    cbw_req_->reset_buffers(out_ep_.GetMapped());
+    RequestQueue(&cbw_req_.value());
+    return;
+  }
+  if (status != ZX_OK) {
+    fdf::error("UmsFunction: CBW receive failed: {}", zx_status_get_string(status));
     return;
   }
 
@@ -669,9 +686,17 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
 
   size_t actual = *completion.transfer_size();
 
-  if (*completion.status() != ZX_OK) {
-    fdf::error("UmsFunction: Data transfer failed: {}", zx_status_get_string(*completion.status()));
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status != ZX_OK) {
     data_state_ = DATA_STATE_NONE;
+    data_remaining_ = 0;
+    if (status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+        status == ZX_ERR_BAD_STATE) {
+      fdf::debug("UmsFunction: Data transfer ended with teardown status: {}",
+                 zx_status_get_string(status));
+      return;
+    }
+    fdf::error("UmsFunction: Data transfer failed: {}", zx_status_get_string(status));
     QueueCsw(CSW_FAILED);
     return;
   }
@@ -698,13 +723,13 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
     // Overwrite the unmapped blocks with zeros.
     req->CacheFlushInvalidate(out_ep_.GetMapped());
 
-    std::optional<zx_vaddr_t> vaddr = out_ep_.GetMappedAddr(req->request(), 0);
-    if (!vaddr.has_value()) {
-      fdf::error("DataComplete: GetMappedAddr");
+    std::optional<usb::MappedVmo> mapped = out_ep_.GetMappedRegion(req->request(), 0);
+    if (!mapped.has_value()) {
+      fdf::error("DataComplete: GetMappedRegion failed");
       QueueCsw(CSW_FAILED);
       return;
     }
-    auto* data = reinterpret_cast<uint8_t*>(*vaddr);
+    auto* data = reinterpret_cast<uint8_t*>(mapped->addr);
 
     scsi::UnmapBlockDescriptor* block_descriptor = reinterpret_cast<scsi::UnmapBlockDescriptor*>(
         data + sizeof(scsi::UnmapParameterListHeader));
@@ -746,8 +771,10 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
 }
 
 void UmsFunction::CswComplete(fendpoint::Completion completion) {
-  zx_status_t status = *completion.status();
-  if (status != ZX_OK) {
+  const zx_status_t status = completion.status().value_or(ZX_ERR_INTERNAL);
+  if (status == ZX_ERR_IO_REFUSED) {
+    fdf::warn("UmsFunction: CSW aborted by endpoint halt/reset (ZX_ERR_IO_REFUSED)");
+  } else if (status != ZX_OK) {
     fdf::error("UmsFunction: CSW send failed: {}", zx_status_get_string(status));
   }
 }

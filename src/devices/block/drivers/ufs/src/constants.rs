@@ -13,12 +13,15 @@ pub const AUTO_HIBERNATE_TIMER_US: u32 = 2000;
 pub const INTERCONNECT_TAG_UFS: u32 = u32::from_be_bytes(*b"UFS ");
 // TODO(https://fxbug.dev/588007813): Scale the active interconnect bandwidth vote from the
 // negotiated UniPro gear/lane rate instead of voting a fixed static ceiling.
-/// Average bandwidth voted on the interconnect path while the device is `Active`.
-pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 2_000_000_000;
-/// Peak bandwidth voted on the interconnect path while the device is `Active`: two lanes at
-/// ~23.2 Gbps/lane (rounded from HS-G5 Rate B: 23,347.2 Mbps at 38.4 MHz or 23,296.0 Mbps at
-/// 52 MHz) after 8b/10b line coding (UFS 4.0 section 4.2 and section 6.4.1, Table 6.8).
-pub const INTERCONNECT_PEAK_BANDWIDTH_BPS: u64 = 4_640_000_000;
+/// Average bandwidth voted on the interconnect path until `RuntimeSleep` or suspend.
+///
+/// The vote stays in place while the link idles, so its size costs power even with no IO. On the
+/// board we measured, a 4.64 GB/s peak (two HS-G5 lanes) cost about 16 mW for as long as it was
+/// held and 2 GB/s about 3.5 mW, for at most 4% faster reads. 1 GB/s cost nothing measurable
+/// and is what the C++ driver votes.
+pub const INTERCONNECT_AVG_BANDWIDTH_BPS: u64 = 1_000_000_000;
+/// Peak bandwidth voted on the interconnect path; see [`INTERCONNECT_AVG_BANDWIDTH_BPS`].
+pub const INTERCONNECT_PEAK_BANDWIDTH_BPS: u64 = 1_000_000_000;
 /// Smallest MMIO window accepted for the host controller: the standard UFSHCI register map
 /// (host capabilities through the vendor-specific block) spans offsets `0x00..0xFF` (UFSHCI 4.0
 /// section 5.1).
@@ -139,8 +142,8 @@ pub const UTRD_OCS_MASK: u32 = 0xFF;
 /// Size of one UTP Command Descriptor: command UPIU, response UPIU, and PRDT (UFSHCI 3.0/4.0
 /// section 6.1.2). 8 KiB leaves room for [`MAX_PRDT_ENTRIES`] plus the inline data tail.
 pub const UTP_COMMAND_DESCRIPTOR_SIZE: usize = 8192;
-/// Size of the inline data tail at the end of each UCD, used to DMA small `HostToDevice`
-/// payloads (such as `UNMAP` parameter lists) without pinning a client VMO.
+/// Size of the inline data tail at the end of each UCD, used to DMA small payloads (such as
+/// `UNMAP` parameter lists and admin `INQUIRY` responses) without pinning a client VMO.
 pub const INLINE_DATA_SIZE: usize = 64;
 /// Offset of the inline data tail inside a UCD.
 pub const INLINE_DATA_OFFSET: usize = UTP_COMMAND_DESCRIPTOR_SIZE - INLINE_DATA_SIZE;
@@ -176,7 +179,13 @@ pub const OCS_RETRIES: u32 = 100;
 /// `TASK SET FULL` (SAM-5 section 5.3).
 pub const SCSI_RETRIES: u32 = 3;
 /// Delay before each [`SCSI_RETRIES`] attempt.
-pub const SCSI_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(5);
+///
+/// Applies to `NOT READY`, `BUSY` and `TASK SET FULL`; `UNIT ATTENTION` is retried at once. UFS 4.0
+/// sets no retry delay: the recovery for `BUSY` is to issue the command later (section 10.7.2.1,
+/// Table 10.17), and the Control mode page counts `BUSY TIMEOUT PERIOD` in units of 100 ms
+/// (section 11.4.2.1.1, Table 11.68). Three retries give the device 300 ms to recover before the
+/// command fails.
+pub const SCSI_RETRY_DELAY: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
 /// Largest transfer, in pages, whose PRDT and physical address list are built on the stack
 /// instead of in a heap allocation.
 pub const SMALL_TRANSFER_PAGES: usize = 32;
@@ -274,6 +283,11 @@ pub const REGISTER_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration:
 /// Time a register poll spins before it starts sleeping [`REGISTER_POLL_INTERVAL`] between
 /// reads, so fast completions are not delayed by a timer.
 pub const SPIN_POLL_BUDGET: zx::MonotonicDuration = zx::MonotonicDuration::from_micros(10);
+/// Fallback poll interval while waiting for in-flight requests to drain before system suspend.
+///
+/// Normal slot completions, client transaction drops, and `request_stop()` wake the drain
+/// immediately via `drain_waker`; this timer only catches missed completion interrupts.
+pub const DRAIN_POLL_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(100);
 /// `PA_TxHsAdaptType` value requesting the full initial adaptation sequence (MIPI UniPro v2.0
 /// section 5.8.3).
 pub const PA_INITIAL_ADAPT: u32 = 0x01;
@@ -323,6 +337,20 @@ pub const DESCRIPTOR_HEADER_SIZE: usize = 2;
 
 /// Unit Descriptor `bLUEnable` value for an enabled LU (UFS 3.1/4.0 section 14.1.4.5).
 pub const LU_ENABLED: u8 = 1;
+/// Device Descriptor `bBootEnable` value enabling the boot feature (UFS 4.0 section 14.1.4.2,
+/// Table 14.4).
+pub const BOOT_ENABLE: u8 = 0x01;
+/// Device Descriptor `bBootEnable` value enabling the permanent-bootable feature (UFS 4.1 section
+/// 13.1.2 and section 14.1.5.2, Table 14.4). Transitions of `bBootLunEn` between Boot LU A and B
+/// remain allowed; only transitions to `00h` fail.
+pub const BOOT_ENABLE_PERMANENT: u8 = 0x02;
+/// `bBootLunEn` attribute value disabling dedicated boot LU selection (UFS 4.0 section 14.3,
+/// Table 14.28).
+pub const BOOT_LUN_DISABLED: u32 = 0x00;
+/// `bBootLunEn` / `bBootLunID` value selecting Boot LU A (UFS 4.0 section 13.2.3 and Table 14.28).
+pub const BOOT_LUN_A: u32 = 0x01;
+/// `bBootLunEn` / `bBootLunID` value selecting Boot LU B (UFS 4.0 section 13.2.3 and Table 14.28).
+pub const BOOT_LUN_B: u32 = 0x02;
 /// Unit Descriptor `bProvisioningType` for thin provisioning with `TPRZ = 0` (`02h`); `03h`
 /// sets `TPRZ = 1`, so the TRIM capability is derived from bit 1 (UFS 3.1/4.0 section 14.1.4.5).
 pub const PROVISIONING_TYPE_THIN: u8 = 0x02;
@@ -374,9 +402,6 @@ pub const POWER_MODE_CHANGE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDurati
 /// `PA_PACPReqTimeout` retries as a power mode change, and exit, after the `PA_TActivate` wait,
 /// with `PA_PeerWakeTimeout` (100 ms).
 pub const HIBERNATE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(1);
-/// Time the suspend drain waits beyond the command timeout, so that a stuck command times out
-/// before the drain gives up.
-pub const DRAIN_INFLIGHT_MARGIN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 /// Wait before the first warning that an external power step is stalled. Normal calls finish in
 /// well under one second.
 pub const POWER_STEP_STALL_WARN: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(5);
@@ -455,10 +480,14 @@ pub const SCSI_WELL_KNOWN_LUN_MASK: u16 = 0xFF00;
 pub const UFS_WELL_KNOWN_LUN_ID: u8 = 0x80;
 /// Highest regular LUN a UFS device can expose (UFS 3.1/4.0 section 10.8.5 allows 32 LUs).
 pub const MAX_LUN_INDEX: u16 = 31;
+/// Number of regular LUNs a UFS device can expose (`0..=MAX_LUN_INDEX`).
+pub const MAX_REGULAR_LUNS: usize = (MAX_LUN_INDEX as usize) + 1;
 /// `SERVICE ACTION IN (16)` service action selecting `READ CAPACITY (16)` (SBC-3 section 5.16).
 pub const SERVICE_ACTION_READ_CAPACITY_16: u8 = 0x10;
 /// `FUA` bit in byte 1 of `READ`/`WRITE (10)/(16)` CDBs (SBC-3 sections 5.11 and 5.33).
 pub const CDB_FUA_BIT: u8 = 0x08;
+/// `IMMED` bit in byte 1 of `SYNCHRONIZE CACHE (10)` (UFS 4.0 section 11.3.24, Table 11.42).
+pub const CDB_SYNC_CACHE_IMMED_BIT: u8 = 0x02;
 /// `SECURITY PROTOCOL` value for UFS RPMB in `SECURITY PROTOCOL IN/OUT` (UFS 3.1 section
 /// 12.4.5.1 / UFS 4.0 section 12.4.6.1).
 pub const UFS_SECURITY_PROTOCOL: u8 = 0xEC;

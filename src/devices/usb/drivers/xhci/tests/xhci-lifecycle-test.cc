@@ -1,0 +1,772 @@
+// Copyright 2026 The Fuchsia Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+#include <fidl/fuchsia.driver.framework/cpp/wire.h>
+#include <fidl/fuchsia.hardware.usb.hci/cpp/fidl.h>
+#include <fidl/fuchsia.hardware.usb.phy/cpp/fidl.h>
+#include <fidl/fuchsia.power.system/cpp/fidl.h>
+#include <fidl/fuchsia.power.system/cpp/test_base.h>
+#include <lib/async/cpp/task.h>
+#include <lib/driver/compat/cpp/device_server.h>
+#include <lib/driver/fake-mmio-reg/cpp/fake-mmio-reg.h>
+#include <lib/driver/fake-platform-device/cpp/fake-pdev.h>
+#include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/fit/defer.h>
+#include <lib/fit/function.h>
+#include <lib/sync/cpp/completion.h>
+#include <lib/zx/clock.h>
+#include <lib/zx/eventpair.h>
+#include <lib/zx/interrupt.h>
+#include <lib/zx/port.h>
+#include <zircon/availability.h>
+#include <zircon/errors.h>
+#include <zircon/status.h>
+#include <zircon/syscalls.h>
+#include <zircon/syscalls/object.h>
+#include <zircon/types.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "src/devices/usb/drivers/xhci/registers.h"
+#include "src/devices/usb/drivers/xhci/usb-xhci.h"
+#include "src/lib/testing/predicates/status.h"
+
+namespace usb_xhci {
+namespace {
+
+constexpr uint8_t kCapLength = 0x1c;
+constexpr uint32_t kDoorbellOffset = 0x1000;
+constexpr uint32_t kRuntimeOffset = 0x700;
+constexpr uint8_t kMaxPorts = 4;
+constexpr uint8_t kMaxSlots = 32;
+
+uint32_t GetInterruptHandleCount(zx::unowned_interrupt irq) {
+  zx_info_handle_count_t info{};
+  EXPECT_OK(irq->get_info(ZX_INFO_HANDLE_COUNT, &info, sizeof(info), nullptr, nullptr));
+  return info.handle_count;
+}
+
+bool IsInterruptBound(zx::unowned_interrupt irq) {
+  // zx_interrupt_ack() returns ZX_ERR_BAD_STATE while unbound and ZX_OK once bound to a port,
+  // with no packet side effect on an idle virtual interrupt.
+  const zx_status_t status = irq->ack();
+  if (status == ZX_ERR_BAD_STATE) {
+    return false;
+  }
+  EXPECT_OK(status);
+  return status == ZX_OK;
+}
+
+void SetTestConfig(fdf::DriverStartArgs& args, bool enable_suspend) {
+  xhci_config::Config fake_config;
+  fake_config.enable_suspend() = enable_suspend;
+  args.config(fake_config.ToVmo());
+}
+
+class FakeXhciHardware {
+ public:
+  FakeXhciHardware() : region_(sizeof(uint32_t), 2048) {
+    region_[0x00].SetReadCallback([] { return kCapLength; });
+    region_[HCSPARAMS1::Get().addr()].SetReadCallback([this] {
+      return HCSPARAMS1::Get()
+          .FromValue(0)
+          .set_MaxIntrs(max_intrs_)
+          .set_MaxPorts(kMaxPorts)
+          .set_MaxSlots(kMaxSlots)
+          .reg_value();
+    });
+    region_[HCSPARAMS2::Get().addr()].SetReadCallback([this] {
+      return HCSPARAMS2::Get()
+          .FromValue(0)
+          .set_ERST_MAX(4)
+          .set_MAX_SCRATCHPAD_BUFFERS_LOW(max_scratchpad_low_)
+          .set_MAX_SCRATCHPAD_BUFFERS_HIGH(max_scratchpad_high_)
+          .reg_value();
+    });
+    region_[HCCPARAMS1::Get().addr()].SetReadCallback([] {
+      return HCCPARAMS1::Get().FromValue(0).set_AC64(true).set_CSZ(true).set_xECP(0).reg_value();
+    });
+    region_[DoorbellOffset::Get().addr()].SetReadCallback([] { return kDoorbellOffset; });
+    region_[RuntimeRegisterOffset::Get().addr()].SetReadCallback([] { return kRuntimeOffset; });
+
+    const zx_off_t usb_cmd = USBCMD::Get(kCapLength).addr();
+    const zx_off_t usb_sts = USBSTS::Get(kCapLength).addr();
+    const zx_off_t page_size = USB_PAGESIZE::Get(kCapLength).addr();
+    const auto rt_offset = RuntimeRegisterOffset::Get().FromValue(kRuntimeOffset);
+
+    region_[usb_cmd].SetReadCallback([this] {
+      RecordMmioAccess();
+      return USBCMD::Get(kCapLength)
+          .FromValue(0)
+          .set_ENABLE(enabled_.load(std::memory_order_acquire) ? 1 : 0)
+          .set_INTE(inte_.load(std::memory_order_acquire) ? 1 : 0)
+          .set_HSEE(hsee_.load(std::memory_order_acquire) ? 1 : 0)
+          .set_RESET(0)
+          .reg_value();
+    });
+    region_[usb_cmd].SetWriteCallback([this](uint64_t value) {
+      RecordMmioAccess();
+      auto cmd = USBCMD::Get(kCapLength).FromValue(static_cast<uint32_t>(value));
+      if (cmd.RESET()) {
+        EXPECT_FALSE(reset_completed_.load(std::memory_order_acquire))
+            << "USBCMD.RESET must not be written outside ResetController()";
+        reset_completed_.store(true, std::memory_order_release);
+      }
+      enabled_.store(cmd.ENABLE() != 0, std::memory_order_release);
+      inte_.store(cmd.INTE() != 0, std::memory_order_release);
+      hsee_.store(cmd.HSEE() != 0, std::memory_order_release);
+    });
+    region_[usb_sts].SetReadCallback([this] {
+      RecordMmioAccess();
+      uint32_t remaining = unhalted_reads_remaining_.load(std::memory_order_acquire);
+      while (remaining > 0 &&
+             !unhalted_reads_remaining_.compare_exchange_weak(
+                 remaining, remaining - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      }
+      const bool halted = !enabled_.load(std::memory_order_acquire) &&
+                          !force_not_halted_.load(std::memory_order_acquire) && remaining == 0;
+      return USBSTS::Get(kCapLength).FromValue(0).set_HCHalted(halted).set_CNR(0).reg_value();
+    });
+    region_[page_size].SetReadCallback([] {
+      return USB_PAGESIZE::Get(kCapLength)
+          .FromValue(0)
+          .set_PageSize(static_cast<uint32_t>(zx_system_get_page_size() >> 12))
+          .reg_value();
+    });
+
+    for (uint32_t i = 0; i < iman_.size(); i++) {
+      const zx_off_t iman_addr = IMAN::Get(rt_offset, i).addr();
+      region_[iman_addr].SetReadCallback([this, i] {
+        RecordMmioAccess();
+        return iman_.at(i).load(std::memory_order_acquire);
+      });
+      region_[iman_addr].SetWriteCallback([this, i](uint64_t value) {
+        RecordMmioAccess();
+        const uint32_t written = static_cast<uint32_t>(value);
+        if (i == 0) {
+          iman0_writes_.fetch_add(1, std::memory_order_acq_rel);
+          if (const uint32_t reassert =
+                  iman0_reassert_once_value_.exchange(0, std::memory_order_acq_rel);
+              reassert != 0u) {
+            iman_.at(0).store(reassert, std::memory_order_release);
+            return;
+          }
+        }
+        StoreImanRw1c(&iman_.at(i), written);
+      });
+    }
+  }
+
+  fdf::MmioBuffer mmio() { return region_.GetMmioBuffer(); }
+
+  void set_max_intrs(uint16_t max_intrs) { max_intrs_ = max_intrs; }
+  void set_max_scratchpad_buffers(uint8_t low, uint8_t high) {
+    max_scratchpad_low_ = low;
+    max_scratchpad_high_ = high;
+  }
+  void set_force_not_halted(bool force_not_halted) {
+    force_not_halted_.store(force_not_halted, std::memory_order_release);
+  }
+  void set_unhalted_reads_remaining(uint32_t count) {
+    unhalted_reads_remaining_.store(count, std::memory_order_release);
+  }
+  uint32_t unhalted_reads_remaining() const {
+    return unhalted_reads_remaining_.load(std::memory_order_acquire);
+  }
+  void set_iman0_reassert_once(uint32_t value) {
+    iman0_reassert_once_value_.store(value, std::memory_order_release);
+  }
+  void reset_iman0_writes() { iman0_writes_.store(0, std::memory_order_release); }
+  size_t iman0_writes() const { return iman0_writes_.load(std::memory_order_acquire); }
+
+  void MarkPhyClosed() { phy_closed_.store(true, std::memory_order_release); }
+  std::shared_ptr<std::atomic<size_t>> post_phy_close_mmio_accesses() const {
+    return post_phy_close_mmio_accesses_;
+  }
+  uint32_t iman(size_t index) const { return iman_.at(index).load(std::memory_order_acquire); }
+
+ private:
+  // xHCI Section 5.5.2.1: IMAN.IP (bit 0) is RW1C (write 1 clears, write 0 preserves).
+  static void StoreImanRw1c(std::atomic<uint32_t>* reg, uint32_t written) {
+    uint32_t expected = reg->load(std::memory_order_acquire);
+    uint32_t next;
+    do {
+      next = (written & ~1u) | (expected & ~written & 1u);
+    } while (!reg->compare_exchange_weak(expected, next, std::memory_order_acq_rel,
+                                         std::memory_order_acquire));
+  }
+
+  void RecordMmioAccess() {
+    if (phy_closed_.load(std::memory_order_acquire)) {
+      post_phy_close_mmio_accesses_->fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  fake_mmio::FakeMmioRegRegion region_;
+  uint16_t max_intrs_ = 1;
+  uint8_t max_scratchpad_low_ = 1;
+  uint8_t max_scratchpad_high_ = 0;
+  std::atomic<bool> reset_completed_{false};
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> inte_{false};
+  std::atomic<bool> hsee_{false};
+  std::atomic<bool> force_not_halted_{false};
+  std::atomic<uint32_t> unhalted_reads_remaining_{0};
+  std::array<std::atomic<uint32_t>, 2> iman_{{0, 0}};
+  std::atomic<size_t> iman0_writes_{0};
+  std::atomic<uint32_t> iman0_reassert_once_value_{0};
+  std::atomic<bool> phy_closed_{false};
+  std::shared_ptr<std::atomic<size_t>> post_phy_close_mmio_accesses_ =
+      std::make_shared<std::atomic<size_t>>(0);
+};
+
+class FakeUsbPhy : public fidl::Server<fuchsia_hardware_usb_phy::UsbPhy> {
+ public:
+  explicit FakeUsbPhy(FakeXhciHardware* hw) : hw_(hw) {}
+
+  void ConnectStatusChanged(ConnectStatusChangedRequest& request,
+                            ConnectStatusChangedCompleter::Sync& completer) override {
+    connect_calls_.fetch_add(1, std::memory_order_relaxed);
+    completer.Reply(fit::ok());
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_hardware_usb_phy::UsbPhy> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  fuchsia_hardware_usb_phy::Service::InstanceHandler GetInstanceHandler(
+      async_dispatcher_t* dispatcher) {
+    bindings_.set_empty_set_handler([hw = hw_, empty = bindings_empty_] {
+      hw->MarkPhyClosed();
+      empty->Signal();
+    });
+    return fuchsia_hardware_usb_phy::Service::InstanceHandler({
+        .device = bindings_.CreateHandler(this, dispatcher, fidl::kIgnoreBindingClosure),
+    });
+  }
+
+  size_t connect_calls() const { return connect_calls_.load(std::memory_order_relaxed); }
+  std::shared_ptr<libsync::Completion> bindings_empty() const { return bindings_empty_; }
+
+ private:
+  FakeXhciHardware* hw_;
+  std::atomic<size_t> connect_calls_{0};
+  std::shared_ptr<libsync::Completion> bindings_empty_ = std::make_shared<libsync::Completion>();
+  fidl::ServerBindingGroup<fuchsia_hardware_usb_phy::UsbPhy> bindings_;
+};
+
+class FakeActivityGovernor
+    : public fidl::testing::TestBase<fuchsia_power_system::ActivityGovernor> {
+ public:
+  fidl::ProtocolHandler<fuchsia_power_system::ActivityGovernor> CreateHandler(
+      async_dispatcher_t* dispatcher) {
+    return [this, dispatcher](fidl::ServerEnd<fuchsia_power_system::ActivityGovernor> server_end) {
+      connect_count_.fetch_add(1, std::memory_order_release);
+      bindings_.AddBinding(dispatcher, std::move(server_end), this, fidl::kIgnoreBindingClosure);
+    };
+  }
+
+  void RegisterSuspendBlocker(RegisterSuspendBlockerRequest& request,
+                              RegisterSuspendBlockerCompleter::Sync& completer) override {
+    if (auto& blocker = request.suspend_blocker(); blocker.has_value()) {
+      suspend_blockers_.push_back(std::move(*blocker));
+    }
+    register_count_.fetch_add(1, std::memory_order_release);
+    zx::eventpair client_token;
+    zx::eventpair server_token;
+    if (zx_status_t status = zx::eventpair::create(0, &client_token, &server_token);
+        status != ZX_OK) {
+      ADD_FAILURE() << "zx::eventpair::create failed: " << zx_status_get_string(status);
+      completer.Close(status);
+      return;
+    }
+    server_tokens_.push_back(std::move(server_token));
+    fuchsia_power_system::ActivityGovernorRegisterSuspendBlockerResponse response;
+    response.token() = std::move(client_token);
+    completer.Reply(fit::ok(std::move(response)));
+  }
+
+  void NotImplemented_(const std::string& name, fidl::CompleterBase& completer) override {
+    ADD_FAILURE() << name << " is not implemented";
+    completer.Close(ZX_ERR_NOT_SUPPORTED);
+  }
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_power_system::ActivityGovernor> md,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+  size_t connect_count() const { return connect_count_.load(std::memory_order_acquire); }
+  size_t register_count() const { return register_count_.load(std::memory_order_acquire); }
+
+ private:
+  std::atomic<size_t> connect_count_{0};
+  std::atomic<size_t> register_count_{0};
+  std::vector<zx::eventpair> server_tokens_;
+  std::vector<fidl::ClientEnd<fuchsia_power_system::SuspendBlocker>> suspend_blockers_;
+  fidl::ServerBindingGroup<fuchsia_power_system::ActivityGovernor> bindings_;
+};
+
+class FailingNodeServer : public fidl::WireServer<fuchsia_driver_framework::Node> {
+ public:
+  FailingNodeServer(async_dispatcher_t* dispatcher, fit::function<bool()> ready_to_reply,
+                    fit::function<void()> on_before_reply)
+      : dispatcher_(dispatcher),
+        ready_to_reply_(std::move(ready_to_reply)),
+        on_before_reply_(std::move(on_before_reply)) {}
+
+  void AddChild(AddChildRequestView request, AddChildCompleter::Sync& completer) override {
+    completer_.emplace(completer.ToAsync());
+    PollReady();
+  }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(HEAD)
+  void ProvideResource(ProvideResourceRequestView request,
+                       ProvideResourceCompleter::Sync& completer) override {
+    completer.ReplyError(fuchsia_driver_framework::NodeError::kInternal);
+  }
+#endif
+
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_driver_framework::Node> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  void PollReady() {
+    if (!completer_.has_value()) {
+      return;
+    }
+    if (!ready_to_reply_ || ready_to_reply_()) {
+      if (on_before_reply_) {
+        on_before_reply_();
+      }
+      completer_->ReplyError(fuchsia_driver_framework::NodeError::kNodeRemoved);
+      completer_.reset();
+      return;
+    }
+    // Poll via an owned TaskClosure so destruction cancels any pending callback and sibling FIDL
+    // servers (e.g. ActivityGovernor) continue processing on |dispatcher_| without busy-spinning.
+    const zx_status_t status = reply_task_.PostDelayed(dispatcher_, zx::msec(1));
+    if (status != ZX_OK) {
+      ADD_FAILURE() << "Failed to schedule FailingNodeServer reply poll: "
+                    << zx_status_get_string(status);
+      completer_->ReplyError(fuchsia_driver_framework::NodeError::kInternal);
+      completer_.reset();
+    }
+  }
+
+  async_dispatcher_t* dispatcher_;
+  fit::function<bool()> ready_to_reply_;
+  fit::function<void()> on_before_reply_;
+  std::optional<AddChildCompleter::Async> completer_;
+  async::TaskClosure reply_task_{[this] { PollReady(); }};
+};
+
+class XhciLifecycleEnvironment : public fdf_testing::Environment {
+ public:
+  zx::result<> Serve(fdf::OutgoingDirectory& to_driver_vfs) override {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    device_server_.Initialize(component::kDefaultInstance);
+    EXPECT_OK(device_server_.Serve(dispatcher, &to_driver_vfs));
+
+    zx::result sag_res =
+        to_driver_vfs.component().AddUnmanagedProtocol<fuchsia_power_system::ActivityGovernor>(
+            activity_governor_.CreateHandler(dispatcher));
+    if (sag_res.is_error()) {
+      return sag_res;
+    }
+
+    if (!serve_pdev_) {
+      return zx::ok();
+    }
+
+    fdf_fake::FakePDev::Config config;
+    config.mmios[0] = hw_.mmio();
+    config.use_fake_bti = true;
+    irqs_.clear();
+    for (uint32_t i = 0; i < populated_irq_count_; i++) {
+      zx::interrupt irq;
+      if (external_irq0_.is_valid() && i == 0) {
+        irq = std::move(external_irq0_);
+      } else {
+        EXPECT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &irq));
+      }
+      irqs_.push_back(irq.borrow());
+      config.irqs[i] = std::move(irq);
+    }
+    if (reported_irq_count_.has_value()) {
+      config.device_info = fdf::PDev::DeviceInfo{.irq_count = *reported_irq_count_};
+    }
+    pdev_.SetConfig(std::move(config));
+
+    zx::result pdev_res = to_driver_vfs.AddService<fuchsia_hardware_platform_device::Service>(
+        pdev_.GetInstanceHandler(dispatcher), "pdev");
+    if (pdev_res.is_error()) {
+      return pdev_res;
+    }
+    return to_driver_vfs.AddService<fuchsia_hardware_usb_phy::Service>(
+        phy_.GetInstanceHandler(dispatcher), "xhci");
+  }
+
+  fidl::ClientEnd<fuchsia_driver_framework::Node> BindFailingNode(
+      fit::function<bool()> ready_to_reply, fit::function<void()> on_before_reply = nullptr) {
+    async_dispatcher_t* dispatcher = fdf::Dispatcher::GetCurrent()->async_dispatcher();
+    auto [client, server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+    failing_node_.emplace(dispatcher, std::move(ready_to_reply), std::move(on_before_reply));
+    failing_node_binding_.emplace(dispatcher, std::move(server), &*failing_node_,
+                                  fidl::kIgnoreBindingClosure);
+    return std::move(client);
+  }
+
+  void set_serve_pdev(bool serve) { serve_pdev_ = serve; }
+  void set_populated_irq_count(uint32_t count) { populated_irq_count_ = count; }
+  void set_reported_irq_count(uint32_t count) { reported_irq_count_ = count; }
+  void set_external_irq0(zx::interrupt irq) { external_irq0_ = std::move(irq); }
+
+  FakeXhciHardware& hw() { return hw_; }
+  FakeUsbPhy& phy() { return phy_; }
+  FakeActivityGovernor& activity_governor() { return activity_governor_; }
+  zx::unowned_interrupt irq(size_t index) const { return zx::unowned_interrupt(irqs_.at(index)); }
+
+ private:
+  bool serve_pdev_ = true;
+  uint32_t populated_irq_count_ = 1;
+  std::optional<uint32_t> reported_irq_count_;
+  zx::interrupt external_irq0_;
+  std::vector<zx::unowned_interrupt> irqs_;
+  compat::DeviceServer device_server_;
+  fdf_fake::FakePDev pdev_;
+  FakeXhciHardware hw_;
+  FakeUsbPhy phy_{&hw_};
+  FakeActivityGovernor activity_governor_;
+  std::optional<FailingNodeServer> failing_node_;
+  std::optional<fidl::ServerBinding<fuchsia_driver_framework::Node>> failing_node_binding_;
+};
+
+class XhciLifecycleConfig final {
+ public:
+  using DriverType = usb_xhci::UsbXhci;
+  using EnvironmentType = XhciLifecycleEnvironment;
+};
+
+TEST(XhciLifecycleTest, StartFailsOnNodeRemovedUnwindsInterrupterAndReleasesIrq) {
+  std::shared_ptr<libsync::Completion> phy_empty;
+  std::shared_ptr<std::atomic<size_t>> post_phy_mmio;
+  std::atomic<uint32_t> irq_handles_during_add_child{0};
+  const auto rt_offset = RuntimeRegisterOffset::Get().FromValue(kRuntimeOffset);
+
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    zx::result<> start_result =
+        driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+          SetTestConfig(args, /*enable_suspend=*/true);
+          driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+            phy_empty = env.phy().bindings_empty();
+            post_phy_mmio = env.hw().post_phy_close_mmio_accesses();
+            args.node(env.BindFailingNode(
+                /*ready_to_reply=*/[&env] { return IsInterruptBound(env.irq(0)); },
+                /*on_before_reply=*/
+                [&env, &irq_handles_during_add_child] {
+                  irq_handles_during_add_child.store(GetInterruptHandleCount(env.irq(0)),
+                                                     std::memory_order_release);
+                }));
+          });
+        });
+
+    ASSERT_STATUS(start_result, ZX_ERR_INTERNAL);
+    EXPECT_EQ(irq_handles_during_add_child.load(std::memory_order_acquire), 2u);
+    EXPECT_FALSE(driver_test.driver()->Running());
+    EXPECT_TRUE(driver_test.driver()->IsBringupSignaledForTesting());
+    EXPECT_TRUE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasDeviceState());
+    EXPECT_FALSE(driver_test.driver()->HasPhyClientForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasControllerNodeForTesting());
+
+    if (zx::result hci_client =
+            driver_test.Connect<fuchsia_hardware_usb_hci::UsbHciService::Device>();
+        hci_client.is_ok()) {
+      driver_test.runtime().RunUntilIdle();
+      zx_signals_t pending = 0;
+      EXPECT_OK(
+          hci_client->channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &pending));
+      EXPECT_NE(pending & ZX_CHANNEL_PEER_CLOSED, 0u);
+    }
+
+    phy_empty->Wait();
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      EXPECT_EQ(GetInterruptHandleCount(env.irq(0)), 1u);
+      EXPECT_STATUS(env.irq(0)->ack(), ZX_ERR_BAD_STATE);
+      EXPECT_EQ(IMAN::Get(rt_offset, 0).FromValue(env.hw().iman(0)).IE(), 0u);
+      EXPECT_EQ(env.phy().connect_calls(), 1u);
+      EXPECT_EQ(env.activity_governor().connect_count(), 0u);
+      EXPECT_EQ(env.activity_governor().register_count(), 0u);
+    });
+  }
+  EXPECT_EQ(post_phy_mmio->load(std::memory_order_relaxed), 0u);
+}
+
+TEST(XhciLifecycleTest, StartFailsOnNodeRemovedUnwindsMultiInterrupterBeforeWakeLease) {
+  std::shared_ptr<libsync::Completion> phy_empty;
+  std::shared_ptr<std::atomic<size_t>> post_phy_mmio;
+  const auto rt_offset = RuntimeRegisterOffset::Get().FromValue(kRuntimeOffset);
+
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      env.hw().set_max_intrs(2);
+      env.set_populated_irq_count(2);
+      env.set_reported_irq_count(2);
+      phy_empty = env.phy().bindings_empty();
+      post_phy_mmio = env.hw().post_phy_close_mmio_accesses();
+    });
+
+    zx::result<> start_result =
+        driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+          SetTestConfig(args, /*enable_suspend=*/true);
+          driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+            args.node(env.BindFailingNode(
+                // Interrupters share a single-threaded scheduler-role pool (no kAllowSyncCalls),
+                // so interrupter 0 blocks the pool thread in WaitForBringup() until bringup_ is
+                // signaled. Wait for interrupter 0 to bind irq(0) before failing AddChild().
+                /*ready_to_reply=*/[&env] { return IsInterruptBound(env.irq(0)); },
+                /*on_before_reply=*/
+                [&env, rt_offset] {
+                  for (size_t i = 0; i < 2; i++) {
+                    EXPECT_EQ(GetInterruptHandleCount(env.irq(i)), 2u) << "irq " << i;
+                    EXPECT_EQ(IMAN::Get(rt_offset, static_cast<uint16_t>(i))
+                                  .FromValue(env.hw().iman(i))
+                                  .IE(),
+                              1u)
+                        << "iman " << i;
+                  }
+                }));
+          });
+        });
+
+    ASSERT_STATUS(start_result, ZX_ERR_INTERNAL);
+    EXPECT_FALSE(driver_test.driver()->Running());
+    EXPECT_TRUE(driver_test.driver()->IsBringupSignaledForTesting());
+    EXPECT_TRUE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasDeviceState());
+    EXPECT_FALSE(driver_test.driver()->HasPhyClientForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasControllerNodeForTesting());
+
+    phy_empty->Wait();
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      // Interrupter::StartIrqThread() checks !hci_->Running() before binding or connecting to
+      // ActivityGovernor, so neither interrupter opens a SuspendBlocker during teardown.
+      EXPECT_EQ(env.activity_governor().connect_count(), 0u);
+      EXPECT_EQ(env.activity_governor().register_count(), 0u);
+      for (size_t i = 0; i < 2; i++) {
+        EXPECT_EQ(GetInterruptHandleCount(env.irq(i)), 1u) << "irq " << i;
+        EXPECT_STATUS(env.irq(i)->ack(), ZX_ERR_BAD_STATE) << "irq " << i;
+        EXPECT_EQ(IMAN::Get(rt_offset, static_cast<uint16_t>(i)).FromValue(env.hw().iman(i)).IE(),
+                  0u)
+            << "iman " << i;
+      }
+    });
+  }
+  EXPECT_EQ(post_phy_mmio->load(std::memory_order_relaxed), 0u);
+}
+
+TEST(XhciLifecycleTest, StartFailsWithTransientHaltPollsUntilHaltedAndRemasksIman) {
+  constexpr uint32_t kImanRsvdPBit = 1u << 2;
+  std::shared_ptr<libsync::Completion> phy_empty;
+  std::shared_ptr<std::atomic<size_t>> post_phy_mmio;
+  const auto rt_offset = RuntimeRegisterOffset::Get().FromValue(kRuntimeOffset);
+
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      phy_empty = env.phy().bindings_empty();
+      post_phy_mmio = env.hw().post_phy_close_mmio_accesses();
+    });
+
+    zx::result<> start_result =
+        driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+          SetTestConfig(args, /*enable_suspend=*/false);
+          driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+            args.node(env.BindFailingNode(
+                /*ready_to_reply=*/[&env] { return IsInterruptBound(env.irq(0)); },
+                /*on_before_reply=*/
+                [&env, rt_offset] {
+                  env.hw().set_unhalted_reads_remaining(2);
+                  env.hw().reset_iman0_writes();
+                  // Re-assert IMAN(0).IE = 1 (with IP = 1 and a RsvdP bit) after the first
+                  // pre-interrupter-stop mask so TeardownHardwareAndDispatchers() must re-mask
+                  // IE = 0 after stopping interrupters while preserving IP and RsvdP bits.
+                  const uint32_t reassert =
+                      IMAN::Get(rt_offset, 0).FromValue(0).set_IP(1).set_IE(1).reg_value() |
+                      kImanRsvdPBit;
+                  env.hw().set_iman0_reassert_once(reassert);
+                }));
+          });
+        });
+
+    ASSERT_STATUS(start_result, ZX_ERR_INTERNAL);
+    EXPECT_FALSE(driver_test.driver()->Running());
+    EXPECT_TRUE(driver_test.driver()->IsBringupSignaledForTesting());
+    EXPECT_GT(driver_test.driver()->HaltWaitEntriesForTesting(), 0u);
+    EXPECT_GT(driver_test.driver()->HaltPollEntriesForTesting(), 0u);
+    EXPECT_TRUE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasDeviceState());
+    EXPECT_FALSE(driver_test.driver()->HasPhyClientForTesting());
+    EXPECT_FALSE(driver_test.driver()->HasControllerNodeForTesting());
+
+    phy_empty->Wait();
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      EXPECT_EQ(env.hw().unhalted_reads_remaining(), 0u);
+      EXPECT_EQ(env.hw().iman0_writes(), 2u);
+      const auto iman0 = IMAN::Get(rt_offset, 0).FromValue(env.hw().iman(0));
+      EXPECT_EQ(iman0.IE(), 0u);
+      EXPECT_EQ(iman0.IP(), 1u);
+      EXPECT_EQ(env.hw().iman(0) & kImanRsvdPBit, kImanRsvdPBit);
+      EXPECT_EQ(GetInterruptHandleCount(env.irq(0)), 1u);
+      EXPECT_STATUS(env.irq(0)->ack(), ZX_ERR_BAD_STATE);
+    });
+  }
+  EXPECT_EQ(post_phy_mmio->load(std::memory_order_relaxed), 0u);
+}
+
+TEST(XhciLifecycleTest, StartFailsWithHaltTimeoutSelfTerminatesForQuarantine) {
+  ASSERT_DEATH(
+      {
+        fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+        (void)driver_test.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+          SetTestConfig(args, /*enable_suspend=*/false);
+          driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+            args.node(env.BindFailingNode(
+                /*ready_to_reply=*/[&env] { return IsInterruptBound(env.irq(0)); },
+                /*on_before_reply=*/
+                [&env] { env.hw().set_force_not_halted(true); }));
+          });
+        });
+      },
+      "xHCI controller failed to halt with DMA buffers pinned");
+}
+
+TEST(XhciLifecycleTest, StartSucceedsAfterPreviousStartFailedWithNodeRemoved) {
+  zx::interrupt shared_irq;
+  ASSERT_OK(zx::interrupt::create(zx::resource(), 0, ZX_INTERRUPT_VIRTUAL, &shared_irq));
+
+  {
+    zx::interrupt dup;
+    ASSERT_OK(shared_irq.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> first_driver;
+    first_driver.RunInEnvironmentTypeContext(
+        [&](XhciLifecycleEnvironment& env) { env.set_external_irq0(std::move(dup)); });
+    zx::result<> start_result =
+        first_driver.StartDriverWithCustomStartArgs([&](fdf::DriverStartArgs& args) {
+          SetTestConfig(args, /*enable_suspend=*/false);
+          first_driver.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+            args.node(env.BindFailingNode(
+                /*ready_to_reply=*/[&env] { return IsInterruptBound(env.irq(0)); }));
+          });
+        });
+    ASSERT_STATUS(start_result, ZX_ERR_INTERNAL);
+
+    // Verify the interrupt is already unbound and closed by CleanupFailedInit() before ~UsbXhci().
+    EXPECT_STATUS(shared_irq.ack(), ZX_ERR_BAD_STATE);
+    zx::port port;
+    ASSERT_OK(zx::port::create(ZX_PORT_BIND_TO_INTERRUPT, &port));
+    ASSERT_OK(shared_irq.bind(port, 0, ZX_INTERRUPT_BIND));
+    ASSERT_OK(shared_irq.bind(port, 0, ZX_INTERRUPT_UNBIND));
+    EXPECT_EQ(GetInterruptHandleCount(shared_irq.borrow()), 2u);
+  }
+
+  // Only our local |shared_irq| handle remains after the failed driver instance is destroyed.
+  EXPECT_EQ(GetInterruptHandleCount(shared_irq.borrow()), 1u);
+
+  {
+    zx::interrupt dup;
+    ASSERT_OK(shared_irq.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> second_driver;
+    second_driver.RunInEnvironmentTypeContext(
+        [&](XhciLifecycleEnvironment& env) { env.set_external_irq0(std::move(dup)); });
+    ASSERT_OK(second_driver.StartDriverWithCustomStartArgs(
+        [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); }));
+
+    second_driver.driver()->SignalBringupForTesting();
+    auto flushed = std::make_shared<libsync::Completion>();
+    EXPECT_OK(second_driver.driver()->PostDelayedTask(
+        0, zx::clock::get_monotonic(), [done = fit::defer([flushed] { flushed->Signal(); })] {}));
+    flushed->Wait();
+    EXPECT_TRUE(second_driver.driver()->interrupter(0).active());
+    EXPECT_OK(shared_irq.ack());
+
+    ASSERT_OK(second_driver.StopDriver());
+  }
+
+  EXPECT_EQ(GetInterruptHandleCount(shared_irq.borrow()), 1u);
+}
+
+TEST(XhciLifecycleTest, StartFailsOnScratchpadOverflowBeforeDeviceStateReleasesIrqAndPhy) {
+  const size_t over_entries = (zx_system_get_page_size() / sizeof(uint64_t)) + 1;
+  if (over_entries > 1023) {
+    GTEST_SKIP() << "System page size exceeds 10-bit HCSPARAMS2 scratchpad count range";
+  }
+  const auto low = static_cast<uint8_t>(over_entries & 0x1fu);
+  const auto high = static_cast<uint8_t>(over_entries >> 5u);
+
+  std::shared_ptr<libsync::Completion> phy_empty;
+  std::shared_ptr<std::atomic<size_t>> post_phy_mmio;
+  {
+    fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+    driver_test.RunInEnvironmentTypeContext([&](XhciLifecycleEnvironment& env) {
+      env.hw().set_max_scratchpad_buffers(low, high);
+      phy_empty = env.phy().bindings_empty();
+      post_phy_mmio = env.hw().post_phy_close_mmio_accesses();
+    });
+
+    zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
+        [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
+    ASSERT_STATUS(start_result, ZX_ERR_NOT_SUPPORTED);
+    EXPECT_FALSE(driver_test.driver()->HasDeviceState());
+
+    phy_empty->Wait();
+    driver_test.RunInEnvironmentTypeContext(
+        [](XhciLifecycleEnvironment& env) { EXPECT_EQ(GetInterruptHandleCount(env.irq(0)), 1u); });
+  }
+  EXPECT_EQ(post_phy_mmio->load(std::memory_order_relaxed), 0u);
+}
+
+TEST(XhciLifecycleTest, StartFailsOnPartialGetInterruptReleasesPriorIrq) {
+  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+  driver_test.RunInEnvironmentTypeContext([](XhciLifecycleEnvironment& env) {
+    env.hw().set_max_intrs(2);
+    env.set_populated_irq_count(1);
+    env.set_reported_irq_count(2);
+  });
+
+  zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
+      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
+  ASSERT_STATUS(start_result, ZX_ERR_NOT_FOUND);
+  EXPECT_FALSE(driver_test.driver()->HasDeviceState());
+
+  driver_test.RunInEnvironmentTypeContext(
+      [](XhciLifecycleEnvironment& env) { EXPECT_EQ(GetInterruptHandleCount(env.irq(0)), 1u); });
+}
+
+TEST(XhciLifecycleTest, StartFailsWithoutPdevOrPciDoesNotStartDdkInteractionDispatcher) {
+  fdf_testing::ForegroundDriverTest<XhciLifecycleConfig> driver_test;
+  // Validate outgoing/incoming service routing even when pdev and pci are absent from the
+  // environment.
+  driver_test.SetServiceValidator(true);
+  driver_test.RunInEnvironmentTypeContext(
+      [](XhciLifecycleEnvironment& env) { env.set_serve_pdev(false); });
+
+  zx::result<> start_result = driver_test.StartDriverWithCustomStartArgs(
+      [](fdf::DriverStartArgs& args) { SetTestConfig(args, /*enable_suspend=*/false); });
+  ASSERT_STATUS(start_result, ZX_ERR_IO_INVALID);
+  EXPECT_FALSE(driver_test.driver()->IsDdkInteractionStartedForTesting());
+  EXPECT_FALSE(driver_test.driver()->IsDdkInteractionShuttingDownForTesting());
+}
+
+}  // namespace
+}  // namespace usb_xhci

@@ -7,6 +7,7 @@
 
 import dataclasses
 import fnmatch
+import functools
 import json
 import os
 import pathlib
@@ -18,9 +19,25 @@ from typing import Any
 from build.python.modules.serialization import serialization
 from build.scripts import service_profile
 
+DEFAULT_RBE_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
+
 # Environment variables used for serialization and child process communication.
-# RBE_instance is read directly by reclient's reproxy tool to select the RBE endpoint.
+# RBE_instance, RBE_service, RBE_cas_service, RBE_service_no_security,
+# RBE_tls_server_name, and RBE_compression_threshold are read directly by
+# reclient's reproxy tool to select endpoints, transport security, and compression.
 _ENV_RBE_INSTANCE = "RBE_instance"
+_ENV_RECLIENT_SERVICE = "RBE_service"
+_ENV_RECLIENT_CAS_SERVICE = "RBE_cas_service"
+_ENV_RECLIENT_SERVICE_NO_SECURITY = "RBE_service_no_security"
+_ENV_RECLIENT_TLS_CA_CERT = "RBE_tls_ca_cert"
+_ENV_RECLIENT_TLS_SERVER_NAME = "RBE_tls_server_name"
+_ENV_RECLIENT_COMPRESSION_THRESHOLD = "RBE_compression_threshold"
+# Preserves the profile's logical gRPC URIs even when RBE_service is overridden
+# to a local unix:// proxy socket by main_build.py.
+_ENV_RBE_SERVICE_URI = "FX_BUILD_INTERNAL_RBE_SERVICE"
+_ENV_CAS_SERVICE_URI = "FX_BUILD_INTERNAL_RBE_CAS_SERVICE"
+_ENV_TLS_CA_CERT = "FX_BUILD_INTERNAL_RBE_TLS_CA_CERT"
+_ENV_TLS_SERVER_NAME = "FX_BUILD_INTERNAL_RBE_TLS_SERVER_NAME"
 _ENV_EXEC_ROOT = "FX_BUILD_INTERNAL_RBE_REMOTE_EXEC_ROOT"
 _ENV_CONTAINER_IMAGE = "FX_BUILD_INTERNAL_RBE_CONTAINER_IMAGE"
 _ENV_OS_FAMILY = "FX_BUILD_INTERNAL_RBE_OS_FAMILY"
@@ -43,6 +60,16 @@ _ENV_RBE_PLATFORM = "RBE_platform"
 _SERIALIZED_ENV_VARS = frozenset(
     {
         _ENV_RBE_INSTANCE,
+        _ENV_RECLIENT_SERVICE,
+        _ENV_RECLIENT_CAS_SERVICE,
+        _ENV_RECLIENT_SERVICE_NO_SECURITY,
+        _ENV_RECLIENT_TLS_CA_CERT,
+        _ENV_RECLIENT_TLS_SERVER_NAME,
+        _ENV_RECLIENT_COMPRESSION_THRESHOLD,
+        _ENV_RBE_SERVICE_URI,
+        _ENV_CAS_SERVICE_URI,
+        _ENV_TLS_CA_CERT,
+        _ENV_TLS_SERVER_NAME,
         _ENV_EXEC_ROOT,
         _ENV_CONTAINER_IMAGE,
         _ENV_OS_FAMILY,
@@ -119,6 +146,33 @@ def _validate_remote_exec_root(
     return _normalize_posix_abspath(root)
 
 
+def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
+    """Returns a non-empty environment value or None if absent/empty."""
+    value = environ.get(key)
+    return value if value is not None and value != "" else None
+
+
+def _parse_optional_int(raw: str | None, env_var: str) -> int | None:
+    """Parses an optional integer environment value."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError as err:
+        raise ValueError(f"{env_var} must be an integer, got '{raw}'") from err
+
+
+def _validate_compression_threshold(value: object) -> None:
+    """Validates an optional compression_threshold before/during dataclass init."""
+    if value is not None and (
+        isinstance(value, bool) or not isinstance(value, int)
+    ):
+        raise ValueError(
+            "compression_threshold must be an integer, got "
+            f"{type(value).__name__}: {value!r}"
+        )
+
+
 @dataclasses.dataclass(frozen=True)
 class RbeProfile:
     """Represents a validated Remote Build Execution (RBE) profile configuration.
@@ -150,6 +204,30 @@ class RbeProfile:
             `exec_properties = {"key": "value"}`. Both the property key (e.g.,
             "Pool") and property value are derived directly from this string.
         auth_type: Authentication mechanism ("google" or "none").
+        rbe_service: The gRPC endpoint URI for the RBE service, using `grpcs://`
+            (TLS, default port 443) or `grpc://` (plaintext, default port 80),
+            such as `grpcs://remotebuildexecution.googleapis.com:443` or
+            `grpc://localhost:50051`. Configures remote execution (and, when
+            `cas_service` is omitted, remote action/CAS cache) endpoints in
+            Bazel and reclient.
+        cas_service: Optional separate gRPC endpoint URI for CAS/ActionCache
+            (for split Execution vs. CAS deployments). Defaults to `rbe_service`
+            when omitted and must use the same scheme (`grpcs://` or `grpc://`)
+            as `rbe_service` because reclient shares a single `service_no_security`
+            setting across both endpoints.
+        tls_ca_cert: Optional path to a PEM-encoded TLS root CA certificate
+            bundle for verifying self-signed or private-CA `grpcs://` RBE
+            endpoints. May be absolute, `~`-prefixed, or relative to the
+            Fuchsia checkout root; cannot be used with plaintext `grpc://`
+            endpoints.
+        tls_server_name: Optional TLS SNI / server certificate hostname override
+            for `grpcs://` endpoints (for reclient and `fx rbe diagnose`, e.g.
+            when connecting via IP address, port-forward, or proxy). Cannot be
+            used with plaintext `grpc://` endpoints.
+        compression_threshold: Optional Bytestream compression threshold in
+            bytes for reclient (`RBE_compression_threshold`). Negative values
+            (e.g. `-1`) disable compression; `None` defers to `fuchsia-reproxy.cfg`
+            (or `reproxy-no-compress.cfg`).
     """
 
     rbe_instance: str
@@ -161,13 +239,67 @@ class RbeProfile:
     profile_name: str
     os_family: str
     auth_type: str = "google"
+    rbe_service: str = DEFAULT_RBE_SERVICE
+    cas_service: str | None = None
+    tls_ca_cert: str | None = None
+    tls_server_name: str | None = None
+    compression_threshold: int | None = None
 
     def __post_init__(self) -> None:
+        rbe_endpoint = service_profile.parse_grpc_uri(
+            self.rbe_service,
+            field_name="rbe_service",
+            tls_server_name=self.tls_server_name,
+        )
+        object.__setattr__(self, "rbe_service", rbe_endpoint.uri)
+        object.__setattr__(
+            self, "tls_server_name", rbe_endpoint.tls_server_name
+        )
+        # Pre-populate the cached_property slots so serialization.py does not
+        # see annotated fields while repeated accesses avoid re-parsing URIs.
+        object.__setattr__(self, "rbe_endpoint", rbe_endpoint)
+        if rbe_endpoint.no_security and self.auth_type == "google":
+            raise ValueError(
+                "Plaintext 'grpc://' rbe_service cannot be used when auth_type "
+                "is 'google'; use 'grpcs://' or set auth_type to 'none'"
+            )
+        raw_cas_service = None if self.cas_service == "" else self.cas_service
+        if raw_cas_service is not None:
+            cas_endpoint = service_profile.parse_grpc_uri(
+                raw_cas_service,
+                field_name="cas_service",
+                tls_server_name=self.tls_server_name,
+            )
+            if cas_endpoint.no_security != rbe_endpoint.no_security:
+                raise ValueError(
+                    "cas_service and rbe_service must use the same scheme "
+                    "('grpcs://' or 'grpc://'), got "
+                    f"cas_service='{self.cas_service}' and "
+                    f"rbe_service='{self.rbe_service}'"
+                )
+            object.__setattr__(self, "cas_service", cas_endpoint.uri)
+            object.__setattr__(self, "cas_endpoint", cas_endpoint)
+        else:
+            object.__setattr__(self, "cas_service", None)
+            object.__setattr__(self, "cas_endpoint", None)
+        object.__setattr__(
+            self,
+            "tls_ca_cert",
+            service_profile.validate_tls_ca_cert(
+                self.tls_ca_cert,
+                allow_tls=rbe_endpoint.use_tls,
+            ),
+        )
+        _validate_compression_threshold(self.compression_threshold)
+        # Non-Google backends (auth_type != "google") may use any REAPI
+        # instance name (including "", "main", or "default").
         if self.auth_type == "google" and not self.rbe_instance.startswith(
             "projects/"
         ):
             raise ValueError(
-                f"rbe_instance must start with 'projects/' when auth_type is 'google', got '{self.rbe_instance}'"
+                "rbe_instance must start with 'projects/' when auth_type is "
+                "'google' (non-Google auth types allow any instance name), "
+                f"got '{self.rbe_instance}'"
             )
         # object.__setattr__ is required to normalize fields on a frozen dataclass.
         object.__setattr__(
@@ -185,6 +317,43 @@ class RbeProfile:
                 raise ValueError(
                     f"worker_pools['{pool_name}'] must be a 'key=value' platform property string, got '{pool_spec}'"
                 )
+
+    @functools.cached_property
+    def rbe_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the normalized gRPC endpoint metadata for `rbe_service`."""
+        return service_profile.parse_grpc_uri(
+            self.rbe_service,
+            field_name="rbe_service",
+            tls_server_name=self.tls_server_name,
+        )
+
+    @functools.cached_property
+    def cas_endpoint(self) -> service_profile.GrpcEndpoint | None:
+        """Returns normalized gRPC endpoint metadata for `cas_service`, or None."""
+        if self.cas_service is None:
+            return None
+        return service_profile.parse_grpc_uri(
+            self.cas_service,
+            field_name="cas_service",
+            tls_server_name=self.tls_server_name,
+        )
+
+    @property
+    def effective_cas_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the effective CAS/ActionCache endpoint (defaults to `rbe_endpoint`)."""
+        return (
+            self.cas_endpoint
+            if self.cas_endpoint is not None
+            else self.rbe_endpoint
+        )
+
+    def resolve_tls_ca_cert(
+        self, fuchsia_dir: pathlib.Path
+    ) -> pathlib.Path | None:
+        """Resolves `tls_ca_cert` against `~` and `fuchsia_dir` if configured."""
+        return service_profile.resolve_tls_ca_cert(
+            self.tls_ca_cert, fuchsia_dir
+        )
 
     @property
     def remote_exec_root_has_wildcards(self) -> bool:
@@ -257,15 +426,19 @@ class RbeProfile:
         self, *, fuchsia_dir: pathlib.Path | None = None
     ) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
-        _ = fuchsia_dir
         default_pool = self.worker_pools.get("default")
         if not default_pool:
             raise ValueError(
                 "worker_pools must define a 'default' worker pool entry"
             )
         platform_spec = f"container-image={self.container_image},{default_pool}"
-        return {
+        env_dict = {
             _ENV_RBE_INSTANCE: self.rbe_instance,
+            _ENV_RBE_SERVICE_URI: self.rbe_service,
+            _ENV_RECLIENT_SERVICE: self.rbe_endpoint.host_port,
+            _ENV_RECLIENT_SERVICE_NO_SECURITY: (
+                "true" if self.rbe_endpoint.no_security else "false"
+            ),
             _ENV_EXEC_ROOT: str(self.remote_exec_root),
             _ENV_CONTAINER_IMAGE: self.container_image,
             _ENV_OS_FAMILY: self.os_family,
@@ -274,10 +447,28 @@ class RbeProfile:
             _ENV_INTERNAL_PROFILE_NAME: self.profile_name,
             _ENV_RBE_PLATFORM: platform_spec,
         }
+        if self.tls_ca_cert is not None:
+            env_dict[_ENV_TLS_CA_CERT] = self.tls_ca_cert
+            if fuchsia_dir is not None:
+                resolved_ca_cert = self.resolve_tls_ca_cert(fuchsia_dir)
+                if resolved_ca_cert is not None:
+                    env_dict[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
+        if self.cas_endpoint is not None:
+            env_dict[_ENV_CAS_SERVICE_URI] = self.cas_endpoint.uri
+            env_dict[_ENV_RECLIENT_CAS_SERVICE] = self.cas_endpoint.host_port
+        if self.tls_server_name is not None:
+            env_dict[_ENV_TLS_SERVER_NAME] = self.tls_server_name
+            env_dict[_ENV_RECLIENT_TLS_SERVER_NAME] = self.tls_server_name
+        if self.compression_threshold is not None:
+            env_dict[_ENV_RECLIENT_COMPRESSION_THRESHOLD] = str(
+                self.compression_threshold
+            )
+        return env_dict
 
     @classmethod
     def from_dict(cls, data: JSONObject) -> "RbeProfile":
         """Creates an RbeProfile instance from a raw dictionary."""
+        _validate_compression_threshold(data.get("compression_threshold"))
         try:
             return serialization.instance_from_dict(cls, data)
         except (KeyError, TypeError) as e:
@@ -323,6 +514,14 @@ class RbeProfile:
 
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
+        rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
+        cas_service = _optional_nonempty(environ, _ENV_CAS_SERVICE_URI)
+        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
+        tls_server_name = _optional_nonempty(environ, _ENV_TLS_SERVER_NAME)
+        compression_threshold = _parse_optional_int(
+            environ.get(_ENV_RECLIENT_COMPRESSION_THRESHOLD),
+            _ENV_RECLIENT_COMPRESSION_THRESHOLD,
+        )
 
         return cls(
             rbe_instance=rbe_instance,
@@ -332,6 +531,11 @@ class RbeProfile:
             profile_name=profile_name,
             os_family=os_family,
             auth_type=auth_type,
+            rbe_service=rbe_service,
+            cas_service=cas_service,
+            tls_ca_cert=tls_ca_cert,
+            tls_server_name=tls_server_name,
+            compression_threshold=compression_threshold,
         )
 
 
@@ -386,6 +590,11 @@ def fake(**overrides: Any) -> RbeProfile:
         "profile_name": "fake-profile",
         "os_family": "fake-os",
         "auth_type": "fake-auth",
+        "rbe_service": DEFAULT_RBE_SERVICE,
+        "cas_service": None,
+        "tls_ca_cert": None,
+        "tls_server_name": None,
+        "compression_threshold": None,
     }
     valid_keys = frozenset(defaults.keys())
     for k in overrides:

@@ -179,6 +179,27 @@
             ]
         },
         {
+            "name": "BpfCapabilityAuditTestSuite/BpfCapabilityAuditTest.ProgLoadAboveMaxInsns/both",
+            "audit_expectations": []
+        },
+        {
+            "name": "BpfCapabilityAuditTestSuite/BpfCapabilityAuditTest.ProgLoadAboveMaxInsns/bpf_only",
+            "audit_expectations": []
+        },
+        {
+            "name": "BpfCapabilityAuditTestSuite/BpfCapabilityAuditTest.ProgLoadAboveMaxInsns/neither",
+            "audit_expectations": [
+                "avc:  denied  { bpf } for capability=39  scontext=test_u:test_r:test_bpf_cap_neither_t:s0 tcontext=test_u:test_r:test_bpf_cap_neither_t:s0 tclass=capability2 permissive=0",
+                "avc:  denied  { sys_admin } for capability=21  scontext=test_u:test_r:test_bpf_cap_neither_t:s0 tcontext=test_u:test_r:test_bpf_cap_neither_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
+            "name": "BpfCapabilityAuditTestSuite/BpfCapabilityAuditTest.ProgLoadAboveMaxInsns/sys_admin_only",
+            "audit_expectations": [
+                "avc:  denied  { bpf } for capability=39  scontext=test_u:test_r:test_bpf_cap_sys_admin_only_t:s0 tcontext=test_u:test_r:test_bpf_cap_sys_admin_only_t:s0 tclass=capability2 permissive=0"
+            ]
+        },
+        {
             "name": "BpfMapCreateTestSuite/BpfMapCreateTest.Create/create",
             "audit_expectations": [
                 "avc:  denied  { perfmon } for capability=38  scontext=test_u:test_r:test_bpf_map_create_t:s0 tcontext=test_u:test_r:test_bpf_map_create_t:s0 tclass=capability2 permissive=0",
@@ -395,6 +416,22 @@
             ]
         },
         {
+            "name": "CapabilitiesTest.ChownAuditsCapChownOnlyWhenNeeded",
+            "audit_expectations": [
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
+            "name": "CapabilitiesTest.ChownSuidFileAuditsCapFowner",
+            "audit_expectations": [
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tcontext=test_u:test_r:test_capabilities_deny_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tcontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { fowner } for capability=3  scontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tcontext=test_u:test_r:test_capabilities_allow_chown_t:s0 tclass=capability permissive=0",
+                "avc:  denied  { chown } for capability=0  scontext=test_u:test_r:test_capabilities_allow_fowner_t:s0 tcontext=test_u:test_r:test_capabilities_allow_fowner_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "CapabilitiesTest.CreateFileInSgidDirRequiresFsetid",
             "audit_expectations": [
                 "avc:  denied  { fsetid } for capability=4  scontext=test_u:test_r:test_capabilities_fowner_without_fsetid_t:s0 tcontext=test_u:test_r:test_capabilities_fowner_without_fsetid_t:s0 tclass=capability permissive=0"
@@ -414,6 +451,12 @@
             ]
         },
         {
+            "name": "CapabilitiesTest.MremapLockedWithinRlimitSucceedsWithoutIpcLock",
+            "audit_expectations": [
+                "avc:  denied  { ipc_lock } for capability=14  scontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tcontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tclass=capability permissive=0"
+            ]
+        },
+        {
             "name": "CapabilitiesTest.SetCapDenied",
             "audit_expectations": [
                 "avc:  denied  { setcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=0"
@@ -424,6 +467,12 @@
             "audit_expectations": [
                 "avc:  denied  { getcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=1",
                 "avc:  denied  { setcap } for scontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tcontext=test_u:test_r:test_capabilities_deny_setcap_self_t:s0 tclass=process permissive=1"
+            ]
+        },
+        {
+            "name": "CapabilitiesTest/MremapLockedIpcLockTest.ExceedsRlimit/Denied",
+            "audit_expectations": [
+                "avc:  denied  { ipc_lock } for capability=14  scontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tcontext=test_u:test_r:test_capabilities_deny_ipc_lock_t:s0 tclass=capability permissive=0"
             ]
         },
         {
@@ -788,6 +837,18 @@
             "name": "FsTest.RenameChecksReparentBeforeAddName",
             "audit_expectations": [
                 "avc:  denied  { reparent } for name=\"sub\" dev=\"tmpfs\" ino=4 scontext=test_u:test_r:test_fs_rename_no_reparent_t:s0 tcontext=system_u:object_r:tmpfs_t:s0 tclass=dir permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.TmpfileDeniedWithoutSearch",
+            "audit_expectations": [
+                "avc:  denied  { search } for name=\"testdirdbHlnj\" dev=\"tmpfs\" ino=9 scontext=test_u:test_r:test_fs_tmpfile_write_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0"
+            ]
+        },
+        {
+            "name": "FsTest.TmpfileDeniedWithoutWrite",
+            "audit_expectations": [
+                "avc:  denied  { write } for name=\"testdir6T4hPl\" dev=\"tmpfs\" ino=10 scontext=test_u:test_r:test_fs_tmpfile_search_only_t:s0 tcontext=test_u:object_r:test_fs_tmpfile_dir_t:s0 tclass=dir permissive=0"
             ]
         },
         {
@@ -1375,6 +1436,12 @@
             ]
         },
         {
+            "name": "MProtectTest.VdsoRequiresExecMem",
+            "audit_expectations": [
+                "avc:  denied  { execmem } for scontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tcontext=test_u:test_r:test_mprotect_execmod_no_t:s0 tclass=process permissive=0"
+            ]
+        },
+        {
             "name": "MProtectTest/ExecheapOverridesExecmod.CowFileMappingInBrk/ExecheapDenied",
             "audit_expectations": [
                 "avc:  denied  { execheap } for scontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tcontext=test_u:test_r:test_mprotect_execmod_yes_t:s0 tclass=process permissive=0"
@@ -1694,6 +1761,18 @@
             "name": "OpenPermsTest.WriteDenied",
             "audit_expectations": [
                 "avc:  denied  { open } for path=\"/tmp/proc_test_file_9UJ016\" dev=\"tmpfs\" ino=5 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OpenPermsTmpfileTest.ReadWriteDenied",
+            "audit_expectations": [
+                "avc:  denied  { read write open } for path=2F746D702F74657374646972334557676A752F233135202864656C6574656429 dev=\"tmpfs\" ino=15 scontext=test_u:test_r:test_open_perms_deny_read_write_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OpenPermsTmpfileTest.WriteDeniedWithoutOpen",
+            "audit_expectations": [
+                "avc:  denied  { open } for path=2F746D702F7465737464697243756C4B4E722F233133202864656C6574656429 dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
             ]
         },
         {
@@ -2793,15 +2872,36 @@
             ]
         },
         {
+            "name": "SocketTest.ReadAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { read } for path=\"socket:[1003]\" dev=\"sockfs\" ino=1003 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for path=\"socket:[1003]\" dev=\"sockfs\" ino=1003 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket"
+            ]
+        },
+        {
             "name": "SocketTest.ReadDenied",
             "audit_expectations": [
                 "avc:  denied  { read } for path=\"socket:[923]\" dev=\"sockfs\" ino=923 scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_recvmsg_no_t:s0 tclass=unix_stream_socket permissive=0"
             ]
         },
         {
+            "name": "SocketTest.RecvmsgAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_read_t:s0 tclass=unix_stream_socket"
+            ]
+        },
+        {
             "name": "SocketTest.RecvmsgDenied",
             "audit_expectations": [
                 "avc:  denied  { read } for scontext=test_u:test_r:test_socket_recvmsg_t:s0 tcontext=test_u:test_r:test_socket_recvmsg_no_t:s0 tclass=unix_stream_socket permissive=0"
+            ]
+        },
+        {
+            "name": "SocketTest.SendmsgAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket"
             ]
         },
         {
@@ -2814,6 +2914,15 @@
             "name": "SocketTest.UnixDomainDatagramConnectDeniedWithoutSendTo",
             "audit_expectations": [
                 "avc:  denied  { sendto } for path=00746573745F756E69785 scontext=test_u:test_r:test_socket_dgram_connect_sender_t:s0 tcontext=test_u:test_r:test_socket_dgram_connect_receiver_t:s0 tclass=unix_dgram_socket permissive=0"
+            ]
+        },
+        {
+            "name": "SocketTest.WriteAuditAllow",
+            "audit_expectations": [
+                "avc:  granted  { write } for path=\"socket:[948]\" dev=\"sockfs\" ino=948 scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for path=\"socket:[948]\" dev=\"sockfs\" ino=948 scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket",
+                "avc:  granted  { write } for scontext=test_u:test_r:test_socket_sendmsg_t:s0 tcontext=test_u:test_r:test_socket_auditallow_write_t:s0 tclass=unix_stream_socket"
             ]
         },
         {

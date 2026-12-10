@@ -42,7 +42,6 @@ use super::{
     SecurityContextToken, common_cap, selinux_hooks, yama,
 };
 use crate::mm::{Mapping, MappingOptions, MemoryManagerState, ProtectionFlags};
-use crate::perf::PerfEventFile;
 use crate::security::selinux_hooks::current_task_state;
 use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::loader::ResolvedProgram;
@@ -2283,11 +2282,15 @@ pub fn fs_node_needs_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> b
 /// Removes privileges (e.g. file capabilities) from `fs_node` when its contents or ownership
 /// are modified.
 ///
+/// Returns `Ok(true)` if a privilege attribute was removed, or `Ok(false)` if no removal
+/// occurred (for example on a private node, or when `remove_xattr` returned `ENODATA` or
+/// `ENOTSUP`).
+///
 /// Corresponds to the `inode_killpriv()` LSM hook.
-pub fn fs_node_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> Result<(), Errno> {
+pub fn fs_node_killpriv(current_task: &CurrentTask, fs_node: &FsNode) -> Result<bool, Errno> {
     track_hook_duration!("security.hooks.fs_node_killpriv");
     let Some(fs_node) = NonPrivateFsNode::new(fs_node) else {
-        return Ok(());
+        return Ok(false);
     };
     common_cap::fs_node_killpriv(current_task, fs_node)
 }
@@ -2466,34 +2469,36 @@ pub fn perf_event_alloc(current_task: &CurrentTask) -> PerfEventState {
     PerfEventState { state: selinux_hooks::perf_event::perf_event_alloc(current_task) }
 }
 
-/// Checks whether `current_task` has the correct permissions to read the given `perf_event_file`
+/// Checks whether `current_task` has the correct permissions to read the perf event represented by
+/// `perf_event_state`.
 /// Corresponds to the `perf_event_read` LSM hook.
 pub fn check_perf_event_read_access(
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &PerfEventState,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_perf_event_read_access");
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::perf_event::check_perf_event_read_access(
             security_server,
             current_task,
-            perf_event_file,
+            perf_event_state,
         )
     })
 }
 
-/// Checks whether `current_task` has the correct permissions to write to the given `perf_event_file`.
+/// Checks whether `current_task` has the correct permissions to write to the perf event
+/// represented by `perf_event_state`.
 /// Corresponds to the `perf_event_write` LSM hook.
 pub fn check_perf_event_write_access(
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &PerfEventState,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_perf_event_write_access");
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::perf_event::check_perf_event_write_access(
             security_server,
             current_task,
-            perf_event_file,
+            perf_event_state,
         )
     })
 }

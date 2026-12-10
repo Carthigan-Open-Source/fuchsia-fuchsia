@@ -1,7 +1,7 @@
 ================================================================================
 The following files are covered by this license:
-  - deps/getopt.c
-  - deps/getopt.h
+  - src/deps/getopt.c
+  - src/deps/getopt.h
 --------------------------------------------------------------------------------
 /* Copyright (c) 2012, Kim Gräsman
  * All rights reserved.
@@ -31,7 +31,7 @@ The following files are covered by this license:
 
 ================================================================================
 The following files are covered by this license:
-  - deps/glad/khrplatform.h
+  - src/deps/glad/khrplatform.h
 --------------------------------------------------------------------------------
 /*
 ** Copyright (c) 2008-2018 The Khronos Group Inc.
@@ -58,7 +58,7 @@ The following files are covered by this license:
 
 ================================================================================
 The following files are covered by this license:
-  - deps/glad/vk_platform.h
+  - src/deps/glad/vk_platform.h
 --------------------------------------------------------------------------------
 /*
 ** Copyright (c) 2014-2017 The Khronos Group Inc.
@@ -78,7 +78,7 @@ The following files are covered by this license:
 
 ================================================================================
 The following files are covered by this license:
-  - deps/vs2008/stdint.h
+  - src/deps/vs2008/stdint.h
 --------------------------------------------------------------------------------
 //  Copyright (c) 2006-2008 Alexander Chemeris
 // 
@@ -109,7 +109,7 @@ The following files are covered by this license:
 
 ================================================================================
 The following files are covered by this license:
-  - tests/vulkan.c
+  - src/tests/triangle-vulkan.c
 --------------------------------------------------------------------------------
 /*
  * Copyright (c) 2015-2016 The Khronos Group Inc.

@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <memory>
+#include <thread>
 
 #include <fbl/unaligned.h>
 
@@ -632,6 +633,218 @@ uint64_t ReadUfsInspectUint(Ufs& dut, const char* name) {
 uint64_t ReadBringUpRetries(Ufs& dut) { return ReadUfsInspectUint(dut, "bring_up_retries"); }
 
 }  // namespace
+
+TEST_F(InitTest, HealthCheckLevelsWhenHealthy) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  auto ping = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(ping.is_ok());
+  EXPECT_TRUE(!ping.value().conditions().has_value() || ping.value().conditions()->empty());
+
+  auto fast = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(fast.is_ok());
+  EXPECT_TRUE(!fast.value().conditions().has_value() || fast.value().conditions()->empty());
+
+  auto deep_result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kDeep);
+  ASSERT_TRUE(deep_result.is_error());
+  EXPECT_EQ(deep_result.error_value(), fuchsia_driver_framework::HealthCheckError::kNotSupported);
+}
+
+TEST_F(InitTest, HealthCheckFastPoweredOffUnavailableUnlessFaultLatched) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  dut_->SetHardwarePoweredOff(true);
+
+  auto unavail_res = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(unavail_res.is_error());
+  EXPECT_EQ(unavail_res.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
+
+  dut_->RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
+  driver_test().runtime().RunUntilIdle();
+
+  auto fault_res = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(fault_res.is_ok());
+
+  auto cond = FindHealthCondition(fault_res.value(), kReasonDeviceFatalError);
+  ASSERT_NE(cond, nullptr);
+  EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+
+  EXPECT_EQ(GetHealthDiagBool(fault_res.value(), kDiagHardwarePoweredOff), true);
+  EXPECT_EQ(GetHealthDiagBool(fault_res.value(), kDiagHostControllerEnabled), std::nullopt);
+
+  dut_->SetHardwarePoweredOff(false);
+}
+
+TEST_F(InitTest, HealthCheckFastSuspendedUnavailableUnlessFaultLatched) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+  dut_->GetDeviceManager().SetCurrentPowerMode(UfsPowerMode::kSleep);
+  auto restore_power = fit::defer([this] {
+    dut_->GetDeviceManager().SetCurrentPowerMode(UfsPowerMode::kActive);
+    ClearControllerFaults();
+    driver_test().runtime().RunUntilIdle();
+  });
+
+  auto unavail_res = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(unavail_res.is_error());
+  EXPECT_EQ(unavail_res.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
+
+  dut_->RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
+  driver_test().runtime().RunUntilIdle();
+
+  auto fault_res = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(fault_res.is_ok());
+  auto cond = FindHealthCondition(fault_res.value(), kReasonDeviceFatalError);
+  ASSERT_NE(cond, nullptr);
+  EXPECT_EQ(cond->status(), fuchsia_driver_framework::HealthStatus::kUnhealthy);
+  EXPECT_EQ(GetHealthDiagBool(fault_res.value(), kDiagIsResumed), false);
+  EXPECT_EQ(GetHealthDiagBool(fault_res.value(), kDiagHostControllerEnabled), std::nullopt);
+
+  restore_power.call();
+}
+
+TEST_F(InitTest, HealthCheckFastUicBusyReportsLatchedFaultOnly) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  // Hold uic_lock_ from another thread, as a UIC command in progress would.
+  libsync::Completion locked;
+  libsync::Completion release;
+  std::thread holder([&] {
+    std::scoped_lock lock(dut_->uic_lock());
+    locked.Signal();
+    release.Wait();
+  });
+  locked.Wait();
+  auto release_holder = fit::defer([&] {
+    release.Signal();
+    if (holder.joinable()) {
+      holder.join();
+    }
+  });
+
+  auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
+
+  dut_->RecordIoTimeout();
+  driver_test().runtime().RunUntilIdle();
+
+  result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.value().conditions().has_value());
+  ASSERT_EQ(result.value().conditions()->size(), 1u);
+  EXPECT_EQ(result.value().conditions()->at(0).reason_code(), kReasonIoSlotTimeout);
+  EXPECT_EQ(result.value().conditions()->at(0).status(),
+            fuchsia_driver_framework::HealthStatus::kDegraded);
+
+  release_holder.call();
+  dut_->ClearIoTimeout();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(InitTest, HealthCheckPowerLockContendedDoesNotBlock) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  // Hold DeviceManager::power_lock_ from another thread, as SuspendPower() / ResumePower() does
+  // across multi-second link/device power sequences. HealthCheck must not block on power_lock_.
+  libsync::Completion locked;
+  libsync::Completion release;
+  std::thread holder([&] {
+    std::scoped_lock lock(GetPowerLock());
+    locked.Signal();
+    release.Wait();
+  });
+  locked.Wait();
+  auto release_holder = fit::defer([&] {
+    release.Signal();
+    if (holder.joinable()) {
+      holder.join();
+    }
+  });
+
+  auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kPing);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_EQ(GetHealthDiagBool(result.value(), kDiagPowerLockContended), true);
+  EXPECT_EQ(GetHealthDiagBool(result.value(), kDiagIsResumed), false);
+
+  // With nothing latched, FAST returns kUnavailable without probing UFSHCI registers while a power
+  // transition holds power_lock_.
+
+  result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_error());
+  EXPECT_EQ(result.error_value(), fuchsia_driver_framework::HealthCheckError::kUnavailable);
+
+  // If a fault is latched, FAST surfaces the latched fault instead of hiding it behind
+  // kUnavailable.
+  dut_->RecordFatalError(kReasonDeviceFatalError, "UFS device fatal error interrupt");
+  driver_test().runtime().RunUntilIdle();
+
+  result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.value().conditions().has_value());
+  ASSERT_EQ(result.value().conditions()->size(), 1u);
+  EXPECT_EQ(result.value().conditions()->at(0).reason_code(), kReasonDeviceFatalError);
+
+  release_holder.call();
+  ClearControllerFaults();
+  driver_test().runtime().RunUntilIdle();
+}
+
+TEST_F(InitTest, HealthCheckFastNotReady) {
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  {
+    std::lock_guard<std::mutex> lock(dut_->uic_lock());
+    HostControllerEnableReg::Get().FromValue(0).WriteTo(mock_device_.GetRegisters());
+  }
+  auto restore_hce = fit::defer([this] {
+    std::lock_guard<std::mutex> lock(dut_->uic_lock());
+    HostControllerEnableReg::Get().FromValue(0).set_host_controller_enable(true).WriteTo(
+        mock_device_.GetRegisters());
+  });
+
+  auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_ok());
+  ASSERT_TRUE(result.value().conditions().has_value());
+  ASSERT_EQ(result.value().conditions()->size(), 1u);
+  EXPECT_EQ(result.value().conditions()->at(0).reason_code(), kReasonControllerNotReady);
+  EXPECT_TRUE(result.value().conditions()->at(0).first_observed().has_value());
+  EXPECT_EQ(result.value().conditions()->at(0).first_observed(),
+            result.value().conditions()->at(0).last_observed());
+
+  restore_hce.call();
+}
+
+TEST_F(InitTest, HealthCheckFastAutoHibernateParkedLinkIsHealthy) {
+  CapabilityReg::Get()
+      .ReadFrom(mock_device_.GetRegisters())
+      .set_auto_hibernation_support(true)
+      .WriteTo(mock_device_.GetRegisters());
+  ASSERT_NO_FATAL_FAILURE(StartDriver());
+
+  // When the link is parked in Auto-Hibern8, the controller clears HCS.DP and HCS.UTRLRDY while
+  // HCE remains set. FAST must not report UFS_CONTROLLER_NOT_READY.
+  {
+    std::lock_guard<std::mutex> lock(dut_->uic_lock());
+    HostControllerStatusReg::Get().FromValue(0).WriteTo(mock_device_.GetRegisters());
+  }
+  auto restore_hcs = fit::defer([this] {
+    std::lock_guard<std::mutex> lock(dut_->uic_lock());
+    HostControllerStatusReg::Get()
+        .FromValue(0)
+        .set_device_present(true)
+        .set_utp_transfer_request_list_ready(true)
+        .set_utp_task_management_request_list_ready(true)
+        .set_uic_command_ready(true)
+        .WriteTo(mock_device_.GetRegisters());
+  });
+
+  auto result = RunHealthCheck(fuchsia_driver_framework::HealthCheckRequest::kFast);
+  ASSERT_TRUE(result.is_ok());
+  EXPECT_TRUE(!result.value().conditions().has_value() || result.value().conditions()->empty());
+  EXPECT_EQ(GetHealthDiagBool(result.value(), kDiagDevicePresent), false);
+  EXPECT_EQ(GetHealthDiagBool(result.value(), kDiagAh8Enabled), true);
+
+  restore_hcs.call();
+}
 
 TEST_F(InitTest, UniproTimingQuirksGoogleHostOnly) {
   HostControllerProdManufIdReg::Get()

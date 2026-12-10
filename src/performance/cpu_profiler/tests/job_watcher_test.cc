@@ -42,15 +42,7 @@
 
 namespace {
 
-// Zircon flag macros expand to signed shifts/masks that trigger bugprone-signed-bitwise.
-// NOLINTBEGIN(bugprone-signed-bitwise)
-constexpr zx_vm_option_t kVmPermRead = ZX_VM_PERM_READ;
-constexpr zx_vm_option_t kVmPermReadWrite = ZX_VM_PERM_READ | ZX_VM_PERM_WRITE;
-constexpr zx_signals_t kChannelReadable = ZX_CHANNEL_READABLE;
-constexpr zx_signals_t kChannelPeerClosed = ZX_CHANNEL_PEER_CLOSED;
-constexpr zx_signals_t kChannelWaitSignals = ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED;
 constexpr zx_signals_t kWorkerExitedSignal = ZX_USER_SIGNAL_0;
-// NOLINTEND(bugprone-signed-bitwise)
 
 volatile uint32_t* ProbePtr(zx_vaddr_t addr) {
   // zx::vmar::map returns a zx_vaddr_t integer address; convert here to probe the mapped page.
@@ -121,7 +113,8 @@ class FaultTestHarness {
       return zx::error(status);
     }
     zx_vaddr_t addr = 0;
-    if (zx_status_t status = zx::vmar::root_self()->map(kVmPermRead, 0, vmo, 0, page_size_, &addr);
+    if (zx_status_t status =
+            zx::vmar::root_self()->map(ZX_VM_PERM_READ, 0, vmo, 0, page_size_, &addr);
         status != ZX_OK) {
       return zx::error(status);
     }
@@ -130,7 +123,7 @@ class FaultTestHarness {
   }
 
   zx_status_t UnprotectPage(zx_vaddr_t addr) const {
-    return zx::vmar::root_self()->protect(kVmPermReadWrite, addr, page_size_);
+    return zx::vmar::root_self()->protect(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, addr, page_size_);
   }
 
   zx::result<> InitWatcher(fit::function<void(zx_koid_t pid, zx::process)> handler) {
@@ -269,7 +262,7 @@ class FaultTestHarness {
 
   void UnprotectAllPages() const {
     for (const MappedPage& page : pages_) {
-      zx::vmar::root_self()->protect(kVmPermReadWrite, page.addr, page_size_);
+      zx::vmar::root_self()->protect(ZX_VM_PERM_READ | ZX_VM_PERM_WRITE, page.addr, page_size_);
     }
   }
 
@@ -287,11 +280,11 @@ class FaultTestHarness {
       async::Wait& wait, const zx::channel& channel, const char* label,
       fit::function<bool(zx_exception_info_t&, zx::exception&)> on_worker_exception) {
     wait.set_object(channel.get());
-    wait.set_trigger(kChannelWaitSignals);
+    wait.set_trigger(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED);
     wait.set_handler([this, &channel, label, on_worker_exception = std::move(on_worker_exception)](
                          async_dispatcher_t* dispatcher, async::Wait* wait, zx_status_t status,
                          const zx_packet_signal_t* signal) mutable {
-      if (status != ZX_OK || !(signal->observed & kChannelReadable)) {
+      if (status != ZX_OK || !(signal->observed & ZX_CHANNEL_READABLE)) {
         return;
       }
       zx_exception_info_t info;
@@ -331,7 +324,7 @@ class FaultTestHarness {
           zx_wait_item_t items[2] = {
               {
                   .handle = proc_exc_chan_.get(),
-                  .waitfor = kChannelWaitSignals,
+                  .waitfor = ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
                   .pending = 0,
               },
               {
@@ -343,7 +336,7 @@ class FaultTestHarness {
           if (zx_object_wait_many(items, 2, ZX_TIME_INFINITE) != ZX_OK) {
             break;
           }
-          if (items[0].pending & kChannelReadable) {
+          if (items[0].pending & ZX_CHANNEL_READABLE) {
             zx_exception_info_t info;
             zx::exception exc;
             while (proc_exc_chan_.read(0, &info, exc.reset_and_get_address(), sizeof(info), 1,
@@ -354,7 +347,8 @@ class FaultTestHarness {
               }
             }
           }
-          if ((items[1].pending & kWorkerExitedSignal) || (items[0].pending & kChannelPeerClosed)) {
+          if ((items[1].pending & kWorkerExitedSignal) ||
+              (items[0].pending & ZX_CHANNEL_PEER_CLOSED)) {
             break;
           }
         }

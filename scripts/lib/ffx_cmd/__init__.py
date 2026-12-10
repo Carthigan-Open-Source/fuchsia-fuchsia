@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 from .inspect import inspect
-from .lib import *
+from .lib import FfxCmd, FfxOutputFormat
 from .version import version
 
 __all__ = ["FfxCmd", "FfxOutputFormat", "version", "inspect"]

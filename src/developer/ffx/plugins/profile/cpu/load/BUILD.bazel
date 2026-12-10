@@ -37,7 +37,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_cpu_load_test",
     crate = ":ffx_cpu_load",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/developer/ffx/lib/testing:lib",
         "//src/lib/fdomain/client",

@@ -305,7 +305,7 @@ impl ServingFilesystem {
                     while let Ok(Some(ffxfs::BlobReaderRequest::GetVmo { blob_hash, responder })) =
                         stream.try_next().await
                     {
-                        blob_pager.clear_cache();
+                        blob_pager.clear_cache().await;
                         let res = blob_pager.create_vmo(&blob_hash).await.map_err(|e| {
                             e.root_cause()
                                 .downcast_ref::<zx::Status>()

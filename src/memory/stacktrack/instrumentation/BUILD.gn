@@ -110,10 +110,6 @@ fuchsia_unittest_package("tests") {
   package_name = "stacktrack-instrumentation-tests-gn"
   component_name = "stacktrack-instrumentation-tests"
   deps = [ ":core_test" ]
-  visibility = [
-    ":*",
-    "//src/memory/stacktrack:*",
-  ]
 }
 if (is_fuchsia) {
   static_library("hooks") {

@@ -98,6 +98,8 @@ impl_dispatcher_facade_with_state!(
     kIoBufferSharedRegionDispatcherStateOffset
 );
 
+impl crate::object::DispatcherImpl for IoBufferSharedRegionDispatcher {}
+
 impl_dispatcher_state_init!(
     IoBufferSharedRegionDispatcher,
     IoBufferSharedRegionDispatcherState,
@@ -341,7 +343,10 @@ impl IoBufferSharedRegionDispatcher {
             };
 
             // Handle the fault and then retry.
-            // SAFETY: Called in user thread context after dropping the shared region lock.
+            // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`) with
+            // interrupts enabled after dropping the shared region lock, with no locks or
+            // `ChainLockTransaction` held and no aliasing Rust references to the active
+            // `DeferredDeleteScope`.
             unsafe { soft_fault(fault.pf_va, fault.pf_flags) }?;
         }
     }

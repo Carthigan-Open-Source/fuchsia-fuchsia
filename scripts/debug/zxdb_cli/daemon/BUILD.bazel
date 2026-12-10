@@ -102,6 +102,7 @@ py_zipapp_binary(
     srcs = ["main.py"],
     main = "main.py",
     output_name = "zxdb-daemon.pyz",
+    visibility = ["//scripts/debug/zxdb_cli/tests:__pkg__"],
     deps = [":daemon_lib"],
 )
 

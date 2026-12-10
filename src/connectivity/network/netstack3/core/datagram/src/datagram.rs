@@ -41,8 +41,8 @@ use netstack3_filter::{DynTransportSerializer, DynamicTransportSerializer, Filte
 use netstack3_hashmap::{HashMap, HashSet};
 use netstack3_ip::socket::{
     DelegatedRouteResolutionOptions, DelegatedSendOptions, IpSock, IpSockCreateAndSendError,
-    IpSockCreationError, IpSockSendError, IpSocketArgs, IpSocketHandler, RouteResolutionOptions,
-    SendOneShotIpPacketError, SendOptions, SocketHopLimits,
+    IpSockCreationError, IpSockSendError, IpSocketArgs, IpSocketCreator, IpSocketHandler,
+    RouteResolutionOptions, SendOneShotIpPacketError, SendOptions, SocketHopLimits,
 };
 use netstack3_ip::{
     BaseTransportIpContext, HopLimits, IpLayerIpExt, MulticastMembershipHandler, ResolveRouteError,
@@ -829,8 +829,14 @@ pub trait DatagramBoundStateContext<
     S: DatagramSocketSpec,
 >: DeviceIdContext<AnyDevice>
 {
-    /// The core context passed to the callback provided to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
+    /// The core context passed to [`Self::with_bound_sockets`] and
+    /// [`Self::with_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
         + CoreTxMetadataContext<TxMetadata<I, Self::WeakDeviceId, S>, BC>
         + MulticastMembershipHandler<I, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>;
@@ -901,7 +907,7 @@ pub trait DatagramBoundStateContext<
     ) -> MaybeDualStack<&mut Self::DualStackContext, &mut Self::NonDualStackContext>;
 
     /// Calls the function with only the inner context.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -956,11 +962,20 @@ pub trait DualStackDatagramBoundStateContext<
     S: DatagramSocketSpec,
 >: DeviceIdContext<AnyDevice>
 {
-    /// The core context passed to the callbacks to methods.
-    type IpSocketsCtx<'a>: TransportIpContext<I, BC>
-        + CoreTxMetadataContext<TxMetadata<I, Self::WeakDeviceId, S>, BC>
+    /// The core context passed to [`Self::with_both_bound_sockets_mut`] and
+    /// [`Self::with_other_bound_sockets_mut`].
+    type IpSocketsCtx<'a>: BaseTransportIpContext<I, BC>
+        + IpSocketCreator<I, BC>
         + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
         // Allow creating IP sockets for the other IP version.
+        + BaseTransportIpContext<I::OtherVersion, BC>
+        + IpSocketCreator<I::OtherVersion, BC>;
+
+    /// The core context passed to [`Self::with_transport_context`].
+    type TransportCtx<'a>: TransportIpContext<I, BC>
+        + CoreTxMetadataContext<TxMetadata<I, Self::WeakDeviceId, S>, BC>
+        + DeviceIdContext<AnyDevice, DeviceId = Self::DeviceId, WeakDeviceId = Self::WeakDeviceId>
+        // Allow sending IP packets for the other IP version.
         + TransportIpContext<I::OtherVersion, BC>
         + CoreTxMetadataContext<TxMetadata<I::OtherVersion, Self::WeakDeviceId, S>, BC>;
 
@@ -1024,8 +1039,8 @@ pub trait DualStackDatagramBoundStateContext<
         cb: F,
     ) -> O;
 
-    /// Calls the provided callback with access to the `IpSocketsCtx`.
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    /// Calls the provided callback with access to [`Self::TransportCtx`].
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         &mut self,
         cb: F,
     ) -> O;
@@ -2140,7 +2155,7 @@ fn try_pick_identifier<
 
 fn try_pick_bound_address<
     I: IpExt,
-    CC: TransportIpContext<I, BC>,
+    CC: BaseTransportIpContext<I, BC>,
     BC: DatagramBindingsTypes,
     LI,
 >(
@@ -2283,12 +2298,7 @@ fn listen_inner<
         }
     };
 
-    fn try_bind_single_stack<
-        I: IpExt,
-        S: DatagramSocketSpec,
-        CC: TransportIpContext<I, BC>,
-        BC: DatagramBindingsContext,
-    >(
+    fn try_bind_single_stack<I, S, CC, BC>(
         core_ctx: &mut CC,
         bindings_ctx: &mut BC,
         bound: &mut BoundSocketMap<
@@ -2309,7 +2319,13 @@ fn listen_inner<
             CC::WeakDeviceId,
         >,
         LocalAddressError,
-    > {
+    >
+    where
+        I: IpExt,
+        S: DatagramSocketSpec,
+        CC: BaseTransportIpContext<I, BC>,
+        BC: DatagramBindingsContext,
+    {
         let identifier = match local_id {
             Some(id) => Some(id),
             None => try_pick_identifier::<I, S, _, _, _>(
@@ -2511,14 +2527,7 @@ struct ConnectParameters<WireI: IpExt, D: WeakDeviceIdentifier, S: DatagramSocke
 /// reinsert the original state from/into the bound_socket_map. The original
 /// state will only be reinserted if an error is encountered during connect.
 /// The output of `remove_original` is fed into `reinsert_original`.
-fn connect_inner<
-    WireI: IpExt,
-    D: WeakDeviceIdentifier,
-    S: DatagramSocketSpec,
-    R,
-    BC: DatagramBindingsContext,
-    CC: IpSocketHandler<WireI, BC, WeakDeviceId = D, DeviceId = D::Strong>,
->(
+fn connect_inner<WireI, D, S, R, BC, CC>(
     connect_params: ConnectParameters<WireI, D, S>,
     core_ctx: &mut CC,
     bindings_ctx: &mut BC,
@@ -2530,7 +2539,14 @@ fn connect_inner<
         &mut BoundSocketMap<WireI, D, S::AddrSpec, S::SocketMapSpec<WireI, D>>,
         R,
     ),
-) -> Result<ConnState<WireI, D, S>, ConnectError> {
+) -> Result<ConnState<WireI, D, S>, ConnectError>
+where
+    WireI: IpExt,
+    D: WeakDeviceIdentifier,
+    S: DatagramSocketSpec,
+    BC: DatagramBindingsContext,
+    CC: IpSocketCreator<WireI, BC, WeakDeviceId = D, DeviceId = D::Strong>,
+{
     let ConnectParameters {
         local_ip,
         local_port,
@@ -2559,7 +2575,7 @@ fn connect_inner<
 
     let clear_device_on_disconnect = device.is_none() && socket_device.is_some();
 
-    let ip_sock = IpSocketHandler::<WireI, _>::new_ip_socket(
+    let ip_sock = IpSocketCreator::<WireI, _>::new_ip_socket(
         core_ctx,
         bindings_ctx,
         IpSocketArgs {
@@ -2729,15 +2745,16 @@ impl<I: IpExt, D: WeakDeviceIdentifier, S: DatagramSocketSpec>
     /// remove/reinsert closures for single stack removal.
     ///
     /// Returns the state for the new connection.
-    fn apply<
-        BC: DatagramBindingsContext,
-        CC: IpSocketHandler<I, BC, WeakDeviceId = D, DeviceId = D::Strong>,
-    >(
+    fn apply<BC, CC>(
         self,
         core_ctx: &mut CC,
         bindings_ctx: &mut BC,
         socket_map: &mut BoundSocketMap<I, D, S::AddrSpec, S::SocketMapSpec<I, D>>,
-    ) -> Result<ConnState<I, D, S>, ConnectError> {
+    ) -> Result<ConnState<I, D, S>, ConnectError>
+    where
+        BC: DatagramBindingsContext,
+        CC: IpSocketCreator<I, BC, WeakDeviceId = D, DeviceId = D::Strong>,
+    {
         let SingleStackConnectOperation { params, remove_op } = self;
         let remove_fn =
             |sockets: &mut BoundSocketMap<I, D, S::AddrSpec, S::SocketMapSpec<I, D>>| {
@@ -3036,17 +3053,18 @@ impl<I: DualStackIpExt, D: WeakDeviceIdentifier, S: DatagramSocketSpec>
     ///
     /// Returns a tuple containing the state, and sharing state for the new
     /// connection.
-    fn apply<
-        BC: DatagramBindingsContext,
-        CC: IpSocketHandler<I, BC, WeakDeviceId = D, DeviceId = D::Strong>
-            + IpSocketHandler<I::OtherVersion, BC, WeakDeviceId = D, DeviceId = D::Strong>,
-    >(
+    fn apply<BC, CC>(
         self,
         core_ctx: &mut CC,
         bindings_ctx: &mut BC,
         socket_map: &mut BoundDatagramSocketMap<I, D, S>,
         other_socket_map: &mut BoundDatagramSocketMap<I::OtherVersion, D, S>,
-    ) -> Result<DualStackConnState<I, D, S>, ConnectError> {
+    ) -> Result<DualStackConnState<I, D, S>, ConnectError>
+    where
+        BC: DatagramBindingsContext,
+        CC: IpSocketCreator<I, BC, WeakDeviceId = D, DeviceId = D::Strong>
+            + IpSocketCreator<I::OtherVersion, BC, WeakDeviceId = D, DeviceId = D::Strong>,
+    {
         let DualStackConnectOperation { params, remove_op } = self;
         match params {
             EitherStack::ThisStack(params) => {
@@ -3425,14 +3443,7 @@ enum SetBoundDeviceParameters<'a, I: IpExt, D: WeakDeviceIdentifier, S: Datagram
 /// # Panics
 ///
 /// Panics if the given `socket_id` is not present in the given `sockets` map.
-fn set_bound_device_single_stack<
-    'a,
-    I: IpExt,
-    D: WeakDeviceIdentifier,
-    S: DatagramSocketSpec,
-    BC: DatagramBindingsContext,
-    CC: IpSocketHandler<I, BC, WeakDeviceId = D, DeviceId = D::Strong>,
->(
+fn set_bound_device_single_stack<'a, I, D, S, BC, CC>(
     bindings_ctx: &mut BC,
     core_ctx: &mut CC,
     params: SetBoundDeviceParameters<'a, I, D, S>,
@@ -3441,7 +3452,14 @@ fn set_bound_device_single_stack<
     common_ip_options: &DatagramIpAgnosticOptions,
     new_device: Option<&D::Strong>,
     sharing: S::SharingState,
-) -> Result<(), SocketError> {
+) -> Result<(), SocketError>
+where
+    I: IpExt,
+    D: WeakDeviceIdentifier,
+    S: DatagramSocketSpec,
+    BC: DatagramBindingsContext,
+    CC: IpSocketCreator<I, BC, WeakDeviceId = D, DeviceId = D::Strong>,
+{
     let (local_ip, remote_ip, old_device) = match &params {
         SetBoundDeviceParameters::Listener {
             ip: ListenerIpAddr { addr, identifier: _ },
@@ -4582,10 +4600,62 @@ where
                     *device = new_device.map(|d| d.downgrade());
                     Ok(())
                 }
-                SocketStateInner::Bound(BoundSocketState {
-                    socket_type,
-                    original_bound_addr: _,
-                }) => {
+                SocketStateInner::Bound(bound_state) => {
+                    // Don't allow changing the device if the original bound
+                    // address requires a zone, since disconnecting restores it
+                    // with the socket's current device.
+                    if let Some(original_bound_addr) = &bound_state.original_bound_addr {
+                        fn check_listener_addr_device_update<
+                            A: IpAddress,
+                            LI,
+                            D: WeakDeviceIdentifier,
+                        >(
+                            ListenerIpAddr { addr, identifier: _ }: &ListenerIpAddr<A, LI>,
+                            old_device: Option<&D>,
+                            new_device: Option<&D::Strong>,
+                        ) -> Result<(), SocketDeviceUpdateNotAllowedError> {
+                            SocketDeviceUpdate {
+                                local_ip: addr.as_ref().map(AsRef::<SpecifiedAddr<A>>::as_ref),
+                                remote_ip: None,
+                                old_device,
+                            }
+                            .check_update(new_device)
+                        }
+
+                        let old_device = bound_state.get_device(core_ctx).as_ref();
+                        let check_result = match core_ctx.dual_stack_context() {
+                            MaybeDualStack::DualStack(ds) => {
+                                match ds.ds_converter().convert(original_bound_addr) {
+                                    DualStackListenerIpAddr::ThisStack(ip) => {
+                                        check_listener_addr_device_update(
+                                            ip, old_device, new_device,
+                                        )
+                                    }
+                                    DualStackListenerIpAddr::OtherStack(ip) => {
+                                        check_listener_addr_device_update(
+                                            ip, old_device, new_device,
+                                        )
+                                    }
+                                    DualStackListenerIpAddr::BothStacks(_) => Ok(()),
+                                }
+                            }
+                            MaybeDualStack::NotDualStack(nds) => check_listener_addr_device_update(
+                                nds.nds_converter().convert(original_bound_addr),
+                                old_device,
+                                new_device,
+                            ),
+                        };
+                        match check_result {
+                            Ok(()) => (),
+                            Err(SocketDeviceUpdateNotAllowedError) => {
+                                return Err(SocketError::Local(LocalAddressError::Zone(
+                                    ZonedAddressError::DeviceZoneMismatch,
+                                )));
+                            }
+                        }
+                    }
+
+                    let BoundSocketState { socket_type, original_bound_addr: _ } = bound_state;
                     // Information about the set-device operation for the given
                     // socket.
                     enum Operation<
@@ -5140,15 +5210,15 @@ mod test {
     use derivative::Derivative;
     use ip_test_macro::ip_test;
     use net_declare::{net_ip_v4, net_ip_v6};
-    use net_types::Witness;
     use net_types::ip::{IpVersionMarker, Ipv4Addr, Ipv6Addr};
+    use net_types::{AddrAndZone, Witness};
     use netstack3_base::socket::{
         AddrVec, Bound, IncompatibleError, ListenerAddrInfo, RemoveResult, SocketMapAddrStateSpec,
     };
     use netstack3_base::socketmap::SocketMap;
     use netstack3_base::testutil::{
         FakeDeviceId, FakeReferencyDeviceId, FakeSendToken, FakeStrongDeviceId, FakeWeakDeviceId,
-        MultipleDevicesId, TestIpExt,
+        MultipleDevicesId, TestAddrs, TestIpExt,
     };
     use netstack3_base::{ContextProvider, CtxPair, UninstantiableWrapper};
     use netstack3_ip::DEFAULT_HOP_LIMITS;
@@ -5743,6 +5813,7 @@ mod test {
         for FakeStateSpec
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
         type DualStackContext = I::DualStackContext;
         type NonDualStackContext = I::NonDualStackContext;
 
@@ -5769,7 +5840,7 @@ mod test {
 
         fn with_transport_context<O, F>(core_ctx: &mut FakeDualStackCoreCtx<D>, cb: F) -> O
         where
-            F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O,
+            F: FnOnce(&mut Self::TransportCtx<'_>) -> O,
         {
             cb(&mut core_ctx.ip_socket_ctx)
         }
@@ -5809,6 +5880,7 @@ mod test {
         > for FakeStateSpec
     {
         type IpSocketsCtx<'a> = InnerIpSocketCtx<D>;
+        type TransportCtx<'a> = InnerIpSocketCtx<D>;
         fn dual_stack_enabled(
             _core_ctx: &FakeDualStackCoreCtx<D>,
             _ip_options: &IpOptions<Ipv6, FakeWeakDeviceId<D>, FakeStateSpec>,
@@ -5870,7 +5942,7 @@ mod test {
             cb(ip_socket_ctx, bound_sockets.as_mut())
         }
 
-        fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+        fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
             core_ctx: &mut FakeDualStackCoreCtx<D>,
             cb: F,
         ) -> O {
@@ -6414,5 +6486,65 @@ mod test {
         api.close(socket2, |_: ReferenceState<_, _, _>| ()).into_removed();
         api.set_device(&socket1, None).expect("set device should succeed");
         assert_eq!(api.get_bound_device(&socket1), None,);
+    }
+
+    // Regression test for https://fxbug.dev/587977526: setting or clearing the
+    // bound device while connected must still respect the zone requirement of
+    // the original bound address so disconnecting cannot leave a zoned listener
+    // without a device.
+    #[test_case(None => Err(SocketError::Local(LocalAddressError::Zone(
+        ZonedAddressError::DeviceZoneMismatch
+    ))); "clear_device")]
+    #[test_case(Some(MultipleDevicesId::B) => Err(SocketError::Local(LocalAddressError::Zone(
+        ZonedAddressError::DeviceZoneMismatch
+    ))); "change_device")]
+    #[test_case(Some(MultipleDevicesId::A) => Ok(()); "same_device")]
+    fn set_device_connected_with_zoned_original_bound_addr(
+        new_device: Option<MultipleDevicesId>,
+    ) -> Result<(), SocketError> {
+        const DEVICE_ID1: MultipleDevicesId = MultipleDevicesId::A;
+        const DEVICE_ID2: MultipleDevicesId = MultipleDevicesId::B;
+        const LOCAL_PORT: NonZeroU16 = NonZeroU16::new(10).unwrap();
+        const REMOTE_PORT: u16 = 1234;
+
+        let TestAddrs { local_ip, remote_ip, local_mac: _, remote_mac: _, subnet: _ } =
+            Ipv6::TEST_ADDRS;
+        let mut ctx = testutil::setup_fake_ctx_with_dualstack_conn_addrs::<_, FakeBindingsCtx, _>(
+            local_ip.get().to_ip_addr(),
+            remote_ip.into(),
+            [DEVICE_ID1, DEVICE_ID2],
+            |device_configs| {
+                FakeCoreCtx::<Ipv6, _>::new_with_ip_socket_ctx(FakeDualStackIpSocketCtx::new(
+                    device_configs,
+                ))
+            },
+        );
+
+        let mut api = ctx.datagram_api::<Ipv6>();
+        let socket = api.create_default();
+
+        let multicast_addr = Ipv6::ALL_NODES_LINK_LOCAL_MULTICAST_ADDRESS.into_specified();
+        let zoned_multicast = AddrAndZone::new(multicast_addr, DEVICE_ID1)
+            .expect("link-local multicast requires a zone");
+        api.listen(&socket, Some(ZonedAddr::Zoned(zoned_multicast)), Some(LOCAL_PORT))
+            .expect("listen should succeed");
+
+        api.connect(&socket, Some(ZonedAddr::Unzoned(remote_ip)), REMOTE_PORT, Default::default())
+            .expect("connect should succeed");
+
+        let result = api.set_device(&socket, new_device.as_ref());
+
+        api.disconnect_connected(&socket).expect("disconnect should succeed");
+        let info = api.get_info(&socket);
+        assert_eq!(
+            info,
+            SocketInfo::Listener(ListenerInfo {
+                local_ip: Some(StrictlyZonedAddr::new_with_zone(multicast_addr, || {
+                    FakeWeakDeviceId(DEVICE_ID1)
+                })),
+                local_identifier: LOCAL_PORT,
+            })
+        );
+        result
     }
 }

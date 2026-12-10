@@ -27,11 +27,6 @@
                         size: "a311d_hw.NNA_LENGTH",
                     },
                     {
-                        name: "power",
-                        address: "a311d_hw.POWER_DOMAIN_BASE",
-                        size: "a311d_hw.POWER_DOMAIN_LENGTH",
-                    },
-                    {
                         name: "sram",
                         address: "a311d_hw.NNA_SRAM_BASE",
                         size: "a311d_hw.NNA_SRAM_LENGTH",
@@ -85,6 +80,27 @@
                         offset: 0x110,
                         size: 0x4,
                         mask: 0xffffffff,
+                    },
+                ],
+            },
+        },
+        {
+            name: "register-ao-rti",
+            service: "fuchsia.hardware.registers.Service",
+            from: "#register-controller-ff800000",
+            to: "#nna-ff100000",
+            constraints: {
+                mmio_id: 0,
+                masks: [
+                    {
+                        offset: 0xe8,
+                        size: 0x4,
+                        mask: 0x30000,
+                    },
+                    {
+                        offset: 0xec,
+                        size: 0x4,
+                        mask: 0x30000,
                     },
                 ],
             },

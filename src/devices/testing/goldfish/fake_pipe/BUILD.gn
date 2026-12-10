@@ -32,6 +32,7 @@ if (is_fuchsia) {
     testonly = true
     sources = [ "fake_pipe.cc" ]
     public = [ "fake_pipe.h" ]
+    deps = [ "//zircon/system/public" ]
     visibility = [
       ":*",
       "//src/devices/lib/goldfish/pipe_io:*",

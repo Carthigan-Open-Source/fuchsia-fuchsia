@@ -246,6 +246,11 @@ class TargetTree {
   //
   // ZX_ERR_NOT_FOUND if there is no matching job_path and pid
   zx::result<ProcessTarget*> GetProcess(std::span<const zx_koid_t> job_path, zx_koid_t pid);
+
+  // Search for a top-level JobTarget with koid `job_id`.
+  //
+  // Returns ZX_ERR_NOT_FOUND if there is no top-level job matching `job_id`.
+  zx::result<const JobTarget*> GetJob(zx_koid_t job_id) const;
   void Clear();
 
   // Call `f` on each Job in the TargetTree. The order each job is visited is unspecified. If `f`

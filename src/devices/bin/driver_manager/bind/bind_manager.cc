@@ -8,6 +8,7 @@
 
 #include <algorithm>
 
+#include "src/devices/bin/driver_manager/composite/composite_node_spec.h"
 #include "src/devices/bin/driver_manager/resource.h"
 #include "src/devices/lib/log/log.h"
 
@@ -17,76 +18,10 @@ namespace fdi = fuchsia_driver_index;
 
 namespace driver_manager {
 
-namespace {
-
-bool PropertyValuesEqual(const fdfw::NodePropertyValue& a, const fdfw::NodePropertyValue& b) {
-  if (a.Which() != b.Which()) {
-    return false;
-  }
-  switch (a.Which()) {
-    case fdfw::NodePropertyValue::Tag::kIntValue:
-      return a.int_value().value() == b.int_value().value();
-    case fdfw::NodePropertyValue::Tag::kStringValue:
-      return a.string_value().value() == b.string_value().value();
-    case fdfw::NodePropertyValue::Tag::kBoolValue:
-      return a.bool_value().value() == b.bool_value().value();
-    case fdfw::NodePropertyValue::Tag::kEnumValue:
-      return a.enum_value().value() == b.enum_value().value();
-    default:
-      // Conservatively allow unknown union arms through to driver-index.
-      return true;
-  }
-}
-
-bool MayPropertiesMatchParentSpec(cpp20::span<const fdfw::NodeProperty2> props,
-                                  const fdfw::ParentSpec2& parent_spec) {
-  for (const fdfw::BindRule2& rule : parent_spec.bind_rules()) {
-    const fdfw::NodeProperty2* matched_prop = nullptr;
-    // Scan in reverse because driver-index overwrites duplicate BIND_PROTOCOL keys with the last
-    // entry in the property list.
-    for (auto it = props.rbegin(); it != props.rend(); ++it) {
-      if (it->key() == rule.key()) {
-        matched_prop = &(*it);
-        break;
-      }
-    }
-
-    const bool dev_prop_contains_value =
-        matched_prop != nullptr &&
-        std::ranges::any_of(rule.values(), [&](const fdfw::NodePropertyValue& val) {
-          return PropertyValuesEqual(val, matched_prop->value());
-        });
-
-    switch (rule.condition()) {
-      case fdfw::Condition::kAccept: {
-        if (!dev_prop_contains_value) {
-          const bool accepts_false =
-              std::ranges::any_of(rule.values(), [](const fdfw::NodePropertyValue& val) {
-                return val.bool_value().has_value() && !val.bool_value().value();
-              });
-          if (!accepts_false) {
-            return false;
-          }
-        }
-        break;
-      }
-      case fdfw::Condition::kReject:
-        if (dev_prop_contains_value) {
-          return false;
-        }
-        break;
-      case fdfw::Condition::kUnknown:
-        return false;
-    }
-  }
-  return true;
-}
-
-}  // namespace
-
 BindManager::BindManager(BindManagerBridge* bridge, NodeManager* node_manager,
                          async_dispatcher_t* dispatcher)
-    : bridge_(bridge) {
+    : dispatcher_(dispatcher), bridge_(bridge) {
+  ZX_ASSERT(dispatcher_ != nullptr);
   bind_resource_set_.set_on_bind_state_changed([bridge]() { bridge->OnBindingStateChanged(); });
 }
 
@@ -113,7 +48,7 @@ void BindManager::TryBindAllAvailable(NodeBindingInfoResultCallback result_callb
       [this, result_callback = std::move(result_callback)](
           fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo> results) mutable {
         result_callback(results);
-        ProcessPendingBindRequests();
+        ScheduleProcessPendingBindRequests();
       };
   std::shared_ptr<BindResultTracker> tracker = std::make_shared<BindResultTracker>(
       bind_resource_set_.NumOfAvailableResources(), std::move(next_attempt));
@@ -123,19 +58,19 @@ void BindManager::TryBindAllAvailable(NodeBindingInfoResultCallback result_callb
 
 bool BindManager::MayResourceMatchAnyParentSpec(const Resource& resource,
                                                 cpp20::span<const fdfw::ParentSpec2> parent_specs) {
-  auto matches_any = [&](cpp20::span<const fdfw::NodeProperty2> props) {
-    return std::ranges::any_of(parent_specs, [&](const fdfw::ParentSpec2& spec) {
-      return MayPropertiesMatchParentSpec(props, spec);
-    });
-  };
-
   if (resource.is_self_resource()) {
     std::shared_ptr node = resource.owner().lock();
     if (!node || node->type() != NodeType::kNormal) {
       return false;
     }
   }
-  return matches_any(resource.properties());
+  auto prop_map = BuildNodePropertyMap(resource.properties());
+  if (!prop_map.has_value()) {
+    return false;
+  }
+  return std::ranges::any_of(parent_specs, [&](const fdfw::ParentSpec2& spec) {
+    return MatchParentSpecWithPropertyMap(*prop_map, spec);
+  });
 }
 
 std::vector<BindRequest> BindManager::CollectMatchingAvailableResources(
@@ -194,7 +129,7 @@ void BindManager::TryBindForParentSpecs(cpp20::span<const fdfw::ParentSpec2> par
   bind_resource_set_.StartNextBindProcess();
   std::shared_ptr<BindResultTracker> tracker = std::make_shared<BindResultTracker>(
       matched.size(), [this](fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>) {
-        ProcessPendingBindRequests();
+        ScheduleProcessPendingBindRequests();
       });
   for (auto& request : matched) {
     request.tracker = tracker;
@@ -226,12 +161,12 @@ void BindManager::Bind(Resource& resource, std::string_view driver_url_suffix,
   // Remove the resource from the orphaned resources to avoid collision.
   bind_resource_set_.RemoveOrphanedResource(resource.id());
   bind_resource_set_.StartNextBindProcess();
-
-  auto next_attempt = [this]() mutable { ProcessPendingBindRequests(); };
-  BindInternal(std::move(request), next_attempt);
   if (!resource.is_self_resource()) {
     has_provided_resource_change_ = true;
   }
+
+  auto next_attempt = [this]() mutable { ScheduleProcessPendingBindRequests(); };
+  BindInternal(std::move(request), next_attempt);
   TryResolvePendingNodes(/* force= */ false);
 }
 
@@ -294,7 +229,45 @@ void BindManager::BindInternal(BindRequest request,
     return;
   }
 
+  std::shared_ptr node = resource->owner().lock();
+  if (!node) {
+    fdf_log::warn("Node was freed before bind request is processed. {}", request.node_moniker);
+    if (request.tracker) {
+      request.tracker->ReportNoBind();
+    }
+    match_complete_callback();
+    return;
+  }
+
   std::string driver_url_suffix = request.driver_url_suffix;
+  if (driver_url_suffix.empty()) {
+    const bool is_normal_self_or_resource =
+        !resource->is_self_resource() || node->type() == NodeType::kNormal;
+    if (is_normal_self_or_resource) {
+      fidl::Arena arena;
+      CompositeParents matched_parents = bridge_->MatchParentSpecs(arena, resource->properties());
+      if (!matched_parents.empty()) {
+        BindResult bind_result;
+        auto spec_result = resource->is_self_resource()
+                               ? BindNodeToSpec(arena, *node, matched_parents)
+                               : BindResourceToSpec(arena, *resource, matched_parents);
+        if (spec_result.is_ok()) {
+          auto owned_result = fidl::ToNatural(spec_result.value());
+          ZX_ASSERT(owned_result.has_value());
+          bind_result = BindResult(owned_result.value());
+        }
+        CompleteBindAttempt(request, resource, node.get(), std::move(bind_result),
+                            match_complete_callback);
+        return;
+      }
+    }
+
+    if (request.composite_only || !resource->is_self_resource() || !is_normal_self_or_resource) {
+      CompleteBindAttempt(request, resource, node.get(), BindResult(), match_complete_callback);
+      return;
+    }
+  }
+
   auto match_callback =
       [this, request = std::move(request),
        match_complete_callback = std::move(match_complete_callback)](
@@ -304,32 +277,50 @@ void BindManager::BindInternal(BindRequest request,
   fidl::Arena arena;
   auto builder = fuchsia_driver_index::wire::MatchDriverArgs::Builder(arena).name(resource->name());
 
-  if (!resource->is_self_resource()) {
+  // Composite node's "default" node properties are its primary parent's node properties which
+  // should not be used.
+  if (!resource->is_self_resource() || node->type() == NodeType::kNormal) {
     builder.properties(fidl::ToWire(arena, resource->properties()));
-  } else {
-    std::shared_ptr node = resource->owner().lock();
-    if (!node) {
-      fdf_log::warn("Node was freed before bind request is processed. {}", request.node_moniker);
-      if (request.tracker) {
-        request.tracker->ReportNoBind();
-      }
-      match_complete_callback();
-      return;
-    }
-
-    // Composite node's "default" node properties are its primary parent's node properties which
-    // should not be used.
-    if (node->type() == NodeType::kNormal) {
-      if (std::optional props = node->GetNodeProperties(); props.has_value()) {
-        builder.properties(fidl::ToWire(arena, props.value()));
-      }
-    }
   }
 
   if (!driver_url_suffix.empty()) {
     builder.driver_url_suffix(driver_url_suffix);
   }
   bridge_->RequestMatchFromDriverIndex(builder.Build(), std::move(match_callback));
+}
+
+void BindManager::CompleteBindAttempt(BindRequest& request,
+                                      const std::shared_ptr<Resource>& resource, Node* node,
+                                      BindResult bind_result,
+                                      BindMatchCompleteCallback& match_complete_callback) {
+  if (resource->is_self_resource()) {
+    // If the resource fails to bind to anything, add it to the orphaned resources.
+    if (!bind_result.bound() && !request.composite_only &&
+        !bind_resource_set_.MultibindContains(resource->id())) {
+      bind_resource_set_.AddOrphanedResource(resource);
+    } else {
+      bind_resource_set_.RemoveOrphanedResource(resource->id());
+    }
+  } else {
+    bind_resource_set_.AddOrMoveMultibindResource(resource);
+  }
+
+  if (bind_result.bound()) {
+    if (request.tracker) {
+      std::string node_moniker = node ? node->MakeComponentMoniker() : request.node_moniker;
+      if (bind_result.is_driver_url()) {
+        request.tracker->ReportSuccessfulBind(node_moniker, bind_result.driver_url());
+      } else if (bind_result.is_composite_parents()) {
+        request.tracker->ReportSuccessfulBind(node_moniker, bind_result.composite_parents());
+      } else {
+        fdf_log::error("Unknown bind result type for {}.", node_moniker);
+      }
+    }
+  } else if (request.tracker) {
+    request.tracker->ReportNoBind();
+  }
+
+  match_complete_callback();
 }
 
 void BindManager::OnMatchDriverCallback(
@@ -358,42 +349,18 @@ void BindManager::OnMatchDriverCallback(
     fdf_log::warn("Node {} was freed before it could be bound", request.node_moniker);
     return;
   }
-  auto node_moniker = node->MakeComponentMoniker();
 
   BindResult bind_result;
   if (resource->is_self_resource()) {
-    bind_result =
-        BindNodeToResult(*node, request.composite_only, result, request.tracker != nullptr);
-    // If the resource fails to bind to anything, add it to the orphaned resources.
-    if (!bind_result.bound() && !request.composite_only &&
-        !bind_resource_set_.MultibindContains(resource->id())) {
-      bind_resource_set_.AddOrphanedResource(resource);
-      return;
-    }
-    bind_resource_set_.RemoveOrphanedResource(resource->id());
-  } else {
-    bind_result = BindResourceToResult(*resource, result, request.tracker != nullptr);
-    bind_resource_set_.AddOrMoveMultibindResource(resource);
+    bind_result = BindNodeToResult(*node, result, request.tracker != nullptr);
   }
-  if (bind_result.bound()) {
-    report_no_bind.cancel();
-    if (request.tracker) {
-      if (bind_result.is_driver_url()) {
-        request.tracker->ReportSuccessfulBind(node_moniker, bind_result.driver_url());
-      } else if (bind_result.is_composite_parents()) {
-        request.tracker->ReportSuccessfulBind(node_moniker, bind_result.composite_parents());
-      } else {
-        fdf_log::error("Unknown bind result type for {}.", node_moniker);
-      }
-    }
-
-    match_complete_callback();
-  }
+  report_no_bind.cancel();
+  CompleteBindAttempt(request, resource, node.get(), std::move(bind_result),
+                      match_complete_callback);
 }
 
 BindResult BindManager::BindNodeToResult(
-    Node& node, bool composite_only, fidl::WireUnownedResult<fdi::DriverIndex::MatchDriver>& result,
-    bool has_tracker) {
+    Node& node, fidl::WireUnownedResult<fdi::DriverIndex::MatchDriver>& result, bool has_tracker) {
   if (!result.ok()) {
     fdf_log::error("Failed to call match Node '{}': {}", node.name(), result.error());
     return BindResult();
@@ -414,31 +381,11 @@ BindResult BindManager::BindNodeToResult(
   }
 
   auto& matched_driver = result->value();
-  if (composite_only && !matched_driver->is_composite_parents()) {
+  if (!matched_driver->is_driver()) {
+    fdf_log::warn("Failed to match Node '{}', the MatchedDriver is not a normal driver.",
+                  node.name());
     return BindResult();
   }
-
-  if (!matched_driver->is_driver() && !matched_driver->is_composite_parents()) {
-    fdf_log::warn(
-        "Failed to match Node '{}', the MatchedDriver is not a normal driver or a "
-        "parent spec.",
-        node.name());
-    return BindResult();
-  }
-
-  if (matched_driver->is_composite_parents()) {
-    fidl::Arena arena;
-    auto result = BindNodeToSpec(arena, node, matched_driver->composite_parents());
-    if (!result.is_ok()) {
-      return BindResult();
-    }
-
-    auto owned_result = fidl::ToNatural(result.value());
-    ZX_ASSERT(owned_result.has_value());
-    return BindResult(owned_result.value());
-  }
-
-  ZX_ASSERT(matched_driver->is_driver());
 
   // If the node is already part of a composite, it should not bind to a driver.
   auto self_resource = node.GetSelfResource();
@@ -455,42 +402,6 @@ BindResult BindManager::BindNodeToResult(
   }
 
   return BindResult(start_result.value());
-}
-
-BindResult BindManager::BindResourceToResult(
-    Resource& resource, fidl::WireUnownedResult<fdi::DriverIndex::MatchDriver>& result,
-    bool has_tracker) {
-  if (!result.ok()) {
-    fdf_log::error("Failed to call match Resource '{}': {}", resource.name(), result.error());
-    return BindResult();
-  }
-
-  if (result->is_error()) {
-    zx_status_t match_error = result->error_value();
-    if (match_error != ZX_ERR_NOT_FOUND && !has_tracker) {
-      std::shared_ptr node = resource.owner().lock();
-      fdf_log::warn("Failed to match Resource '{}' for Node '{}': {}", resource.name(),
-                    node ? node->MakeTopologicalPath() : "unknown",
-                    zx_status_get_string(match_error));
-    }
-    return BindResult();
-  }
-
-  // Resources should only be matched as dependencies for a composite node.
-  auto& matched_driver = result->value();
-  if (!matched_driver->is_composite_parents()) {
-    return BindResult();
-  }
-
-  fidl::Arena arena;
-  auto bind_result = BindResourceToSpec(arena, resource, matched_driver->composite_parents());
-  if (!bind_result.is_ok()) {
-    return BindResult();
-  }
-
-  auto owned_result = fidl::ToNatural(bind_result.value());
-  ZX_ASSERT(owned_result.has_value());
-  return BindResult(owned_result.value());
 }
 
 zx::result<CompositeParents> BindManager::BindNodeToSpec(fidl::AnyArena& arena, Node& node,
@@ -551,6 +462,12 @@ zx::result<CompositeParents> BindManager::BindResourceToSpec(fidl::AnyArena& are
   return zx::ok(result.value().bound_composite_parents);
 }
 
+void BindManager::ScheduleProcessPendingBindRequests() {
+  if (!process_pending_task_.is_pending()) {
+    process_pending_task_.Post(dispatcher_);
+  }
+}
+
 void BindManager::ProcessPendingBindRequests() {
   ZX_ASSERT(bind_resource_set_.is_bind_ongoing());
   if (pending_bind_requests_.empty() && pending_orphan_rebind_callbacks_.empty() &&
@@ -567,12 +484,17 @@ void BindManager::ProcessPendingBindRequests() {
     }
   }
 
+  // Begin the next bind process first so newly orphaned/multibind resources from the
+  // previous wave and pending bind removals are committed before collecting spec filters.
+  bind_resource_set_.StartNextBindProcess();
+
   bool have_bind_all_orphans_request = !pending_orphan_rebind_callbacks_.empty();
   std::vector<BindRequest> filtered_spec_requests;
   if (have_bind_all_orphans_request) {
     pending_spec_bind_filters_.clear();
   } else if (!pending_spec_bind_filters_.empty()) {
     std::vector<fdfw::ParentSpec2> filters = std::move(pending_spec_bind_filters_);
+    pending_spec_bind_filters_.clear();
     filtered_spec_requests = CollectMatchingAvailableResources(filters);
     if (pending_bind_requests_.empty() && filtered_spec_requests.empty()) {
       bind_resource_set_.EndBindProcess();
@@ -581,8 +503,6 @@ void BindManager::ProcessPendingBindRequests() {
     }
   }
 
-  // Begin the next bind process.
-  bind_resource_set_.StartNextBindProcess();
   TryResolvePendingNodes(have_bind_all_orphans_request || !filtered_spec_requests.empty());
   size_t bind_tracker_size =
       have_bind_all_orphans_request
@@ -590,13 +510,20 @@ void BindManager::ProcessPendingBindRequests() {
           : pending_bind_requests_.size() + filtered_spec_requests.size();
 
   // If there are no nodes to bind, then we'll run through all the callbacks and end the bind
-  // process.
+  // process (or schedule another pass if any callback queued new work).
   if (have_bind_all_orphans_request && bind_tracker_size == 0) {
-    for (auto& callback : pending_orphan_rebind_callbacks_) {
+    std::vector<NodeBindingInfoResultCallback> callbacks =
+        std::move(pending_orphan_rebind_callbacks_);
+    pending_orphan_rebind_callbacks_.clear();
+    for (auto& callback : callbacks) {
       fidl::Arena arena;
       callback(fidl::VectorView<fuchsia_driver_development::wire::NodeBindingInfo>(arena, 0));
     }
-    pending_orphan_rebind_callbacks_.clear();
+    if (!pending_bind_requests_.empty() || !pending_orphan_rebind_callbacks_.empty() ||
+        !pending_spec_bind_filters_.empty()) {
+      ScheduleProcessPendingBindRequests();
+      return;
+    }
     bind_resource_set_.EndBindProcess();
     TryResolvePendingNodes(/* force= */ true);
     return;
@@ -610,14 +537,16 @@ void BindManager::ProcessPendingBindRequests() {
         for (auto& callback : callbacks) {
           callback(results);
         }
-        ProcessPendingBindRequests();
+        ScheduleProcessPendingBindRequests();
       };
+  pending_orphan_rebind_callbacks_.clear();
 
   std::shared_ptr<BindResultTracker> tracker =
       std::make_shared<BindResultTracker>(bind_tracker_size, std::move(next_attempt));
 
   // Go through all the pending bind requests.
   std::vector<BindRequest> pending_bind = std::move(pending_bind_requests_);
+  pending_bind_requests_.clear();
   for (auto& request : pending_bind) {
     auto match_complete_callback = [tracker]() mutable {
       // The bind status doesn't matter for this tracker.

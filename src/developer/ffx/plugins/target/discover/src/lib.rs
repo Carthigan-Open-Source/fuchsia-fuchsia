@@ -13,6 +13,7 @@ use futures::channel::mpsc;
 use futures::executor::block_on;
 use futures::{FutureExt, SinkExt, Stream, StreamExt};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use safe_string::TermSafe;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -444,13 +445,18 @@ impl<P: ProcessManager, D: DiscoveryRunner> Discoverer<P, D> {
 
 // Functions for formatting the discovery results
 fn format_addrs(addrs: &[TargetAddr]) -> String {
-    addrs.iter().map(|a| a.optional_port_str()).collect::<Vec<_>>().join(",")
+    let joined = addrs.iter().map(|a| a.optional_port_str()).collect::<Vec<_>>().join(",");
+    if safe_string::contains_control_characters(&joined) {
+        TermSafe::from_str_escaped(&joined).into_inner()
+    } else {
+        joined
+    }
 }
 
-fn format_serial(serial: &Option<String>) -> String {
+fn format_serial(serial: Option<&str>) -> String {
     match serial {
-        Some(serial) => format!(" (serial: {})", serial),
-        None => "".to_string(),
+        Some(serial) => format!(" (serial: {})", TermSafe::from_str_escaped(serial)),
+        None => String::new(),
     }
 }
 
@@ -458,11 +464,9 @@ fn print_device<W: std::io::Write>(
     writer: &mut W,
     info: ffx_target::TargetInfo,
 ) -> std::io::Result<()> {
-    let node_s = match info.nodename {
-        Some(name) => name,
-        None => "<unknown>".to_string(),
-    };
-    let serial_s = format_serial(&info.serial_number);
+    let node_s = info.nodename.as_deref().map(TermSafe::from_str_escaped);
+    let node_s = node_s.as_deref().unwrap_or("<unknown>");
+    let serial_s = format_serial(info.serial_number.as_deref());
     writeln!(
         writer,
         "{node_s} ({}): {}{}",
@@ -584,6 +588,38 @@ mod tests {
         print_device(&mut buf, info).unwrap();
         let output = String::from_utf8(buf).unwrap();
         assert_eq!(output, "test-device (product): 127.0.0.1:8022 (serial: 12345)\n");
+    }
+
+    #[fuchsia::test]
+    fn test_print_device_escapes_control_characters() {
+        let mut buf = Vec::new();
+        let info = ffx_target::TargetInfo {
+            nodename: Some("dev\x1b[31m\nfake".to_string()),
+            target_state: ffx_target::info::TargetState::Product,
+            addresses: vec![
+                TargetAddr::Uart("/dev/tty\x1b[2J".to_string()),
+                TargetAddr::Net("127.0.0.1:8022".parse().unwrap()),
+            ],
+            serial_number: Some("ser\r\u{009b}H\x7f".to_string()),
+            ..Default::default()
+        };
+        print_device(&mut buf, info).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            output,
+            "dev\\u{1b}[31m\\nfake (product): uart:/dev/tty\\u{1b}[2J,127.0.0.1:8022 (serial: ser\\r\\u{9b}H\\u{7f})\n"
+        );
+
+        let mut unknown_buf = Vec::new();
+        let unknown = ffx_target::TargetInfo {
+            nodename: None,
+            target_state: ffx_target::info::TargetState::Product,
+            addresses: vec![],
+            serial_number: None,
+            ..Default::default()
+        };
+        print_device(&mut unknown_buf, unknown).unwrap();
+        assert_eq!(String::from_utf8(unknown_buf).unwrap(), "<unknown> (product): \n");
     }
 
     #[test]

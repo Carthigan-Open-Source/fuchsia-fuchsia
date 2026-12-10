@@ -12,6 +12,9 @@
 #include <lib/zx/result.h>
 #include <link.h>
 #include <pthread.h>
+#include <zircon/assert.h>
+#include <zircon/compiler.h>
+#include <zircon/fidl.h>
 #include <zircon/process.h>
 #include <zircon/sanitizer.h>
 #include <zircon/syscalls.h>
@@ -53,6 +56,22 @@ bool IsChannelPeerClosed(const fidl::ClientEnd<fuchsia_memory_sampler::Sampler>&
                                        &signals) == ZX_OK &&
          (signals & ZX_CHANNEL_PEER_CLOSED) != 0;
 }
+
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+namespace wire = fuchsia_memory_sampler::wire;
+
+// Upper bound on a `SamplerDatagram`'s headers and envelopes, excluding the
+// `stack_frames` payload (~112 B in `fidl::Arena`, ~136 B on the wire).
+constexpr size_t kMaxDatagramMetadataBytes = 256;
+constexpr size_t kMaxPersistedDatagramBytes =
+    sizeof(uint64_t) * kMaxStackFramesLength + kMaxDatagramMetadataBytes;
+
+wire::StackTrace BuildWireStackTrace(fidl::AnyArena& arena, uint64_t* frames, size_t count) {
+  return wire::StackTrace::Builder(arena)
+      .stack_frames(fidl::VectorView<uint64_t>::FromExternal(frames, count))
+      .Build();
+}
+#endif
 
 constexpr size_t AlignNoteSize(size_t size) { return (size + 3u) & ~size_t{3u}; }
 
@@ -233,6 +252,10 @@ void Recorder::Disconnect() {
     singleton.store(nullptr, std::memory_order_release);
   }
 
+  if (socket_.is_valid()) {
+    socket_.set_disposition(ZX_SOCKET_DISPOSITION_WRITE_DISABLED, 0);
+  }
+
   {
     fbl::AutoLock lock(&lock_);
     client_ = {};
@@ -273,6 +296,48 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
   }
 }
 
+#if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+zx_status_t Recorder::SignalPeerLossy() {
+  // Store `peer_signaled_` only after `signal_peer` succeeds (release/acquire)
+  // so callers can rely on `ZX_USER_SIGNAL_0` already being latched before
+  // `Disconnect()` disables socket writes.
+  if (peer_signaled_.load(std::memory_order_acquire)) {
+    return ZX_OK;
+  }
+  zx_status_t status = socket_.signal_peer(0, ZX_USER_SIGNAL_0);
+  if (status == ZX_OK) {
+    peer_signaled_.store(true, std::memory_order_release);
+  }
+  return status;
+}
+
+template <typename BuildDatagram>
+bool Recorder::SendSocketDatagram(BuildDatagram&& build_datagram) {
+  __UNINITIALIZED fidl::Arena<kMaxDatagramMetadataBytes> arena;
+  wire::SamplerDatagram datagram = build_datagram(arena);
+  FIDL_ALIGNDECL __UNINITIALIZED uint8_t encoded_buffer[kMaxPersistedDatagramBytes];
+  fit::result encoded = fidl::Persist(datagram, encoded_buffer);
+  ZX_DEBUG_ASSERT_MSG(encoded.is_ok(), ": failed to persist SamplerDatagram: %s",
+                      encoded.error_value().status_string());
+  if (encoded.is_error()) {
+    SignalPeerLossy();
+    Disconnect();
+    return false;
+  }
+  zx_status_t status = socket_.write(0, encoded->data(), encoded->size(), nullptr);
+  if (status == ZX_OK) {
+    return true;
+  }
+  if (status == ZX_ERR_SHOULD_WAIT) {
+    status = SignalPeerLossy();
+  }
+  if (status == ZX_ERR_PEER_CLOSED) {
+    Disconnect();
+  }
+  return false;
+}
+#endif
+
 // `RecordAllocation` and `ForgetAllocation` are marked `noinline` so LTO does
 // not inline their large stack buffers (backtrace buffer, FIDL arena) into the
 // Scudo hooks, which would otherwise force stack-clash probes, stack-protector
@@ -282,10 +347,23 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
   if (is_disabled_.load(std::memory_order_relaxed)) {
     return false;
   }
-  uint64_t pc_buffer[kMaxStackFramesLength]{};
+  __UNINITIALIZED uint64_t pc_buffer[kMaxStackFramesLength];
   const size_t count = __sanitizer_fast_backtrace(pc_buffer, kMaxStackFramesLength);
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  if (socket_.is_valid()) {
+    return SendSocketDatagram([&](fidl::AnyArena& arena) {
+      return wire::SamplerDatagram::WithRecordAllocation(
+          arena, wire::RecordAllocationEvent::Builder(arena)
+                     .address(reinterpret_cast<uint64_t>(address))
+                     .stack_trace(BuildWireStackTrace(arena, pc_buffer, count))
+                     .size(size)
+                     .sampling_interval_bytes(sampling_interval)
+                     .Build());
+    });
+  }
+
+  // Fallback FIDL path
   fuchsia_memory_sampler::RecordAllocationEvent event{{
       .address = std::optional{reinterpret_cast<uint64_t>(address)},
       .stack_trace = std::optional<fuchsia_memory_sampler::StackTrace>{{{
@@ -294,29 +372,6 @@ void Recorder::MaybeRecordAllocation(void* address, size_t size) {
       .size = std::optional<uint64_t>{size},
       .sampling_interval_bytes = std::optional<uint64_t>{sampling_interval},
   }};
-
-  if (socket_.is_valid()) {
-    auto datagram = fuchsia_memory_sampler::SamplerDatagram::WithRecordAllocation(std::move(event));
-    fit::result encoded = fidl::Persist(datagram);
-    if (encoded.is_ok()) {
-      zx_status_t status = socket_.write(0, encoded->data(), encoded->size(), nullptr);
-      if (status == ZX_OK) {
-        return true;
-      }
-      if (status == ZX_ERR_PEER_CLOSED) {
-        Disconnect();
-      } else if (status == ZX_ERR_SHOULD_WAIT) {
-        if (!peer_signaled_.exchange(true, std::memory_order_relaxed)) {
-          if (socket_.signal_peer(0, ZX_USER_SIGNAL_0) == ZX_ERR_PEER_CLOSED) {
-            Disconnect();
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  // Fallback FIDL path
   bool is_peer_closed = false;
   bool is_ok = false;
   {
@@ -395,37 +450,28 @@ void Recorder::MaybeForgetAllocation(void* address) {
   if (is_disabled_.load(std::memory_order_relaxed)) {
     return;
   }
-  uint64_t pc_buffer[kMaxStackFramesLength]{};
+  __UNINITIALIZED uint64_t pc_buffer[kMaxStackFramesLength];
   const size_t count = __sanitizer_fast_backtrace(pc_buffer, kMaxStackFramesLength);
 
 #if FUCHSIA_API_LEVEL_AT_LEAST(NEXT)
+  if (socket_.is_valid()) {
+    SendSocketDatagram([&](fidl::AnyArena& arena) {
+      return wire::SamplerDatagram::WithRecordDeallocation(
+          arena, wire::RecordDeallocationEvent::Builder(arena)
+                     .address(reinterpret_cast<uint64_t>(address))
+                     .stack_trace(BuildWireStackTrace(arena, pc_buffer, count))
+                     .Build());
+    });
+    return;
+  }
+
+  // Fallback FIDL path
   fuchsia_memory_sampler::RecordDeallocationEvent event{{
       .address = std::optional{reinterpret_cast<uint64_t>(address)},
       .stack_trace = std::optional<fuchsia_memory_sampler::StackTrace>{{{
           .stack_frames = std::optional{std::vector<uint64_t>(pc_buffer, pc_buffer + count)},
       }}},
   }};
-
-  if (socket_.is_valid()) {
-    auto datagram =
-        fuchsia_memory_sampler::SamplerDatagram::WithRecordDeallocation(std::move(event));
-    fit::result encoded = fidl::Persist(datagram);
-    if (encoded.is_ok()) {
-      zx_status_t status = socket_.write(0, encoded->data(), encoded->size(), nullptr);
-      if (status == ZX_ERR_PEER_CLOSED) {
-        Disconnect();
-      } else if (status == ZX_ERR_SHOULD_WAIT) {
-        if (!peer_signaled_.exchange(true, std::memory_order_relaxed)) {
-          if (socket_.signal_peer(0, ZX_USER_SIGNAL_0) == ZX_ERR_PEER_CLOSED) {
-            Disconnect();
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  // Fallback FIDL path
   bool is_peer_closed = false;
   {
     fbl::AutoLock lock(&lock_);

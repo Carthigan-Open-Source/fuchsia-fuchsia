@@ -35,5 +35,4 @@ rustc_test(
 fx_unittest_package(
     name = "driver_fake_clock_tests",
     unit_tests = [":driver_fake_clock_lib_test"],
-    visibility = ["//sdk/lib:__pkg__"],
 )

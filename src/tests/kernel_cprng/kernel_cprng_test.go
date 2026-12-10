@@ -7,8 +7,6 @@ package main
 import (
 	"context"
 	"encoding/hex"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -46,8 +44,7 @@ func removeCmdlineEntropy(args []string) []string {
 }
 
 func unpackDistro(t *testing.T) *emulatortest.Distribution {
-	exDir := execDir(t)
-	return emulatortest.UnpackFrom(t, filepath.Join(exDir, "test_data"), emulator.DistributionParams{
+	return emulatortest.UnpackFrom(t, emulatortest.TestDataDir(t), emulator.DistributionParams{
 		Emulator: emulator.Qemu,
 	})
 }
@@ -291,12 +288,4 @@ func TestDisabledJitterEntropyAndRequiredDoesntBoot(t *testing.T) {
 	// See that it panicked.
 	i.WaitForLogMessage("ZIRCON KERNEL PANIC")
 	i.WaitForLogMessage("Failed to seed PRNG from required entropy source: jitterentropy")
-}
-
-func execDir(t *testing.T) string {
-	ex, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return filepath.Dir(ex)
 }

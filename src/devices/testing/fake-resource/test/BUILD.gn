@@ -36,6 +36,7 @@ cc_test_executable("fake-resource-test-bin") {
   deps = [
     "//src/devices/testing/fake-object",
     "//src/devices/testing/fake-resource",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",
@@ -48,9 +49,4 @@ fuchsia_unittest_package("fake-resource-test") {
   package_name = "fake-resource-test-gn"
   component_name = "fake-resource-test"
   deps = [ ":fake-resource-test-bin" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-    "//src/devices/testing/fake-resource:*",
-  ]
 }

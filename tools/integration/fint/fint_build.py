@@ -423,7 +423,10 @@ def resolve_affected_test_names(
     tests_by_label: dict[str, list[str]] = {}
     tests_by_no_toolchain_label: dict[str, list[str]] = {}
     for spec in test_specs:
-        if strip_toolchain(spec.label) in NEVER_AFFECTED_TEST_LABELS:
+        if (
+            strip_toolchain(spec.label).removeprefix("@@")
+            in NEVER_AFFECTED_TEST_LABELS
+        ):
             continue
         for label in (spec.label, spec.package_label, spec.source_label):
             if label:
@@ -436,7 +439,7 @@ def resolve_affected_test_names(
     affected: list[str] = []
     for label in target_labels:
         no_toolchain = strip_toolchain(label)
-        if no_toolchain in NEVER_AFFECTED_TEST_LABELS:
+        if no_toolchain.removeprefix("@@") in NEVER_AFFECTED_TEST_LABELS:
             continue
         if label in tests_by_label:
             affected.extend(tests_by_label[label])

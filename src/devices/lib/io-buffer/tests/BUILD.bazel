@@ -21,5 +21,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "phys-iter-test",
     unit_tests = [":phys-iter-test-bin"],
-    visibility = ["//src/devices:__pkg__"],
 )

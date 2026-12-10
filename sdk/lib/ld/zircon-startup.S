@@ -8,10 +8,11 @@
 //   extern "C" StartLdResult StartLd(zx_handle_t bootstrap, const void* vdso);
 //
 // The arguments are those provided by zx_process_start.  The return value is
-// two words: the user entry point PC, and then a third argument.  With the
-// stack unwound back to initial state, control jumps to that entry point with
-// the three argument registers in place: the same two arguments received at
-// process start, and the third word returned by Startld.
+// two words: the user entry point PC, and two 32-bit arguments packed into the
+// second word.  With the stack unwound back to initial state, control jumps to
+// that entry point with the four argument registers in place: the same two
+// arguments received at process start, and the third and fourth 32-bit
+// arguments unpacked from the second word returned by StartLd.
 
 .function _start, global, callgraph=direct
 
@@ -38,8 +39,9 @@
 
   callgraph.call StartLd
 
-  mov x16, x0  // User entry point returned in x0; stash this in x16.
-  mov x2, x1   // Third user argument returned in x1.
+  mov x16, x0       // User entry point returned in x0; stash this in x16.
+  mov w2, w1        // Third 32-bit user argument returned in x1 low bits.
+  lsr x3, x1, #32   // Fourth 32-bit user argument returned in x1 high bits.
 
   // Restore the original first and second user arguments.
   ldp x0, x1, [sp, #16]
@@ -69,8 +71,9 @@
 
   callgraph.call StartLd
 
-  mv t1, a0  // User entry point returned in a0; stash this in t1.
-  mv a2, a1  // Third user argument returned in a1.
+  mv t1, a0        // User entry point returned in a0; stash this in t1.
+  sext.w a2, a1    // Third 32-bit user argument returned in a1 low bits.
+  srai a3, a1, 32  // Fourth 32-bit user argument returned in a1 high bits.
 
   // Restore the original first and second user arguments.
   ld a0, 0(sp)
@@ -104,9 +107,15 @@
 
   callgraph.call StartLd
 
-  // The user entry point was returned in %rax.  Restore the original first and
-  // second user arguments.  The third user argument was returned in %rdx, so
-  // it's already where it needs to be.
+  // The fourth 32-bit user argument is in the high bits of %rdx.
+  mov %rdx, %rcx
+  shr $32, %rcx
+
+  // The third 32-bit user argument is in the low bits of %rdx (aka %edx).
+  mov %edx, %edx  // Clear high bits.
+
+  // The user entry point was returned in %rax for the final jump to use.
+  // Restore the original first and second user arguments.
   pop %rsi
   .cfi_adjust_cfa_offset -8
   .cfi_same_value %rsi

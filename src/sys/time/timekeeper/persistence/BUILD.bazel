@@ -49,5 +49,4 @@ fx_unittest_package(
     name = "time-persistence-tests",
     max_log_severity = "ERROR",
     unit_tests = [":lib_test"],
-    visibility = ["//src/sys:__pkg__"],
 )

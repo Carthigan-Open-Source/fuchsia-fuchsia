@@ -1,0 +1,282 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/components:fx_component.bzl",
+    "fx_component_manifest",
+    "fx_test_component",
+)
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load(
+    "//build/bazel/rules/packages:fx_packaged_binary.bzl",
+    "fx_packaged_binary",
+)
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "test-libs",
+    testonly = True,
+    hdrs = ["test-env.h"],
+    deps = [
+        "//sdk/lib/driver/fake-mmio-reg/cpp",
+        "//sdk/lib/driver/fake-platform-device/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/testing/fake-dma-buffer",
+        "//src/devices/usb/drivers/xhci:common",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_test_binary(
+    name = "xhci-unittest-bin",
+    srcs = [
+        "test-endpoint.cc",
+        "test-xhci.cc",
+        "xhci-enumeration-test.cc",
+        "//src/devices/usb/drivers/xhci:xhci-enumeration.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":test-libs",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_banjo_c",
+        "//sdk/lib/driver/mmio/testing/cpp",
+        "//zircon/system/public",
+        "//zircon/system/ulib/mmio-ptr",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "xhci-core-unittest-bin",
+    srcs = [
+        "usb-xhci-test.cc",
+        "//src/devices/usb/drivers/xhci:usb-xhci.cc",
+        "//src/devices/usb/drivers/xhci:xhci-device-state.cc",
+        "//src/devices/usb/drivers/xhci:xhci-endpoint.cc",
+    ],
+    build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config:all_source"],
+        "//conditions:default": [],
+    }),
+    defines = ["TEST_SKIP_INIT"],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":test-libs",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb:fuchsia.hardware.usb_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//src/devices/lib/driver:driver_runtime",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "xhci-event-ring-unittest-bin",
+    srcs = [
+        "test-endpoint.cc",
+        "test-xhci.cc",
+        "xhci-event-ring-test.cc",
+        "//src/devices/usb/drivers/xhci:xhci-event-ring.cc",
+        "//src/devices/usb/drivers/xhci:xhci-interrupter.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":test-libs",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+        "//zircon/system/public",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "xhci-transfer-ring-unittest-bin",
+    srcs = [
+        "test-endpoint.cc",
+        "test-xhci.cc",
+        "xhci-transfer-ring-test.cc",
+        "//src/devices/usb/drivers/xhci:xhci-transfer-ring.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [":test-libs"],
+)
+
+fx_cc_test_binary(
+    name = "xhci-endpoint-unittest-bin",
+    srcs = [
+        "test-xhci.cc",
+        "xhci-endpoint-test.cc",
+        "//src/devices/usb/drivers/xhci:xhci-endpoint.cc",
+    ],
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":test-libs",
+        "//sdk/fidl/fuchsia.hardware.usb.endpoint:fuchsia.hardware.usb.endpoint_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.request:fuchsia.hardware.usb.request_cpp",
+        "//sdk/lib/driver/fake-bti/cpp",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "xhci-lifecycle-unittest-bin",
+    srcs = ["xhci-lifecycle-test.cc"],
+    build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config:all_source"],
+        "//conditions:default": [],
+    }),
+    disable_build_flags = select({
+        "@platforms//os:fuchsia": ["//build/config/fuchsia:fdio_config"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":test-libs",
+        "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
+        "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp_testing",
+        "//sdk/lib/async:async-cpp",
+        "//src/devices/usb/drivers/xhci:xhci-sources",
+        "//zircon/system/public",
+        "//zircon/system/ulib/sync:sync-cpp",
+    ],
+)
+
+fx_unittest_package(
+    name = "xhci-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":xhci-unittest-bin"],
+)
+
+fx_packaged_binary(
+    name = "xhci-core-unittest-packaged-bin",
+    testonly = True,
+    binary = ":xhci-core-unittest-bin",
+    binary_name = "xhci-core-unittest",
+    install_root = "test/",
+    tags = ["manual"],
+)
+
+fx_component_manifest(
+    name = "xhci-core-unittest-manifest",
+    testonly = True,
+    component_name = "xhci-core-unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:use.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default",
+    ],
+    manifest = "meta/xhci-core-unittest.cml",
+    tags = ["manual"],
+)
+
+fx_test_component(
+    name = "xhci-core-unittest-component",
+    compiled_manifest = ":xhci-core-unittest-manifest",
+    tags = ["manual"],
+    deps = [":xhci-core-unittest-packaged-bin"],
+)
+
+fx_package(
+    name = "xhci-core-unittest.package",
+    package_name = "xhci-core-unittest",
+    tags = ["manual"],
+    test_components = [":xhci-core-unittest-component"],
+)
+
+fx_test(
+    name = "xhci-core-unittest",
+    max_log_severity = "ERROR",
+    package = ":xhci-core-unittest.package",
+)
+
+fx_unittest_package(
+    name = "xhci-event-ring-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":xhci-event-ring-unittest-bin"],
+)
+
+fx_unittest_package(
+    name = "xhci-transfer-ring-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":xhci-transfer-ring-unittest-bin"],
+)
+
+fx_unittest_package(
+    name = "xhci-endpoint-unittest",
+    max_log_severity = "ERROR",
+    unit_tests = [":xhci-endpoint-unittest-bin"],
+)
+
+fx_packaged_binary(
+    name = "xhci-lifecycle-unittest-packaged-bin",
+    testonly = True,
+    binary = ":xhci-lifecycle-unittest-bin",
+    binary_name = "xhci-lifecycle-unittest",
+    install_root = "test/",
+    tags = ["manual"],
+)
+
+fx_component_manifest(
+    name = "xhci-lifecycle-unittest-manifest",
+    testonly = True,
+    component_name = "xhci-lifecycle-unittest",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:use.shard",
+        "//src/sys/test_runners/gtest:death_test.shard.cml",
+        "//src/sys/test_runners/gtest:default",
+    ],
+    manifest = "meta/xhci-lifecycle-unittest.cml",
+    tags = ["manual"],
+)
+
+fx_test_component(
+    name = "xhci-lifecycle-unittest-component",
+    compiled_manifest = ":xhci-lifecycle-unittest-manifest",
+    tags = ["manual"],
+    deps = [":xhci-lifecycle-unittest-packaged-bin"],
+)
+
+fx_package(
+    name = "xhci-lifecycle-unittest.package",
+    package_name = "xhci-lifecycle-unittest",
+    tags = ["manual"],
+    test_components = [":xhci-lifecycle-unittest-component"],
+)
+
+fx_test(
+    name = "xhci-lifecycle-unittest",
+    max_log_severity = "ERROR",
+    package = ":xhci-lifecycle-unittest.package",
+)

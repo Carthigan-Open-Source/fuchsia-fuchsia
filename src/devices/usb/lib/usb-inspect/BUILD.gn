@@ -54,11 +54,14 @@ if (is_fuchsia) {
       "//src/firmware/drivers/usb-fastboot-function:*",
     ]
     public_deps = [
+      "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
       "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
       "//sdk/lib/async:async-cpp",
       "//sdk/lib/fit",
+      "//sdk/lib/fit-promise",
       "//src/devices/usb/lib/usb:descriptors",
       "//zircon/system/ulib/inspect",
+      "//zircon/system/ulib/zx",
     ]
   }
 }
@@ -70,6 +73,7 @@ cc_test_executable("usb-inspect-test-bin") {
     ":usb-inspect",
     "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/testing/cpp",
+    "//src/devices/usb/lib/usb:descriptors",
     "//src/lib/fxl/test:gtest_main",
     "//third_party/googletest:gtest",
     "//zircon/system/ulib/inspect",

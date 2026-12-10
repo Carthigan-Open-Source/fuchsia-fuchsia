@@ -4,7 +4,7 @@
 
 use crate::errors::FxfsError;
 use crate::fsck::errors::FsckIssue;
-use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
+use crate::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options, repair_warnings};
 use crate::hooks::HooksHandle;
 use crate::log::*;
 use crate::metrics;
@@ -596,6 +596,7 @@ impl FxFilesystemBuilder {
         filesystem.journal().set_image_builder_mode(image_builder_mode);
 
         filesystem.journal.set_trace(self.trace);
+        let mut fsck_warnings = Vec::new();
         if format {
             filesystem.journal.init_empty(filesystem.clone()).await?;
             if image_builder_mode.is_none() {
@@ -639,13 +640,14 @@ impl FxFilesystemBuilder {
                 // Replay doesn't write to or flush the device, so check here, before anything
                 // below touches it.  This leaves a filesystem that fails the check as it was
                 // found.
-                fsck_with_options(
+                fsck_warnings = fsck_with_options(
                     filesystem.clone(),
                     &FsckOptions { on_error, ..Default::default() },
                 )
                 .trace(trace_future_args!("fsck"))
                 .await
-                .context("Fsck failed")?;
+                .context("Fsck failed")?
+                .warnings;
             }
 
             if !read_only {
@@ -673,15 +675,21 @@ impl FxFilesystemBuilder {
             }
         }
 
-        // This must be after we've formatted the filesystem; it will fail during format otherwise.
+        filesystem.closed.store(false, Ordering::SeqCst);
+
+        if !read_only && image_builder_mode.is_none() && !fsck_warnings.is_empty() {
+            repair_warnings(&filesystem.root_store(), None, &fsck_warnings).await;
+        }
+
+        // This must be after we've formatted the filesystem (it will fail during format otherwise)
+        // and after warning repairs (since each repair commits a transaction while remaining
+        // warnings are still pending).
         if let Some(fsck_after_every_transaction) = fsck_after_every_transaction {
             fsck_after_every_transaction
                 .fs
                 .set(Arc::downgrade(&filesystem))
                 .unwrap_or_else(|_| unreachable!());
         }
-
-        filesystem.closed.store(false, Ordering::SeqCst);
 
         if !read_only && image_builder_mode.is_none() {
             // Start the background tasks.

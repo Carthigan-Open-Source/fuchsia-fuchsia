@@ -26,5 +26,4 @@ fx_unittest_package(
     name = "cstringify-test",
     environments = ["//build/testing/environments:emu_env"],
     unit_tests = [":cstringify_test"],
-    visibility = ["//src/lib:__pkg__"],
 )

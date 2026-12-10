@@ -54,13 +54,22 @@ AttachmentProviders::AttachmentProviders(
       allowlist_(AddPreviousBootAttachmentKeys(previous_boot_logs_.get(), std::move(allowlist))),
       attachment_manager_(dispatcher, clock, allowlist_,
                           {
+                              // Start asynchronous FIDL providers first so remote work runs in
+                              // parallel with synchronous local collection below.
                               &kernel_log_,
+                              &system_log_,
+                              &inspect_,
+
+                              // Run previous_boot_logs_ first among synchronous providers because
+                              // it can be slow to read or decompress. Starting it before the
+                              // smaller synchronous providers keeps it from inflating their
+                              // recorded collection durations. previous_boot_inspect_ is listed
+                              // here because it starts its FIDL watch in its constructor rather
+                              // than in Get() and reads its cached file synchronously once ready.
+                              previous_boot_logs_.get(),
+                              &previous_boot_inspect_,
                               &previous_boot_kernel_log_,
                               &previous_boot_serial_log_,
-                              &system_log_,
-                              previous_boot_logs_.get(),
-                              &inspect_,
-                              &previous_boot_inspect_,
                               &kernel_boot_options_,
                               &process_tree_,
                           }) {

@@ -4,7 +4,7 @@
 
 use crate::errors::ParseError;
 use crate::parse::{PackageName, PackageVariant};
-use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl};
+use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl, UrlParts};
 
 /// A URL locating a Fuchsia package. Cannot have a hash.
 /// Has the form "fuchsia-pkg://<repository>/<name>[/variant]" where:
@@ -12,7 +12,7 @@ use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl};
 ///   * "name" is a valid package name
 ///   * "variant" is an optional valid package variant
 /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FuchsiaPkgUnpinnedAbsolutePackageUrl {
     repo: RepositoryUrl,
     name: PackageName,
@@ -35,10 +35,17 @@ impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
 
     /// Parse a "fuchsia-pkg://" URL that locates an unpinned (no hash query parameter) package.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        match FuchsiaPkgAbsolutePackageUrl::parse(url)? {
-            FuchsiaPkgAbsolutePackageUrl::Unpinned(unpinned) => Ok(unpinned),
-            FuchsiaPkgAbsolutePackageUrl::Pinned(_) => Err(ParseError::CannotContainHash),
+        let mut parts = UrlParts::parse(url)?;
+        // Check for a hash before a resource to keep a consistent error order.
+        let resource = parts.resource.take();
+        let unpinned = match FuchsiaPkgAbsolutePackageUrl::from_parts(parts)? {
+            FuchsiaPkgAbsolutePackageUrl::Unpinned(unpinned) => unpinned,
+            FuchsiaPkgAbsolutePackageUrl::Pinned(_) => return Err(ParseError::CannotContainHash),
+        };
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
         }
+        Ok(unpinned)
     }
 
     /// The Repository URL behind this URL (this URL without the path).
@@ -74,6 +81,36 @@ impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
     pub fn clear_variant(&mut self) -> &mut Self {
         self.variant = None;
         self
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let variant =
+            self.variant.iter().flat_map(|variant| [b"/".as_slice(), variant.as_ref().as_bytes()]);
+        [
+            crate::repository_url::SCHEME.as_bytes(),
+            b"://".as_slice(),
+            self.repo.host().as_bytes(),
+            b"/".as_slice(),
+            self.name.as_ref().as_bytes(),
+        ]
+        .into_iter()
+        .chain(variant)
+        .flatten()
+        .copied()
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form.
+impl Ord for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

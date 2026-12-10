@@ -20,6 +20,7 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/fdio",
+        "//src/zircon/lib/zircon",
     ],
 )
 

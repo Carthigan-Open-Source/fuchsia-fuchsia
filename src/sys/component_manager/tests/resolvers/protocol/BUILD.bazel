@@ -74,5 +74,4 @@ fx_package(
 fx_test(
     name = "resolver-api-test",
     package = ":resolver-api-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

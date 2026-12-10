@@ -106,5 +106,4 @@ fx_package(
 fx_test(
     name = "unittest_package_test",
     package = ":unittest_package",
-    visibility = ["//examples:__pkg__"],
 )

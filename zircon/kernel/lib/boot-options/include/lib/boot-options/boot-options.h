@@ -20,23 +20,37 @@
 
 #include "types.h"
 
+#ifdef _KERNEL
+#include <kernel/ffi.h>
+#endif
+
 struct BootOptions;
 
 extern "C" {
-#ifdef _KERNEL
-const BootOptions* cpp_boot_options_get();
-#endif
+// These give the global instance, and are defined by the Rust `boot_options`
+// crate (//zircon/kernel/lib/boot-options/src/lib.rs) in the environments in
+// which there is one: see BootOptions::Get() and BootOptions::GetMut(), which
+// are what to call.  Each always returns the same address.
+[[gnu::const]] const BootOptions* rust_boot_options_get();
+[[gnu::const]] BootOptions* rust_boot_options_get_mut();
 
-int cpp_boot_options_show_key(const BootOptions* opts, const char* ptr, size_t len);
-void cpp_boot_options_show_all(const BootOptions* opts);
+#ifdef _KERNEL
+// Constructs a default BootOptions at `opts`. Used only by
+// //zircon/kernel/tests/boot_options_tests.rs to check that the Rust defaults
+// match.
+//
+// TODO(https://fxbug.dev/576429247): Remove once the C++ defaults (i.e., the
+// .inc files) are deleted.
+void cpp_boot_options_init_default(ffi::Uninitialized<BootOptions>* opts);
+#endif
 }
 
 struct BootOptions {
   // This returns the only instance of BootOptions that is expected to live
-  // outside of test code. Where that instance lives is a compile-time matter
-  // of the environment:
+  // outside of test code. It is provided by the Rust `boot_options` crate,
+  // and where it lives is a compile-time matter of the environment:
   //
-  //  * In phys, the library itself provides constant-initialized static
+  //  * In phys, the crate itself provides constant-initialized static
   //    storage.  The instance holds default values until the options are
   //    parsed, and is filled via GetMut().
   //
@@ -45,12 +59,14 @@ struct BootOptions {
   //
   // Either way it is always valid and always the same object.  Elsewhere
   // (e.g., userland and host code) there is no global instance at all and this
-  // is not defined.
-  [[gnu::const]] static const BootOptions& Get();
+  // is not to be called.
+  [[gnu::const]] static const BootOptions& Get() { return *rust_boot_options_get(); }
 
   // This returns the same object as Get(), for direct mutation.  It is only
-  // defined where the library provides the storage (i.e., in phys).
-  [[gnu::const]] static BootOptions& GetMut();
+  // to be called where the crate provides the storage (i.e., in phys).  Rust
+  // code must not use a reference that it obtained from the crate's
+  // `BootOptions::get()` beforehand once the object is modified through this.
+  [[gnu::const]] static BootOptions& GetMut() { return *rust_boot_options_get_mut(); }
 
   // General string values get this done to each character.
   static constexpr char SanitizeChar(char c) {
@@ -99,24 +115,9 @@ struct BootOptions {
   // If complain is set, print messages there if a key is not recognized.
   void SetMany(std::string_view cmdline, FILE* complain = nullptr);
 
-  // Display the key, its value, and its default.
-  int Show(std::string_view key, bool defaults = true, FILE* out = stdout) const;
-
-  // Display all keys, values, and defaults.
-  void Show(bool defaults = true, FILE* out = stdout) const;
-
-  // Write out "key=value".
-  template <typename T>
-  static void Print(std::string_view key, const T& value, FILE* out = stdout) {
-    fprintf(out, "%.*s=", static_cast<int>(key.size()), key.data());
-    PrintValue(value, out);
-  }
-
-  // Overloads parse and print values of various types.
+  // Overloads parse values of various types.
   // |Parse| returns true on successfully parsing the value.
-#define OPTION_TYPE(T)                                   \
-  bool Parse(std::string_view, T BootOptions::* member); \
-  static void PrintValue(const T& value, FILE* out = stdout)
+#define OPTION_TYPE(T) bool Parse(std::string_view, T BootOptions::* member)
 
   OPTION_TYPE(bool);
   OPTION_TYPE(uint64_t);

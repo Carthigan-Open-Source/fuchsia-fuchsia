@@ -40,7 +40,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_repository_rule_replace_test",
     crate = ":ffx_target_repository_rule_replace",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/developer/ffx/lib/target:lib",
         "//src/lib/fdomain/client",

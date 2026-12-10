@@ -8,6 +8,11 @@ fuchsia_package("bt-snoop-cli") {
   deps = [ ":bin" ]
 }
 
+group("tests") {
+  testonly = true
+  deps = [ ":bt-snoop-cli-unittests" ]
+}
+
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
 #
 #  ________  _________  ________  ________
@@ -54,4 +59,30 @@ rustc_binary("bin") {
     "//third_party/rust_crates:log",
     "//third_party/rust_crates:simplelog",
   ]
+}
+if (is_fuchsia) {
+  rustc_test("bt_snoop_cli_bin_test") {
+    sources = [ "src/main.rs" ]
+    edition = "2024"
+    deps = [
+      "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
+      "//src/lib/fidl/rust/fidl",
+      "//src/lib/fuchsia-async",
+      "//src/lib/fuchsia-component",
+      "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:argh",
+      "//third_party/rust_crates:byteorder",
+      "//third_party/rust_crates:futures",
+      "//third_party/rust_crates:log",
+      "//third_party/rust_crates:simplelog",
+    ]
+    source_root = "src/main.rs"
+    configs += [ "//build/config/rust/lints:deny_unused_results" ]
+  }
+}
+
+fuchsia_unittest_package("bt-snoop-cli-unittests") {
+  package_name = "bt-snoop-cli-unittests-gn"
+  component_name = "bt-snoop-cli-unittests"
+  deps = [ ":bt_snoop_cli_bin_test" ]
 }

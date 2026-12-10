@@ -17,26 +17,24 @@ use fuchsia_hash::Hash;
 ///   * "variant" is an optional valid package variant
 ///   * "hash" is an optional valid package hash
 /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FuchsiaPkgAbsolutePackageUrl {
     Unpinned(FuchsiaPkgUnpinnedAbsolutePackageUrl),
     Pinned(FuchsiaPkgPinnedAbsolutePackageUrl),
 }
 
 impl FuchsiaPkgAbsolutePackageUrl {
-    pub(crate) fn from_parts(parts: UrlParts) -> Result<Self, ParseError> {
+    pub(crate) fn from_parts(parts: UrlParts<'_>) -> Result<Self, ParseError> {
         let UrlParts { scheme, host, path, hash, resource, .. } = parts;
-        let repo = RepositoryUrl::new(
-            scheme.ok_or(ParseError::MissingScheme)?,
-            host.ok_or(ParseError::MissingHost)?,
-        )?;
-        if resource.is_some() {
-            return Err(ParseError::CannotContainResource);
-        }
+        let repo = RepositoryUrl::from_parts(scheme, host)?;
         let Some(path) = path else {
             return Err(ParseError::MissingName);
         };
-        Self::new_with_path(repo, path.as_ref(), hash)
+        let url = Self::new_with_path(repo, path.as_ref(), hash)?;
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
+        }
+        Ok(url)
     }
 
     /// Parse a "fuchsia-pkg://" URL that locates an optionally pinned package.
@@ -105,6 +103,31 @@ impl FuchsiaPkgAbsolutePackageUrl {
             Self::Unpinned(_) => None,
             Self::Pinned(pinned) => Some(pinned),
         }
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let (unpinned, pinned) = match self {
+            Self::Unpinned(unpinned) => (Some(unpinned), None),
+            Self::Pinned(pinned) => (None, Some(pinned)),
+        };
+        unpinned
+            .into_iter()
+            .flat_map(FuchsiaPkgUnpinnedAbsolutePackageUrl::canonical_bytes)
+            .chain(pinned.into_iter().flat_map(FuchsiaPkgPinnedAbsolutePackageUrl::canonical_bytes))
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form, so pinned and unpinned URLs are interleaved.
+impl Ord for FuchsiaPkgAbsolutePackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgAbsolutePackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

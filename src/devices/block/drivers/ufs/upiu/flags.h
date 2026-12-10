@@ -5,6 +5,8 @@
 #ifndef SRC_DEVICES_BLOCK_DRIVERS_UFS_UPIU_FLAGS_H_
 #define SRC_DEVICES_BLOCK_DRIVERS_UFS_UPIU_FLAGS_H_
 
+#include <utility>
+
 #include "query_request.h"
 
 namespace ufs {
@@ -28,43 +30,53 @@ enum class Flags : uint8_t {
   kFlagCount = 0x11,
 };
 
-inline constexpr Flags kWriteOnceFlags[] = {
-    Flags::fPermanentWPEn,               // write-once
-    Flags::fPermanentlyDisableFwUpdate,  // write-once
-    Flags::fPhyResourceRemoval,          // physically removes capacity
-};
-
-constexpr bool IsWriteOnce(Flags flag) {
-  for (Flags write_once_flag : kWriteOnceFlags) {
-    if (flag == write_once_flag) {
+// Returns whether external FIDL clients are denied writes to |flag| (UFS 4.0 section 14.2,
+// Table 14.26). Fails closed on unknown or reserved flag IDNs (e.g. 0x00, 0x0a, 0x0c, 0x0d),
+// matching the Rust UFS driver's client policy.
+constexpr bool IsClientWriteDenied(Flags flag) {
+  switch (flag) {
+    case Flags::fDeviceInit:
+    case Flags::fBackgroundOpsEn:
+    case Flags::fDeviceLifeSpanModeEn:
+    case Flags::fPurgeEnable:
+    case Flags::fRefreshEnable:
+    case Flags::fBusyRTC:
+    case Flags::fWriteBoosterEn:
+    case Flags::fWBBufferFlushEn:
+    case Flags::fWBBufferFlushDuringHibernate:
+      return false;
+    case Flags::fPermanentWPEn:               // Write-once; permanently write-protects LUs.
+    case Flags::fPowerOnWPEn:                 // Power-on; locks write-protected LUs until reset.
+    case Flags::fPhyResourceRemoval:          // Persistent; irreversibly removes capacity.
+    case Flags::fPermanentlyDisableFwUpdate:  // Write-once; permanently disables FW updates.
+    default:
       return true;
-    }
   }
-  return false;
 }
 
 class ReadFlagUpiu : public QueryReadRequestUpiu {
  public:
-  explicit ReadFlagUpiu(Flags type)
-      : QueryReadRequestUpiu(QueryOpcode::kReadFlag, static_cast<uint8_t>(type)) {}
+  explicit ReadFlagUpiu(Flags type, uint8_t index = 0, uint8_t selector = 0)
+      : QueryReadRequestUpiu(QueryOpcode::kReadFlag, std::to_underlying(type), index, selector) {}
 };
 
 class SetFlagUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit SetFlagUpiu(Flags type)
-      : QueryWriteRequestUpiu(QueryOpcode::kSetFlag, static_cast<uint8_t>(type)) {}
+  explicit SetFlagUpiu(Flags type, uint8_t index = 0, uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kSetFlag, std::to_underlying(type), index, selector) {}
 };
 
 class ClearFlagUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit ClearFlagUpiu(Flags type)
-      : QueryWriteRequestUpiu(QueryOpcode::kClearFlag, static_cast<uint8_t>(type)) {}
+  explicit ClearFlagUpiu(Flags type, uint8_t index = 0, uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kClearFlag, std::to_underlying(type), index, selector) {}
 };
 
 class ToggleFlagUpiu : public QueryWriteRequestUpiu {
  public:
-  explicit ToggleFlagUpiu(Flags type)
-      : QueryWriteRequestUpiu(QueryOpcode::kToggleFlag, static_cast<uint8_t>(type)) {}
+  explicit ToggleFlagUpiu(Flags type, uint8_t index = 0, uint8_t selector = 0)
+      : QueryWriteRequestUpiu(QueryOpcode::kToggleFlag, std::to_underlying(type), index, selector) {
+  }
 };
 
 class FlagResponseUpiu : public QueryResponseUpiu {

@@ -23,5 +23,4 @@ host_go_test(
     srcs = ["platform_test.go"],
     embed = [":hostplatform"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

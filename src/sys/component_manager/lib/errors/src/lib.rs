@@ -839,6 +839,8 @@ pub enum StartActionError {
     InstanceShutDown { moniker: Moniker },
     #[error("`{moniker}` was destroyed")]
     InstanceDestroyed { moniker: Moniker },
+    #[error("`{moniker}` is already started")]
+    InstanceAlreadyStarted { moniker: Moniker },
     #[error("`{moniker}` couldn't resolve during start: {err}")]
     ResolveActionError {
         moniker: Moniker,
@@ -898,6 +900,7 @@ impl StartActionError {
             StartActionError::InstanceDestroyed { .. } | Self::InstanceShutDown { .. } => {
                 zx::Status::NOT_FOUND
             }
+            StartActionError::InstanceAlreadyStarted { .. } => zx::Status::ALREADY_BOUND,
             StartActionError::StartProgramError { .. }
             | StartActionError::StructuredConfigError { .. }
             | StartActionError::EagerStartError { .. } => zx::Status::INTERNAL,
@@ -933,6 +936,9 @@ impl Into<fcomponent::Error> for StartActionError {
             | StartActionError::EagerStartupForbidden { .. } => fcomponent::Error::AccessDenied,
             StartActionError::InstanceShutDown { .. } => fcomponent::Error::InstanceDied,
             StartActionError::InstanceDestroyed { .. } => fcomponent::Error::InstanceDied,
+            StartActionError::InstanceAlreadyStarted { .. } => {
+                fcomponent::Error::InstanceAlreadyStarted
+            }
             _ => fcomponent::Error::InstanceCannotStart,
         }
     }

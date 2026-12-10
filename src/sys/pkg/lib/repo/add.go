@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/pkg/sftp"
-	tuf_data "github.com/theupdateframework/go-tuf/data"
 
 	"go.fuchsia.dev/fuchsia/tools/lib/logger"
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
@@ -166,7 +165,7 @@ func intToUint32(x int) (uint32, error) {
 	return uint32(x), nil
 }
 
-func getRepoRoot(ctx context.Context, repoURL string) (*tuf_data.Root, error) {
+func getRepoRoot(ctx context.Context, repoURL string) (*Root, error) {
 	url := fmt.Sprintf("%s/%s", repoURL, rootJSON)
 	var resp *http.Response
 	b := retry.WithMaxAttempts(retry.NewExponentialBackoff(backoffFloor, backoffCeiling, backoffMultiplier), 5)
@@ -189,11 +188,11 @@ func getRepoRoot(ctx context.Context, repoURL string) (*tuf_data.Root, error) {
 		return nil, fmt.Errorf("received a non-200 %s response: %d", rootJSON, resp.StatusCode)
 	}
 
-	var signed tuf_data.Signed
+	var signed Signed
 	if err := json.NewDecoder(resp.Body).Decode(&signed); err != nil {
 		return nil, err
 	}
-	var root tuf_data.Root
+	var root Root
 	err = json.Unmarshal(signed.Signed, &root)
 	return &root, err
 }

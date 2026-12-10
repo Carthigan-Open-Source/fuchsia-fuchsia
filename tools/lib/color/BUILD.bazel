@@ -39,5 +39,4 @@ host_go_test(
         ":color",
     ],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//tools:__pkg__"],
 )

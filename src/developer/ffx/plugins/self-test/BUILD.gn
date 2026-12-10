@@ -15,10 +15,7 @@ bazel_ffx_tool("ffx_selftest_tool") {
 # LINT.ThenChange(BUILD.bazel)
 
 host_test_data("ffx_selftest_tool_test_data") {
-  visibility = [
-    "//src/developer/ffx/frontends/ffx:*",
-    "//src/developer/ffx/tests/help-json:*",
-  ]
+  visibility = [ "//src/developer/ffx/frontends/ffx:*" ]
   data_deps = [ ":ffx_selftest_tool_host_tool" ]
   sources = [
     "${host_tools_dir}/ffx-self-test",

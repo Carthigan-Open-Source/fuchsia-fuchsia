@@ -10,6 +10,8 @@ use netstack3_base::{
     Instant, Milliseconds, RxTimestampOption, SeqNum, Timestamp, TxTimestampOption, Unitless,
 };
 
+use crate::internal::rtt::Rto;
+
 /// Whether the TCP timestamp option should be used.
 ///
 /// Note this choice should be made only once for each TCP connection, at the
@@ -39,6 +41,28 @@ impl<I: Instant> TimestampValueState<I> {
     pub(super) fn ts_val(&self, now: I) -> Timestamp<Milliseconds> {
         let Self { offset, initialized_at } = self;
         *offset + now.checked_duration_since(*initialized_at).unwrap_or(Duration::ZERO)
+    }
+
+    /// Computes an RTT sample from `ts_echo_reply` received on an ACK segment,
+    /// if it falls within the elapsed lifetime since `initialized_at` and does
+    /// not exceed [`Rto::MAX`].
+    ///
+    /// Per RFC 7323 Section 3.2, `TSecr` is only valid when the `ACK` bit is
+    /// set; callers must ensure this method is only invoked for ACK segments.
+    /// Zero timestamps are accepted because `TSval` uses modular `u32`
+    /// arithmetic and can legitimately wrap through 0.
+    pub(super) fn rtt_sample(
+        &self,
+        now: I,
+        ts_echo_reply: Timestamp<Milliseconds>,
+    ) -> Option<Duration> {
+        let sample = self.ts_val(now).duration_since(&ts_echo_reply)?;
+        // Guard against uninitialized, stale, or forged TSecr values predating
+        // connection creation or exceeding `Rto::MAX` (120s, matching Linux's
+        // `TCP_RTT_MAX_US` cap in `tcp_rtt_tsopt_us()`), which would otherwise
+        // look like an artificially large RTT sample.
+        let max_possible = now.saturating_duration_since(self.initialized_at).min(Rto::MAX.get());
+        (sample <= max_possible).then_some(sample)
     }
 }
 
@@ -207,6 +231,29 @@ impl<I: Instant> TimestampOptionState<I> {
             }
         }
     }
+
+    /// Computes an RTT sample from the echoed timestamp in an incoming ACK
+    /// segment (including incoming `ESTABLISHED` data segments, which carry the
+    /// `ACK` bit per RFC 9293 Section 3.10.7.4), if timestamps are negotiated
+    /// and the echoed value falls within this connection's elapsed lifetime.
+    ///
+    /// Callers must ensure `received_option` came from a segment with the `ACK`
+    /// bit set (RFC 7323 Section 3.2).
+    // TODO(https://fxbug.dev/450616196): Use this in receive-side DRS.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn rtt_sample(
+        &self,
+        now: I,
+        received_option: Option<RxTimestampOption>,
+    ) -> Option<Duration> {
+        match (self, received_option) {
+            (TimestampOptionState::Disabled, _) | (_, None) => None,
+            (
+                TimestampOptionState::Enabled { ts_recent: _, last_ack_sent: _, ts_val },
+                Some(RxTimestampOption { ts_val: _, ts_echo_reply }),
+            ) => ts_val.rtt_sample(now, ts_echo_reply),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +396,104 @@ mod test {
                 ts_val: Timestamp::new(15),
                 ts_echo_reply: TS_ECHO_REPLY_FOR_NON_ACKS
             })
+        );
+    }
+
+    #[test]
+    fn rtt_sample_validation() {
+        let t0 = FakeInstant { offset: Duration::from_secs(1) };
+        let ts_val = TimestampValueState { offset: Timestamp::new(1000), initialized_at: t0 };
+        let enabled = TimestampOptionState::Enabled {
+            ts_recent: THEIR_TS_VAL,
+            last_ack_sent: SeqNum::new(1),
+            ts_val: ts_val.clone(),
+        };
+        let now = t0 + Duration::from_millis(150);
+
+        // Disabled or missing option returns None.
+        assert_eq!(
+            TimestampOptionState::Disabled.rtt_sample(
+                now,
+                Some(RxTimestampOption {
+                    ts_val: THEIR_TS_VAL,
+                    ts_echo_reply: Timestamp::new(1050),
+                }),
+            ),
+            None
+        );
+        assert_eq!(enabled.rtt_sample(now, None), None);
+
+        // TSecr from before initialized_at (sample > elapsed) returns None.
+        assert_eq!(
+            enabled.rtt_sample(
+                now,
+                Some(RxTimestampOption {
+                    ts_val: THEIR_TS_VAL,
+                    ts_echo_reply: Timestamp::new(999),
+                }),
+            ),
+            None
+        );
+
+        // TSecr in the future returns None.
+        assert_eq!(
+            enabled.rtt_sample(
+                now,
+                Some(RxTimestampOption {
+                    ts_val: THEIR_TS_VAL,
+                    ts_echo_reply: Timestamp::new(1151),
+                }),
+            ),
+            None
+        );
+
+        // Valid TSecr within [offset, offset + elapsed] returns the RTT.
+        assert_eq!(
+            enabled.rtt_sample(
+                now,
+                Some(RxTimestampOption {
+                    ts_val: THEIR_TS_VAL,
+                    ts_echo_reply: Timestamp::new(1050),
+                }),
+            ),
+            Some(Duration::from_millis(100))
+        );
+
+        // Zero TSecr is valid when TSval has wrapped through 0 (modular u32).
+        let wrapping = TimestampOptionState::Enabled {
+            ts_recent: THEIR_TS_VAL,
+            last_ack_sent: SeqNum::new(1),
+            ts_val: TimestampValueState {
+                offset: Timestamp::new(u32::MAX - 50),
+                initialized_at: t0,
+            },
+        };
+        assert_eq!(
+            wrapping.rtt_sample(
+                t0 + Duration::from_millis(100),
+                Some(RxTimestampOption { ts_val: THEIR_TS_VAL, ts_echo_reply: Timestamp::new(0) }),
+            ),
+            Some(Duration::from_millis(49))
+        );
+
+        // On a long-lived connection, TSecr samples up to Rto::MAX are accepted
+        // and samples exceeding Rto::MAX are rejected.
+        let long_lived_now = t0 + Rto::MAX.get() + Duration::from_secs(10);
+        let at_max = ts_val.ts_val(t0 + Duration::from_secs(10));
+        assert_eq!(
+            enabled.rtt_sample(
+                long_lived_now,
+                Some(RxTimestampOption { ts_val: THEIR_TS_VAL, ts_echo_reply: at_max }),
+            ),
+            Some(Rto::MAX.get())
+        );
+        let over_max = ts_val.ts_val(t0 + Duration::from_secs(10) - Duration::from_millis(1));
+        assert_eq!(
+            enabled.rtt_sample(
+                long_lived_now,
+                Some(RxTimestampOption { ts_val: THEIR_TS_VAL, ts_echo_reply: over_max }),
+            ),
+            None
         );
     }
 }

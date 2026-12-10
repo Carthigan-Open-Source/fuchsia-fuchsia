@@ -137,10 +137,6 @@ fuchsia_unittest_package("wlandevicemonitor-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }
 
 fuchsia_component_manifest("wlandevicemonitor-manifest") {

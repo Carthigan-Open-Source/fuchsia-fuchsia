@@ -53,7 +53,6 @@ host_go_test(
         "-fragment-prefix=testdata",
     ],
     test_data = [":plasa_test_coverage_report_testdata"],
-    visibility = ["//sdk:__pkg__"],
     deps = [
         "//third_party/golibs:github.com/google/go-cmp/cmp",
     ],

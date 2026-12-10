@@ -385,5 +385,4 @@ fx_package(
 fx_test(
     name = "events_integration_test",
     package = ":events_integration_test_package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

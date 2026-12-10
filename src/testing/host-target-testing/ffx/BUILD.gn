@@ -58,10 +58,6 @@ if (is_host) {
       "flasher_test.go",
     ]
     embed = [ ":ffx" ]
-    visibility = [
-      ":*",
-      "//src/testing/host-target-testing:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp" ]
   }
 }

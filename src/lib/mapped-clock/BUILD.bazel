@@ -36,5 +36,4 @@ rustc_test(
 fx_unittest_package(
     name = "mapped-clock-tests",
     unit_tests = [":mapped_clock_lib_test"],
-    visibility = ["//visibility:public"],
 )

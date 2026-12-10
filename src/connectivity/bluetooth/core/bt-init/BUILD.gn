@@ -146,9 +146,4 @@ fuchsia_unittest_package("tests") {
   package_name = "bt-init-unittests-gn"
   component_name = "bt-init-unittests"
   deps = [ ":bin_test" ]
-  visibility = [
-    ":*",
-    "//:*",
-    "//src/connectivity/bluetooth/*",
-  ]
 }

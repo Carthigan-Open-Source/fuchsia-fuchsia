@@ -10,7 +10,7 @@ Because the Zircon/kernel toolchain is not yet supported in Bazel, this macro
 is currently just a thin wrapper around the Fuchsia C++ rules.
 """
 
-load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 load(
     "//build/bazel/rules/cc:zx_library_utils.bzl",
     "NON_CONFIGURABLE_DEPS_ATTRS",
@@ -36,8 +36,7 @@ def _fx_cc_shared_library_zx_impl(
     kwargs = apply_common_zx_library_modifications(kwargs)
     kwargs = fold_zx_platform_deps(kwargs)
 
-    # TODO(https://fxbug.dev/421888626): Use `fx_cc_shared_library()`.
-    fx_cc_library(
+    fx_cc_shared_library(
         name = name,
         includes = includes,
         **kwargs
@@ -51,6 +50,7 @@ fx_cc_shared_library_zx = macro(
     doc = """Defines a Zircon C++ shared library that will be a `zx_library()` in GN.
 
 This macro is for libraries not in the IDK. For IDK libraries, use `idk_cc_shared_library_zx()`.
+See `fx_cc_shared_library()` for shared-library linking and dependency behavior.
 
 When not using a Zircon-specific toolchain:
  * Any ":headers" or ":<library>.headers" targets that appear in public
@@ -60,7 +60,7 @@ When not using a Zircon-specific toolchain:
     will be replaced by:
         deps = [ "//zircon/system/ulib/foo", "//zircon/system/ulib/bar" ]
 """,
-    inherit_attrs = fx_cc_library,
+    inherit_attrs = fx_cc_shared_library,
     implementation = _fx_cc_shared_library_zx_impl,
     attrs = {
         # TODO(https://fxbug.dev/429377203): Teach bazel2gn to handle
@@ -69,12 +69,6 @@ When not using a Zircon-specific toolchain:
             doc = 'Path to the root directory for includes. Must always be `["include"]`.',
             mandatory = True,
             configurable = False,
-        ),
-        # Bazel's `inherit_attrs` skips undocumented built-in `BaseRuleClasses`
-        # attributes such as `aspect_hints`, so it must be declared explicitly
-        # on symbolic macros that accept `aspect_hints` from callers.
-        "aspect_hints": attr.label_list(
-            doc = "Hints for aspects.",
         ),
     } | NON_CONFIGURABLE_DEPS_ATTRS,
 )

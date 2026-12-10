@@ -116,7 +116,6 @@ host_py_test(
     name = "compile_fx_python_stdlib_zip_test",
     srcs = ["compile_fx_python_stdlib_zip_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":compile_fx_python_stdlib_zip"],
 )
 
@@ -131,7 +130,6 @@ host_py_test(
     name = "generate_fx_host_tool_test",
     srcs = ["generate_fx_host_tool_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":generate_fx_host_tool"],
 )
 
@@ -303,7 +301,6 @@ host_py_test(
     name = "fetch_cipd_prebuilt_test",
     srcs = ["fetch_cipd_prebuilt_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":fetch_cipd_prebuilt"],
 )
 
@@ -332,7 +329,6 @@ host_py_test(
     name = "strip_host_tool_test",
     srcs = ["strip_host_tool_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    visibility = ["//build:__subpackages__"],
     deps = [":strip_host_tool"],
 )
 
@@ -383,6 +379,7 @@ py_library(
     srcs = ["remote_services_utils.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
+        ":bazel_invocation",
         "//build/rbe:rbe_profile",
         "//build/rbe:rbe_settings",
         "//build/resultstore:rs_profile",
@@ -405,6 +402,7 @@ py_library(
     deps = [
         ":build_utils",
         ":remote_services_utils",
+        "//build/rbe:rbe_profile",
         "//build/rbe:rbe_settings",
     ],
 )
@@ -412,8 +410,13 @@ py_library(
 host_py_test(
     name = "minimal_workspace_test",
     srcs = ["minimal_workspace_test.py"],
+    data = ["minimal_workspace_check_pwd.sh"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":minimal_workspace"],
+    deps = [
+        ":minimal_workspace",
+        ":remote_services_utils",
+        "//build/rbe:rbe_profile",
+    ],
 )
 
 py_library(

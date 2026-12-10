@@ -5,12 +5,15 @@
 #ifndef SRC_DEVICES_USB_DRIVERS_USB_COMPOSITE_USB_COMPOSITE_H_
 #define SRC_DEVICES_USB_DRIVERS_USB_COMPOSITE_USB_COMPOSITE_H_
 
+#include <endian.h>
 #include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/incoming/cpp/namespace.h>
 
+#include <algorithm>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include <fbl/array.h>
@@ -35,14 +38,27 @@ class UsbComposite : public fdf::DriverBase2 {
   zx::result<> Start(fdf::DriverContext context) override;
   void Stop(fdf::StopCompleter completer) override;
 
-  zx_status_t ClaimInterface(uint8_t interface_id);
+  zx_status_t ClaimInterface(uint8_t interface_id, UsbInterface* claimant,
+                             const usb_interface_descriptor_t* desc, size_t copy_length);
   zx_status_t SetInterface(uint8_t interface_id, uint8_t alt_setting, const UsbInterface* caller);
   zx_status_t GetAdditionalDescriptorList(uint8_t last_interface_id, uint8_t* out_desc_list,
                                           size_t desc_count, size_t* out_desc_actual);
 
   inline const usb_device_descriptor_t* device_descriptor() const { return &device_desc_; }
-  inline const usb_configuration_descriptor_t* GetConfigurationDescriptor() const {
-    return reinterpret_cast<usb_configuration_descriptor_t*>(config_desc_.data());
+  // Returns the configuration descriptor bytes clamped to min(w_total_length, config_desc_.size()),
+  // or an empty span if the descriptor is missing or shorter than a configuration header.
+  std::span<const uint8_t> GetConfigurationDescriptorBytes() const {
+    if (config_desc_.size() < sizeof(usb_configuration_descriptor_t)) {
+      return {};
+    }
+    const auto* config =
+        reinterpret_cast<const usb_configuration_descriptor_t*>(config_desc_.data());
+    const size_t total_length =
+        std::min<size_t>(le16toh(config->w_total_length), config_desc_.size());
+    if (total_length < sizeof(usb_configuration_descriptor_t)) {
+      return {};
+    }
+    return {config_desc_.data(), total_length};
   }
   fbl::Mutex* lock() __TA_RETURN_CAPABILITY(lock_) { return &lock_; }
 
@@ -73,8 +89,9 @@ class UsbComposite : public fdf::DriverBase2 {
   zx_status_t AddInterface(const usb_interface_descriptor_t* interface_desc, size_t length);
   zx_status_t AddInterfaceAssoc(const usb_interface_assoc_descriptor_t* assoc_desc, size_t length);
   zx_status_t AddInterfaces();
-  UsbInterface* GetInterfaceById(uint8_t interface_id) __TA_REQUIRES(lock_);
-  bool RemoveInterfaceById(uint8_t interface_id) __TA_REQUIRES(lock_);
+  zx::result<UsbInterface*> VerifyActiveInterface(const UsbInterface* caller) __TA_REQUIRES(lock_);
+  std::vector<std::unique_ptr<UsbInterface>>::iterator FindInterfaceById(uint8_t interface_id)
+      __TA_REQUIRES(lock_);
 
   // Removes |interface| from |interfaces_| or |removed_interfaces_| and returns ownership of it.
   std::unique_ptr<UsbInterface> TakeInterface(UsbInterface* interface) __TA_REQUIRES(lock_);
@@ -101,7 +118,7 @@ class UsbComposite : public fdf::DriverBase2 {
   // RemoveInterface() once the node is gone.
   std::vector<std::unique_ptr<UsbInterface>> removed_interfaces_ __TA_GUARDED(lock_);
 
-  InterfaceStatus interface_statuses_[UINT8_MAX] __TA_GUARDED(lock_) = {};
+  InterfaceStatus interface_statuses_[UINT8_MAX + 1] __TA_GUARDED(lock_) = {};
 
   usb_device_descriptor_t device_desc_;
   fbl::Array<uint8_t> config_desc_;

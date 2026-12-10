@@ -78,15 +78,16 @@ pub async fn select_bss(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::config_management::{ConnectFailure, FailureReason};
+    use crate::config_management::{ConnectFailure, FailureReason, PastConnectionData};
     use crate::util::testing::{
         generate_channel, generate_random_bss_with_compatibility, generate_random_connect_reason,
-        generate_random_scanned_candidate,
+        generate_random_scanned_candidate, random_connection_data,
     };
     use assert_matches::assert_matches;
     use diagnostics_assertions::{
         AnyBoolProperty, AnyNumericProperty, AnyProperty, AnyStringProperty, assert_data_tree,
     };
+    use fidl_fuchsia_wlan_sme as fidl_sme;
     use fuchsia_async as fasync;
     use fuchsia_inspect as inspect;
     use futures::channel::mpsc;
@@ -192,6 +193,68 @@ mod test {
             )),
             Some(candidates[1].clone())
         );
+    }
+
+    /// Records that the driver ended a 30 minute connection to the candidate's BSS with a deauth
+    /// for a high WME RX error rate.
+    fn record_driver_deauth(candidate: &mut types::ScannedCandidate) {
+        let bssid = candidate.bss.bssid;
+        candidate.saved_network_info.past_connections.entry(bssid).or_default().add(
+            PastConnectionData {
+                bssid,
+                connection_uptime: zx::MonotonicDuration::from_minutes(30),
+                disconnect_time: fasync::MonotonicInstant::now(),
+                disconnect_source: Some(fidl_sme::DisconnectSource::Mlme(
+                    fidl_sme::DisconnectCause {
+                        mlme_event_name:
+                            fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
+                        reason_code: fidl_fuchsia_wlan_ieee80211::ReasonCode::FwHighWmeRxErrRate,
+                    },
+                )),
+                ..random_connection_data()
+            },
+        );
+    }
+
+    #[fuchsia::test]
+    fn select_bss_steers_away_after_repeat_driver_deauths() {
+        let mut exec = fasync::TestExecutor::new();
+        let test_values = test_setup();
+        // The 5 GHz BSS is too weak for its full bonus, so the 2.4 GHz BSS scores a little higher.
+        let mut candidates = vec![
+            generate_candidate_for_scoring(
+                -50,
+                30,
+                generate_channel(1, fidl_fuchsia_wlan_ieee80211::WlanBand::TwoGhz),
+            ),
+            generate_candidate_for_scoring(
+                -68,
+                30,
+                generate_channel(36, fidl_fuchsia_wlan_ieee80211::WlanBand::FiveGhz),
+            ),
+        ];
+        let reason = generate_random_connect_reason();
+        let mut select = |candidates: &Vec<types::ScannedCandidate>| {
+            exec.run_singlethreaded(select_bss(
+                candidates.clone(),
+                reason,
+                test_values.inspect_node.clone(),
+                test_values.telemetry_sender.clone(),
+            ))
+        };
+        assert_eq!(select(&candidates), Some(candidates[0].clone()));
+
+        // After one driver deauth the same BSS is selected again.
+        record_driver_deauth(&mut candidates[0]);
+        assert_eq!(select(&candidates), Some(candidates[0].clone()));
+
+        // After a second one the other BSS is selected.
+        record_driver_deauth(&mut candidates[0]);
+        assert_eq!(select(&candidates), Some(candidates[1].clone()));
+
+        // A penalized BSS is still selected when it is the only one.
+        let only_candidate = vec![candidates[0].clone()];
+        assert_eq!(select(&only_candidate), Some(candidates[0].clone()));
     }
 
     #[allow(clippy::vec_init_then_push, reason = "mass allow for https://fxbug.dev/381896734")]

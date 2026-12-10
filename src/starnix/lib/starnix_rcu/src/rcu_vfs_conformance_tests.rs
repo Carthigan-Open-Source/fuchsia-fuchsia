@@ -13,7 +13,6 @@
 use crate::{DynamicRcuHashMap, Entry, RcuReadScope};
 use fuchsia_rcu::rcu_run_callbacks;
 use fuchsia_sync::ResetDependencies;
-use rapidhash::RapidBuildHasher;
 use starnix_sync::{
     DirEntryChildrenLevel, DirEntryChildrenRecursiveLevel, FuseDirEntryChildrenLevel,
     allow_subclass, ordered_lock,
@@ -243,9 +242,7 @@ fn test_tier1_weak_drop_never_executes_inner_drop_on_starnix_rcu() {
 
 #[test]
 fn test_tier2_capacity_zero_boundary_and_empty_operations() {
-    let map = DynamicRcuHashMap::<String, u64, RapidBuildHasher>::with_capacity_and_hasher::<
-        DirEntryChildrenLevel,
-    >(0, RapidBuildHasher::default());
+    let map = DynamicRcuHashMap::<String, u64>::with_capacity::<DirEntryChildrenLevel>(0);
 
     {
         let scope = RcuReadScope::new();
@@ -270,9 +267,7 @@ fn test_tier2_capacity_zero_boundary_and_empty_operations() {
 
 #[test]
 fn test_tier2_table_growth_preserves_inflight_rcu_reader_snapshots() {
-    let map = DynamicRcuHashMap::<String, u64, RapidBuildHasher>::with_capacity_and_hasher::<
-        DirEntryChildrenLevel,
-    >(2, RapidBuildHasher::default());
+    let map = DynamicRcuHashMap::<String, u64>::with_capacity::<DirEntryChildrenLevel>(2);
 
     map.insert("seed_0".to_string(), 1000);
     map.insert("seed_1".to_string(), 2000);
@@ -361,10 +356,9 @@ fn test_tier2_reset_dependencies_allows_reparented_lock_inversion() {
 fn test_tier3_pairwise_weak_table_resize_and_foreground_arc_drop_race() {
     DROPPED_ON_STARNIX_RCU_THREAD.store(false, Ordering::Release);
     let dropped_counter = Arc::new(AtomicUsize::new(0));
-    let map =
-        DynamicRcuHashMap::<String, Weak<DropThreadProbe>, RapidBuildHasher>::with_capacity_and_hasher::<
-            DirEntryChildrenLevel,
-        >(2, RapidBuildHasher::default());
+    let map = DynamicRcuHashMap::<String, Weak<DropThreadProbe>>::with_capacity::<
+        DirEntryChildrenLevel,
+    >(2);
 
     let mut strong_nodes = Vec::with_capacity(128);
     for i in 0..128 {
@@ -391,10 +385,7 @@ fn test_tier3_pairwise_weak_table_resize_and_foreground_arc_drop_race() {
 
 #[test]
 fn test_tier4_stress_concurrent_borrowed_get_resize_and_rcu_callbacks() {
-    let map =
-        Arc::new(DynamicRcuHashMap::<String, u64, RapidBuildHasher>::with_capacity_and_hasher::<
-            DirEntryChildrenLevel,
-        >(2, RapidBuildHasher::default()));
+    let map = Arc::new(DynamicRcuHashMap::<String, u64>::with_capacity::<DirEntryChildrenLevel>(2));
     let total_participants = CONCURRENT_READER_THREADS + CONCURRENT_WRITER_THREADS + 1;
     let barrier = Arc::new(Barrier::new(total_participants));
     let writers_finished = Arc::new(AtomicBool::new(false));

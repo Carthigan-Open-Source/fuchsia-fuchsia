@@ -86,8 +86,4 @@ fuchsia_unittest_package("socket-to-stdio-tests") {
   package_name = "socket-to-stdio-tests-gn"
   component_name = "socket-to-stdio-tests"
   deps = [ ":socket-to-stdio_test" ]
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

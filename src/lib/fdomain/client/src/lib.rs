@@ -416,6 +416,20 @@ impl SocketReadState {
     }
 }
 
+/// Maximum number of unacknowledged bytes that `Socket`'s `AsyncWrite`
+/// implementation will keep in flight to the remote FDomain before applying
+/// backpressure. Matches a typical Zircon socket buffer size so writes stay
+/// pipelined without unbounded queueing on the transport or target.
+const MAX_IN_FLIGHT_SOCKET_WRITE_BYTES: usize = 256 * 1024;
+
+/// State of a socket that is being written to via [`futures::AsyncWrite`].
+#[derive(Default)]
+struct SocketWriteState {
+    wakers: Vec<Waker>,
+    in_flight_bytes: usize,
+    error: Option<Error>,
+}
+
 /// State of a channel that is or has been read from.
 struct ChannelReadState {
     wakers: Vec<Waker>,
@@ -439,6 +453,7 @@ struct ClientInner {
     transactions: HashMap<NonZeroU32, responder::Responder>,
     channel_read_states: HashMap<proto::HandleId, ChannelReadState>,
     socket_read_states: HashMap<proto::HandleId, SocketReadState>,
+    socket_write_states: HashMap<proto::HandleId, SocketWriteState>,
     handles: HashSet<proto::HandleId>,
     next_tx_id: u32,
     waiting_to_close: Vec<proto::HandleId>,
@@ -493,6 +508,9 @@ impl ClientInner {
             for handle in &handles {
                 let _ = self.channel_read_states.remove(handle);
                 let _ = self.socket_read_states.remove(handle);
+                if let Some(mut state) = self.socket_write_states.remove(handle) {
+                    self.wakers_to_wake.append(&mut state.wakers);
+                }
                 self.handles.remove(handle);
             }
             self.request(
@@ -616,6 +634,9 @@ impl ClientInner {
                 state.queued.push_back(Err(Error::from(e.clone())));
                 self.wakers_to_wake.extend(state.wakers);
             }
+            for state in std::mem::take(&mut self.socket_write_states).into_values() {
+                self.wakers_to_wake.extend(state.wakers);
+            }
             if matches!(self.transport, Transport::Transport(_, _, _)) {
                 self.transport = Transport::Error(e);
             }
@@ -641,6 +662,28 @@ impl ClientInner {
         let wakers = state.handle_incoming_message(msg);
         self.wakers_to_wake.extend(wakers);
         state.read_request_pending = false;
+    }
+
+    /// Handles the response to an asynchronous `WriteSocket` protocol message
+    /// issued by [`futures::AsyncWrite`].
+    pub(crate) fn handle_socket_write_response(
+        &mut self,
+        msg: Result<proto::SocketWriteSocketResponse, Error>,
+        id: proto::HandleId,
+        len: usize,
+    ) {
+        let Some(state) = self.socket_write_states.get_mut(&id) else {
+            return;
+        };
+        state.in_flight_bytes = state.in_flight_bytes.saturating_sub(len);
+        if let Err(err) = msg {
+            if state.error.is_none() {
+                state.error = Some(err);
+            }
+        }
+        if state.error.is_some() || state.in_flight_bytes < MAX_IN_FLIGHT_SOCKET_WRITE_BYTES {
+            self.wakers_to_wake.append(&mut state.wakers);
+        }
     }
 
     /// Handles the response to a `ChannelRead` protocol message.
@@ -671,6 +714,9 @@ impl Drop for ClientInner {
             state.wakers.drain(..).for_each(Waker::wake);
         }
         for state in self.socket_read_states.values_mut() {
+            state.wakers.drain(..).for_each(Waker::wake);
+        }
+        for state in self.socket_write_states.values_mut() {
             state.wakers.drain(..).for_each(Waker::wake);
         }
         self.waiting_to_close_waker.wake_by_ref();
@@ -713,6 +759,7 @@ pub(crate) static DEAD_CLIENT: LazyLock<Arc<Client>> = LazyLock::new(|| {
         transactions: HashMap::new(),
         channel_read_states: HashMap::new(),
         socket_read_states: HashMap::new(),
+        socket_write_states: HashMap::new(),
         handles: HashSet::new(),
         next_tx_id: 1,
         waiting_to_close: Vec::new(),
@@ -744,7 +791,7 @@ impl Drop for ClientLoop {
             return;
         };
 
-        let (channel_read_states, socket_read_states, deferred_wakers) = {
+        let (channel_read_states, socket_read_states, socket_write_states, deferred_wakers) = {
             let mut inner = client.0.lock();
             if matches!(inner.transport, Transport::Transport(_, _, _)) {
                 inner.transport = Transport::Error(InnerError::Transport(None));
@@ -758,10 +805,11 @@ impl Drop for ClientLoop {
 
             let channel_read_states = std::mem::take(&mut inner.channel_read_states);
             let socket_read_states = std::mem::take(&mut inner.socket_read_states);
+            let socket_write_states = std::mem::take(&mut inner.socket_write_states);
 
             let deferred_wakers = std::mem::replace(&mut inner.wakers_to_wake, Vec::new());
 
-            (channel_read_states, socket_read_states, deferred_wakers)
+            (channel_read_states, socket_read_states, socket_write_states, deferred_wakers)
         };
 
         log::debug!("Failing reads on {} channels", channel_read_states.len());
@@ -773,6 +821,11 @@ impl Drop for ClientLoop {
         log::debug!("Failing reads on {} sockets", socket_read_states.len());
         for (_, mut state) in socket_read_states {
             state.queued.push_back(Err(Error::Transport(None)));
+            state.wakers.into_iter().for_each(Waker::wake);
+        }
+
+        log::debug!("Failing writes on {} sockets", socket_write_states.len());
+        for (_, state) in socket_write_states {
             state.wakers.into_iter().for_each(Waker::wake);
         }
 
@@ -800,6 +853,7 @@ impl Client {
             transport: Transport::Transport(Box::pin(transport), VecDeque::new(), Vec::new()),
             transactions: HashMap::new(),
             socket_read_states: HashMap::new(),
+            socket_write_states: HashMap::new(),
             channel_read_states: HashMap::new(),
             handles: HashSet::new(),
             next_tx_id: 1,
@@ -1179,6 +1233,62 @@ impl Client {
         Poll::Pending
     }
 
+    /// Write bytes to a socket with bounded in-flight backpressure.
+    pub(crate) fn poll_write_socket(
+        &self,
+        id: proto::HandleId,
+        ctx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, Error>> {
+        let mut inner = self.0.lock();
+        if let Some(error) = inner.transport.error() {
+            return Poll::Ready(Err(error.into()));
+        }
+
+        if let Some(state) = inner.socket_write_states.get_mut(&id) {
+            if let Some(err) = state.error.take() {
+                return Poll::Ready(Err(err));
+            }
+            if state.in_flight_bytes >= MAX_IN_FLIGHT_SOCKET_WRITE_BYTES {
+                if !state.wakers.iter().any(|x| ctx.waker().will_wake(x)) {
+                    state.wakers.push(ctx.waker().clone());
+                }
+                return Poll::Pending;
+            }
+        }
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        let len = buf.len().min(MAX_IN_FLIGHT_SOCKET_WRITE_BYTES);
+        let state = inner.socket_write_states.entry(id).or_default();
+        state.in_flight_bytes = state.in_flight_bytes.saturating_add(len);
+
+        inner.request(
+            ordinals::WRITE_SOCKET,
+            proto::SocketWriteSocketRequest { handle: id, data: buf[..len].to_vec() },
+            Responder::WriteSocketAsync(id, len),
+        );
+
+        Poll::Ready(Ok(len))
+    }
+
+    /// Check for any transport or asynchronous socket write errors without
+    /// stalling pipelined writes.
+    pub(crate) fn poll_flush_socket(&self, id: proto::HandleId) -> Poll<Result<(), Error>> {
+        let mut inner = self.0.lock();
+        if let Some(error) = inner.transport.error() {
+            return Poll::Ready(Err(error.into()));
+        }
+        if let Some(state) = inner.socket_write_states.get_mut(&id) {
+            if let Some(err) = state.error.take() {
+                return Poll::Ready(Err(err));
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+
     /// Execute a read from a channel.
     pub(crate) fn poll_channel(
         &self,
@@ -1230,34 +1340,44 @@ impl Client {
     /// Check that all the given handles are safe to transfer through a channel
     /// e.g. that there's no chance of in-flight reads getting dropped.
     pub(crate) fn clear_handles_for_transfer(&self, handles: &proto::Handles) {
-        let mut inner = self.0.lock();
-        match handles {
-            proto::Handles::Handles(handles) => {
-                for handle in handles {
-                    assert!(
-                        !(inner.channel_read_states.contains_key(handle)
-                            || inner.socket_read_states.contains_key(handle)),
-                        "Tried to transfer handle after reading"
-                    );
-                    inner.handles.remove(handle);
-                }
-            }
-            proto::Handles::Dispositions(dispositions) => {
-                for disposition in dispositions {
-                    match &disposition.handle {
-                        proto::HandleOp::Move_(handle) => {
-                            assert!(
-                                !(inner.channel_read_states.contains_key(handle)
-                                    || inner.socket_read_states.contains_key(handle)),
-                                "Tried to transfer handle after reading"
-                            );
-                            inner.handles.remove(handle);
+        let mut wakers = Vec::new();
+        {
+            let mut inner = self.0.lock();
+            match handles {
+                proto::Handles::Handles(handles) => {
+                    for handle in handles {
+                        assert!(
+                            !(inner.channel_read_states.contains_key(handle)
+                                || inner.socket_read_states.contains_key(handle)),
+                            "Tried to transfer handle after reading"
+                        );
+                        if let Some(mut state) = inner.socket_write_states.remove(handle) {
+                            wakers.append(&mut state.wakers);
                         }
-                        // Pretty sure this should be fine regardless of read state.
-                        proto::HandleOp::Duplicate(_) => (),
+                        inner.handles.remove(handle);
+                    }
+                }
+                proto::Handles::Dispositions(dispositions) => {
+                    for disposition in dispositions {
+                        match &disposition.handle {
+                            proto::HandleOp::Move_(handle) => {
+                                assert!(
+                                    !(inner.channel_read_states.contains_key(handle)
+                                        || inner.socket_read_states.contains_key(handle)),
+                                    "Tried to transfer handle after reading"
+                                );
+                                if let Some(mut state) = inner.socket_write_states.remove(handle) {
+                                    wakers.append(&mut state.wakers);
+                                }
+                                inner.handles.remove(handle);
+                            }
+                            // Pretty sure this should be fine regardless of read state.
+                            proto::HandleOp::Duplicate(_) => (),
+                        }
                     }
                 }
             }
         }
+        wakers.into_iter().for_each(Waker::wake);
     }
 }

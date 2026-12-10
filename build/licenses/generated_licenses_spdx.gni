@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+import("//build/prebuilt/cipd_prebuilt.gni")
 import("//build/python/python_action.gni")
 
 declare_args() {
@@ -145,6 +146,7 @@ template("generated_licenses_spdx") {
 
     if (defined(invoker.additional_licenses)) {
       group(_targets.additional_licenses) {
+        forward_variables_from(invoker, [ "testonly" ])
         applicable_licenses = invoker.additional_licenses
       }
     }
@@ -197,6 +199,8 @@ template("generated_licenses_spdx") {
         rebase_path(_files.generated_spdx, root_build_dir),
         "--dep-file",
         rebase_path(_files.generated_depfile, root_build_dir),
+        "--cipd-prebuilt-root",
+        rebase_path(cipd_prebuilt_root, root_build_dir),
       ]
 
       if (defined(invoker.debug_hints) && invoker.debug_hints) {

@@ -39,7 +39,7 @@ rustc_library("env") {
   ]
   crate_name = "fdf_env"
   edition = "2024"
-  link_deps = [ "//src/devices/bin/driver_runtime" ]
+  link_deps = [ "//src/devices/lib/driver:driver_runtime" ]
   lint_config = "//build/config/rust/lints:clippy_warn_all"
   visibility = [
     ":*",
@@ -66,7 +66,7 @@ if (is_fuchsia) {
       "src/test.rs",
     ]
     edition = "2024"
-    link_deps = [ "//src/devices/bin/driver_runtime" ]
+    link_deps = [ "//src/devices/lib/driver:driver_runtime" ]
     deps = [
       "//sdk/lib/async/rust/dispatcher",
       "//sdk/lib/driver/runtime/rust/core",
@@ -81,8 +81,4 @@ fuchsia_unittest_package("fdf_rust_env_tests") {
   package_name = "fdf_rust_env_tests-gn"
   component_name = "fdf_rust_env_tests"
   deps = [ ":env_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib/driver/runtime/rust:*",
-  ]
 }

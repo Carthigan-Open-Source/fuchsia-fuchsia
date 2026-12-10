@@ -102,7 +102,8 @@ void UsbFastbootFunction::TxBatchComplete(
   for (auto& completion : completions) {
     TxComplete(std::move(completion));
   }
-  if (send_completer_.has_value() && queued_tx_size_ < total_to_send_) {
+  if (configured_ && !stopping_ && send_completer_.has_value() &&
+      queued_tx_size_ < total_to_send_) {
     QueueTx();
   }
   CheckTeardownComplete();
@@ -236,7 +237,8 @@ void UsbFastbootFunction::RxBatchComplete(
   for (auto& completion : completions) {
     RxComplete(std::move(completion));
   }
-  if (receive_completer_.has_value() && queued_rx_size_ < requested_size_) {
+  if (configured_ && !stopping_ && receive_completer_.has_value() &&
+      queued_rx_size_ < requested_size_) {
     QueueRx();
   }
   CheckTeardownComplete();
@@ -251,6 +253,15 @@ void UsbFastbootFunction::RxComplete(fuchsia_hardware_usb_endpoint::Completion c
 
   zx_status_t status = *completion.status();
 
+  if (status == ZX_ERR_IO_REFUSED && configured_ && !stopping_ && received_size_ == 0) {
+    zxlogf(DEBUG, "rx_completion transient IO_REFUSED before data received; re-queuing");
+    bulk_out_inspect_.AddFailedRxBytes(req.length());
+    queued_rx_size_ -= std::min(queued_rx_size_, req.length());
+    bulk_out_ep_.PutRequest(std::move(req));
+    bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
+    return;
+  }
+
   if (status != ZX_OK) {
     zxlogf(ERROR, "rx_completion error: %s", zx_status_get_string(status));
     bulk_out_inspect_.AddFailedRxBytes(req.length());
@@ -261,8 +272,8 @@ void UsbFastbootFunction::RxComplete(fuchsia_hardware_usb_endpoint::Completion c
   // This should always be true because when we registered VMOs, we only registered one per
   // request.
   ZX_ASSERT(req->data()->size() == 1);
-  auto addr = bulk_out_ep_.GetMappedAddr(req.request(), 0);
-  if (!addr.has_value()) {
+  std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(req.request(), 0);
+  if (!mapped.has_value()) {
     zxlogf(ERROR, "Failed to get mapped");
     CleanUpRx(ZX_ERR_INTERNAL, std::move(req));
     return;
@@ -274,11 +285,21 @@ void UsbFastbootFunction::RxComplete(fuchsia_hardware_usb_endpoint::Completion c
     return;
   }
 
-  const uint8_t* data = reinterpret_cast<const uint8_t*>(*addr);
-  bulk_out_inspect_.AddRxBytes(*completion.transfer_size());
-  memcpy(static_cast<uint8_t*>(receive_vmo_.start()) + received_size_, data,
-         *completion.transfer_size());
-  received_size_ += *completion.transfer_size();
+  const size_t transfer_size = completion.transfer_size().value_or(0);
+  const size_t receive_remaining =
+      received_size_ < receive_vmo_.size() ? receive_vmo_.size() - received_size_ : 0;
+  if (transfer_size > mapped->size || transfer_size > receive_remaining) {
+    zxlogf(ERROR, "RxComplete: transfer_size %zu exceeds request buffer %zu or receive space %zu",
+           transfer_size, mapped->size, receive_remaining);
+    bulk_out_inspect_.AddFailedRxBytes(transfer_size);
+    CleanUpRx(ZX_ERR_IO_OVERRUN, std::move(req));
+    return;
+  }
+
+  const uint8_t* data = reinterpret_cast<const uint8_t*>(mapped->addr);
+  bulk_out_inspect_.AddRxBytes(transfer_size);
+  memcpy(static_cast<uint8_t*>(receive_vmo_.start()) + received_size_, data, transfer_size);
+  received_size_ += transfer_size;
   if (received_size_ >= requested_size_) {
     zx_status_t status = receive_vmo_.vmo().set_prop_content_size(received_size_);
     if (status != ZX_OK) {

@@ -20,6 +20,7 @@ use crate::kconcurrent::{
     StateSaver, clt_tag, single_chain_lock_guard_owned,
 };
 use crate::kernel::deadline::Deadline;
+use crate::kernel::deferred_deleter::drain_current;
 use crate::kernel::lock_trace::{lock_trace_duration, lock_trace_flow_begin, lock_trace_flow_end};
 use crate::kernel::owned_wait_queue::{IWakeRequeueHook, OwnedWaitQueue, WakeOption};
 use crate::kernel::thread::{
@@ -179,7 +180,9 @@ impl ThreadDispatcher {
     ///
     /// There is no good (cost free) way to statically express that this thread belongs to a
     /// specific process/futex-context, and therefore that the thread's futex-context lock can be
-    /// used to guard this futex ID, so no [`LockToken`] is required here.
+    /// used to guard this futex ID, so no [`LockToken`] is required here. The underlying field
+    /// uses relaxed atomics so concurrent reads under another futex's state lock or alongside a
+    /// timeout/kill/suspend clear are not C++ data races.
     ///
     /// # Safety
     ///
@@ -980,9 +983,22 @@ impl FutexContext {
                     drop(irqd);
                     futex_owner_guard.release();
                     if let Some(fault) = copy_err.fault_info {
-                        // SAFETY: Called in user thread context after releasing all locks and
-                        // re-enabling interrupts.
+                        // SAFETY: Called in blockable user thread context
+                        // (`!blocking_disallowed()`) after releasing all futex locks and
+                        // re-enabling interrupts, with no spinlocks, `ChainLockTransaction`, or
+                        // conflicting locks held and no aliasing Rust references to the syscall's
+                        // active `DeferredDeleteScope`.
                         unsafe { soft_fault(fault.pf_va, fault.pf_flags) }?;
+                        // Drain any `VmObject` queued during `soft_fault` (for example, a VMO
+                        // concurrently unmapped during fault resolution) before looping back to
+                        // re-acquire futex locks and block indefinitely in `futex_wait`.
+                        lockdep::assert_no_locks_held();
+                        // SAFETY: Same context as `soft_fault` above: blockable user thread with
+                        // interrupts enabled, no aliasing Rust references to the active
+                        // `DeferredDeleteScope`, `lockdep::assert_no_locks_held()` above checks no
+                        // lockdep-tracked locks are held (when lockdep is enabled), and all futex
+                        // locks, spinlocks, and `ChainLockTransaction`s were released above.
+                        unsafe { drain_current() };
                         continue;
                     }
                     return Err(copy_err.status);
@@ -1125,12 +1141,15 @@ impl FutexContext {
                 //    threads from the Futex's OWQ before this thread manages to become
                 //    blocked.
                 new_owner_observation.release();
-                futex_state_guard.as_mut().release();
 
-                // Record the futex ID of the thread we are about to block on.
-                // SAFETY: `current_thread` is the running thread and its ChainLock and the wait
-                // queue's ChainLock are held.
+                // Record the futex ID of the thread we are about to block on before dropping
+                // `futex_state_guard`, so concurrent `futex_wait` and `futex_requeue` owner checks
+                // that acquire this futex's state lock are guaranteed to observe it.
+                // SAFETY: `current_thread` is the running thread, and its ChainLock, the wait
+                // queue's ChainLock, and `futex_state_guard` are held.
                 unsafe { current_thread.set_blocking_futex_id(futex_id.get()) };
+
+                futex_state_guard.as_mut().release();
 
                 // Mark that we are now blocked-by-futex.
                 let _by = AutoBlocked::new(Blocked::FUTEX);
@@ -1437,8 +1456,11 @@ impl FutexContext {
                 requeue_owner_guard.release();
                 eager_resched_disabler.enable();
                 if let Some(fault) = copy_err.fault_info {
-                    // SAFETY: Called in user thread context after releasing all locks and
-                    // re-enabling eager rescheduling.
+                    // SAFETY: Called in blockable user thread context (`!blocking_disallowed()`)
+                    // with interrupts enabled after releasing all locks and re-enabling eager
+                    // rescheduling, with no spinlocks, `ChainLockTransaction`, or conflicting
+                    // locks held and no aliasing Rust references to the active
+                    // `DeferredDeleteScope`.
                     unsafe { soft_fault(fault.pf_va, fault.pf_flags) }?;
                     continue;
                 }

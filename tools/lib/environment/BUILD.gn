@@ -45,10 +45,6 @@ if (is_host) {
   go_test("environment_tests") {
     sources = [ "environment_test.go" ]
     embed = [ ":environment" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

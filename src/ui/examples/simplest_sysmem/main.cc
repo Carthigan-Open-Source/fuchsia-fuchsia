@@ -4,18 +4,23 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/sys/cpp/component_context.h>
+#include <lib/component/incoming/cpp/protocol.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/macros.h>
+
+#include <cstring>
+#include <memory>
 
 #include "src/ui/examples/simplest_sysmem/view_provider.h"
 
 int main(int argc, const char* argv[], char* envp[]) {
-  sysmem_example::RenderType type;
+  sysmem_example::RenderType type = sysmem_example::RenderType::PNG;
 
   // NOTE: Currently `ffx session add` doesn't support argument passing for .cm.
   // Until its supported, you'll have to change the arg in the .cml file.
   //
-  // TODO(https://fxbug.dev/42178074): Update instruction once `ffx session add` supports argument passing.
+  // TODO(https://fxbug.dev/42178074): Update instruction once `ffx session add` supports argument
+  // passing.
   if (argc == 2) {
     if (!strcmp(argv[1], "--png")) {
       type = sysmem_example::RenderType::PNG;
@@ -30,12 +35,19 @@ int main(int argc, const char* argv[], char* envp[]) {
   }
 
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  // NOTE: To avoid race-condition , we should call to create & serve context
-  // separately.
-  auto context = sys::ComponentContext::Create();
-  auto simplest_sysmem_view =
-      std::make_unique<sysmem_example::ViewProviderImpl>(context.get(), type);
-  context->outgoing()->ServeFromStartupInfo();
+  component::OutgoingDirectory outgoing(loop.dispatcher());
+  zx::result svc = component::OpenServiceRoot();
+  if (svc.is_error()) {
+    FX_LOGS(ERROR) << "Failed to open service root: " << svc.status_string();
+    return 1;
+  }
+  auto simplest_sysmem_view = std::make_unique<sysmem_example::ViewProviderImpl>(
+      outgoing, std::move(svc.value()), loop.dispatcher(), type);
+  zx::result result = outgoing.ServeFromStartupInfo();
+  if (result.is_error()) {
+    FX_LOGS(ERROR) << "Failed to serve outgoing directory: " << result.status_string();
+    return 1;
+  }
   loop.Run();
   return 0;
 }

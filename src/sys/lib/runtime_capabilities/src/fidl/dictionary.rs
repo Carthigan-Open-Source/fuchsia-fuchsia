@@ -111,7 +111,14 @@ impl Dictionary {
                         .expect("cm_types::Name is always a valid vfs Name");
                     let _ = directory.remove_entry_impl(name, false);
                 }
-                EntryUpdate::Idle => (),
+                EntryUpdate::Idle => {
+                    // Release the initial-population oneshot sender after
+                    // initial replay so it is not retained indefinitely.
+                    let _ = error_sender.lock().take();
+                }
+                EntryUpdate::CheckLiveness => {
+                    // Liveness already checked by the upgrade above.
+                }
             }
             UpdateNotifierRetention::Retain
         }));
@@ -364,12 +371,15 @@ mod tests {
             let u = match update {
                 EntryUpdate::Add(k, v) => {
                     assert_matches!(v, Capability::Data(_));
-                    Update::Add(k.clone())
+                    Some(Update::Add(k.clone()))
                 }
-                EntryUpdate::Remove(k) => Update::Remove(k.into()),
-                EntryUpdate::Idle => Update::Idle,
+                EntryUpdate::Remove(k) => Some(Update::Remove(k.into())),
+                EntryUpdate::Idle => Some(Update::Idle),
+                EntryUpdate::CheckLiveness => None,
             };
-            update_tx.send(u).unwrap();
+            if let Some(u) = u {
+                update_tx.send(u).unwrap();
+            }
             if *subscribed2.lock() {
                 UpdateNotifierRetention::Retain
             } else {
@@ -684,5 +694,71 @@ mod tests {
             }
         }
         dict
+    }
+
+    #[fuchsia::test]
+    async fn into_directory_prunes_dropped_update_notifiers() {
+        let dict = Dictionary::new();
+        let inner_dict = Dictionary::new();
+        let fs = pseudo_directory! {};
+        let dir_connector = DirConnector::from_directory_entry(fs, fio::PERM_READABLE);
+        assert!(inner_dict.insert("x".parse().unwrap(), dir_connector.into()).is_none());
+        assert!(
+            dict.insert("inner".parse().unwrap(), Capability::Dictionary(inner_dict.clone()))
+                .is_none()
+        );
+
+        let scope = ExecutionScope::new();
+        for _ in 0..100 {
+            let entry = dict
+                .clone()
+                .try_into_directory_entry(scope.clone(), WeakInstanceToken::new_invalid())
+                .unwrap();
+            drop(entry);
+        }
+
+        // Pruning runs lazily on the next registration, so the final
+        // registration remains active (count is 1, not 0).
+        assert_eq!(dict.update_notifiers_len(), 1);
+        assert_eq!(inner_dict.update_notifiers_len(), 1);
+    }
+
+    #[fuchsia::test]
+    async fn check_liveness_prunes_dead_notifiers_without_repeating_idle() {
+        let dict = Dictionary::new();
+        let idle_count = Arc::new(Mutex::new(0usize));
+        let liveness_count = Arc::new(Mutex::new(0usize));
+        let target = Arc::new(());
+        let weak_target = Arc::downgrade(&target);
+
+        let idle_clone = idle_count.clone();
+        let liveness_clone = liveness_count.clone();
+        dict.register_update_notifier(Box::new(move |update: EntryUpdate<'_>| {
+            if weak_target.upgrade().is_none() {
+                return UpdateNotifierRetention::Drop_;
+            }
+            match update {
+                EntryUpdate::Idle => *idle_clone.lock() += 1,
+                EntryUpdate::CheckLiveness => *liveness_clone.lock() += 1,
+                _ => (),
+            }
+            UpdateNotifierRetention::Retain
+        }));
+        assert_eq!(*idle_count.lock(), 1);
+        assert_eq!(*liveness_count.lock(), 0);
+        assert_eq!(dict.update_notifiers_len(), 1);
+
+        // Registering another notifier while target is live probes with
+        // CheckLiveness and must not re-emit Idle.
+        dict.register_update_notifier(Box::new(|_| UpdateNotifierRetention::Drop_));
+        assert_eq!(*idle_count.lock(), 1);
+        assert_eq!(*liveness_count.lock(), 1);
+        assert_eq!(dict.update_notifiers_len(), 1);
+
+        // Dropping target causes the next registration to prune it.
+        drop(target);
+        dict.register_update_notifier(Box::new(|_| UpdateNotifierRetention::Drop_));
+        assert_eq!(*idle_count.lock(), 1);
+        assert_eq!(dict.update_notifiers_len(), 0);
     }
 }

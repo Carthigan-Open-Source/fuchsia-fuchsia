@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <zircon/status.h>
+#include <zircon/syscalls/debug.h>
 #include <zircon/syscalls/object.h>
 
 #include <array>
@@ -97,6 +98,7 @@ struct ScopedTestChild {
   uint64_t magic_addr = 0;
   uint64_t readonly_addr = 0;
   uint64_t unpopulated_addr = 0;
+  uint64_t sparse_addr = 0;
   fbl::unique_fd stdin_write;
   FILE* stdout_fp = nullptr;
 
@@ -154,6 +156,9 @@ struct ScopedTestChild {
         continue;
       }
       if (ParseHexLine(sv, "zxdump_test_child: unpopulated_addr=", &unpopulated_addr)) {
+        continue;
+      }
+      if (ParseHexLine(sv, "zxdump_test_child: sparse_addr=", &sparse_addr)) {
         continue;
       }
       if (ParseHexLine(sv, "zxdump_test_child: magic_addr=", &magic_addr)) {
@@ -298,6 +303,69 @@ TEST(ZxdumpCollector, DumpsSingleProcess) {
   EXPECT_TRUE(found_build_id);
 }
 
+// The test child writes one page in the middle of a 64 MiB anonymous mapping. The 16 MiB
+// unpopulated-byte cap elides the sparse mapping while retaining the thread stack and g_magic.
+TEST(ZxdumpCollector, PrunesSparseMappingByMaxUnpopulatedBytes) {
+  zx::job child_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
+
+  ScopedTestChild target;
+  ASSERT_TRUE(target.Start(child_job));
+  ASSERT_NE(0u, target.sparse_addr);
+
+  zx::process dup;
+  ASSERT_EQ(ZX_OK, target.process.duplicate(ZX_RIGHT_SAME_RIGHTS, &dup));
+  zx::socket local, remote;
+  ASSERT_EQ(ZX_OK, zx::socket::create(0, &local, &remote));
+  std::string compressed;
+  bool read_ok = false;
+  std::thread reader([&compressed, &read_ok, local = std::move(local)] mutable {
+    read_ok = fsl::BlockingCopyToString(std::move(local), &compressed);
+  });
+  EXPECT_EQ(ZX_OK, StreamZxdump(zx::handle(dup.release()), std::move(remote)));
+  reader.join();
+  ASSERT_TRUE(read_ok);
+  ASSERT_FALSE(compressed.empty());
+
+  fbl::unique_fd fd = WriteToTempFile(compressed);
+  ASSERT_TRUE(fd);
+  const off_t core_size = lseek(fd.get(), 0, SEEK_END);
+  ASSERT_GT(core_size, 0);
+  ASSERT_EQ(0, lseek(fd.get(), 0, SEEK_SET));
+  EXPECT_LT(core_size, static_cast<off_t>(16 * 1024 * 1024));
+
+  zxdump::TaskHolder holder;
+  ASSERT_TRUE(holder.Insert(std::move(fd)).is_ok());
+  auto procs = holder.root_job().processes();
+  ASSERT_TRUE(procs.is_ok());
+  auto found = procs->get().find(target.koid);
+  ASSERT_NE(found, procs->get().end());
+
+  // The 64 MiB sparse mapping is elided.
+  auto sparse =
+      found->second.read_memory<std::byte>(target.sparse_addr, 1, zxdump::ReadMemorySize::kMore);
+  ASSERT_TRUE(sparse.is_ok());
+  EXPECT_TRUE(sparse->empty());
+
+  // Normal writable data and the thread stack remain readable.
+  auto magic = found->second.read_memory<uint64_t>(target.magic_addr);
+  ASSERT_TRUE(magic.is_ok());
+  EXPECT_EQ(kMagic, *magic);
+
+  auto threads = found->second.threads();
+  ASSERT_TRUE(threads.is_ok());
+  ASSERT_FALSE(threads->get().empty());
+  auto regs = threads->get().begin()->second.read_state<zx_thread_state_general_regs_t>();
+  ASSERT_TRUE(regs.is_ok());
+#ifdef __x86_64__
+  const uint64_t sp = regs->rsp;
+#else
+  const uint64_t sp = regs->sp;
+#endif
+  auto stack_word = found->second.read_memory<uint64_t>(sp);
+  EXPECT_TRUE(stack_word.is_ok());
+}
+
 TEST(ZxdumpCollector, DumpsJobInSinglePass) {
   zx::job root_job;
   ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &root_job));
@@ -357,31 +425,35 @@ TEST(ZxdumpCollector, DumpsJobInSinglePass) {
   ASSERT_TRUE(threads2.is_ok());
   EXPECT_FALSE(threads1->get().empty());
   EXPECT_FALSE(threads2->get().empty());
-}
-
-TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
-  zx::job child_job;
-  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
-
-  ScopedTestChild proc1;
-  ScopedTestChild proc2;
-  ASSERT_TRUE(proc1.Start(child_job));
-  ASSERT_TRUE(proc2.Start(child_job));
-
-  {
-    auto suspended = ZxdumpSuspender::SuspendJob(child_job);
-    ASSERT_TRUE(suspended.is_ok()) << zx_status_get_string(suspended.status_value());
-    ASSERT_EQ(2u, suspended->processes().size());
-    for (const SuspendedProcess& proc : suspended->processes()) {
-      EXPECT_EQ(AspaceKind::kNormal, proc.layout.kind);
-      const zx_koid_t koid = zircon::KoidForObject(proc.handle);
-      EXPECT_TRUE(koid == proc1.koid || koid == proc2.koid);
+  auto has_build_id = [](zxdump::Process& proc) -> bool {
+    auto maps = proc.get_info<ZX_INFO_PROCESS_MAPS>();
+    if (maps.is_error()) {
+      return false;
     }
-  }
-
-  // Both processes resume when ZxdumpSuspender leaves scope.
-  EXPECT_TRUE(proc1.Ping());
-  EXPECT_TRUE(proc2.Ping());
+    for (const zx_info_maps_t& mapping : *maps) {
+      if (!zxdump::IsLikelyElfMapping(mapping)) {
+        continue;
+      }
+      // TODO(https://fxbug.dev/591014760): Remove this precheck once zxdump::DetectElf handles
+      // empty buffers returned for elided (p_filesz == 0) segments.
+      auto hdr = proc.read_memory<std::array<char, SELFMAG>>(mapping.base);
+      if (hdr.is_error() ||
+          std::string_view(hdr->data(), hdr->size()) != std::string_view(ELFMAG, SELFMAG)) {
+        continue;
+      }
+      auto phdrs = zxdump::DetectElf(proc, mapping);
+      if (phdrs.is_error() || phdrs->empty()) {
+        continue;
+      }
+      auto identity = zxdump::DetectElfIdentity(proc, mapping, *phdrs);
+      if (identity.is_ok() && identity->build_id.size > 0) {
+        return true;
+      }
+    }
+    return false;
+  };
+  EXPECT_TRUE(has_build_id(*dumped1));
+  EXPECT_TRUE(has_build_id(*dumped2));
 }
 
 namespace {
@@ -475,6 +547,112 @@ TEST(ZxdumpCollector, DumpsPopulatedWritableMappings) {
       ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), uncached, normal));
 }
 
+TEST(ZxdumpCollector, PrunesSparseAndShadowCallStackMappings) {
+  const AspaceLayout normal;
+  const AspaceLayout owner = {
+      .kind = AspaceKind::kSharedOwner,
+      .shared_base = kTestSharedBase,
+      .shared_size = kTestSharedSize,
+  };
+  const zx_info_vmo_t anonymous = VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED);
+
+  // Sanitizer shadow VMOs are always skipped.
+  zx_info_vmo_t asan = anonymous;
+  std::memcpy(asan.name, "asan-shadow", sizeof("asan-shadow"));
+  EXPECT_FALSE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), asan, normal));
+  zx_info_vmo_t hwasan = anonymous;
+  std::memcpy(hwasan.name, "hwasan-shadow", sizeof("hwasan-shadow"));
+  EXPECT_FALSE(
+      ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), hwasan, normal));
+
+  constexpr uint64_t kCap = uint64_t{16} * 1024 * 1024;
+  // Sparse mapping exceeding the 16 MiB unpopulated-byte cap is pruned for non-owner processes.
+  zx_info_maps_t large_sparse =
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestUserBase, kCap + 0x2000);
+  large_sparse.u.mapping.populated_bytes = 0x1000;
+  EXPECT_FALSE(ShouldDumpWritableMapping(large_sparse, anonymous, normal));
+  // kSharedOwner is exempt from the sparse cap.
+  EXPECT_TRUE(ShouldDumpWritableMapping(large_sparse, anonymous, owner));
+  // A mapping at or below the 16 MiB unpopulated-byte cap is kept.
+  zx_info_maps_t bounded_sparse =
+      MakeMapsEntry(ZX_INFO_MAPS_TYPE_MAPPING, kTestUserBase, kCap + 0x1000);
+  bounded_sparse.u.mapping.populated_bytes = 0x1000;
+  EXPECT_TRUE(ShouldDumpWritableMapping(bounded_sparse, anonymous, normal));
+
+  // A sparse mapping holding a thread stack pointer is kept even above the cap.
+  const ThreadPointers with_sp = {.stack_pointers = {kTestUserBase + 0x800}};
+  EXPECT_TRUE(ShouldDumpWritableMapping(large_sparse, anonymous, normal, with_sp));
+
+  // A sparse mapping holding an arm64 shadow call stack pointer is skipped even below the cap,
+  // and a fully populated SCS mapping is skipped as well.
+  const ThreadPointers with_scs = {.scs_pointers = {kTestUserBase + 0x800}};
+  EXPECT_FALSE(ShouldDumpWritableMapping(bounded_sparse, anonymous, normal, with_scs));
+  EXPECT_FALSE(ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x1000, 0x1000), anonymous,
+                                         normal, with_scs));
+
+  // Large sparse pager-backed CoW clones are also subject to the 16 MiB unpopulated-byte cap.
+  const zx_info_vmo_t pager_clone =
+      VmoWithFlags(ZX_INFO_VMO_TYPE_PAGED | ZX_INFO_VMO_PAGER_BACKED | ZX_INFO_VMO_IS_COW_CLONE);
+  EXPECT_FALSE(ShouldDumpWritableMapping(large_sparse, pager_clone, normal));
+  EXPECT_TRUE(ShouldDumpWritableMapping(bounded_sparse, pager_clone, normal));
+
+  // If a mapping holds both SP and SCS, SP takes precedence and keeps it.
+  const ThreadPointers with_both = {
+      .stack_pointers = {kTestUserBase + 0x400},
+      .scs_pointers = {kTestUserBase + 0x800},
+  };
+  EXPECT_TRUE(ShouldDumpWritableMapping(large_sparse, anonymous, normal, with_both));
+}
+
+TEST(ZxdumpCollector, ExtractsRestrictedStateAddrsAndSp) {
+  auto named_entry = [](zx_info_maps_type_t type, uint64_t base, std::string_view name) {
+    zx_info_maps_t entry = MakeMapsEntry(type, base, 0x1000);
+    std::memcpy(entry.name, name.data(), std::min(name.size(), sizeof(entry.name) - 1));
+    return entry;
+  };
+  const zx_info_maps_t maps[] = {
+      named_entry(ZX_INFO_MAPS_TYPE_MAPPING, 0x80001000, "restricted_state_vmo:12345"),
+      named_entry(ZX_INFO_MAPS_TYPE_MAPPING, 0x80002000, "restricted_state_vmo:67890"),
+      named_entry(ZX_INFO_MAPS_TYPE_VMAR, 0x80003000, "restricted_state_vmo:99999"),
+      named_entry(ZX_INFO_MAPS_TYPE_MAPPING, 0x80004000, "restricted_state_vmo:"),
+      named_entry(ZX_INFO_MAPS_TYPE_MAPPING, 0x80005000, "restricted_state_vmo:123abc"),
+      named_entry(ZX_INFO_MAPS_TYPE_MAPPING, 0x80006000, "other_vmo:12345"),
+  };
+  const auto addrs = ExtractRestrictedStateAddrs(maps);
+  ASSERT_EQ(2u, addrs.size());
+  EXPECT_EQ(0x80001000u, addrs.at(12345));
+  EXPECT_EQ(0x80002000u, addrs.at(67890));
+
+  zx_restricted_state_t state = {};
+  zx_thread_state_general_regs_t regs = {};
+#ifdef __aarch64__
+  state.sp = 0x11110000;
+  state.x[13] = 0x22220000;
+  state.cpsr = 0;
+  EXPECT_EQ(0x11110000u, GetStackPointer(state));
+  state.cpsr = uint32_t{1} << 4u;  // AArch32 M[4]
+  EXPECT_EQ(0x22220000u, GetStackPointer(state));
+
+  regs.sp = 0x55550000;
+  regs.r[13] = 0x66660000;
+  regs.cpsr = 0;
+  EXPECT_EQ(0x55550000u, GetStackPointer(regs));
+  regs.cpsr = uint64_t{1} << 4u;  // AArch32 M[4]
+  EXPECT_EQ(0x66660000u, GetStackPointer(regs));
+#elifdef __x86_64__
+  state.rsp = 0x33330000;
+  EXPECT_EQ(0x33330000u, GetStackPointer(state));
+  regs.rsp = 0x77770000;
+  EXPECT_EQ(0x77770000u, GetStackPointer(regs));
+#elifdef __riscv
+  state.sp = 0x44440000;
+  EXPECT_EQ(0x44440000u, GetStackPointer(state));
+  regs.sp = 0x88880000;
+  EXPECT_EQ(0x88880000u, GetStackPointer(regs));
+#endif
+}
+
 TEST(ZxdumpCollector, DumpsModifiedPagerBackedClones) {
   const AspaceLayout normal;
   const zx_info_vmo_t pager_clone =
@@ -493,6 +671,24 @@ TEST(ZxdumpCollector, DumpsModifiedPagerBackedClones) {
   // A mapping of the file VMO itself holds file contents, also when it is populated.
   EXPECT_FALSE(ShouldDumpWritableMapping(WritableMapping(kTestUserBase, 0x2000, 0x2000), pager_file,
                                          normal));
+}
+
+TEST(ZxdumpCollector, IdentifiesRelroMappings) {
+  auto make_ro = [](const char* name, zx_vm_option_t mmu_flags) {
+    zx_info_maps_t m = {};
+    m.type = ZX_INFO_MAPS_TYPE_MAPPING;
+    m.base = kTestUserBase;
+    m.size = 0x2000;
+    m.u.mapping.mmu_flags = mmu_flags;
+    std::strncpy(m.name, name, sizeof(m.name) - 1);
+    return m;
+  };
+
+  EXPECT_TRUE(IsRelroMapping(make_ro("relro:blob-e1e73114", ZX_VM_PERM_READ)));
+  EXPECT_FALSE(
+      IsRelroMapping(make_ro("relro:blob-e1e73114", ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE)));
+  EXPECT_FALSE(IsRelroMapping(make_ro("relro:blob-e1e73114", 0)));
+  EXPECT_FALSE(IsRelroMapping(make_ro("blob-e1e73114", ZX_VM_PERM_READ)));
 }
 
 TEST(ZxdumpCollector, SharedChildLeavesOutSharedAddressSpace) {
@@ -546,6 +742,31 @@ TEST(ZxdumpCollector, FindsSharedOwner) {
   result = FindSharedOwner(no_owner);
   ASSERT_TRUE(result.is_error());
   EXPECT_EQ(ZX_ERR_NOT_FOUND, result.status_value());
+}
+
+TEST(ZxdumpCollector, SuspendsAndResumesJobProcesses) {
+  zx::job child_job;
+  ASSERT_EQ(ZX_OK, zx::job::create(*zx::job::default_job(), 0, &child_job));
+
+  ScopedTestChild proc1;
+  ScopedTestChild proc2;
+  ASSERT_TRUE(proc1.Start(child_job));
+  ASSERT_TRUE(proc2.Start(child_job));
+
+  {
+    auto suspended = ZxdumpSuspender::SuspendJob(child_job);
+    ASSERT_TRUE(suspended.is_ok()) << zx_status_get_string(suspended.status_value());
+    ASSERT_EQ(2u, suspended->processes().size());
+    for (const SuspendedProcess& proc : suspended->processes()) {
+      EXPECT_EQ(AspaceKind::kNormal, proc.layout.kind);
+      const zx_koid_t koid = zircon::KoidForObject(proc.handle);
+      EXPECT_TRUE(koid == proc1.koid || koid == proc2.koid);
+    }
+  }
+
+  // Both processes resume when ZxdumpSuspender leaves scope.
+  EXPECT_TRUE(proc1.Ping());
+  EXPECT_TRUE(proc2.Ping());
 }
 
 TEST(ZxdumpCollector, PeerClosedSocketReturnsPeerClosed) {

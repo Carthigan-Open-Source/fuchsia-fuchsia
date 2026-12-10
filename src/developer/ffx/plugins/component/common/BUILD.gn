@@ -99,10 +99,5 @@ if (is_host) {
       "//src/developer/ffx/lib/target/holders:lib",
       "//src/lib/fdomain/local",
     ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-      "//src/developer/ffx/plugins/component:*",
-    ]
   }
 }

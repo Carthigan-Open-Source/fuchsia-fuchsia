@@ -70,8 +70,4 @@ fuchsia_unittest_package("fake_reset_tests") {
   package_name = "fake_reset_tests-gn"
   component_name = "fake_reset_tests"
   deps = [ ":fake_reset_lib_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

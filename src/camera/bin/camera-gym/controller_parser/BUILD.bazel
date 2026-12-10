@@ -48,5 +48,4 @@ fx_cc_test_binary(
 fx_unittest_package(
     name = "camera_gym_controller_parser_unittest",
     unit_tests = [":camera_gym_controller_parser_unittest_bin"],
-    visibility = ["//src/camera:__pkg__"],
 )

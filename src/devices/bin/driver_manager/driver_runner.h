@@ -139,8 +139,11 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   void BindNodesForCompositeNodeSpec() override;
   void BindNodesForCompositeNodeSpec(
       cpp20::span<const fuchsia_driver_framework::ParentSpec2> parent_specs) override;
-  void AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec group,
-                            AddToIndexCallback callback) override;
+  void PreCreateColocatedDriverHost(std::string_view driver_host_name) override;
+  void MatchCompositeNodeSpec(std::string name,
+                              cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents,
+                              std::optional<std::string> driver_url_suffix,
+                              MatchCompositeSpecCallback callback) override;
 
   // NodeManager interface
   // Create a driver component with `url` against a given `node`.
@@ -234,6 +237,9 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
   std::vector<fuchsia_driver_development::wire::CompositeNodeInfo> GetCompositeListInfo(
       fidl::AnyArena& arena) const;
 
+  std::vector<fuchsia_driver_framework::wire::CompositeInfo> GetCompositeSpecsInfo(
+      fidl::AnyArena& arena, std::optional<std::string_view> name_filter = std::nullopt) const;
+
   fidl::WireClient<fuchsia_driver_index::DriverIndex>& driver_index() { return driver_index_; }
 
   std::shared_ptr<Node> root_node() const { return root_node_; }
@@ -292,6 +298,9 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
                                               CompositeParents composite_parents,
                                               std::weak_ptr<Resource> resource,
                                               bool enable_multibind) override;
+  CompositeParents MatchParentSpecs(
+      fidl::AnyArena& arena,
+      cpp20::span<const fuchsia_driver_framework::NodeProperty2> props) const override;
   void RequestMatchFromDriverIndex(
       fuchsia_driver_index::wire::MatchDriverArgs args,
       fit::callback<void(fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchDriver>&)>
@@ -301,8 +310,6 @@ class DriverRunner : public fidl::WireServer<fuchsia_driver_framework::Composite
       fit::callback<
           void(fidl::WireUnownedResult<fuchsia_driver_index::DriverIndex::MatchPendingNode>&)>
           match_callback) override;
-  void RequestRebindFromDriverIndex(std::string spec, std::optional<std::string> driver_url_suffix,
-                                    fit::callback<void(zx::result<>)> callback) override;
 
   void OnBindingStateChanged() override { bootup_tracker_->NotifyBindingChanged(); }
   void OnNodeBound(std::shared_ptr<const Node> node) override {

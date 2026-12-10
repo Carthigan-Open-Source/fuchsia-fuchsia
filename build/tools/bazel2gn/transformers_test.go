@@ -276,6 +276,12 @@ func TestDepsConversion(t *testing.T) {
 	name = "test",
 	deps = [
 		"//:glm",
+		"//third_party/crashpad:compat",
+		"//third_party/crashpad:minidump",
+		"//third_party/crashpad:net",
+		"//third_party/crashpad:snapshot",
+		"//third_party/crashpad:util",
+		"//third_party/mini_chromium:base",
 		"@cobalt//:buckets_config",
 		"@cobalt//:cobalt_registry_proto",
 		"@com_google_googletest//:gtest",
@@ -296,6 +302,12 @@ func TestDepsConversion(t *testing.T) {
 			wantGN: `static_library("test") {
 	public_deps = [
 		"//third_party/glm",
+		"//third_party/crashpad/src/compat",
+		"//third_party/crashpad/src/minidump",
+		"//third_party/crashpad/src/util:net",
+		"//third_party/crashpad/src/snapshot",
+		"//third_party/crashpad/src/util",
+		"//third_party/mini_chromium/src/base",
 		"//third_party/cobalt/src/lib/client/cpp:buckets_config",
 		"//third_party/cobalt/src/registry:cobalt_registry_proto",
 		"//third_party/googletest:gtest",

@@ -32,7 +32,6 @@ ffx_plugin(
 host_rustc_test(
     name = "ffx_target_get_time_test",
     crate = ":ffx_target_get_time",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//sdk/fidl/fuchsia.developer.remotecontrol:fuchsia.developer.remotecontrol_rust_fdomain",
         "//src/lib/fdomain/local",

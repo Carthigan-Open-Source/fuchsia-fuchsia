@@ -601,17 +601,24 @@ impl LibraryCommand {
                 }
             }
             Self::SocketWrite { lib, calling_thread, socket, buf, responder } => {
-                let mut fdomain_state = lib.fdomain_state().await;
-                let handle = match fdomain_state.handle(socket) {
-                    Ok(g) => g,
-                    Err(e) => {
-                        lib.write_err(calling_thread, e);
-                        responder.send(FcTransportStatus::INTERNAL).unwrap();
-                        return;
-                    }
+                let write_fut = {
+                    let mut fdomain_state = lib.fdomain_state().await;
+                    let handle = match fdomain_state.handle(socket) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            lib.write_err(calling_thread, e);
+                            responder.send(FcTransportStatus::INTERNAL).unwrap();
+                            return;
+                        }
+                    };
+                    // `fdomain_write_all` copies `buf` into an owned `Vec<u8>` and
+                    // synchronously queues the `WRITE_SOCKET` transaction while
+                    // `fdomain_state` is held, returning a `'static` oneshot-backed
+                    // future. Drop `fdomain_state` before awaiting the reply so
+                    // concurrent `SocketRead` and `HandleClose` calls are not stalled.
+                    handle.as_unowned::<fdomain_client::Socket>().fdomain_write_all(&buf)
                 };
-                let socket = handle.as_unowned::<fdomain_client::Socket>();
-                let status = match socket.fdomain_write_all(&buf).await {
+                let status = match write_fut.await {
                     Ok(()) => FcTransportStatus::OK,
                     Err(e) => {
                         lib.write_fdomain_err(calling_thread, &e);
@@ -656,5 +663,102 @@ impl LibraryCommand {
                 responder.send(()).unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    struct LibContextGuard(Arc<LibContext>);
+
+    impl Drop for LibContextGuard {
+        fn drop(&mut self) {
+            self.0.shutdown_cmd_thread();
+        }
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn socket_write_releases_fdomain_state_while_pending() {
+        let lib_guard = LibContextGuard(Arc::new(LibContext::new()));
+        let lib = &lib_guard.0;
+        let client = fdomain_local::local_client_empty();
+        let (left, right) = client.create_stream_socket();
+        let (other_left, _other_right) = client.create_stream_socket();
+        let (left_id, other_left_id) = {
+            let mut state = lib.fdomain_state().await;
+            (state.register(left.into()), state.register(other_left.into()))
+        };
+
+        let mut payload = b"hello".to_vec();
+        let (write_tx, write_rx) = mpsc::sync_channel(1);
+        let mut write_cmd = std::pin::pin!(
+            LibraryCommand::SocketWrite {
+                lib: Arc::clone(lib),
+                calling_thread: std::thread::current().id(),
+                socket: left_id,
+                // SAFETY: `payload` is a valid, initialized buffer that outlives `write_cmd`
+                // and is not accessed while `write_cmd` is live.
+                buf: unsafe { ExtBuffer::new(payload.as_mut_ptr(), payload.len()) },
+                responder: write_tx,
+            }
+            .run()
+        );
+        let mut noop_cx = futures_test::task::noop_context();
+        assert_eq!(
+            write_cmd.as_mut().poll(&mut noop_cx),
+            Poll::Pending,
+            "expected SocketWrite to wait for the FDomain transaction reply"
+        );
+
+        // Concurrent SocketRead must acquire `fdomain_state` immediately while
+        // SocketWrite is suspended awaiting the remote reply.
+        let mut read_buf = [0u8; 16];
+        let (read_tx, read_rx) = mpsc::sync_channel(1);
+        let mut read_cmd = std::pin::pin!(
+            LibraryCommand::SocketRead {
+                lib: Arc::clone(lib),
+                calling_thread: std::thread::current().id(),
+                socket: left_id,
+                // SAFETY: `read_buf` is a valid, initialized buffer that outlives `read_cmd`
+                // and is not accessed while `read_cmd` is live.
+                out_buf: unsafe { ExtBuffer::new(read_buf.as_mut_ptr(), read_buf.len()) },
+                responder: read_tx,
+            }
+            .run()
+        );
+        assert_eq!(
+            read_cmd.as_mut().poll(&mut noop_cx),
+            Poll::Ready(()),
+            "SocketRead blocked on fdomain_state held by pending SocketWrite"
+        );
+        assert_eq!(read_rx.recv().unwrap().result, FcTransportStatus::SHOULD_WAIT);
+
+        // Concurrent HandleClose on another handle must also acquire `fdomain_state`
+        // immediately and remove the handle while SocketWrite is still pending.
+        let (close_tx, close_rx) = mpsc::sync_channel(1);
+        let mut close_cmd = std::pin::pin!(
+            LibraryCommand::HandleClose {
+                lib: Arc::clone(lib),
+                handle: other_left_id,
+                responder: close_tx,
+            }
+            .run()
+        );
+        let _ = close_cmd.as_mut().poll(&mut noop_cx);
+        assert!(
+            lib.fdomain_state().await.handle(other_left_id).is_err(),
+            "HandleClose blocked on fdomain_state held by pending SocketWrite"
+        );
+
+        write_cmd.await;
+        assert_eq!(write_rx.recv().unwrap(), FcTransportStatus::OK);
+        close_cmd.await;
+        close_rx.recv().unwrap();
+
+        let mut peer_buf = [0u8; 16];
+        let n = right.fdomain_read(&mut peer_buf).await.unwrap();
+        assert_eq!(&peer_buf[..n], b"hello");
     }
 }

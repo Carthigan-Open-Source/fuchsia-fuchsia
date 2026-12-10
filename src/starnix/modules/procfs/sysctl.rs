@@ -11,9 +11,14 @@ use starnix_core::mm::DumpPolicy;
 use starnix_core::security;
 use starnix_core::task::{CurrentTask, SeccompAction};
 use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
-use starnix_core::vfs::pseudo::simple_file::{BytesFile, BytesFileOps, parse_unsigned_file};
+use starnix_core::vfs::pseudo::simple_file::{
+    BytesFile, BytesFileOps, SimpleFileNode, parse_unsigned_file,
+};
 use starnix_core::vfs::pseudo::stub_bytes_file::StubBytesFile;
-use starnix_core::vfs::{FileSystemHandle, FsNodeHandle, FsNodeOps, FsString, fs_args};
+use starnix_core::vfs::{
+    FileObject, FileOps, FileSystemHandle, FsNodeHandle, FsNodeOps, FsString, InputBuffer,
+    OutputBuffer, SeekTarget, default_seek, fileops_impl_noop_sync, fs_args,
+};
 use starnix_logging::{bug_ref, track_stub};
 use starnix_uapi::auth::{CAP_LAST_CAP, CAP_SYS_ADMIN, CAP_SYS_RESOURCE, Capabilities};
 use starnix_uapi::errors::Errno;
@@ -21,7 +26,7 @@ use starnix_uapi::file_mode::mode;
 use starnix_uapi::resource_limits::default_threads_max;
 use starnix_uapi::restricted_aspace::RESTRICTED_ASPACE_BASE;
 use starnix_uapi::version::{KERNEL_RELEASE, KERNEL_VERSION};
-use starnix_uapi::{errno, error, uapi};
+use starnix_uapi::{errno, error, off_t, uapi};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use uuid::Uuid;
@@ -831,12 +836,53 @@ struct DropCachesFile;
 
 impl DropCachesFile {
     fn new_node() -> impl FsNodeOps {
-        BytesFile::new_node(Self)
+        SimpleFileNode::new(|_| Ok(Self))
     }
 }
 
-impl BytesFileOps for DropCachesFile {
-    fn write(&self, current_task: &CurrentTask, data: Vec<u8>) -> Result<(), Errno> {
+impl FileOps for DropCachesFile {
+    fileops_impl_noop_sync!();
+
+    // Avoid persistent offsets (unlike `BytesFile`) so `FileObject::write_op` does not hold
+    // `FileObjectOffset` or `FsNodeAppend` across `Mounts::drop_caches`, which purges dcaches
+    // (acquiring filesystem `DirEntry` children locks such as `FuseDirEntryChildrenLevel`) and
+    // drains delayed releases.
+    fn has_persistent_offsets(&self) -> bool {
+        false
+    }
+
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn seek(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _current_offset: off_t,
+        target: SeekTarget,
+    ) -> Result<off_t, Errno> {
+        default_seek(0, target, || Ok(0))
+    }
+
+    fn read(
+        &self,
+        _file: &FileObject,
+        _current_task: &CurrentTask,
+        _offset: usize,
+        _data: &mut dyn OutputBuffer,
+    ) -> Result<usize, Errno> {
+        error!(ENOSYS)
+    }
+
+    fn write(
+        &self,
+        _file: &FileObject,
+        current_task: &CurrentTask,
+        _offset: usize,
+        data: &mut dyn InputBuffer,
+    ) -> Result<usize, Errno> {
+        let data = data.read_all()?;
         security::check_task_capable(current_task, CAP_SYS_ADMIN)?;
         let val = parse_unsigned_file::<u32>(&data)?;
         match val {
@@ -865,7 +911,7 @@ impl BytesFileOps for DropCachesFile {
             4 => {}
             _ => return error!(EINVAL),
         }
-        Ok(())
+        Ok(data.len())
     }
 }
 
@@ -899,5 +945,197 @@ impl BytesFileOps for SwappinessFile {
 
     fn read(&self, _current_task: &CurrentTask) -> Result<Cow<'_, [u8]>, Errno> {
         Ok(format!("{}\n", self.value.load(Ordering::Relaxed)).into_bytes().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testing::spawn_kernel_with_procfs;
+    use starnix_core::task::{CurrentTask, KernelFeatures};
+    use starnix_core::vfs::{
+        CacheConfig, CacheMode, DirEntry, FileObject, FileOps, FileSystem, FileSystemOps,
+        FileSystemOptions, FsLockDepType, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
+        LookupContext, MemoryDirectoryFile, SeekTarget, VecInputBuffer, WhatToMount,
+        fs_node_impl_dir_readonly,
+    };
+    use starnix_types::vfs::default_statfs;
+    use starnix_uapi::auth::FsCred;
+    use starnix_uapi::errors::Errno;
+    use starnix_uapi::mount_flags::MountpointFlags;
+    use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::unmount_flags::UnmountFlags;
+    use starnix_uapi::{error, mode, statfs};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use test_case::test_case;
+
+    #[derive(Clone)]
+    struct DropCachesTestFs {
+        lockdep_type: FsLockDepType,
+        live_nodes: Arc<AtomicUsize>,
+        live_at_drop_caches: Arc<AtomicUsize>,
+    }
+
+    impl FileSystemOps for DropCachesTestFs {
+        fn fs_lockdep_type(&self) -> FsLockDepType {
+            self.lockdep_type
+        }
+
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(default_statfs(0))
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "drop_caches_test_fs".into()
+        }
+
+        fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
+            self.live_at_drop_caches
+                .store(self.live_nodes.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    impl FsNodeOps for DropCachesTestFs {
+        fs_node_impl_dir_readonly!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(MemoryDirectoryFile::new()))
+        }
+
+        fn lookup(
+            &self,
+            entry: &DirEntry,
+            _current_task: &CurrentTask,
+            name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            if name != "cached_file" {
+                return error!(ENOENT);
+            }
+            self.live_nodes.fetch_add(1, Ordering::SeqCst);
+            Ok(entry.node.fs().create_node_and_allocate_node_id(
+                self.clone(),
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root()),
+            ))
+        }
+
+        fn forget(
+            self: Box<Self>,
+            _current_task: &CurrentTask,
+            info: FsNodeInfo,
+        ) -> Result<(), Errno> {
+            if info.mode.is_reg() {
+                assert!(self.live_nodes.fetch_sub(1, Ordering::SeqCst) > 0);
+            }
+            Ok(())
+        }
+    }
+
+    #[test_case(FsLockDepType::Normal; "normal")]
+    #[test_case(FsLockDepType::Recursive; "recursive")]
+    #[test_case(FsLockDepType::Fuse; "fuse")]
+    #[::fuchsia::test]
+    async fn test_drop_caches_evicts_dcache_without_lockdep_violation(lockdep_type: FsLockDepType) {
+        spawn_kernel_with_procfs(KernelFeatures::default(), async move |current_task| {
+            let kernel = current_task.kernel();
+            let root = current_task.lookup_path_from_root("/".into()).expect("root");
+            let _ =
+                root.entry.create_dir_for_testing(current_task, "mnt".into()).expect("mkdir /mnt");
+
+            let ops = DropCachesTestFs {
+                lockdep_type,
+                live_nodes: Arc::new(AtomicUsize::new(0)),
+                live_at_drop_caches: Arc::new(AtomicUsize::new(usize::MAX)),
+            };
+            let test_fs = FileSystem::new(
+                kernel,
+                CacheMode::Cached(CacheConfig { capacity: 16 }),
+                ops.clone(),
+                FileSystemOptions::default(),
+            )
+            .expect("create test fs");
+            let root_ino = test_fs.allocate_ino();
+            test_fs.create_root(root_ino, ops.clone());
+            let weak_fs = Arc::downgrade(&test_fs);
+
+            {
+                let mnt_dir = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "mnt".into())
+                    .expect("lookup /mnt");
+                mnt_dir.mount(WhatToMount::Fs(test_fs), MountpointFlags::empty()).expect("mount");
+            }
+
+            let assert_evicts_cached_child =
+                |current_task: &CurrentTask,
+                 file: &FileObject,
+                 offset: Option<usize>,
+                 payload: &[u8],
+                 label: &str| {
+                    let cached = current_task
+                        .lookup_path_from_root("/mnt/cached_file".into())
+                        .expect("lookup /mnt/cached_file");
+                    let weak_entry = Arc::downgrade(&cached.entry);
+                    drop(cached);
+                    assert!(weak_entry.upgrade().is_some(), "child DirEntry should be in dcache");
+                    assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 1);
+                    ops.live_at_drop_caches.store(usize::MAX, Ordering::SeqCst);
+
+                    let mut input = VecInputBuffer::from(payload.to_vec());
+                    let written = match offset {
+                        Some(offset) => file.write_at(current_task, offset, &mut input),
+                        None => file.write(current_task, &mut input),
+                    };
+                    assert_eq!(written, Ok(payload.len()), "{label} should succeed");
+                    assert!(weak_entry.upgrade().is_none(), "{label} should evict cached DirEntry");
+                    assert_eq!(ops.live_at_drop_caches.load(Ordering::SeqCst), 0);
+                    assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+                };
+
+            let file = current_task
+                .open_file("/proc/sys/vm/drop_caches".into(), OpenFlags::WRONLY)
+                .expect("open drop_caches");
+            assert_eq!(file.seek(current_task, SeekTarget::Set(-1)), error!(EINVAL));
+            assert_eq!(file.seek(current_task, SeekTarget::Cur(-1)), error!(EINVAL));
+            assert_eq!(file.seek(current_task, SeekTarget::End(-1)), error!(EINVAL));
+            assert_eq!(file.seek(current_task, SeekTarget::Set(5)), Ok(5));
+            assert_eq!(file.seek(current_task, SeekTarget::Set(0)), Ok(0));
+
+            assert_evicts_cached_child(current_task, &file, None, b"2", "write('2')");
+            assert_evicts_cached_child(current_task, &file, Some(0), b"3", "write_at('3')");
+
+            let append_file = current_task
+                .open_file("/proc/sys/vm/drop_caches".into(), OpenFlags::WRONLY | OpenFlags::APPEND)
+                .expect("open drop_caches with O_APPEND");
+            assert_evicts_cached_child(
+                current_task,
+                &append_file,
+                None,
+                b"2",
+                "O_APPEND write('2')",
+            );
+            assert_evicts_cached_child(
+                current_task,
+                &append_file,
+                Some(0),
+                b"2",
+                "O_APPEND write_at('2')",
+            );
+
+            {
+                let mounted_mnt = root
+                    .lookup_child(current_task, &mut LookupContext::default(), "mnt".into())
+                    .expect("lookup mounted /mnt");
+                mounted_mnt.unmount(UnmountFlags::empty()).expect("unmount");
+            }
+            current_task.trigger_delayed_releaser();
+            assert_eq!(weak_fs.strong_count(), 0);
+            assert_eq!(ops.live_nodes.load(Ordering::SeqCst), 0);
+        })
+        .await;
     }
 }

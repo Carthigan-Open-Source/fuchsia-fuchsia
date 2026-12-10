@@ -1,0 +1,157 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "view_ref_installed",
+    srcs = ["view_ref_installed_impl.cc"],
+    hdrs = ["view_ref_installed_impl.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = ["//src/ui/scenic/lib/utils"],
+    # Unguarded Zircon/FIDL headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/input:__pkg__",
+        "//src/ui/scenic/lib/view_tree/tests:__pkg__",
+    ],
+    deps = [
+        ":view_tree_snapshot",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/sys/cpp",
+        "//zircon/system/public",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "view_tree_snapshot",
+    srcs = [
+        "input_ownership_evaluator.cc",
+        "snapshot_dump.cc",
+        "snapshot_holder.cc",
+        "snapshot_types.cc",
+        "view_tree_snapshotter.cc",
+    ],
+    hdrs = [
+        "input_ownership_evaluator.h",
+        "snapshot_dump.h",
+        "snapshot_holder.h",
+        "snapshot_types.h",
+        "view_tree_snapshotter.h",
+    ],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.ui.input.internal:fuchsia.ui.input.internal_cpp",
+        "//zircon/system/ulib/trace",
+    ],
+    # Unguarded Zircon headers and Fuchsia-only deps (//src/ui/scenic/lib/utils,
+    # //src/ui/scenic/lib/scheduling:frame_scheduler_interface).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//src/ui/scenic:__subpackages__"],
+    deps = [
+        "//:glm",
+        "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/scheduling:frame_scheduler_interface",
+        "//src/ui/scenic/lib/types",
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/public",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "observer_registry",
+    srcs = ["observer_registry.cc"],
+    hdrs = ["observer_registry.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [":geometry_provider"],
+    # Unguarded FIDL headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/input:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.ui.observation.test:fuchsia.ui.observation.test_cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/utils",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "scoped_observer_registry",
+    srcs = ["scoped_observer_registry.cc"],
+    hdrs = ["scoped_observer_registry.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    implementation_deps = [":geometry_provider"],
+    # Unguarded FIDL headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/input:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.ui.observation.scope:fuchsia.ui.observation.scope_cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/sys/cpp",
+        "//sdk/lib/syslog/cpp",
+        "//src/ui/scenic/lib/utils",
+    ],
+    alwayslink = True,
+)
+
+fx_cc_library(
+    name = "geometry_provider",
+    srcs = ["geometry_provider.cc"],
+    hdrs = ["geometry_provider.h"],
+    # TODO(https://fxbug.dev/570694755): Needed in Bazel because
+    # //src/ui/scenic/lib/view_tree/snapshot_holder.h lacks a trailing newline
+    # and //src/ui/lib/escher does not propagate -Wno-newline-eof in Bazel.
+    # @bazel2gn:skip
+    copts = ["-Wno-newline-eof"],
+    # Unguarded FIDL headers and Fuchsia-only deps (//src/ui/scenic/lib/utils).
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/ui/scenic/bin:__pkg__",
+        "//src/ui/scenic/lib/input:__pkg__",
+        "//src/ui/scenic/lib/view_tree/tests:__pkg__",
+    ],
+    deps = [
+        ":view_tree_snapshot",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.ui.observation.geometry:fuchsia.ui.observation.geometry_cpp",
+        "//sdk/fidl/fuchsia.ui.views:fuchsia.ui.views_cpp",
+        "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/sys/cpp",
+        "//src/ui/scenic/lib/utils",
+    ],
+    alwayslink = True,
+)

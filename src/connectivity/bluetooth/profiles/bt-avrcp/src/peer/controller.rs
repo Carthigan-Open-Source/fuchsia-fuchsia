@@ -5,17 +5,23 @@
 use anyhow::format_err;
 use bt_avctp::Error as AvctpError;
 use fidl_fuchsia_bluetooth_avrcp as fidl_avrcp;
+use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
+use futures::stream::{FusedStream, Stream};
 use futures::{Future, StreamExt};
 use log::debug;
 use packet_encoding::{Decodable, Encodable};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::mem::discriminant;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll, Waker};
 
 use crate::packets::{Error as PacketError, *};
 use crate::peer::{AVCTPConnectionType, BrowsablePlayer, RemotePeerHandle};
 use crate::types::PeerError as Error;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControllerEvent {
     PlaybackStatusChanged(PlaybackStatus),
     TrackIdChanged(u64),
@@ -25,7 +31,139 @@ pub enum ControllerEvent {
     AddressedPlayerChanged(u16),
 }
 
-pub type ControllerEventStream = mpsc::Receiver<ControllerEvent>;
+#[derive(Debug)]
+struct ControllerEventQueue {
+    /// Pending events, strictly bounded to at most one entry per [`ControllerEvent`] variant.
+    pending: VecDeque<ControllerEvent>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+impl ControllerEventQueue {
+    fn new(initial_events: impl IntoIterator<Item = ControllerEvent>) -> Self {
+        let mut queue = Self { pending: VecDeque::new(), waker: None, closed: false };
+        for event in initial_events {
+            let _ = queue.push(event);
+        }
+        queue
+    }
+
+    /// Inserts `event` at the back of the queue, removing any older queued event with the same
+    /// variant so the queue stays bounded to at most one entry per variant while preserving
+    /// causal order relative to other variants. Returns a stored waker to wake after dropping the
+    /// mutex guard.
+    fn push(&mut self, event: ControllerEvent) -> Option<Waker> {
+        let event_discriminant = discriminant(&event);
+        if let Some(pos) =
+            self.pending.iter().position(|queued| discriminant(queued) == event_discriminant)
+        {
+            let _ = self.pending.remove(pos);
+        }
+        self.pending.push_back(event);
+        self.waker.take()
+    }
+}
+
+/// Bounded stream of [`ControllerEvent`] updates for a single listener.
+///
+/// Pending updates coalesce per variant, bounding memory to the number of [`ControllerEvent`]
+/// variants regardless of consumer polling rate.
+#[derive(Debug)]
+pub struct ControllerEventStream {
+    queue: Arc<Mutex<ControllerEventQueue>>,
+    terminated: bool,
+}
+
+impl ControllerEventStream {
+    /// Pops the next queued event without blocking, returning `None` if no event is immediately
+    /// available.
+    pub fn try_recv(&mut self) -> Option<ControllerEvent> {
+        if self.terminated {
+            return None;
+        }
+        self.queue.lock().pending.pop_front()
+    }
+}
+
+impl Stream for ControllerEventStream {
+    type Item = ControllerEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminated {
+            return Poll::Ready(None);
+        }
+        let mut guard = self.queue.lock();
+        if let Some(event) = guard.pending.pop_front() {
+            return Poll::Ready(Some(event));
+        }
+        if guard.closed {
+            drop(guard);
+            self.terminated = true;
+            return Poll::Ready(None);
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl FusedStream for ControllerEventStream {
+    fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+}
+
+/// Producer handle paired with a [`ControllerEventStream`].
+///
+/// Holds a weak reference to the queue so dropping the stream allows the next notification to
+/// detect disconnection and prune the listener.
+#[derive(Debug)]
+pub(super) struct ControllerEventSender {
+    queue: Weak<Mutex<ControllerEventQueue>>,
+}
+
+impl ControllerEventSender {
+    /// Returns `true` if the paired [`ControllerEventStream`] has been dropped.
+    pub(super) fn is_closed(&self) -> bool {
+        self.queue.strong_count() == 0
+    }
+
+    /// Enqueues `event` into the paired stream (coalescing by variant) and wakes its consumer.
+    /// Returns `false` if the stream has been dropped.
+    pub(super) fn send(&self, event: ControllerEvent) -> bool {
+        let Some(queue) = self.queue.upgrade() else {
+            return false;
+        };
+        let waker = queue.lock().push(event);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+}
+
+impl Drop for ControllerEventSender {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.upgrade() {
+            let waker = {
+                let mut guard = queue.lock();
+                guard.closed = true;
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+}
+
+pub(super) fn controller_event_channel(
+    initial_events: impl IntoIterator<Item = ControllerEvent>,
+) -> (ControllerEventSender, ControllerEventStream) {
+    let queue = Arc::new(Mutex::new(ControllerEventQueue::new(initial_events)));
+    let sender = ControllerEventSender { queue: Arc::downgrade(&queue) };
+    let stream = ControllerEventStream { queue, terminated: false };
+    (sender, stream)
+}
 
 impl From<Error> for fidl_avrcp::BrowseControllerError {
     fn from(e: Error) -> Self {
@@ -47,6 +185,27 @@ fn into_media_element_item(
     match x {
         fidl_avrcp::FileSystemItem::MediaElement(m) => Ok(m),
         _ => Err(fidl_avrcp::BrowseControllerError::PacketEncoding),
+    }
+}
+
+/// RAII handle representing a controller client's `TRACK_POS` notification interval subscription.
+/// Dropping the handle automatically unregisters the client from the remote peer.
+#[derive(Debug)]
+pub struct PositionChangeSubscription {
+    peer: RemotePeerHandle,
+    id: u64,
+}
+
+impl PositionChangeSubscription {
+    /// Updates the client's requested playback position change interval in seconds.
+    pub fn set_interval(&mut self, interval_secs: u32) {
+        self.peer.update_position_change_subscription(self.id, interval_secs);
+    }
+}
+
+impl Drop for PositionChangeSubscription {
+    fn drop(&mut self) {
+        self.peer.remove_position_change_subscription(self.id);
     }
 }
 
@@ -499,13 +658,22 @@ impl Controller {
         self.peer.is_browse_connected()
     }
 
-    /// Creates new stream for events and returns the receiveing end for
-    /// getting notification events from the peer.
+    /// Creates a new bounded coalescing stream for receiving notification events from the peer,
+    /// seeded with the currently cached notification state.
     pub fn add_event_listener(&self) -> ControllerEventStream {
-        // TODO(https://fxbug.dev/42120733) handle back pressure correctly and reduce mpsc::channel buffer sizes.
-        let (sender, receiver) = mpsc::channel(512);
-        self.peer.add_control_listener(sender);
-        receiver
+        self.peer.add_control_listener()
+    }
+
+    /// Subscribes to playback position change notifications with the requested interval in seconds.
+    /// The subscription remains active until the returned [`PositionChangeSubscription`] is dropped.
+    pub fn subscribe_position_change(&self, interval_secs: u32) -> PositionChangeSubscription {
+        let id = self.peer.subscribe_position_change(interval_secs);
+        PositionChangeSubscription { peer: self.peer.clone(), id }
+    }
+
+    /// Returns the most recently cached playback position for this peer, if any.
+    pub fn cached_playback_position(&self) -> Option<u32> {
+        self.peer.cached_playback_position()
     }
 }
 

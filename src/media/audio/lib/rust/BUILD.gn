@@ -220,20 +220,12 @@ fuchsia_unittest_package("fuchsia_audio_tests") {
   package_name = "fuchsia_audio_tests-gn"
   component_name = "fuchsia_audio_tests"
   deps = [ ":fuchsia_audio_test" ]
-  visibility = [
-    ":*",
-    "//src/media:*",
-  ]
 }
 
 fuchsia_unittest_package("fuchsia_audio_fdomain_tests") {
   package_name = "fuchsia_audio_fdomain_tests-gn"
   component_name = "fuchsia_audio_fdomain_tests"
   deps = [ ":fuchsia_audio_fdomain_test" ]
-  visibility = [
-    ":*",
-    "//src/media:*",
-  ]
 }
 
 group("rust") {

@@ -39,12 +39,14 @@ class MockMemoryRegion : public MinidumpMemory::Region {
 };
 
 TEST(MinidumpMemory, ReadMemoryBlocks) {
-  MinidumpMemory memory({
-      {0x1000, 0x1100,
-       std::make_shared<MockMemoryRegion>(0x1000, std::vector<uint8_t>(0x100, 0xCC))},
-      {0x2000, 0x2100,
-       std::make_shared<MockMemoryRegion>(0x2000, std::vector<uint8_t>(0x100, 0xCC))},
-  });
+  std::vector<std::tuple<uint64_t, uint64_t, std::unique_ptr<MinidumpMemory::Region>>> regions;
+  regions.emplace_back(
+      0x1000, 0x1100,
+      std::make_unique<MockMemoryRegion>(0x1000, std::vector<uint8_t>(0x100, 0xCC)));
+  regions.emplace_back(
+      0x2000, 0x2100,
+      std::make_unique<MockMemoryRegion>(0x2000, std::vector<uint8_t>(0x100, 0xCC)));
+  MinidumpMemory memory(std::move(regions));
 
   // Read empty.
   auto res = memory.ReadMemoryBlocks(0x1000, 0);

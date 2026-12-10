@@ -178,6 +178,8 @@ static_library("testing") {
   sources = [
     "testing/base.cc",
     "testing/base.h",
+    "testing/deferred-import-image-reply.cc",
+    "testing/deferred-import-image-reply.h",
     "testing/mock-coordinator-listener.cc",
     "testing/mock-coordinator-listener.h",
     "testing/mock-engine-fidl.cc",
@@ -205,6 +207,7 @@ static_library("testing") {
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//third_party/googletest:gtest",
+    "//zircon/system/ulib/sync:sync-cpp",
     "//zircon/system/ulib/zircon-internal",
   ]
 }

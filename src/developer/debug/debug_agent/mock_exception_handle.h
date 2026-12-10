@@ -99,7 +99,12 @@ class MockExceptionHandle : public ExceptionHandle {
     return fit::ok(resolution_);
   }
 
+  void set_set_resolution_status(debug::Status s) { set_resolution_status_ = std::move(s); }
+
   debug::Status SetResolution(Resolution resolution) override {
+    if (set_resolution_status_.has_error()) {
+      return set_resolution_status_;
+    }
     resolution_ = resolution;
     on_state_change_(resolution);
     return debug::Status();
@@ -132,6 +137,26 @@ class MockExceptionHandle : public ExceptionHandle {
   uint64_t GetTid() const override { return thread_koid_; }
   uint64_t GetKoid() const override { return koid_; }
 
+  void set_is_backtrace_request(bool val) { is_backtrace_request_ = val; }
+  void set_cleanup_backtrace_request_status(debug::Status s) {
+    cleanup_backtrace_request_status_ = std::move(s);
+  }
+  fit::result<debug::Status, bool> HandleBacktraceRequest(bool consume) override {
+    if (!is_backtrace_request_) {
+      return fit::ok(false);
+    }
+    if (!consume) {
+      return fit::ok(true);
+    }
+    if (cleanup_backtrace_request_status_.has_error()) {
+      return fit::error(cleanup_backtrace_request_status_);
+    }
+    if (debug::Status status = SetResolution(Resolution::kHandled); status.has_error()) {
+      return fit::error(std::move(status));
+    }
+    return fit::ok(true);
+  }
+
  private:
   uint64_t process_koid_ = ZX_KOID_INVALID;
   uint64_t thread_koid_ = ZX_KOID_INVALID;
@@ -141,10 +166,13 @@ class MockExceptionHandle : public ExceptionHandle {
   debug_ipc::ExceptionType type_ = debug_ipc::ExceptionType::kGeneral;
   Resolution resolution_ = Resolution::kTryNext;
   debug_ipc::ExceptionStrategy strategy_ = debug_ipc::ExceptionStrategy::kFirstChance;
+  bool is_backtrace_request_ = false;
   SetStateCallback on_state_change_ = [](Resolution) {};
   SetStrategyCallback on_strategy_change_ = [](debug_ipc::ExceptionStrategy) {};
+  debug::Status set_resolution_status_;
   debug::Status get_strategy_status_;
   debug::Status set_strategy_status_;
+  debug::Status cleanup_backtrace_request_status_;
 };
 
 }  // namespace debug_agent

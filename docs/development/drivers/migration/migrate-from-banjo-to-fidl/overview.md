@@ -30,8 +30,8 @@ special conditions or edge cases that may apply to your driver.
 
 [fidl]: /docs/concepts/fidl/overview.md
 [faq]: /docs/development/drivers/migration/migrate-from-banjo-to-fidl/faq.md
-[update-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-from-banjo-to-fidl
-[update-two-way-communication]: convert-banjo-protocols-to-fidl-protocols.md#update-the-dfv1-driver-to-use-two-way-communication
+[update-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-from-banjo-to-fidl
+[update-two-way-communication]: convert-banjo-protocols-to-fidl-protocols.md#update-the-driver-to-use-two-way-communication
 [additional-resources]: convert-banjo-protocols-to-fidl-protocols.md#additional-resources
 [convert-banjo-to-fidl]: convert-banjo-protocols-to-fidl-protocols.md
 

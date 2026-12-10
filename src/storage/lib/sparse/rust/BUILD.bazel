@@ -83,7 +83,6 @@ host_rustc_test(
         "//build/bazel/platforms:is_linux_x64": [":simg2img_files"],
         "//conditions:default": [],
     }),
-    visibility = ["//src/storage:__pkg__"],
     deps = ["//third_party/rust_crates/vendor:rand"],
 )
 
@@ -132,5 +131,4 @@ fx_package(
 fx_test(
     name = "sparse-test",
     package = ":sparse-test-package",
-    visibility = ["//src/storage:__pkg__"],
 )

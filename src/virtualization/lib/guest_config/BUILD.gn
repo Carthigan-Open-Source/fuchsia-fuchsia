@@ -74,8 +74,4 @@ fuchsia_unittest_package("guest-config-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }

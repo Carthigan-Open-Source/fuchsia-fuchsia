@@ -7,6 +7,8 @@
 
 #include <zircon/syscalls-next.h>
 
+#include <span>
+
 #include "sampler.h"
 
 namespace profiler {
@@ -22,6 +24,7 @@ class StackSampler : public Sampler {
   zx::result<> Stop() override;
 
  private:
+  void WatchProcess(std::span<const zx_koid_t> job_path, const ProcessTarget& p) override;
   void AddThread(std::vector<zx_koid_t> job_path, zx_koid_t pid, zx_koid_t tid,
                  zx::thread t) override;
   void CollectSamples(async_dispatcher_t* dispatcher, async::TaskBase* task, zx_status_t status);

@@ -4,10 +4,9 @@
 
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/async-loop/default.h>
-#include <lib/sys/cpp/component_context.h>
+#include <lib/component/incoming/cpp/protocol.h>
+#include <lib/component/outgoing/cpp/outgoing_directory.h>
 #include <lib/syslog/cpp/macros.h>
-
-#include <cstring>
 
 #include "src/ui/testing/scene_provider/scene_provider.h"
 
@@ -17,18 +16,28 @@ int run_scene_provider(int argc, const char** argv) {
   FX_LOGS(INFO) << "Scene provider starting";
 
   async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  auto context = sys::ComponentContext::Create();
+  component::OutgoingDirectory outgoing(loop.dispatcher());
 
-  ui_testing::SceneProvider scene_provider(context.get());
-  context->outgoing()->AddPublicService(scene_provider.GetSceneControllerHandler());
-  context->outgoing()->AddPublicService(scene_provider.GetGraphicalPresenterHandler());
+  auto svc = component::OpenServiceRoot();
+  FX_CHECK(svc.is_ok()) << "Failed to open service root: " << svc.status_string();
 
-  context->outgoing()->ServeFromStartupInfo();
+  ui_testing::SceneProvider scene_provider(loop.dispatcher(), std::move(*svc));
+  auto add_controller_result = outgoing.AddUnmanagedProtocol<fuchsia_ui_test_scene::Controller>(
+      scene_provider.GetSceneControllerHandler());
+  FX_CHECK(add_controller_result.is_ok()) << "Failed to add fuchsia.ui.test.scene.Controller: "
+                                          << add_controller_result.status_string();
+
+  auto add_presenter_result = outgoing.AddUnmanagedProtocol<fuchsia_element::GraphicalPresenter>(
+      scene_provider.GetGraphicalPresenterHandler());
+  FX_CHECK(add_presenter_result.is_ok()) << "Failed to add fuchsia.element.GraphicalPresenter: "
+                                         << add_presenter_result.status_string();
+
+  auto serve_result = outgoing.ServeFromStartupInfo();
+  FX_CHECK(serve_result.is_ok()) << "Failed to serve outgoing directory: "
+                                 << serve_result.status_string();
 
   loop.Run();
   return 0;
-
-  FX_LOGS(INFO) << "Scene provider exiting";
 }
 
 }  // namespace

@@ -72,8 +72,4 @@ fuchsia_unittest_package("fake_bti_test_package") {
   package_name = "fake_bti_test_package-gn"
   component_name = "fake_bti_test_package"
   deps = [ ":fake_bti_test" ]
-  visibility = [
-    ":*",
-    "//sdk/lib:*",
-  ]
 }

@@ -2,6 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -39,6 +41,7 @@ filegroup(
         "host_symbolizer.sh",
         "is_invoked_by_agent.sh",
         "metrics.sh",
+        "metrics_custom_report.sh",
         "platform.sh",
         "scm.py",
         "shac_runner.py",
@@ -48,4 +51,26 @@ filegroup(
         "verify-default-keys.sh",
     ],
     visibility = ["//tools/devshell:__pkg__"],
+)
+
+host_py_test(
+    name = "scm_test",
+    srcs = [
+        "scm.py",
+        "scm_test.py",
+    ],
+    imports = ["."],
+)
+
+host_py_test(
+    name = "shac_runner_test",
+    srcs = [
+        "scm.py",
+        "shac_runner.py",
+        "shac_runner_test.py",
+    ],
+    imports = ["."],
+    # TODO(https://fxbug.dev/575968075): Fix pre-existing Pyrefly errors in
+    # shac_runner_test.py and remove "no-pyrefly".
+    tags = ["no-pyrefly"],
 )

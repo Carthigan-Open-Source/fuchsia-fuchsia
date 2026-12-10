@@ -118,19 +118,73 @@ Callers and implementations must preserve these invariants:
 - `DebugAgent` owns the system root job in `root_job_` separately from `jobs_`
   so `jobs_` holds only client-attached jobs.
 - `DebuggedJob` and `AttachConfig` distinguish the exclusive `"job"` exception
-  channel (crash exceptions) from the non-exclusive `"job debugger"` channel
-  (`ZX_EXCP_PROCESS_STARTING`). Under RFC-0281, architectural and policy
-  exceptions also arrive on `"job debugger"` channels; `ZirconJobHandle` and
-  `MockJobHandle` forward them to `JobExceptionObserver::OnUnhandledException`
-  when `JobHandle::AttachConfig::catch_exceptions` is true (default `false`) and
-  otherwise leave them at `ZX_EXCEPTION_STATE_TRY_NEXT` so downstream exception
-  channels handle them. Process attachment uses the process debugger exception
-  channel instead.
+  channel (kept on `JobHandle` for low-level use) from the non-exclusive
+  `"job debugger"` channel (`ZX_EXCEPTION_CHANNEL_DEBUGGER`), which
+  `DebuggedJob::Init` binds for both `kWeak` and `kStrong` priorities. Under
+  RFC-0281, architectural and policy exceptions also arrive on `"job debugger"`
+  channels; `ZirconJobHandle` and `MockJobHandle` forward them to
+  `JobExceptionObserver::OnUnhandledException` when
+  `JobHandle::AttachConfig::catch_exceptions` is true (`DebuggedJob` sets it
+  from `DebuggedJobCreateInfo::catch_exceptions`, and `DebugAgent` initializes
+  `root_job_` with `catch_exceptions = false` and enables it in place via
+  `DebuggedJob::SetCatchExceptions` only while `DebugAgentOptions::catch_root_job_exceptions`
+  and `DebugAgentOptions::monitor_root_job` are true and an active `debug_ipc`
+  session has completed `OnHello()` with `ipc_version_ > 0`, resetting it to
+  `false` on `Disconnect()`) and otherwise leave them at
+  `ZX_EXCEPTION_STATE_TRY_NEXT`. Process attachment uses the process debugger
+  exception channel instead.
+- `ZirconJobHandle` watches all bound job exception channels (`root_job_` and
+  client-attached jobs) on one shared `"job-exceptions"` `async::Loop` thread
+  reference-counted solely on the main `MessageLoop` thread. The watcher thread
+  drops self-process exceptions (for all exception types, including
+  `ZX_EXCP_USER`) and ignored non-start, non-user exceptions on `kDebugger`
+  channels directly at `ZX_EXCEPTION_STATE_TRY_NEXT`, and posts remaining events
+  to `MessageLoop::PostTask` guarded by `WeakPtr`. Detach and destruction
+  synchronously cancel and unbind the channel on the watcher thread and then
+  invalidate weak pointers via `InvalidateWeakPtrs()` so any already-queued
+  tasks drop their `zx::exception` handles at `ZX_EXCEPTION_STATE_TRY_NEXT`.
+  Because self-process exception dropping runs on `"job-exceptions"` itself, a
+  fault raised on the `"job-exceptions"` thread cannot drain itself.
+- `DebuggedJob::OnUnhandledException` ignores exceptions from `debug_agent`'s
+  own process, processes already attached via `DebuggedProcess::IsAttached()`,
+  exceptions owned by an attached descendant catching job, and in-flight
+  non-debugger-owned exceptions recorded in `detached_pending_exceptions_`
+  (checked before backtrace-request handling so detached backtrace requests also
+  release at `TRY_NEXT`), handles Zircon backtrace requests before
+  `DebuggedThread::UpdateForSoftwareBreakpoint` can rewind x64 RIP (non-root
+  jobs forward them untouched at `TRY_NEXT` to `crashsvc`, whereas catching
+  `DebuggedJob` instances matching `DebugAgent::IsRootJob(koid())` (including
+  an explicit `AttachToExistingJob` on `root_job_->koid()` and `root_job_`
+  while opt-in root-job exception catching is active after `OnHello()` and until
+  `Disconnect()`) silently consume them with `HandleBacktraceRequest(true)` and
+  `kHandled` so watchdogs like `storage_watchdog` don't hit `crashsvc` and
+  reboot the device while default `root_job_` keeps `catch_exceptions` false,
+  per https://fxbug.dev/589545046), defers first-chance exceptions on
+  direct-parent `kDebugger` jobs to second chance when no `debug_ipc` client is
+  connected (falling through to notify if `SetStrategy` fails), and lazily
+  tracks unattached processes via `TrackProcess` before forwarding to
+  `DebuggedProcess::OnException`. Child-job processes caught via a direct or
+  ancestor `JOB_DEBUGGER` stay minimally tracked (`!IsAttached()`) and require
+  an explicit in-place `attach <pid>` (`TaskType::kProcess`) for
+  `PROCESS_DEBUGGER` precedence (for example, to single-step or intercept
+  software breakpoints ahead of in-process exception handlers).
 - `DebuggedProcess::DetachFromProcess()` calls
   `DebuggedThread::OnProcessDetaching()` on each thread so threads stopped on
   non-debug exceptions or hardcoded software breakpoints release their exception
   handles with `TRY_NEXT` without mutating strategy, while debugger-owned debug
   exceptions and client suspends resume normally.
+- `DebuggedProcess::OnKill` calls `process_handle_->Kill()` before marking held
+  thread exceptions `Resolution::kHandled` (when `Kill()` succeeds), clearing
+  `threads_`, and calling `process_handle_->Detach()`, preventing released
+  `TRY_NEXT` exceptions from reaching catching parent `JOB_DEBUGGER` channels.
+  `DebugAgent::OnDetach` and failed or limbo `DebugAgent::OnKill` calls record
+  non-debugger-owned exception KOIDs in `detached_pending_exceptions_` (a
+  bounded 256-entry ring checked read-only by `IsDetachedPendingException`) so
+  any catching job in the hierarchy lets those exact `TRY_NEXT` exceptions pass
+  through untouched.
+- Detaching a job (`jobs_.erase` in `DebugAgent::OnDetach`) leaves lazily
+  tracked processes in `procs_` with threads held in job-originated exceptions
+  until the client resumes or detaches each process.
 - Job and process attachments with `kMinimal` or `kNone` priority do not claim
   the debugger exception channel and do not receive upfront
   `ZX_EXCP_PROCESS_STARTING` or `ZX_EXCP_THREAD_STARTING` notifications.

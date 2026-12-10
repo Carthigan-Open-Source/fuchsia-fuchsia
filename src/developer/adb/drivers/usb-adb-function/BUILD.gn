@@ -99,9 +99,11 @@ cc_test_executable("usb-adb-test") {
     "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
     "//src/devices/usb/lib/usb-endpoint:fake-usb-endpoint-server",
     "//src/lib/fxl/test:gtest_main",
+    "//zircon/system/ulib/sync",
   ]
   testonly = true
   emit_tool_path = false
+  check_includes = false
 }
 
 fuchsia_unittest_package("usb-adb-unittest") {

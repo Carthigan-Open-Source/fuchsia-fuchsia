@@ -265,8 +265,8 @@ config("clang_defaults") {
 }
 
 # LINT.ThenChange(
-#   BUILD.bazel:clang_defaults,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:clang_defaults,
+#   BUILD.bazel:clang_defaults |
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:clang_defaults
 # )
 
 # LINT.IfChange(embed_bitcode)
@@ -683,7 +683,7 @@ config("optimize_sanitizer") {
 
 # LINT.ThenChange(
 #   BUILD.bazel:optimize_sanitizer,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer)
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer_optimize)
 
 # LINT.IfChange(optimize_profile)
 # Matches -O1 in toolchain_utils.bzl:profile_feature and -Copt-level=1 in
@@ -696,7 +696,6 @@ config("optimize_profile") {
 
 # LINT.ThenChange(
 #   BUILD.bazel:optimize_profile,
-#   //build/bazel/templates/template.bazelrc:rust_profile,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:profile,
 # )
 
@@ -704,8 +703,8 @@ config("optimize_profile") {
 
 # Matches -O1 (plus use_default_build_flags-gated -fcoverage-prefix-map) in
 # toolchain_utils.bzl:coverage and -Copt-level=1 in
-# template.bazelrc:rust_coverage (which relies on //build/config:relative_paths
-# for ../../ remapping).
+# //build/config:optimize_coverage (which relies on
+# //build/config:relative_paths for ../../ Rust remapping).
 config("optimize_coverage") {
   cflags = [ "-O1" ]
   ldflags = cflags
@@ -714,7 +713,6 @@ config("optimize_coverage") {
 
 # LINT.ThenChange(
 #   BUILD.bazel:optimize_coverage,
-#   //build/bazel/templates/template.bazelrc:rust_coverage,
 #   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/toolchain_utils.bzl:coverage,
 # )
 
@@ -777,10 +775,7 @@ compiler_config("dwarf_version") {
   }
 }
 
-# LINT.ThenChange(
-#    BUILD.bazel:dwarf_version,
-#    dwarf_version.bzl:dwarf_version
-# )
+# LINT.ThenChange(dwarf_version.bzl:dwarf_version)
 
 # LINT.IfChange(compress_debuginfo)
 
@@ -803,9 +798,7 @@ config("compress_debuginfo") {
   }
 }
 
-# LINT.ThenChange(
-#   BUILD.bazel:compress_debuginfo,
-#   compress_debuginfo_build_flags.bzl)
+# LINT.ThenChange(compress_debuginfo.bzl:compress_debuginfo)
 
 # LINT.IfChange(default_debuginfo)
 
@@ -860,6 +853,12 @@ variant("frame_pointers") {
   }
 }
 
+# LINT.ThenChange(
+#   BUILD.bazel:frame_pointers,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer_frame_pointers,
+# )
+
+# LINT.IfChange(no_frame_pointers)
 variant("no_frame_pointers") {
   cflags = [ "-fomit-frame-pointer" ]
   ldflags = cflags
@@ -871,10 +870,7 @@ variant("no_frame_pointers") {
   }
 }
 
-# LINT.ThenChange(
-#   BUILD.bazel:frame_pointers,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/sanitizer.bzl:clang_sanitizer,
-# )
+# LINT.ThenChange(BUILD.bazel:no_frame_pointers)
 
 config("suppress_iterator_warnings") {
   defines = [ "_LIBCPP_DISABLE_DEPRECATION_WARNINGS" ]
@@ -992,8 +988,8 @@ config("default_warnings") {
 }
 
 # LINT.ThenChange(
-#   BUILD.bazel:default_warnings,
-#   //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:default_warnings,
+#   BUILD.bazel:default_warnings |
+#   //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:default_warnings
 # )
 
 # LINT.IfChange(sdk_extra_warnings)
@@ -1395,6 +1391,12 @@ compiler_config("symbol_no_undefined") {
   linker_flags = [ "--no-undefined" ]
 }
 
+# LINT.ThenChange(
+#   BUILD.bazel:symbol_no_undefined,
+#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:symbol_no_undefined,
+# )
+
+# LINT.IfChange(symbol_allow_undefined)
 # Allow undefined symbols when linking shared libraries, overriding
 # //build/config:symbol_no_undefined (which is in
 # default_shared_library_configs). Prefer adding this config over `configs -= [
@@ -1408,10 +1410,7 @@ compiler_config("symbol_allow_undefined") {
   ]
 }
 
-# LINT.ThenChange(
-#   BUILD.bazel:symbol_no_undefined,
-#   //build/bazel_sdk/bazel_rules_fuchsia/common/toolchains/clang/cc_features.bzl:symbol_no_undefined,
-# )
+# LINT.ThenChange(BUILD.bazel:symbol_allow_undefined)
 
 # LINT.IfChange(shared_library_config)
 config("shared_library_config") {
@@ -1576,10 +1575,7 @@ config("thread_safety_annotations") {
   }
 }
 
-# LINT.ThenChange(
-#   BUILD.bazel:thread_safety_annotations,
-#   //build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:thread_safety_annotations,
-# )
+# LINT.ThenChange(//build/bazel_sdk/fuchsia_rules_common/build_flags/default_flag_values.bzl:thread_safety_annotations)
 
 # Generally, we don't want to opt out of thread safety annotations, but
 # occasionally, we get false positives, and need to work around them when

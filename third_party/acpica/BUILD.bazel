@@ -353,9 +353,9 @@ fx_cc_library(
         "//conditions:default": ["ACPI_USE_LOCAL_CACHE"],
     }),
     visibility = ["//src/devices:__subpackages__"],
-    # TODO(https://fxbug.dev/584335219): Add
-    # `//zircon/system/ulib/acpica:acpica-fuchsia` on Fuchsia once
-    # `//src/devices/pci/lib/pci` is migrated to Bazel.
-    deps = [":headers"],
+    deps = [":headers"] + select({
+        "@platforms//os:fuchsia": ["//zircon/system/ulib/acpica:acpica-fuchsia"],
+        "//conditions:default": [],
+    }),
 )
 # LINT.ThenChange(BUILD.gn)

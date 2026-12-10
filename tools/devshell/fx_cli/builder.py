@@ -71,6 +71,8 @@ for _candidate_path in _CANDIDATE_PATHS:
             sys.path.append(_import_root_str)
         break
 
+import locator  # noqa: E402
+import metadata  # noqa: E402
 import registry  # noqa: E402
 from build.scripts import lock_utils  # noqa: E402
 
@@ -80,7 +82,7 @@ _ALWAYS_BUILD_MARKER = ".always_build"
 _SOURCES_MANIFEST = "sources.manifest"
 _PACKAGES_MANIFEST = "packages.manifest"
 _HOST_BAZEL_ARGS_REL_PATH = Path("bazel_args/host.json")
-_FX_REENTRY_REL_PATH = Path("scripts/fx-reentry")
+_FX_BUILD_REL_PATH = Path("tools/devshell/build")
 _DEFAULT_BAZEL_TOP_DIR_REL = Path("gen/build/bazel")
 _BAZEL_TOP_DIR_CFG_REL = Path("build/bazel/config/bazel_top_dir")
 _STAGED_HOST_TOOLS_DIR_NAME = "_fx_host_tools"
@@ -105,7 +107,7 @@ _BAZEL_PROGRESS_RE = re.compile(
 # LINT.IfChange(host_tool_building_env)
 _HOST_TOOL_BUILDING_ENV = "_FX_HOST_TOOL_BUILDING"
 # LINT.ThenChange(//build/scripts/main_build.py:host_tool_building_env)
-_FX_REENTRY_STRIP_ENV_KEYS = frozenset(
+_FX_BUILD_STRIP_ENV_KEYS = frozenset(
     {
         "_FX_BUILD_DIR",
         "FX_BUILD_QUIET",
@@ -152,7 +154,8 @@ class BuildContext:
         build_dir: Optional active GN build directory, normalized relative to
             fuchsia_dir when provided; falls back to .fx-build-dir when None.
         env: Read-only environment mapping used for flag resolution, registry
-            logging, and spawning fx-reentry (defaults to a copy of os.environ).
+            logging, and spawning tools/devshell/build (defaults to a copy of
+            os.environ).
         stderr: Output stream for progress, warnings, and errors; injectable
             for unit tests (defaults to sys.stderr).
     """
@@ -175,8 +178,8 @@ class BuildContext:
             )
 
     @property
-    def fx_reentry_script(self) -> Path:
-        return self.fuchsia_dir / _FX_REENTRY_REL_PATH
+    def fx_build_script(self) -> Path:
+        return self.fuchsia_dir / _FX_BUILD_REL_PATH
 
     @property
     def out_dir(self) -> Path:
@@ -208,7 +211,7 @@ class BuildContext:
         return effective_build_dir / _HOST_BAZEL_ARGS_REL_PATH
 
     def emit_registry_action(self, msg: str) -> None:
-        _emit_registry_action(msg, self.stderr, self.env)
+        emit_registry_action(msg, self.stderr, self.env)
 
     def with_build_dir(self, build_dir: Path | None) -> BuildContext:
         return dataclasses.replace(self, build_dir=build_dir)
@@ -224,7 +227,8 @@ def _extract_bazel_progress(line: str) -> str | None:
     return None
 
 
-def _relative(path: Path, fuchsia_dir: Path) -> str:
+def relative_path(path: Path, fuchsia_dir: Path) -> str:
+    """Return path relative to fuchsia_dir prefixed with '//', or str(path) if outside."""
     try:
         rel = path.relative_to(fuchsia_dir)
         return f"//{rel}"
@@ -503,17 +507,19 @@ def _staged_host_tool_is_intact(cmd_name: str, tool_bin: Path) -> bool:
     return True
 
 
-def _fx_registry_log_enabled(env: Mapping[str, str]) -> bool:
+def fx_registry_log_enabled(env: Mapping[str, str]) -> bool:
+    """Return True if FX_OUTPUT_REGISTRY_ACTIONS is enabled in env."""
     val = env.get("FX_OUTPUT_REGISTRY_ACTIONS", "")
     return val not in ("", "0", "false")
 
 
-def _emit_registry_action(
+def emit_registry_action(
     msg: str,
     stderr: TextIO,
     env: Mapping[str, str],
 ) -> None:
-    if _fx_registry_log_enabled(env):
+    """Emit a [fx-registry] diagnostic line to stderr when registry logging is enabled."""
+    if fx_registry_log_enabled(env):
         print(f"[fx-registry] {msg}", file=stderr)
 
 
@@ -926,7 +932,7 @@ def _check_not_recursive_build(
 
     Raises:
         HostToolBuildError: If `_HOST_TOOL_BUILDING_ENV` indicates a parent host
-            tool build is already running via `fx-reentry build`.
+            tool build is already running via `tools/devshell/build`.
     """
     if parent_build := context.env.get(_HOST_TOOL_BUILDING_ENV, "").strip():
         context.emit_registry_action(
@@ -934,7 +940,7 @@ def _check_not_recursive_build(
         )
         msg = (
             f"ERROR: Recursive host tool build detected: cannot build '{cmd_name}' ({target}) "
-            f"while building '{parent_build}' via fx-reentry build.\n"
+            f"while building '{parent_build}' via tools/devshell/build.\n"
             "ERROR: Tools invoked during 'fx build' must remain scripts rather than Bazel-built host tools."
         )
         print(msg, file=context.stderr)
@@ -964,11 +970,11 @@ def _raise_ancestor_build_lock_error(
     raise HostToolBuildError(msg, reported=True)
 
 
-def _build_fx_reentry_env(
+def _build_fx_build_env(
     context: BuildContext,
     cmd_name: str,
 ) -> Mapping[str, str]:
-    """Construct the subprocess environment for invoking `scripts/fx-reentry build`."""
+    """Construct the subprocess environment for invoking `tools/devshell/build`."""
     if context.build_dir is None:
         raise HostToolBuildError("No build directory configured.")
     staged_marker = f"/{_STAGED_HOST_TOOLS_DIR_NAME}/"
@@ -976,19 +982,34 @@ def _build_fx_reentry_env(
         staged_marker in context.env.get(key, "")
         for key in ("PYTHONHOME", "PYTHONPATH")
     ):
-        strip_keys = _FX_REENTRY_STRIP_ENV_KEYS | _STAGED_PYTHON_ENV_KEYS
+        strip_keys = _FX_BUILD_STRIP_ENV_KEYS | _STAGED_PYTHON_ENV_KEYS
     else:
-        strip_keys = _FX_REENTRY_STRIP_ENV_KEYS
-    return {
+        strip_keys = _FX_BUILD_STRIP_ENV_KEYS
+    build_env = {
         **{k: v for k, v in context.env.items() if k not in strip_keys},
         "FUCHSIA_DIR": str(context.fuchsia_dir),
         "FUCHSIA_BUILD_DIR": str(context.build_dir),
         "FX_ENTRY_CMD": context.env.get("FX_ENTRY_CMD") or cmd_name,
+        "FX_INJECT_PREBUILT_PATHS": "1",
         # Internal signaling env var coordinated with the fx bash layers to
         # disable terminal UI initialization during background host tool builds.
         "TUI_ENABLED": "0",
         _HOST_TOOL_BUILDING_ENV: cmd_name,
     }
+    prebuilt_all_paths = context.env.get(
+        "PREBUILT_ALL_PATHS"
+    ) or metadata.compute_prebuilt_all_paths(context.fuchsia_dir)
+    restored_path = locator.compute_isolated_path(
+        inject_prebuilt_paths=1,
+        current_path=context.env.get("PATH", ""),
+        prebuilt_all_paths=prebuilt_all_paths,
+        saved_prebuilt_all_paths=context.env.get(
+            "_FX_SAVED_PREBUILT_ALL_PATHS", ""
+        ),
+    )
+    if "PATH" in context.env or restored_path:
+        build_env["PATH"] = restored_path
+    return build_env
 
 
 def _resolve_bazel_top_dir(fuchsia_dir: Path, build_dir: Path) -> Path:
@@ -1012,14 +1033,14 @@ def _invoke_bazel_build(
     install_dir: Path,
     bep_file: Path,
 ) -> None:
-    """Invoke `scripts/fx-reentry build` for a host tool and stream output to a log."""
-    reentry_script = context.fx_reentry_script
-    if not (reentry_script.is_file() and os.access(reentry_script, os.X_OK)):
-        msg = f"ERROR: Cannot build host tool '{cmd_name}' ({target}): fx-reentry not found at {reentry_script}."
+    """Invoke `tools/devshell/build` for a host tool and stream output to a log."""
+    build_script = context.fx_build_script
+    if not (build_script.is_file() and os.access(build_script, os.X_OK)):
+        msg = f"ERROR: Cannot build host tool '{cmd_name}' ({target}): tools/devshell/build not found at {build_script}."
         print(msg, file=context.stderr)
         raise HostToolBuildError(msg, reported=True)
 
-    build_env = _build_fx_reentry_env(context, cmd_name)
+    build_env = _build_fx_build_env(context, cmd_name)
     log_dir = install_dir / ".bazel_logs"
     log_file = _prune_and_get_log_path(log_dir, cmd_name)
     is_tty = bool(
@@ -1028,12 +1049,11 @@ def _invoke_bazel_build(
     wrote_progress = False
 
     print(
-        f"INFO: Building required tool '{cmd_name}' with Bazel (log: {_relative(log_file, context.fuchsia_dir)})...",
+        f"INFO: Building required tool '{cmd_name}' with Bazel (log: {relative_path(log_file, context.fuchsia_dir)})...",
         file=context.stderr,
     )
     build_cmd = (
-        str(reentry_script),
-        "build",
+        str(build_script),
         "--no-checks",
         "--no-status",
         "--no-resultstore",
@@ -1496,7 +1516,7 @@ def _compute_rebuild_reason(
     if force_build:
         return "--build forced rebuild"
     if not (paths.tool_bin.is_file() and os.access(paths.tool_bin, os.X_OK)):
-        return f"staged binary missing at {_relative(paths.tool_bin, context.fuchsia_dir)}"
+        return f"staged binary missing at {relative_path(paths.tool_bin, context.fuchsia_dir)}"
     if not paths.stamp_file.is_file():
         return "stamp missing"
     if paths.always_build_marker.is_file() and not _is_nonempty_file(
@@ -1556,7 +1576,7 @@ def _wait_for_active_build(
     ):
         context.emit_registry_action(
             f"skip build '{cmd_name}' ({target}): active fx build (PID {lock_pid}) holds lock, "
-            f"using existing {_relative(paths.tool_bin, context.fuchsia_dir)}",
+            f"using existing {relative_path(paths.tool_bin, context.fuchsia_dir)}",
         )
         print(
             f"WARNING: Skipping rebuild of '{cmd_name}' due to active fx build (PID {lock_pid}); running existing binary.",
@@ -1581,7 +1601,7 @@ def _wait_for_active_build(
         is None
     ):
         context.emit_registry_action(
-            f"skip build '{cmd_name}' ({target}): built during wait, using {_relative(paths.tool_bin, context.fuchsia_dir)}",
+            f"skip build '{cmd_name}' ({target}): built during wait, using {relative_path(paths.tool_bin, context.fuchsia_dir)}",
         )
         return paths.tool_bin
     return None
@@ -1685,11 +1705,11 @@ def ensure_registered_host_tool(
             and _staged_host_tool_is_intact(cmd_name, paths.tool_bin)
         ):
             context.emit_registry_action(
-                f"skip build '{cmd_name}' ({target}): --no-build specified, using existing {_relative(paths.tool_bin, fuchsia_dir)}",
+                f"skip build '{cmd_name}' ({target}): --no-build specified, using existing {relative_path(paths.tool_bin, fuchsia_dir)}",
             )
             return paths.tool_bin
         context.emit_registry_action(
-            f"build '{cmd_name}' ({target}): binary missing at {_relative(paths.tool_bin, fuchsia_dir)} and --no-build specified",
+            f"build '{cmd_name}' ({target}): binary missing at {relative_path(paths.tool_bin, fuchsia_dir)} and --no-build specified",
         )
         msg = (
             f"ERROR: Host tool '{cmd_name}' ({target}) has not been built yet and --no-build was specified.\n"
@@ -1706,7 +1726,7 @@ def ensure_registered_host_tool(
         is None
     ):
         context.emit_registry_action(
-            f"skip build '{cmd_name}' ({target}): up-to-date (stamp and {_SOURCES_MANIFEST} valid), using {_relative(paths.tool_bin, fuchsia_dir)}",
+            f"skip build '{cmd_name}' ({target}): up-to-date (stamp and {_SOURCES_MANIFEST} valid), using {relative_path(paths.tool_bin, fuchsia_dir)}",
         )
         return paths.tool_bin
 
@@ -1724,7 +1744,7 @@ def ensure_registered_host_tool(
         ):
             context.emit_registry_action(
                 f"skip build '{cmd_name}' ({target}): ancestor fx build (PID {ancestor_pid}) holds lock, "
-                f"using existing {_relative(paths.tool_bin, fuchsia_dir)}",
+                f"using existing {relative_path(paths.tool_bin, fuchsia_dir)}",
             )
             print(
                 f"WARNING: Skipping rebuild of '{cmd_name}' because ancestor fx build (PID {ancestor_pid}) holds the build lock; running existing binary.",
@@ -1764,11 +1784,11 @@ def ensure_registered_host_tool(
         if rebuild_reason is None:
             if staging_lock.waited:
                 context.emit_registry_action(
-                    f"skip build '{cmd_name}' ({target}): updated by concurrent invocation while waiting for lock, using {_relative(paths.tool_bin, fuchsia_dir)}",
+                    f"skip build '{cmd_name}' ({target}): updated by concurrent invocation while waiting for lock, using {relative_path(paths.tool_bin, fuchsia_dir)}",
                 )
             else:
                 context.emit_registry_action(
-                    f"skip build '{cmd_name}' ({target}): up-to-date (stamp and {_SOURCES_MANIFEST} valid), using {_relative(paths.tool_bin, fuchsia_dir)}",
+                    f"skip build '{cmd_name}' ({target}): up-to-date (stamp and {_SOURCES_MANIFEST} valid), using {relative_path(paths.tool_bin, fuchsia_dir)}",
                 )
             return paths.tool_bin
 
@@ -1790,7 +1810,7 @@ def ensure_registered_host_tool(
             stamp_file=paths.stamp_file,
         )
         context.emit_registry_action(
-            f"build '{cmd_name}' ({target}): staged binary to {_relative(paths.tool_bin, fuchsia_dir)}",
+            f"build '{cmd_name}' ({target}): staged binary to {relative_path(paths.tool_bin, fuchsia_dir)}",
         )
         return paths.tool_bin
 

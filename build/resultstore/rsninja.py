@@ -65,7 +65,7 @@ def prepare_ninja_invocation(
     results_url = (
         resolve_results_url(fuchsia_dir, environ) if fuchsia_dir else None
     )
-    if results_url:
+    if results_url is not None:
         effective_env["RS_results_url"] = results_url
     elif "RSPROXY_FIFO" in environ and "RS_results_url" not in effective_env:
         raise RuntimeError(

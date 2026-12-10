@@ -571,7 +571,7 @@ static_assert(sizeof(QueryRequestUpiuData) % kUpiuAlignment == 0, "UPIU requires
 class QueryRequestUpiu : public AbstractRequestUpiu<QueryRequestUpiuData, QueryResponseUpiuData> {
  public:
   explicit QueryRequestUpiu(QueryFunction query_function, QueryOpcode query_opcode, uint8_t type,
-                            uint8_t index = 0) {
+                            uint8_t index = 0, uint8_t selector = 0) {
     GetHeader().set_trans_code(UpiuTransactionCodes::kQueryRequest);
 
     GetHeader().function = static_cast<uint8_t>(query_function);
@@ -579,6 +579,7 @@ class QueryRequestUpiu : public AbstractRequestUpiu<QueryRequestUpiuData, QueryR
     GetData<QueryRequestUpiuData>()->opcode = static_cast<uint8_t>(query_opcode);
     GetData<QueryRequestUpiuData>()->idn = type;
     GetData<QueryRequestUpiuData>()->index = index;
+    GetData<QueryRequestUpiuData>()->selector = selector;
   }
 
   explicit QueryRequestUpiu(const QueryRequestUpiuData& data) : AbstractRequestUpiu(data) {}

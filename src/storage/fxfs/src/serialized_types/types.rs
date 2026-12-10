@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64};
+use crate::blob_metadata::{BlobMetadata, BlobMetadataV53, BlobMetadataV64, BlobMetadataV66};
 use crate::lsm_tree::{
     PersistentLayerHeader, PersistentLayerHeaderV39, PersistentLayerInfo, PersistentLayerInfoV39,
 };
@@ -13,24 +13,25 @@ use crate::object_store::allocator::{
 use crate::object_store::journal::super_block::{
     SuperBlockHeader, SuperBlockHeaderV32, SuperBlockHeaderV61, SuperBlockRecord,
     SuperBlockRecordV56, SuperBlockRecordV59, SuperBlockRecordV62, SuperBlockRecordV63,
-    SuperBlockRecordV65,
+    SuperBlockRecordV65, SuperBlockRecordV66,
 };
 use crate::object_store::journal::{
     JournalRecord, JournalRecordV56, JournalRecordV57, JournalRecordV59, JournalRecordV60,
-    JournalRecordV61, JournalRecordV62, JournalRecordV63, JournalRecordV65,
+    JournalRecordV61, JournalRecordV62, JournalRecordV63, JournalRecordV65, JournalRecordV66,
 };
 use crate::object_store::object_record::{
     FsverityMetadata, FsverityMetadataV50, ObjectKey, ObjectKeyV54, ObjectKeyV63, ObjectValue,
-    ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65,
+    ObjectValueV56, ObjectValueV59, ObjectValueV62, ObjectValueV65, ObjectValueV66,
 };
 use crate::object_store::transaction::{
     Mutation, MutationV56, MutationV57, MutationV59, MutationV61, MutationV62, MutationV63,
-    MutationV65,
+    MutationV65, MutationV66,
 };
 use crate::object_store::{
     EncryptedMutations, EncryptedMutationsV49, EncryptedTransaction, EncryptedTransactionV57,
     EncryptedTransactionV59, EncryptedTransactionV61, EncryptedTransactionV62,
-    EncryptedTransactionV63, EncryptedTransactionV65, StoreInfo, StoreInfoV52,
+    EncryptedTransactionV63, EncryptedTransactionV65, EncryptedTransactionV66, StoreInfo,
+    StoreInfoV52,
 };
 use crate::serialized_types::{Version, Versioned, VersionedLatest, versioned_type};
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ use std::collections::BTreeMap;
 ///
 /// IMPORTANT: When changing this (major or minor), update the list of possible versions at
 /// https://cs.opensource.google/fuchsia/fuchsia/+/main:third_party/cobalt_config/fuchsia/local_storage/versions.txt.
-pub const LATEST_VERSION: Version = Version { major: 65, minor: 0 };
+pub const LATEST_VERSION: Version = Version { major: 67, minor: 0 };
 
 /// The last version of the filesystem where keys in layer files used the old serialization format
 /// (prior to SerializeKey and delta encoding).
@@ -133,6 +134,7 @@ versioned_types! {
         49.. => EncryptedMutationsV49,
     }
     EncryptedTransaction {
+        66.. => EncryptedTransactionV66,
         65.. => EncryptedTransactionV65,
         63.. => EncryptedTransactionV63,
         62.. => EncryptedTransactionV62,
@@ -144,6 +146,7 @@ versioned_types! {
         50.. => FsverityMetadataV50,
     }
     JournalRecord {
+        66.. => JournalRecordV66,
         65.. => JournalRecordV65,
         63.. => JournalRecordV63,
         62.. => JournalRecordV62,
@@ -154,6 +157,7 @@ versioned_types! {
         56.. => JournalRecordV56,
     }
     Mutation {
+        66.. => MutationV66,
         65.. => MutationV65,
         63.. => MutationV63,
         62.. => MutationV62,
@@ -167,6 +171,7 @@ versioned_types! {
         54.. => ObjectKeyV54,
     }
     ObjectValue {
+        66.. => ObjectValueV66,
         65.. => ObjectValueV65,
         62.. => ObjectValueV62,
         59.. => ObjectValueV59,
@@ -186,6 +191,7 @@ versioned_types! {
         32.. => SuperBlockHeaderV32,
     }
     SuperBlockRecord {
+        66.. => SuperBlockRecordV66,
         65.. => SuperBlockRecordV65,
         63.. => SuperBlockRecordV63,
         62.. => SuperBlockRecordV62,
@@ -195,6 +201,7 @@ versioned_types! {
     // Blobs are immutable and their metadata attribute is never rewritten during compaction, so
     // older BlobMetadata versions must not be removed when EARLIEST_SUPPORTED_VERSION is bumped.
     BlobMetadata {
+        66.. => BlobMetadataV66,
         64.. => BlobMetadataV64,
         53.. => BlobMetadataV53,
     }

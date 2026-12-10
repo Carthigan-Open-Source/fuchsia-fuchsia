@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import output_leak_scanner
+from build.rbe import output_leak_scanner
 
 
 def _strs(items: Sequence[Any]) -> Sequence[str]:

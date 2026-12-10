@@ -91,9 +91,5 @@ if (is_host) {
              "//third_party/rust_crates:static_assertions",
            ]
     output_name = "mdns_discovery_lib_test"
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

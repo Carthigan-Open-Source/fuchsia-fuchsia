@@ -12,7 +12,7 @@ load("./base_test.star", "run_lint_test")
 
 _EXPLANATION = (
     "Use of bazel2gn overwrites requires approval by //build/bazel/BAZEL_OWNERS. " +
-    "Add an entry to //scripts/shac/bazel_lint/allowlists/bazel_migration_bazel2gn_overwrites.json " +
+    "Add an entry to //build/bazel/shac/allowlists/bazel_migration_bazel2gn_overwrites.json " +
     "with a tracking bug. When GN targets are removed and bazel2gn annotations deleted, " +
     "the allowlist entry must be removed so //build/bazel/BAZEL_OWNERS can review the deleted comment " +
     "to ensure the annotation was not hiding a bug."

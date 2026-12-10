@@ -71,8 +71,4 @@ fuchsia_unittest_package("mock-registers-test-package") {
   package_name = "mock-registers-test-gn"
   component_name = "mock-registers-test"
   deps = [ ":mock-registers-test" ]
-  visibility = [
-    ":*",
-    "//src/devices:*",
-  ]
 }

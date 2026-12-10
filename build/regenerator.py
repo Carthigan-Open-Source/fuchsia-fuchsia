@@ -561,12 +561,10 @@ def main() -> int:
         )
 
         # Generate the content of the @fuchsia_build_info directory.
-        # `extra_ninja_inputs` does not need to be updated because the content
-        # is derived from GN args, and any changes would cause GN gen to run.
         time_profile.start(
             "@fuchsia_build_info", "Generating @fuchsia_build_info content"
         )
-        workspace_utils.GnBuildArgs.generate_fuchsia_build_info(
+        extra_ninja_build_inputs |= workspace_utils.GnBuildArgs.generate_fuchsia_build_info(
             fuchsia_dir=fuchsia_dir,
             build_dir=build_dir,
             # LINT.IfChange

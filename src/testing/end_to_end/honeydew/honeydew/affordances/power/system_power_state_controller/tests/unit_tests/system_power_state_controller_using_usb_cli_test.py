@@ -364,7 +364,9 @@ class SystemPowerStateControllerUsingUsbCliTests(
         mock_start_cable_breaker.assert_called_once_with(
             self.controller, duration=15
         )
-        self.mock_reboot_affordance.wait_for_offline.assert_called_once()
+        self.mock_reboot_affordance.wait_for_offline.assert_called_once_with(
+            timeout=system_power_state_controller_using_usb_cli._USB_CLI_OFFLINE_TIMEOUT_SEC
+        )
         mock_cleanup_proc.assert_called_once_with(
             self.controller, proc=mock_proc
         )
@@ -467,11 +469,56 @@ class SystemPowerStateControllerUsingUsbCliTests(
         result = self.controller._start_usb_cli_cable_breaker(duration=15)
         self.assertIsNone(result)
 
+    def test_start_usb_cli_cable_breaker_non_zero_success_cases_return_none(
+        self,
+    ) -> None:
+        """Test _start_usb_cli_cable_breaker accepts expected disconnect exits."""
+        # Opening CC1/CC2 over USB-backed ffx can drop the transport with exit
+        # 255 and empty output, "Connection to the device has been lost", or a
+        # non-zero exit after usb-cli already logged "Breaking Type-C cable
+        # connection".
+        cases = (
+            (255, ""),
+            (1, "Connection to the device has been lost\n"),
+            (1, "Breaking Type-C cable connection\n"),
+        )
+        for returncode, output in cases:
+            with self.subTest(returncode=returncode, output=output):
+                mock_proc = mock.MagicMock(spec=subprocess.Popen)
+                mock_proc.communicate.return_value = (output, None)
+                mock_proc.returncode = returncode
+                self.mock_ffx.popen.return_value = mock_proc
+
+                result = self.controller._start_usb_cli_cable_breaker(
+                    duration=15
+                )
+                self.assertIsNone(result)
+
     def test_start_usb_cli_cable_breaker_command_failure(self) -> None:
         """Test _start_usb_cli_cable_breaker raises error on early failure."""
         mock_proc = mock.MagicMock(spec=subprocess.Popen)
         mock_proc.communicate.return_value = (
             "Error: Failed to break cable",
+            None,
+        )
+        mock_proc.returncode = 1
+        self.mock_ffx.popen.return_value = mock_proc
+
+        with self.assertRaisesRegex(
+            system_power_state_controller_interface.SystemPowerStateControllerError,
+            "usb-cli cable-breaker failed",
+        ):
+            self.controller._start_usb_cli_cable_breaker(duration=15)
+
+    def test_start_usb_cli_cable_breaker_stale_wake_alarm_string_raises(
+        self,
+    ) -> None:
+        """Test _start_usb_cli_cable_breaker rejects non-zero exit with stale string."""
+        # Guard against regressions re-introducing the removed wake-alarm
+        # stdout bypass for non-zero exits.
+        mock_proc = mock.MagicMock(spec=subprocess.Popen)
+        mock_proc.communicate.return_value = (
+            "Scheduling persistent wake alarm\n",
             None,
         )
         mock_proc.returncode = 1

@@ -85,9 +85,5 @@ if (is_host) {
   go_test("covargs_lib_tests") {
     sources = [ "report_test.go" ]
     embed = [ ":covargs_lib" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

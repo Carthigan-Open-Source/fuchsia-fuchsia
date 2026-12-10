@@ -71,6 +71,7 @@ class MockProcessHandle : public ProcessHandle {
   }
   void set_on_suspend(fit::function<void(zx_koid_t)> cb) { *on_suspend_ = std::move(cb); }
   void set_on_resume(fit::function<void(zx_koid_t)> cb) { *on_resume_ = std::move(cb); }
+  void set_on_kill(fit::function<void()> cb) { *on_kill_ = std::move(cb); }
   void set_suspend_fails(bool fails) { *suspend_fails_ = fails; }
   void set_supports_suspend_time_thread_discovery(bool supports) {
     *supports_suspend_time_thread_discovery_ = supports;
@@ -134,6 +135,7 @@ class MockProcessHandle : public ProcessHandle {
       std::make_shared<fit::function<void(zx_koid_t)>>();
   std::shared_ptr<fit::function<void(zx_koid_t)>> on_resume_ =
       std::make_shared<fit::function<void(zx_koid_t)>>();
+  std::shared_ptr<fit::function<void()>> on_kill_ = std::make_shared<fit::function<void()>>();
   std::shared_ptr<bool> suspend_fails_ = std::make_shared<bool>(false);
   std::shared_ptr<bool> supports_suspend_time_thread_discovery_ = std::make_shared<bool>(true);
 };

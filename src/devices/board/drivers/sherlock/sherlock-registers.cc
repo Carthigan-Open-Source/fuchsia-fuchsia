@@ -26,6 +26,7 @@ namespace {
 enum MmioMetadataIdx {
   RESET_MMIO,
   HIU_MMIO,
+  AO_RTI_MMIO,
 #ifdef FACTORY_BUILD
   USB_FACTORY_MMIO,
 #endif  // FACTORY_BUILD
@@ -41,6 +42,10 @@ const std::vector<fpbus::Mmio> registers_mmios = {
     {{
         .base = T931_HIU_BASE,
         .length = T931_HIU_LENGTH,
+    }},
+    {{
+        .base = T931_POWER_DOMAIN_BASE,
+        .length = T931_POWER_DOMAIN_LENGTH,
     }},
 #ifdef FACTORY_BUILD
     []() {
@@ -104,13 +109,12 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
     {
         .name = aml_registers::REGISTER_MALI_HIU,
         .mmio_id = HIU_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::MALI_HIU_CLK_CNTL_MASK,
-                    .mmio_offset = aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
-                },
+                .value = aml_registers::MALI_HIU_CLK_CNTL_MASK,
+                .mmio_offset = aml_registers::HHI_MALI_CLK_CNTL_OFFSET,
             },
+        },
     },
 
     {
@@ -138,42 +142,68 @@ static const fidl_metadata::registers::Register<uint32_t> kRegisters[]{
     {
         .name = aml_registers::REGISTER_NNA_MEMORY_PD,
         .mmio_id = HIU_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::NNA_MEM_PD_MASK,
-                    .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG0_OFFSET,
-                },
-                {
-                    .value = aml_registers::NNA_MEM_PD_MASK,
-                    .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG1_OFFSET,
-                },
+                .value = aml_registers::NNA_MEM_PD_MASK,
+                .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG0_OFFSET,
             },
+            {
+                .value = aml_registers::NNA_MEM_PD_MASK,
+                .mmio_offset = aml_registers::T931_HHI_NANOQ_MEM_PD_REG1_OFFSET,
+            },
+        },
     },
     {
         .name = aml_registers::REGISTER_VDEC_HIU,
         .mmio_id = HIU_MMIO,
-        .masks =
+        .masks = {
             {
-                {
-                    .value = aml_registers::VDEC_GCLK_MPEG1_MASK,
-                    .mmio_offset = aml_registers::HHI_GCLK_MPEG1_OFFSET,
-                },
-                {
-                    .value = aml_registers::VDEC_GCLK_MPEG2_MASK,
-                    .mmio_offset = aml_registers::HHI_GCLK_MPEG2_OFFSET,
-                },
-                {
-                    .value = aml_registers::VDEC_HEVC_CLK_CNTL_MASK,
-                    .mmio_offset = aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
-                },
+                .value = aml_registers::VDEC_GCLK_MPEG1_MASK,
+                .mmio_offset = aml_registers::HHI_GCLK_MPEG1_OFFSET,
             },
+            {
+                .value = aml_registers::VDEC_GCLK_MPEG2_MASK,
+                .mmio_offset = aml_registers::HHI_GCLK_MPEG2_OFFSET,
+            },
+            {
+                .value = aml_registers::VDEC_HEVC_CLK_CNTL_MASK,
+                .mmio_offset = aml_registers::HHI_HEVC_CLK_CNTL_OFFSET,
+            },
+        },
     },
     {
         .name = aml_registers::REGISTER_DISPLAY_HIU,
         .mmio_id = HIU_MMIO,
         .masks = {std::begin(aml_registers::kDisplayHiuMasks),
                   std::end(aml_registers::kDisplayHiuMasks)},
+    },
+    {
+        .name = aml_registers::REGISTER_NNA_AO_RTI,
+        .mmio_id = AO_RTI_MMIO,
+        .masks = {
+            {
+                .value = aml_registers::T931_NNA_AO_RTI_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+            },
+            {
+                .value = aml_registers::T931_NNA_AO_RTI_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+            },
+        },
+    },
+    {
+        .name = aml_registers::REGISTER_VDEC_AO_RTI,
+        .mmio_id = AO_RTI_MMIO,
+        .masks = {
+            {
+                .value = aml_registers::VDEC_AO_RTI_SLEEP_G12_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_SLEEP0_OFFSET,
+            },
+            {
+                .value = aml_registers::VDEC_AO_RTI_ISO_G12_MASK,
+                .mmio_offset = aml_registers::AO_RTI_GEN_PWR_ISO0_OFFSET,
+            },
+        },
     },
 
 #ifdef FACTORY_BUILD

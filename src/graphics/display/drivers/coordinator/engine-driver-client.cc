@@ -18,7 +18,7 @@ namespace display_coordinator {
 namespace {
 
 zx::result<std::unique_ptr<EngineDriverClient>> CreateFidlEngineDriverClient(
-    fdf::Namespace& incoming) {
+    fdf::Namespace& incoming, fdf::UnownedSynchronizedDispatcher dispatcher) {
   zx::result<fdf::ClientEnd<fuchsia_hardware_display_engine::Engine>> connect_engine_client_result =
       incoming.Connect<fuchsia_hardware_display_engine::Service::Engine>();
   if (connect_engine_client_result.is_error()) {
@@ -34,8 +34,8 @@ zx::result<std::unique_ptr<EngineDriverClient>> CreateFidlEngineDriverClient(
   }
 
   fbl::AllocChecker alloc_checker;
-  auto engine_driver_client =
-      fbl::make_unique_checked<EngineDriverClientFidl>(&alloc_checker, std::move(engine_client));
+  auto engine_driver_client = fbl::make_unique_checked<EngineDriverClientFidl>(
+      &alloc_checker, std::move(engine_client), std::move(dispatcher));
   if (!alloc_checker.check()) {
     fdf::warn("Failed to allocate memory for EngineDriverClientFidl");
     return zx::error(ZX_ERR_NO_MEMORY);
@@ -48,12 +48,12 @@ zx::result<std::unique_ptr<EngineDriverClient>> CreateFidlEngineDriverClient(
 
 // static
 zx::result<std::unique_ptr<EngineDriverClient>> EngineDriverClient::Create(
-    std::shared_ptr<fdf::Namespace> incoming) {
+    std::shared_ptr<fdf::Namespace> incoming, fdf::UnownedSynchronizedDispatcher dispatcher) {
   ZX_DEBUG_ASSERT(incoming != nullptr);
 
   // Attempt to connect to FIDL protocol.
   zx::result<std::unique_ptr<EngineDriverClient>> fidl_engine_driver_client_result =
-      CreateFidlEngineDriverClient(*incoming);
+      CreateFidlEngineDriverClient(*incoming, std::move(dispatcher));
   if (fidl_engine_driver_client_result.is_ok()) {
     fdf::info("Using the FIDL Engine driver client");
     return fidl_engine_driver_client_result.take_value();

@@ -1,9 +1,11 @@
 ---
 name: fx-test
 description: >
-  Instructions for running Fuchsia tests directly using fx test, saving logs
-  and artifacts in a temporary location, and using jq to parse and filter
-  structured test outputs.
+  Instructions for adding, building, and running Fuchsia device, pure host,
+  and host-driven E2E tests locally using fx test, saving logs and artifacts,
+  and filtering structured outputs with jq. Use when running local Fuchsia
+  tests, analyzing test failures, or adding device, host, or E2E test targets
+  to the build. Don't use for remote infra test runs (use fx-test-remote).
 ---
 
 # Fuchsia local testing skill (`fx test`)
@@ -12,6 +14,27 @@ This skill provides the ability to run Fuchsia local tests directly using the
 `fx test` command, saving structured test logs and artifacts to a known
 temporary location, and using `jq` and `ffx debug symbolize` to efficiently
 extract and analyze failures.
+
+## Test categories
+
+Before adding, building, or running a test, identify its category:
+
+- **Device tests**: Run on a Fuchsia target or emulator. Added with `fx
+  add-test`, built with `fx build`, require `fx -t <target>`, and work best with
+  `fx serve --background`.
+- **Pure host tests** (C++/Rust/Go host tests, `python_host_test`, Bazel host
+  tests): Run on the host without a Fuchsia device. Added with `fx
+  add-host-test`, built with `fx build --host <target>`, and do **not** need `-t
+  <target>`, an emulator, or `fx serve`.
+- **Host-driven E2E tests** (`python_mobly_test`, Lacewing): Run on the host
+  against a Fuchsia device. Added with `fx add-host-test` (with any separate
+  target-side packages added via `fx add-test`), host pieces built with `fx
+  build --host <target>`, require `fx -t <target>` and `--e2e` (or
+  `--only-e2e`), and work best with `fx serve --background`.
+
+`fx search-tests` (for GN targets and configured `tests.json` entries), `fx test
+--dry`, `--no-preflight`, `--simple`, `--outdir`, `--logpath`, and the
+`log.json` `jq` queries in Step 4 work across all three categories.
 
 ## Workflow
 
@@ -42,52 +65,83 @@ fx -t <target> test <selection> --no-preflight --list
 ```
 
 > [!NOTE]
-> The `--list` flag requires a target device or running emulator since listing
-> test cases happens on-device for device-targeted tests.
+> `--list` works across device tests, pure host tests (Rust, Go, C++
+> GTest/`zxtest`/`gunit`, Python `unittest.main`), and Mobly E2E tests. Pass
+> `-t <target>` for device tests and Mobly E2E tests (with `--e2e`); pure host
+> tests enumerate directly on the host without `-t <target>`
+> (`fx test --host <selection> --no-preflight --list`).
 
 #### D. Add a test to your build
-If a test is not currently in your build configuration, add it:
+If a test is not currently in your build configuration, add it using the command
+that matches its category:
+
+- **Device tests** (and any separate target-side packages used by an E2E test):
+
+  ```bash
+  fx add-test //path/to/test:target_name
+  ```
+
+  This adds the GN label to `target_labels` in `args.gn`.
+
+- **Pure host tests and host-driven E2E tests**:
+
+  ```bash
+  fx add-host-test //path/to/test:target_name
+  ```
+
+  This adds the GN label to `host_labels` in `args.gn` (requires a GN `//...`
+  label, not `@//...`). Adding a host or E2E test with `fx add-test` builds it
+  for the Fuchsia target toolchain instead of the host toolchain and will fail.
+  Bazel `host_test()` and `fx_test()` targets do not need `fx add-host-test` or
+  a `bazel_test_suite` wrapper: `fx test` discovers and runs them directly by
+  `@//...` or `//...` label.
+
+#### E. Build host-side targets explicitly (optional)
+`fx test` runs `fx build` automatically unless `--no-build` is passed. When
+building host targets explicitly beforehand, place `--host` **before** a target
+label (`//...` for GN `--toolchain=host`, `@//...` for Bazel `--config=host`):
 
 ```bash
-fx add-test //path/to/test:target_name
+fx build --host //path/to/test:target_name
+fx build --host @//path/to/bazel_test:target_name
 ```
 
 ### 2. Run the test and save outputs
-Before running device tests, follow these guidelines for fast execution:
+Follow these guidelines based on the test category:
 
-- **Always specify the target device (`fx -t <target>`)**: Always start your own
-  emulator and pass its name to `fx -t <target>`. If the test should run on a
-  different device, always pass that device name to `fx -t <target>`. This skips
-  per-run emulator startup and searching for available devices.
-- **Always pass `--no-preflight`**: Pass `--no-preflight` to `fx test`. This
-  skips the verbose preflight checks and runs faster.
-- **Strongly recommended - run `fx serve` in the background**: Start `fx serve`
-  in the background (`fx serve --background`), skipping package server check and
-  startup for `fx test` and shaving off another second or so from runtime.
+- **Always pass `--no-preflight` and `--simple`**: Applies to all tests to skip
+  verbose preflight checks and minimize console verbosity.
+- **Device tests and host-driven E2E tests**:
+  - **Specify the target device (`fx -t <target>`)**: Always start your own
+    emulator or pass an existing device name to `fx -t <target>` to skip
+    searching for available devices.
+  - **Run `fx serve --background`**: Keeps the package server running in the
+    background and avoids per-run startup overhead.
+  - **Pass `--e2e` (or `--only-e2e`) for host-driven E2E tests** (without
+    `--host`): E2E tests are skipped unless `--e2e` or `--only-e2e` is passed.
+- **Pure host tests**:
+  - **Do NOT pass `-t <target>` or start an emulator/QEMU**: Pure host tests run
+    directly on the host.
+  - Pass `--host` when you want to restrict selection to host tests.
 
-Run the test directly using `fx -t <target> test --no-preflight`. Always specify
-a temporary directory under `out/` to store logs and output artifacts, and use
-the `--simple` flag to minimize console verbosity.
-
-Define a unique temporary run directory and an empty subfolder for artifacts:
+Define a unique temporary directory for logs and artifacts:
 
 ```bash
 TEST_RUN_DIR="out/tmp_test_runs/run_$(date +%s)"
-mkdir -p "$TEST_RUN_DIR/out"
+mkdir -p "$TEST_RUN_DIR"
 ```
 
-Then run `fx test` directing the log and output directory there:
+Run device tests or host-driven E2E tests (adding `--e2e` for E2E):
 
 ```bash
-fx -t <target> test <test_name_or_selector> --no-preflight --simple --outdir "$TEST_RUN_DIR/out" --logpath "$TEST_RUN_DIR/log.json.gz" [extra_flags]
+fx -t <target> test <test_name_or_selector> --no-preflight --simple --no-timestamp-artifacts --outdir "$TEST_RUN_DIR" --logpath "$TEST_RUN_DIR/log.json.gz" [extra_flags]
 ```
 
-> [!IMPORTANT]
-> The log path specified by `--logpath` must be located **outside** the
-> directory specified by `--outdir` (for example, in the parent directory).
-> If the log file is created inside `--outdir` before testing starts, `fx test`
-> will error, complaining that the output directory already exists and is not
-> empty.
+Run pure host tests without `-t <target>`:
+
+```bash
+fx test --host <test_name_or_selector> --no-preflight --simple --no-timestamp-artifacts --outdir "$TEST_RUN_DIR" --logpath "$TEST_RUN_DIR/log.json.gz" [extra_flags]
+```
 
 #### Common extra flags
 
@@ -95,8 +149,16 @@ fx -t <target> test <test_name_or_selector> --no-preflight --simple --outdir "$T
   emulator checks for faster execution.
 - `--no-build`: Skip the incremental build phase if you are positive the binary
   is already up-to-date.
-- `--test-filter <pattern>`: Run specific test cases within a test suite (for
-  example, `--test-filter "hello_tests::my_test"`).
+- `--host`: Only run pure host tests (opposite of `--device`; cannot be combined
+  with `--e2e` or `--only-e2e`).
+- `--e2e`: Run selected host-driven end-to-end tests (required for E2E tests).
+- `--only-e2e`: Only run end-to-end tests (implies `--e2e`).
+- `--test-filter <pattern>`: Filter test cases across device tests, pure host
+  tests (Rust, Go, C++ GTest/`zxtest`/`gunit`, Python `unittest.main`), and
+  Mobly E2E tests (supports `*`/`?` globs, substrings on host/E2E tests, and
+  `--test-filter=-<pattern>` exclusions, for example `--test-filter
+  "hello_tests::my_test"`). Only custom host executables that do not support
+  `--test-filter` need runner-specific flags after `--`.
 - `--count <number>`: Execute each test case multiple times (ideal for
   reproducing flaky test behaviors).
 - `-f` or `--fail`: Stop executing immediately after the first failed test
@@ -146,13 +208,20 @@ jq -r -s '
 ' "$TEST_RUN_DIR/log.json" | fx ffx debug symbolize
 ```
 
-#### D. Read on-device test cases summary (when available)
-For on-device or component tests, `fx test` writes a `run_summary.json` file
-inside the output directory. If that file exists, you can extract the test cases
-summary directly:
+#### D. Read per-case `output_summary.json` (when available)
+Tests executed via `test-pilot` (including on-device component tests, with
+rollout to additional test types underway) write an `output_summary.json` file
+in `TestResult` format inside a numbered subdirectory of `--outdir` (for
+example, `$TEST_RUN_DIR/0/output_summary.json`). Not all host or E2E tests
+produce `output_summary.json` yet; use the `log.json` queries in 4.A-C when it
+is absent. When present, extract per-case results with:
 
 ```bash
-jq -r '.data.suites[] | "* Suite: \(.name) (\(.outcome))\n" + (.cases[] | "  - \(.name) (\(.outcome))")' "$TEST_RUN_DIR/out/run_summary.json"
+for summary in "$TEST_RUN_DIR"/*/output_summary.json; do
+  [ -f "$summary" ] || continue
+  echo "=== $summary ==="
+  jq -r 'if (.cases // []) == [] then "  (no cases; exit_code=\(.exit_code), failure=\(.failure_reason.errors[0].message // .failure_reason // "none"))" else (.cases[] | "  - \(if (.display_name // "") != "" then .display_name else .case_name end) (\(.status))") end' "$summary"
+done
 ```
 
 ### 5. Clean up temporary files

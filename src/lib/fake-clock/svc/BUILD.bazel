@@ -86,8 +86,4 @@ fx_unittest_package(
     name = "tests",
     package_name = "fake_clock_test",
     unit_tests = [":fake_clock_svc_test"],
-    visibility = [
-        "//src/lib:__pkg__",
-        "//src/lib/fake-clock:__pkg__",
-    ],
 )

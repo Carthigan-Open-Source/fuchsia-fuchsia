@@ -644,6 +644,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                         &congestion_control.mss(),
                                         congestion_control.flight_size(),
                                     ),
+                                    now,
                                 );
                             }
                             let (rcv_wnd_scale, snd_wnd_scale) = options
@@ -914,7 +915,7 @@ pub(crate) struct SendInner<I, S> {
     wl2: SeqNum,
     last_push: SeqNum,
     rtt_sampler: SamplingStrategy<I>,
-    rtt_estimator: Estimator,
+    rtt_estimator: Estimator<I>,
     timer: Option<SendTimer<I>>,
     #[derivative(PartialEq = "ignore")]
     congestion_control: CongestionControl<I>,
@@ -2211,6 +2212,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
                         &congestion_control.mss(),
                         congestion_control.flight_size(),
                     ),
+                    now,
                 );
             }
 
@@ -3276,6 +3278,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                         &congestion_control.mss(),
                                         congestion_control.flight_size(),
                                     ),
+                                    now,
                                 );
                             }
                             let (rcv_buffer, snd_buffer) = match simultaneous_open.take() {
@@ -5112,6 +5115,7 @@ mod test {
                     rtt_estimator: Estimator::Measured {
                         srtt: RTT,
                         rtt_var: RTT / 2,
+                        last_sampled: FakeInstant::from(RTT),
                     },
                     rtt_sampler: SamplingStrategy::Timestamp(TimestampSampler{
                         ts_state: TimestampValueState {
@@ -5167,6 +5171,7 @@ mod test {
                 rtt_estimator: Estimator::Measured {
                     srtt: RTT,
                     rtt_var: RTT / 2,
+                    last_sampled: FakeInstant::from(RTT),
                 },
                 rtt_sampler: SamplingStrategy::Timestamp(TimestampSampler{
                     ts_state: TimestampValueState {
@@ -5714,7 +5719,11 @@ mod test {
             &Established {
                 snd: Send(SendInner {
                     wl1: passive_iss,
-                    rtt_estimator: Estimator::Measured { srtt: RTT, rtt_var: RTT / 2 },
+                    rtt_estimator: Estimator::Measured {
+                        srtt: RTT,
+                        rtt_var: RTT / 2,
+                        last_sampled: clock.now(),
+                    },
                     rtt_sampler: SamplingStrategy::Timestamp(TimestampSampler {
                         ts_state: TimestampValueState {
                             offset: TIMESTAMP_OFFSET,
@@ -5747,7 +5756,11 @@ mod test {
             &Established {
                 snd: Send(SendInner {
                     wl1: active_iss + 1,
-                    rtt_estimator: Estimator::Measured { srtt: RTT, rtt_var: RTT / 2 },
+                    rtt_estimator: Estimator::Measured {
+                        srtt: RTT,
+                        rtt_var: RTT / 2,
+                        last_sampled: clock.now(),
+                    },
                     rtt_sampler: SamplingStrategy::Timestamp(TimestampSampler {
                         ts_state: TimestampValueState { offset: TIMESTAMP_OFFSET, initialized_at }
                     }),
@@ -5976,7 +5989,11 @@ mod test {
             Established {
                 snd: Send(SendInner {
                     wl1: ISS_2 + 1,
-                    rtt_estimator: Estimator::Measured { srtt: RTT, rtt_var: RTT / 2 },
+                    rtt_estimator: Estimator::Measured {
+                        srtt: RTT,
+                        rtt_var: RTT / 2,
+                        last_sampled: clock.now(),
+                    },
                     congestion_control: CongestionControl::cubic_with_mss(EffectiveMss::from_mss(
                         Mss::DEFAULT_IPV4,
                         MssSizeLimiters { timestamp_enabled: true },
@@ -6013,7 +6030,11 @@ mod test {
             Established {
                 snd: Send(SendInner {
                     wl1: ISS_1 + 1,
-                    rtt_estimator: Estimator::Measured { srtt: RTT, rtt_var: RTT / 2 },
+                    rtt_estimator: Estimator::Measured {
+                        srtt: RTT,
+                        rtt_var: RTT / 2,
+                        last_sampled: clock.now(),
+                    },
                     congestion_control: CongestionControl::cubic_with_mss(EffectiveMss::from_mss(
                         Mss::DEFAULT_IPV4,
                         MssSizeLimiters { timestamp_enabled: true },
@@ -8599,7 +8620,11 @@ mod test {
         // Set up the state machine to start with Established.
         let mut state: State<_, _, _, ()> = State::Established(Established {
             snd: Send(SendInner {
-                rtt_estimator: Estimator::Measured { srtt: rtt, rtt_var: Duration::ZERO },
+                rtt_estimator: Estimator::Measured {
+                    srtt: rtt,
+                    rtt_var: Duration::ZERO,
+                    last_sampled: FakeInstant::default(),
+                },
                 ..SendInner::default_for_test(send_buffer.clone())
             })
             .into(),
@@ -8713,6 +8738,7 @@ mod test {
                 rtt_estimator: Estimator::Measured {
                     srtt: Rto::DEFAULT.get(),
                     rtt_var: Duration::ZERO,
+                    last_sampled: FakeInstant::default(),
                 },
                 ..SendInner::default_for_test(RingBuffer::new(BUFFER_SIZE))
             }).into(),
@@ -8726,6 +8752,7 @@ mod test {
                 rtt_estimator: Estimator::Measured {
                     srtt: Rto::DEFAULT.get(),
                     rtt_var: Duration::ZERO,
+                    last_sampled: FakeInstant::default(),
                 },
                 ..SendInner::default_for_test(RingBuffer::new(BUFFER_SIZE))
             }).into(),

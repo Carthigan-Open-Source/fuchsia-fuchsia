@@ -2,19 +2,23 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use anyhow::Error;
+use anyhow::{Error, format_err};
 use bt_rfcomm::ServerChannel;
+use bt_rfcomm::profile::build_rfcomm_protocol;
 use fidl::endpoints::{ClientEnd, Proxy};
 use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::profile::{
     ChannelParameters, Psm, SecurityRequirements, ServiceDefinition, combine_channel_parameters,
     combine_security_requirements,
 };
-use fuchsia_bluetooth::types::PeerId;
+use fuchsia_bluetooth::types::{Channel, PeerId};
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::profile::{psms_from_service_definitions, server_channels_from_service_definitions};
+use crate::rfcomm::{
+    Error as RfcommError, InboundChannelFn, SecurityRequirements as RfcommSecurityRequirements,
+};
 
 /// Every group of registered services will be assigned a ServiceGroupHandle to track
 /// relevant information about the advertisement. There can be multiple `ServiceGroupHandle`s
@@ -186,6 +190,23 @@ impl ConnectionReceiverClient {
         }
     }
 
+    /// Returns a closure that is called to deliver inbound RFCOMM channels to this receiver.
+    pub fn inbound_channel_fn(&self) -> InboundChannelFn<Channel> {
+        let receiver = self.clone();
+        Box::new(move |peer_id, server_channel, channel| {
+            if receiver.is_closed() {
+                return Err(format_err!("connection receiver peer closed").into());
+            }
+            let protocol: Vec<bredr::ProtocolDescriptor> =
+                build_rfcomm_protocol(server_channel).iter().map(Into::into).collect();
+            let fidl_channel = bredr::Channel::try_from(channel)
+                .map_err(|e| format_err!("Failed to convert RFCOMM channel to FIDL: {e:?}"))?;
+            receiver
+                .connected(PeerId(peer_id.0), fidl_channel, protocol)
+                .map_err(|e| RfcommError::from(Error::from(e)))
+        })
+    }
+
     /// Returns the event stream for the underlying connection receiver proxy.
     ///
     /// Panics if called multiple times on the same proxy (or a clone of it).
@@ -286,10 +307,20 @@ impl ServiceGroup {
     }
 }
 
+impl From<&SecurityRequirements> for RfcommSecurityRequirements {
+    fn from(src: &SecurityRequirements) -> Self {
+        Self {
+            authentication_required: src.authentication_required.unwrap_or(false),
+            secure_connections_required: src.secure_connections_required.unwrap_or(false),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use assert_matches::assert_matches;
+    use bt_channel_test_support::{Transport, create_test_channels};
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth as fidl_bt;
     use fidl_fuchsia_bluetooth_bredr::{
@@ -300,6 +331,7 @@ pub(crate) mod tests {
     use fuchsia_bluetooth::types::Uuid;
     use futures::stream::StreamExt;
     use futures::task::Poll;
+    use test_case::test_case;
 
     /// Defines a Protocol requesting RFCOMM with the provided server `channel`.
     pub fn rfcomm_protocol_descriptor_list(
@@ -561,5 +593,87 @@ pub(crate) mod tests {
             }
             x => panic!("Expected ready but got: {:?}", x),
         };
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn test_inbound_channel_fn_v1(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (proxy, mut stream) = create_proxy_and_stream::<bredr::ConnectionReceiverMarker>();
+        let receiver = ConnectionReceiverClient::V1(proxy);
+        let deliver = receiver.inbound_channel_fn();
+
+        let id = bt_common::PeerId(42);
+        let sc = ServerChannel::try_from(5).unwrap();
+        let expected_protocol: Vec<bredr::ProtocolDescriptor> =
+            build_rfcomm_protocol(sc).iter().map(Into::into).collect();
+
+        let (local, _remote) = create_test_channels(transport);
+        assert_matches!(deliver(id, sc, local), Ok(()));
+
+        match exec.run_until_stalled(&mut stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiverRequest::Connected {
+                peer_id,
+                channel,
+                protocol,
+                ..
+            }))) => {
+                assert_eq!(peer_id, PeerId(id.0).into());
+                assert_eq!(protocol, expected_protocol);
+                match transport {
+                    Transport::Socket => assert!(channel.socket.is_some()),
+                    Transport::Fidl => assert!(channel.connection.is_some()),
+                }
+            }
+            x => panic!("Expected V1 Connected request, got: {x:?}"),
+        }
+
+        // Dropping the receiver stream causes subsequent deliveries to fail.
+        drop(stream);
+        let (local, _remote) = create_test_channels(transport);
+        assert_matches!(deliver(id, sc, local), Err(_));
+    }
+
+    #[test_case(Transport::Socket ; "socket")]
+    #[test_case(Transport::Fidl ; "fidl")]
+    #[fuchsia::test]
+    fn test_inbound_channel_fn_v2(transport: Transport) {
+        let mut exec = fasync::TestExecutor::new();
+
+        let (proxy, mut stream) = create_proxy_and_stream::<bredr::ConnectionReceiver2Marker>();
+        let receiver = ConnectionReceiverClient::V2(proxy);
+        let deliver = receiver.inbound_channel_fn();
+
+        let id = bt_common::PeerId(42);
+        let sc = ServerChannel::try_from(5).unwrap();
+        let expected_protocol: Vec<bredr::ProtocolDescriptor> =
+            build_rfcomm_protocol(sc).iter().map(Into::into).collect();
+
+        let (local, _remote) = create_test_channels(transport);
+        assert_matches!(deliver(id, sc, local), Ok(()));
+
+        match exec.run_until_stalled(&mut stream.next()) {
+            Poll::Ready(Some(Ok(bredr::ConnectionReceiver2Request::Connected {
+                payload,
+                responder,
+            }))) => {
+                responder.send().expect("can respond");
+                assert_eq!(payload.peer_id, Some(PeerId(id.0).into()));
+                assert_eq!(payload.protocol, Some(expected_protocol));
+                let channel = payload.channel.expect("channel present");
+                match transport {
+                    Transport::Socket => assert!(channel.socket.is_some()),
+                    Transport::Fidl => assert!(channel.connection.is_some()),
+                }
+            }
+            x => panic!("Expected V2 Connected request, got: {x:?}"),
+        }
+
+        // Dropping the receiver stream causes subsequent deliveries to fail.
+        drop(stream);
+        let (local, _remote) = create_test_channels(transport);
+        assert_matches!(deliver(id, sc, local), Err(_));
     }
 }

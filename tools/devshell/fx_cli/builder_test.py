@@ -22,6 +22,7 @@ from typing import Self, TextIO
 from unittest import mock
 
 import builder
+import metadata
 import test_utils
 from build.scripts import lock_utils
 
@@ -96,8 +97,8 @@ class BuilderTest(_BuilderTestBase):
 
         ctx = self._make_context()
         self.assertEqual(
-            ctx.fx_reentry_script,
-            self.fuchsia_dir / builder._FX_REENTRY_REL_PATH,
+            ctx.fx_build_script,
+            self.fuchsia_dir / builder._FX_BUILD_REL_PATH,
         )
         self.assertEqual(ctx.out_dir, self.fuchsia_dir / "out")
         self.assertEqual(
@@ -757,10 +758,10 @@ class BuilderTest(_BuilderTestBase):
             env={"PATH": os.environ.get("PATH", "")},
             stderr=non_tty_stderr,
         )
-        args_file = self.fuchsia_dir / "reentry_args.txt"
-        reentry_script = non_tty_ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text(
+        args_file = self.fuchsia_dir / "build_args.txt"
+        build_script = non_tty_ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
 printf '%s\\n' "$@" > "{args_file}"
@@ -783,7 +784,7 @@ echo "Simulated noisy build stdout"
 """,
             encoding="utf-8",
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
 
         install_dir = non_tty_ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
@@ -800,7 +801,6 @@ echo "Simulated noisy build stdout"
         self.assertSequenceEqual(
             recorded_args[:-1],
             (
-                "build",
                 "--no-checks",
                 "--no-status",
                 "--no-resultstore",
@@ -865,7 +865,7 @@ echo "Simulated noisy build stdout"
         self.assertTrue(tty_out.endswith("\r\x1b[K"))
         self.assertNotIn("Simulated noisy build stdout", tty_out)
 
-    def test_fx_reentry_env_contract_omits_auth_and_sanitizes_pythonhome(
+    def test_fx_build_env_contract_omits_auth_sanitizes_pythonhome_and_restores_path(
         self,
     ) -> None:
         build_dir = self.fuchsia_dir / "out/custom"
@@ -887,7 +887,7 @@ echo "Simulated noisy build stdout"
         install_dir = missing_ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
 
-        # 1. Missing scripts/fx-reentry prints ERROR to stderr and fails closed
+        # 1. Missing tools/devshell/build prints ERROR to stderr and fails closed
         with self.assertRaises(builder.HostToolBuildError) as missing_exc:
             builder._run_bazel_build_and_stage(
                 context=missing_ctx,
@@ -897,16 +897,20 @@ echo "Simulated noisy build stdout"
                 stamp_file=stamp_file,
             )
         self.assertIn("ERROR:", missing_stderr.getvalue())
-        self.assertIn("fx-reentry not found", missing_stderr.getvalue())
-        self.assertIn("fx-reentry not found", str(missing_exc.exception))
+        self.assertIn(
+            "tools/devshell/build not found", missing_stderr.getvalue()
+        )
+        self.assertIn(
+            "tools/devshell/build not found", str(missing_exc.exception)
+        )
 
         # Use pure bash builtins (rather than sys.executable) so the fake script
         # runs under Swarming compact Python tests even after PYTHONHOME and
-        # PYTHONPATH are stripped by _build_fx_reentry_env.
-        env_dump_file = self.fuchsia_dir / "reentry_env.nul"
-        reentry_script = missing_ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text(
+        # PYTHONPATH are stripped by _build_fx_build_env.
+        env_dump_file = self.fuchsia_dir / "build_env.nul"
+        build_script = missing_ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
 : > "{env_dump_file}"
@@ -926,18 +930,35 @@ done
 """,
             encoding="utf-8",
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
 
         # 2. Auth vars and FX_BUILD_LOGDIR are never synthesized; FX_ENTRY_CMD
         # defaults to cmd_name; _FX_BUILD_DIR, FX_BUILD_QUIET, FX_FORCE_BUILD*,
-        # and staged _fx_host_tools PYTHON* vars are sanitized; and
-        # _HOST_TOOL_BUILDING_ENV marks the active host tool build.
+        # and staged _fx_host_tools PYTHON* vars are sanitized;
+        # FX_INJECT_PREBUILT_PATHS=1 and PREBUILT_ALL_PATHS computed from
+        # tools/devshell/lib/platform.sh are restored onto PATH (with parent
+        # .runtime_dir/.bin stripped); and _HOST_TOOL_BUILDING_ENV marks the
+        # active host tool build.
+        platform_sh = (
+            self.fuchsia_dir / "tools" / "devshell" / "lib" / "platform.sh"
+        )
+        platform_sh.parent.mkdir(parents=True, exist_ok=True)
+        mock_pb_var = "PREBUILT_" "CUSTOM_DIR"
+        platform_sh.write_text(
+            f'readonly {mock_pb_var}="${{FUCHSIA_DIR}}/mock_tools/custom"\n'
+            f'PREBUILT_ALL_PATHS+="${{{mock_pb_var}}}/bin"\n',
+            encoding="utf-8",
+        )
+        expected_platform_bin = str(
+            self.fuchsia_dir / "mock_tools" / "custom" / "bin"
+        )
         staged_rt = (
             f"/some/{builder._STAGED_HOST_TOOLS_REL_DIR}/"
             f"foo{builder._RUNTIME_DIR_SUFFIX}"
         )
         clean_env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": f"{staged_rt}/.bin:{os.environ.get('PATH', '')}",
+            "FX_INJECT_PREBUILT_PATHS": "0",
             "_FX_BUILD_DIR": str(self.fuchsia_dir / "out/stale"),
             "FX_BUILD_QUIET": "1",
             "FX_FORCE_BUILD": "1",
@@ -971,6 +992,10 @@ done
         self.assertEqual(captured_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
         self.assertEqual(captured_env["FUCHSIA_BUILD_DIR"], str(build_dir))
         self.assertEqual(captured_env["FX_ENTRY_CMD"], "my-tool")
+        self.assertEqual(captured_env["FX_INJECT_PREBUILT_PATHS"], "1")
+        path_parts = captured_env["PATH"].split(":")
+        self.assertEqual(path_parts[0], expected_platform_bin)
+        self.assertNotIn(f"{staged_rt}/.bin", path_parts)
         self.assertEqual(captured_env["TUI_ENABLED"], "0")
         self.assertEqual(
             captured_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool"
@@ -991,17 +1016,17 @@ done
         captured_outer_env = _parse_nul_env_dump(env_dump_file)
         self.assertEqual(captured_outer_env["FX_ENTRY_CMD"], "outer-cmd")
 
-    def test_run_bazel_build_and_stage_non_executable_fx_reentry_prints_error(
+    def test_run_bazel_build_and_stage_non_executable_fx_build_prints_error(
         self,
     ) -> None:
         build_dir = self.fuchsia_dir / "out/default"
         build_dir.mkdir(parents=True, exist_ok=True)
         stderr_buf = io.StringIO()
         ctx = self._make_context(build_dir=build_dir, stderr=stderr_buf)
-        reentry_script = ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
-        reentry_script.chmod(0o644)
+        build_script = ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        build_script.chmod(0o644)
 
         install_dir = ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
@@ -1014,10 +1039,10 @@ done
                 stamp_file=stamp_file,
             )
         self.assertIn("ERROR:", stderr_buf.getvalue())
-        self.assertIn(str(reentry_script), stderr_buf.getvalue())
+        self.assertIn(str(build_script), stderr_buf.getvalue())
         self.assertEqual(stderr_buf.getvalue().strip(), str(exc.exception))
 
-    def test_build_fx_reentry_env_preserves_non_staged_python_vars(
+    def test_build_fx_build_env_preserves_non_staged_python_vars(
         self,
     ) -> None:
         build_dir = self.fuchsia_dir / "out/custom"
@@ -1036,7 +1061,7 @@ done
                 "FX_ENTRY_CMD": "outer-cmd",
             },
         )
-        build_env = builder._build_fx_reentry_env(ctx, "my-tool")
+        build_env = builder._build_fx_build_env(ctx, "my-tool")
         self.assertEqual(build_env["PYTHONHOME"], "/usr/local/python3")
         self.assertEqual(build_env["PYTHONPATH"], "/custom/site-packages")
         self.assertEqual(build_env["PYTHONSAFEPATH"], "1")
@@ -1044,6 +1069,12 @@ done
         self.assertEqual(build_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
         self.assertEqual(build_env["FUCHSIA_BUILD_DIR"], str(build_dir))
         self.assertEqual(build_env["FX_ENTRY_CMD"], "outer-cmd")
+        self.assertEqual(build_env["FX_INJECT_PREBUILT_PATHS"], "1")
+        expected_prebuilts = metadata.compute_prebuilt_all_paths(
+            self.fuchsia_dir
+        )
+        self.assertTrue(expected_prebuilts)
+        self.assertEqual(build_env["PATH"], f"{expected_prebuilts}:/usr/bin")
         self.assertEqual(build_env["TUI_ENABLED"], "0")
         self.assertEqual(build_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool")
         self.assertNotIn("_FX_BUILD_DIR", build_env)
@@ -1051,20 +1082,32 @@ done
         self.assertNotIn("FX_FORCE_BUILD", build_env)
         self.assertNotIn("FX_FORCE_BUILD_HOST_TOOL", build_env)
 
-    def test_build_fx_reentry_env_strips_staged_python_vars_from_pythonpath(
+    def test_build_fx_build_env_strips_staged_python_vars_from_pythonpath(
         self,
     ) -> None:
         build_dir = self.fuchsia_dir / "out/custom"
+        platform_sh = (
+            self.fuchsia_dir / "tools" / "devshell" / "lib" / "platform.sh"
+        )
+        platform_sh.parent.mkdir(parents=True, exist_ok=True)
+        mock_pb_var = "PREBUILT_" "PY_DIR"
+        platform_sh.write_text(
+            f'readonly {mock_pb_var}="${{FUCHSIA_DIR}}/mock_tools/py"\n'
+            f'PREBUILT_ALL_PATHS+="${{{mock_pb_var}}}/bin"\n',
+            encoding="utf-8",
+        )
+        expected_py_bin = str(self.fuchsia_dir / "mock_tools" / "py" / "bin")
         ctx = self._make_context(
             build_dir=build_dir,
             env={
-                "PATH": "/usr/bin",
+                "PATH": "/tmp/tool.runtime_dir/.bin:/usr/bin",
+                "FX_INJECT_PREBUILT_PATHS": "0",
                 "PYTHONPATH": f"/some/{builder._STAGED_HOST_TOOLS_REL_DIR}/foo{builder._RUNTIME_DIR_SUFFIX}/lib.zip",
                 "PYTHONSAFEPATH": "1",
                 "PYTHONPYCACHEPREFIX": "/some/pycache",
             },
         )
-        build_env = builder._build_fx_reentry_env(ctx, "my-tool")
+        build_env = builder._build_fx_build_env(ctx, "my-tool")
         self.assertNotIn("PYTHONHOME", build_env)
         self.assertNotIn("PYTHONPATH", build_env)
         self.assertNotIn("PYTHONSAFEPATH", build_env)
@@ -1072,8 +1115,22 @@ done
         self.assertEqual(build_env["FUCHSIA_DIR"], str(self.fuchsia_dir))
         self.assertEqual(build_env["FUCHSIA_BUILD_DIR"], str(build_dir))
         self.assertEqual(build_env["FX_ENTRY_CMD"], "my-tool")
+        self.assertEqual(build_env["FX_INJECT_PREBUILT_PATHS"], "1")
+        self.assertEqual(build_env["PATH"], f"{expected_py_bin}:/usr/bin")
         self.assertEqual(build_env["TUI_ENABLED"], "0")
         self.assertEqual(build_env[builder._HOST_TOOL_BUILDING_ENV], "my-tool")
+
+        # Explicit _FX_SAVED_PREBUILT_ALL_PATHS override still takes precedence.
+        ctx_saved = self._make_context(
+            build_dir=build_dir,
+            env={
+                "PATH": "/tmp/tool.runtime_dir/.bin:/usr/bin",
+                "FX_INJECT_PREBUILT_PATHS": "0",
+                "_FX_SAVED_PREBUILT_ALL_PATHS": "/saved/py/bin",
+            },
+        )
+        build_env_saved = builder._build_fx_build_env(ctx_saved, "my-tool")
+        self.assertEqual(build_env_saved["PATH"], "/saved/py/bin:/usr/bin")
 
     @mock.patch.object(builder, "subprocess", autospec=True, spec_set=True)
     def test_run_bazel_build_and_stage_closes_stdout_after_terminate_and_wait(
@@ -1082,10 +1139,10 @@ done
         build_dir = self.fuchsia_dir / "out/default"
         build_dir.mkdir(parents=True, exist_ok=True)
         ctx = self._make_context(build_dir=build_dir)
-        reentry_script = ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
-        reentry_script.chmod(0o755)
+        build_script = ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        build_script.chmod(0o755)
 
         events: list[str] = []
 
@@ -1317,7 +1374,7 @@ done
                 broken_stage, fuchsia_dir=self.fuchsia_dir
             )
 
-    def test_fx_reentry_build_bep_selection_and_staging_transitions(
+    def test_fx_build_bep_selection_and_staging_transitions(
         self,
     ) -> None:
         # Test under an ancestor directory named 'bin' to verify BEP /bazel-out/.../bin/ parsing
@@ -1350,10 +1407,10 @@ done
             build_dir=build_dir,
             env={"PATH": os.environ.get("PATH", "")},
         )
-        reentry_script = ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        build_meta_file = sub_root / "fx_reentry_meta.txt"
-        reentry_script.write_text(
+        build_script = ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_meta_file = sub_root / "fx_build_meta.txt"
+        build_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
 printf 'FUCHSIA_DIR=%s\\nFUCHSIA_BUILD_DIR=%s\\n' "${{FUCHSIA_DIR}}" "${{FUCHSIA_BUILD_DIR}}" > "{build_meta_file}"
@@ -1368,7 +1425,7 @@ done
 """,
             encoding="utf-8",
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
 
         install_dir = ctx.install_dir()
         install_dir.mkdir(parents=True, exist_ok=True)
@@ -1390,7 +1447,7 @@ done
             stamp_file=stamp_file,
         )
 
-        # 1. fx-reentry build was invoked directly (even without gen/build/bazel/bazel) with build_dir env
+        # 1. tools/devshell/build was invoked directly (even without gen/build/bazel/bazel) with build_dir env
         self.assertSequenceEqual(
             build_meta_file.read_text(encoding="utf-8").splitlines(),
             (
@@ -1529,9 +1586,9 @@ done
             env={"PATH": os.environ.get("PATH", "")},
         )
         encoded_uri_path = str(built_bin).replace(" ", "%20")
-        reentry_script = ctx.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text(
+        build_script = ctx.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text(
             f"""#!/bin/bash
 set -euo pipefail
 for arg in "$@"; do
@@ -1545,7 +1602,7 @@ done
 """,
             encoding="utf-8",
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
 
         install_dir = ctx.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
@@ -1847,10 +1904,10 @@ class AncestorBuildLockTest(_BuilderTestBase):
     def test_direct_bazel_build_fails_before_popen(
         self, mock_subprocess: mock.MagicMock
     ) -> None:
-        reentry_script = self.context.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        reentry_script.write_text("#!/bin/bash\n", encoding="utf-8")
-        reentry_script.chmod(0o755)
+        build_script = self.context.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script.write_text("#!/bin/bash\n", encoding="utf-8")
+        build_script.chmod(0o755)
 
         stamp_file = self.install_dir / ".stamps/tool-a.stamp"
         with self.assertRaises(builder.HostToolBuildError) as exc:
@@ -1911,8 +1968,8 @@ class BuilderHelpersTest(_BuilderTestBase):
 
     def test_env_helpers_require_explicit_env_mapping(self) -> None:
         for fn in (
-            builder._fx_registry_log_enabled,
-            builder._emit_registry_action,
+            builder.fx_registry_log_enabled,
+            builder.emit_registry_action,
             builder._find_active_build_pid,
         ):
             self.assertIs(
@@ -1922,21 +1979,28 @@ class BuilderHelpersTest(_BuilderTestBase):
             )
 
         self.assertTrue(
-            builder._fx_registry_log_enabled(
-                {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
-            )
+            builder.fx_registry_log_enabled({"FX_OUTPUT_REGISTRY_ACTIONS": "1"})
         )
         self.assertFalse(
-            builder._fx_registry_log_enabled(
-                {"FX_OUTPUT_REGISTRY_ACTIONS": "0"}
-            )
+            builder.fx_registry_log_enabled({"FX_OUTPUT_REGISTRY_ACTIONS": "0"})
         )
 
         stderr_buf = io.StringIO()
-        builder._emit_registry_action(
+        builder.emit_registry_action(
             "hello", stderr_buf, {"FX_OUTPUT_REGISTRY_ACTIONS": "1"}
         )
         self.assertIn("[fx-registry] hello", stderr_buf.getvalue())
+
+        self.assertEqual(
+            builder.relative_path(
+                self.fuchsia_dir / "tools/devshell/foo", self.fuchsia_dir
+            ),
+            "//tools/devshell/foo",
+        )
+        outside = self.fuchsia_dir.parent / "outside_tool"
+        self.assertEqual(
+            builder.relative_path(outside, self.fuchsia_dir), str(outside)
+        )
 
         self.assertEqual(
             builder._find_active_build_pid(
@@ -2352,11 +2416,11 @@ class BuilderHelpersTest(_BuilderTestBase):
             env={"PATH": os.environ.get("PATH", "")},
             stderr=stderr_bep,
         )
-        reentry_script = ctx_bep.fx_reentry_script
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
-        # Fake fx-reentry that succeeds without writing any matching BEP file entry.
-        reentry_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-        reentry_script.chmod(0o755)
+        build_script = ctx_bep.fx_build_script
+        build_script.parent.mkdir(parents=True, exist_ok=True)
+        # Fake tools/devshell/build that succeeds without writing any matching BEP file entry.
+        build_script.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        build_script.chmod(0o755)
 
         install_dir = ctx_bep.install_dir()
         stamp_file = install_dir / ".stamps/my-tool.stamp"
@@ -2386,7 +2450,7 @@ class BuilderHelpersTest(_BuilderTestBase):
         rt_dir = bin_dir / f"my-tool{builder._RUNTIME_DIR_SUFFIX}"
         rt_dir.mkdir(parents=True, exist_ok=True)
         (rt_dir / "dangling").symlink_to(self.fuchsia_dir / "does_not_exist")
-        reentry_script.write_text(
+        build_script.write_text(
             """#!/bin/bash
 set -euo pipefail
 for arg in "$@"; do
@@ -2423,15 +2487,15 @@ done
     def test_invoke_bazel_build_nonzero_exit_reporting(self) -> None:
         build_dir = self.fuchsia_dir / "out/default"
         build_dir.mkdir(parents=True, exist_ok=True)
-        reentry_script = self.fuchsia_dir / builder._FX_REENTRY_REL_PATH
-        reentry_script.parent.mkdir(parents=True, exist_ok=True)
+        build_script = self.fuchsia_dir / builder._FX_BUILD_REL_PATH
+        build_script.parent.mkdir(parents=True, exist_ok=True)
 
         # 1. Empty/whitespace build log leaves reported=False so the caller
         # emits the fallback exit-code diagnostic.
-        reentry_script.write_text(
+        build_script.write_text(
             "#!/bin/bash\nprintf '   \\n'\nexit 1\n", encoding="utf-8"
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
         stderr_empty = io.StringIO()
         ctx_empty = self._make_context(
             build_dir=build_dir,
@@ -2458,11 +2522,11 @@ done
 
         # 2. Non-empty build log is streamed to stderr and marks reported=True
         # so report_build_error does not append a duplicate error line.
-        reentry_script.write_text(
+        build_script.write_text(
             "#!/bin/bash\necho 'BUILD_FAILED_DETAIL' >&2\nexit 2\n",
             encoding="utf-8",
         )
-        reentry_script.chmod(0o755)
+        build_script.chmod(0o755)
         stderr_logged = io.StringIO()
         ctx_logged = self._make_context(
             build_dir=build_dir,
@@ -2616,6 +2680,8 @@ done
         # `.fx-root` nor `.jiri_manifest` (nor `__init__.py`) is present.
         staged_modules = (
             ("tools/devshell/fx_cli/builder.py", builder),
+            ("tools/devshell/fx_cli/locator.py", builder.locator),
+            ("tools/devshell/fx_cli/metadata.py", builder.metadata),
             ("tools/devshell/fx_cli/registry.py", builder.registry),
             ("build/scripts/lock_utils.py", lock_utils),
             ("build/profile/procfs.py", lock_utils.procfs),

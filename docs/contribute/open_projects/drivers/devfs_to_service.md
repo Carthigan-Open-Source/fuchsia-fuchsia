@@ -367,9 +367,12 @@ protocol in the service definition.
   ```
 
   To stop advertising to devfs, you will want to delete all the `DevfsAddArgs`.
-  You can also delete your `driver_devfs::Connector` class as well as the
-  `Serve` function it called. Keep the `fidl::ServerBindingGroup` for your
-  protocol though.
+  Also remove the corresponding `capabilities: [ { devfs_class: "<class_name>" } ]`
+  entry from the driver's `.dml` manifest (or remove `<class_name>` from
+  `program.devfs_class_names` in raw `.cml` for out-of-tree drivers). You can
+  also delete your `driver_devfs::Connector` class as well as the `Serve`
+  function it called. Keep the `fidl::ServerBindingGroup` for your protocol
+  though.
 
   ```diff
   - zx::result connector = devfs_connector_.Bind(async_dispatcher_);
@@ -406,12 +409,25 @@ change needed.
 
 ## Cleanup {:#cleanup .numbered}
 
-Once all drivers and clients are migrated to services, you can delete the class
-name entry in
-[src/devices/bin/driver_manager/devfs/class_names.h][class-names]{:.external}.
-This will stop devfs from advertising the `/dev/class/<class_name>` directory,
-as well as the service it represents. You can also remove the service
-capability from `src/devices/bin/driver_manager/devfs/meta/devfs-driver.cml`
+Once all drivers and clients are migrated to services, remove the class name in
+two steps:
+
+1. Remove all `capabilities[].devfs_class` entries referencing `<class_name>`
+   from driver `.dml` manifests (including external or vendor repositories) and
+   remove `<class_name>` from `program.devfs_class_names` in raw `.cml`
+   manifests first, so `dmlc` compilation does not fail during cross-repo soft
+   transitions.
+2. Delete the class name entry together across
+   [src/devices/bin/driver_manager/devfs/class_names.h][class-names]{:.external},
+   `src/devices/bin/driver_manager_rust/devfs/src/class_names.rs`,
+   `src/devices/tools/dmlc/src/devfs.rs`, and
+   `src/devices/tools/dmlc/dml.schema.json` (as well as `kTransitionAllowlist`
+   and `TRANSITION_ALLOWLIST` in the C++ and Rust `class_names` files while
+   still present).
+
+This stops devfs from advertising the `/dev/class/<class_name>` directory, as
+well as the service it represents. You can also remove the service capability
+from `src/devices/bin/driver_manager/devfs/meta/devfs-driver.cml`.
 
 Note: When deleting the class entry, you must be sure to run all tryjobs and tests
 by running `lcs presubmit`, Adding `MegaCQ` and adding the `Run-All-Tests: true`
@@ -580,7 +596,7 @@ Reach out for questions or for status updates:
 [connect-components]: /docs/development/components/connect.md
 [troubleshoot-routes]: /docs/development/components/connect.md#troubleshooting
 <!-- Code links -->
-[class-names]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bin/driver_manager/devfs/class_names.h;l=48
+[class-names]: https://cs.opensource.google/fuchsia/fuchsia/+/main:src/devices/bin/driver_manager/devfs/class_names.h;l=56
 [servicememberwatcher]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/lib/component/incoming/cpp/service_member_watcher.h
 <!-- Gerrit links -->
 [overnet-usb-cl]: https://fuchsia-review.git.corp.google.com/c/fuchsia/+/1200181

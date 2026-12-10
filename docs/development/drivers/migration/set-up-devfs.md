@@ -125,6 +125,15 @@ if (owned_child.is_error()) {
 
 (Source: [`retriever-driver.cc`][retriever-driver-cc])
 
+Note: The example above registers a topological-only node. If a driver also sets
+`DevfsAddArgs.class_name` to appear under `/dev/class/<class_name>`, the driver
+manifest must declare that class name (`capabilities[].devfs_class` in
+[`.dml`][dml-devfs-class], or `program.devfs_class_names` in raw
+[`.cml`][driver-runner-devfs-class] for out-of-tree drivers), or `Node.AddChild`
+fails with `NodeError.UNSUPPORTED_ARGS`. When omitted entirely, the driver
+manager currently falls back to a temporary transition allowlist for unmigrated
+drivers.
+
 <!-- Reference links -->
 
 [devfs]: /docs/concepts/drivers/driver_communication.md
@@ -134,3 +143,5 @@ if (owned_child.is_error()) {
 [retriever-protocol]: https://cs.opensource.google/fuchsia/fuchsia/+/main:examples/drivers/metadata/fuchsia.examples.metadata/fuchsia.examples.metadata.fidl
 [dispatcher]: /docs/concepts/drivers/driver-dispatcher-and-threads.md
 [topology-fidl]: https://cs.opensource.google/fuchsia/fuchsia/+/main:sdk/fidl/fuchsia.driver.framework/topology.fidl
+[dml-devfs-class]: /docs/development/drivers/dml_reference.md#devfs-class-capabilities
+[driver-runner-devfs-class]: /docs/concepts/components/v2/driver_runner.md#devfs-class-names

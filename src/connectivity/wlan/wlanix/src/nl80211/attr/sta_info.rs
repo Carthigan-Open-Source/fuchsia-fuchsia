@@ -44,6 +44,7 @@ pub enum Nl80211StaInfoAttr {
     RxPackets(u32),
     Signal(i8),
     TxBitrate(Vec<Nl80211RateInfoAttr>),
+    RxBitrate(Vec<Nl80211RateInfoAttr>),
 }
 
 impl Nla for Nl80211StaInfoAttr {
@@ -54,7 +55,7 @@ impl Nla for Nl80211StaInfoAttr {
             TxFailed(val) => size_of_val(val),
             RxPackets(val) => size_of_val(val),
             Signal(val) => size_of_val(val),
-            TxBitrate(attrs) => attrs.as_slice().buffer_len(),
+            TxBitrate(attrs) | RxBitrate(attrs) => attrs.as_slice().buffer_len(),
         }
     }
 
@@ -66,6 +67,7 @@ impl Nla for Nl80211StaInfoAttr {
             RxPackets(_) => NL80211_STA_INFO_RX_PACKETS,
             Signal(_) => NL80211_STA_INFO_SIGNAL,
             TxBitrate(_) => NL80211_STA_INFO_TX_BITRATE,
+            RxBitrate(_) => NL80211_STA_INFO_RX_BITRATE,
         }
     }
 
@@ -77,7 +79,7 @@ impl Nla for Nl80211StaInfoAttr {
             TxFailed(val) => NativeEndian::write_u32(buffer, *val),
             RxPackets(val) => NativeEndian::write_u32(buffer, *val),
             Signal(val) => buffer[0] = *val as u8,
-            TxBitrate(attrs) => attrs.as_slice().emit(buffer),
+            TxBitrate(attrs) | RxBitrate(attrs) => attrs.as_slice().emit(buffer),
         }
     }
 }

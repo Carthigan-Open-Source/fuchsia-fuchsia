@@ -306,7 +306,7 @@ impl WorkThread {
     }
 
     // Start advertising as an LE peripheral, accept the first connection, and return the PeerId of
-    // its initiator. If `connectable` is false, then advertise and return None.
+    // its initiator. If `connection_options` is `None`, then advertise and return None.
     pub async fn advertise_peripheral(
         &self,
         parameters: AdvertisingParameters,

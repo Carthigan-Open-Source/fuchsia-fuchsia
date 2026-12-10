@@ -543,7 +543,6 @@ pub mod test_utils {
         pub fullmac_ifc_client_end: Option<ClientEnd<fidl_fullmac::WlanFullmacImplIfcMarker>>,
     }
 
-    unsafe impl Send for FakeFullmacDevice {}
     pub struct FakeFullmacDevice {
         pub usme_bootstrap_client_end:
             Option<fidl::endpoints::ClientEnd<fidl_sme::UsmeBootstrapMarker>>,
@@ -712,7 +711,6 @@ pub mod test_utils {
             })
         }
 
-        // Cannot mark fn unsafe because it has to match fn signature in FullDeviceInterface
         fn start_scan(
             &self,
             req: fidl_fullmac::WlanFullmacImplStartScanRequest,

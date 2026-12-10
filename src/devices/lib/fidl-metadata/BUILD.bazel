@@ -30,7 +30,6 @@ fx_cc_library(
         "//sdk/fidl/fuchsia.hardware.i2c.businfo:fuchsia.hardware.i2c.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.spi.businfo:fuchsia.hardware.spi.businfo_cpp",
         "//sdk/fidl/fuchsia.hardware.tee:fuchsia.hardware.tee_cpp",
-        "//zircon/system/ulib/zx",
     ],
     visibility = [
         "//src/devices/adc/drivers/adc:__pkg__",
@@ -41,6 +40,9 @@ fx_cc_library(
     ],
     deps = [
         "//sdk/fidl/fuchsia.hardware.registers:fuchsia.hardware.registers_cpp",
+        "//sdk/lib/stdcompat",
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )

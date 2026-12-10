@@ -9,7 +9,10 @@ package(default_applicable_licenses = ["//:license"])
 
 # Allow same-package tests to include private sources such as
 # format_register.cc in GN.
+# Allow dependents to #include transitive public_deps headers without direct deps.
+# TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
 # @bazel2gn:raw_attribute:friend = [ ":*" ]
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library(
     name = "console",
     srcs = [
@@ -342,12 +345,10 @@ fx_cc_library(
     ],
     implementation_deps = [
         ":console",
-        ":test_support",
         "//sdk/lib/syslog/cpp",
         "//src/developer/debug/ipc",
         "//src/developer/debug/shared",
         "//src/developer/debug/zxdb/client",
-        "//src/developer/debug/zxdb/client:test_support",
         "//src/developer/debug/zxdb/common",
         "//src/developer/debug/zxdb/common:test_support",
         "//src/developer/debug/zxdb/expr",
@@ -366,5 +367,9 @@ fx_cc_library(
     # keep unguarded in BUILD.gn.
     # @bazel2gn:skip
     target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":test_support",
+        "//src/developer/debug/zxdb/client:test_support",
+    ],
     alwayslink = True,
 )

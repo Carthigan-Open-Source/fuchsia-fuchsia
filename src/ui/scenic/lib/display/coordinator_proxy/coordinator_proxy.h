@@ -102,7 +102,7 @@ class CoordinatorProxy {
   // Two-way FIDL call is sent immediately, and the result is awaited synchronously.
   //
   // Errors are either FIDL transport errors (most commonly ZX_ERR_PEER_CLOSED), or the error status
-  // returned by the FIDL method.  The latter are currently not specified by the Coordinator API.
+  // returned by the FIDL method, as documented in `coordinator.fidl`.
   zx::result<> ImportImage(Extent2 image_dimensions, uint32_t image_tiling_type,
                            WireBufferCollectionId buffer_collection_id, uint32_t buffer_index,
                            ImageId image_id);
@@ -112,9 +112,10 @@ class CoordinatorProxy {
   // Records `image_id` when the request is sent and removes it automatically before invoking
   // `on_complete` if the import fails. `SetLayerImage()` must not be called with `image_id` until
   // `on_complete` has reported `ZX_OK`. Callers must not call `ReleaseImage()` while the
-  // async import is pending or after it fails, and must call `ReleaseImage()` only after
-  // `on_complete` reports `ZX_OK` (as `coordinator.fidl` requires a released ID to have been
-  // imported).
+  // async import is outstanding or after it fails, and must call `ReleaseImage()` only after
+  // `on_complete` reports `ZX_OK`. `coordinator.fidl` allows releasing an image whose import is
+  // outstanding, but this proxy's own bookkeeping does not: it checks that a failed import's
+  // `image_id` is still recorded, and that `ReleaseImage()` finds `image_id` recorded.
   //
   // `on_complete` runs on `coordinator_`'s bound dispatcher (or synchronously on the calling thread
   // if that dispatcher has already shut down) and receives `zx::ok()`, `ZX_ERR_PEER_CLOSED` on peer

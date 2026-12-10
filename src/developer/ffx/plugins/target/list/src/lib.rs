@@ -11,8 +11,9 @@ use ffx_writer::{ToolIO as _, VerifiedMachineWriter};
 use fho::{FfxError, FfxMain, FfxTool};
 use fuchsia_async::TimeoutExt as _;
 use target_formatter::{JsonTarget, JsonTargetFormatter, TargetFormatter};
-use target_holders::target_interface;
 use thiserror::Error;
+
+const DEFAULT_DISCOVERY_TIMEOUT_MS: u64 = 2000;
 
 #[derive(FfxError, thiserror::Error, Debug)]
 pub enum ShowTargetsError {
@@ -56,10 +57,6 @@ pub enum ListError {
     GetDefaultTargetSpecifier(#[source] anyhow::Error),
 
     #[user]
-    #[error("Failed to resolve target address: {0}")]
-    TargetResolution(#[from] ffx_target::TargetResolutionError),
-
-    #[user]
     #[error("Failed to list targets: {0}")]
     ListTargets(#[from] ffx_target::FfxTargetCrateError),
 
@@ -82,7 +79,6 @@ pub struct ListTool {
     #[command]
     cmd: ListCommand,
     context: EnvironmentContext,
-    fho_env: fho::FhoEnvironment,
 }
 
 fho::embedded_plugin!(ListTool, ListError);
@@ -97,12 +93,8 @@ impl FfxMain for ListTool {
 }
 
 impl ListTool {
-    pub fn new(
-        cmd: ListCommand,
-        context: EnvironmentContext,
-        fho_env: fho::FhoEnvironment,
-    ) -> Self {
-        Self { cmd, context, fho_env }
+    pub fn new(cmd: ListCommand, context: EnvironmentContext) -> Self {
+        Self { cmd, context }
     }
 
     async fn main_impl(self, mut writer: <Self as FfxMain>::Writer) -> Result<(), ListError> {
@@ -131,6 +123,14 @@ impl ListTool {
         &self,
         query: TargetInfoQuery,
     ) -> Result<Vec<TargetInfo>, ListError> {
+        self.list_targets_direct_with_resolution(query, None).await
+    }
+
+    async fn list_targets_direct_with_resolution(
+        &self,
+        query: TargetInfoQuery,
+        resolution_override: Option<ffx_target::Resolution>,
+    ) -> Result<Vec<TargetInfo>, ListError> {
         let is_addresses_format = matches!(
             self.cmd.format,
             ffx_list_args::Format::Addresses | ffx_list_args::Format::AddressesWithLexicalScope
@@ -154,16 +154,29 @@ impl ListTool {
                     // then there's not much to be done. Unfortunately we can't
                     // know if a device is undiscoverable or not, so we can't give the
                     // user useful guidance in that situation.)
-                    let mut context = self.context.clone();
-                    context.override_target_specifier(&self.cmd.nodename);
-                    let target_env = target_interface(&self.fho_env);
-                    let connector = target_env.init(&context);
-                    let resolution = connector.resolution().await?;
+                    // Probe `addr` directly via `IdentifyHost` without running discovery,
+                    // mutating `FhoEnvironment`, or enforcing `agent.target_ownership` on this
+                    // read-only query.
                     let discovery_timeout = std::time::Duration::from_millis(
-                        context.get(ffx_config::keys::DISCOVERY_TIMEOUT_MS).unwrap_or(2000),
+                        self.context
+                            .get(ffx_config::keys::DISCOVERY_TIMEOUT_MS)
+                            .unwrap_or(DEFAULT_DISCOVERY_TIMEOUT_MS),
                     );
-                    let target_info = resolution
-                        .get_target_info(addr.clone(), &context)
+                    let probe_fut = async {
+                        match resolution_override {
+                            Some(resolution) => {
+                                resolution.get_target_info(addr.clone(), &self.context).await
+                            }
+                            None => {
+                                ffx_target::Resolution::probe_target_addr(
+                                    addr.clone(),
+                                    &self.context,
+                                )
+                                .await
+                            }
+                        }
+                    };
+                    let target_info = probe_fut
                         .on_timeout(discovery_timeout, || {
                             Err(anyhow::anyhow!("Connection timed out"))
                         })
@@ -283,10 +296,8 @@ mod test {
     use super::*;
     use addr::TargetAddr;
     use anyhow::Result;
-    use ffx_command::FfxCommandLine;
     use ffx_config::environment::ExecutableKind;
     use ffx_list_args::AddressTypes;
-    use ffx_target::TargetConnector;
     use ffx_target::info::{RemoteControlState, TargetState};
     use ffx_writer::TestBuffers;
 
@@ -328,33 +339,22 @@ mod test {
         Ok(())
     }
 
-    async fn build_list_tool(
-        cmd: ListCommand,
-        env: &ffx_config::TestEnv,
-        fho_env: fho::FhoEnvironment,
-    ) -> ListTool {
-        ListTool { cmd, fho_env, context: env.context.clone() }
+    fn build_list_tool(cmd: ListCommand, env: &ffx_config::TestEnv) -> ListTool {
+        ListTool { cmd, context: env.context.clone() }
     }
 
     #[fuchsia::test]
     async fn test_list_direct_uses_resolution() {
         let env = ffx_config::test_init().unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
-
         let resolution =
             ffx_target::Resolution::mock(|| Err(anyhow::anyhow!("MockConnectionError")));
-        let connector = TargetConnector::from_resolution_for_test(resolution);
-
-        let target_env = target_interface(&fho_env);
-        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand::default();
-        let tool = build_list_tool(list_cmd, &env, fho_env).await;
+        let tool = build_list_tool(list_cmd, &env);
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
 
-        let res = tool.list_targets_direct(query).await.unwrap();
+        let res = tool.list_targets_direct_with_resolution(query, Some(resolution)).await.unwrap();
 
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
@@ -367,22 +367,15 @@ mod test {
             .user_config(ffx_config::keys::DISCOVERY_TIMEOUT_MS, 100)
             .build()
             .unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
 
-        let connector =
-            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock_async(|| {
-                std::future::pending()
-            }));
-        let target_env = target_interface(&fho_env);
-        target_env.set_connector_for_test(connector);
+        let resolution = ffx_target::Resolution::mock_async(std::future::pending);
 
         let list_cmd = ListCommand::default();
-        let tool = build_list_tool(list_cmd, &env, fho_env).await;
+        let tool = build_list_tool(list_cmd, &env);
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
 
-        let res = tool.list_targets_direct(query).await.unwrap();
+        let res = tool.list_targets_direct_with_resolution(query, Some(resolution)).await.unwrap();
 
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
@@ -392,22 +385,16 @@ mod test {
     #[fuchsia::test]
     async fn test_list_direct_short_circuits_when_not_probing() {
         let env = ffx_config::test_init().unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
-
-        let connector =
-            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
-                panic!("Resolution should not be called when no_probe is true");
-            }));
-        let target_env = target_interface(&fho_env);
-        target_env.set_connector_for_test(connector);
+        let resolution = ffx_target::Resolution::mock(|| {
+            panic!("Resolution should not be called when no_probe is true");
+        });
 
         let list_cmd = ListCommand { no_probe: true, ..Default::default() };
-        let tool = build_list_tool(list_cmd, &env, fho_env).await;
+        let tool = build_list_tool(list_cmd, &env);
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
 
-        let res = tool.list_targets_direct(query).await.unwrap();
+        let res = tool.list_targets_direct_with_resolution(query, Some(resolution)).await.unwrap();
 
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
@@ -417,23 +404,17 @@ mod test {
     #[fuchsia::test]
     async fn test_list_direct_short_circuits_for_addresses_format() {
         let env = ffx_config::test_init().unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&env.context, &ffx_cmd_line);
-
-        let connector =
-            TargetConnector::from_resolution_for_test(ffx_target::Resolution::mock(|| {
-                panic!("Resolution should not be called when format is Addresses");
-            }));
-        let target_env = target_interface(&fho_env);
-        target_env.set_connector_for_test(connector);
+        let resolution = ffx_target::Resolution::mock(|| {
+            panic!("Resolution should not be called when format is Addresses");
+        });
 
         let list_cmd =
             ListCommand { format: ffx_list_args::Format::Addresses, ..Default::default() };
-        let tool = build_list_tool(list_cmd, &env, fho_env).await;
+        let tool = build_list_tool(list_cmd, &env);
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
 
-        let res = tool.list_targets_direct(query).await.unwrap();
+        let res = tool.list_targets_direct_with_resolution(query, Some(resolution)).await.unwrap();
 
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
@@ -465,11 +446,9 @@ mod test {
     async fn test_list_direct_strict_missing_ssh_priv() {
         let context =
             EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&context, &ffx_cmd_line);
 
         let list_cmd = ListCommand::default();
-        let tool = ListTool { cmd: list_cmd, fho_env, context };
+        let tool = ListTool { cmd: list_cmd, context };
 
         let query = TargetInfoQuery::First;
         let res = tool.list_targets_direct(query).await;
@@ -484,11 +463,9 @@ mod test {
     async fn test_list_direct_strict_missing_ssh_priv_addr_query() {
         let context =
             EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&context, &ffx_cmd_line);
 
         let list_cmd = ListCommand::default();
-        let tool = ListTool { cmd: list_cmd, fho_env, context };
+        let tool = ListTool { cmd: list_cmd, context };
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
         let res = tool.list_targets_direct(query).await;
@@ -505,21 +482,15 @@ mod test {
             ffx_config::runtime::populate_runtime(&["ssh.priv=/path/to/key".to_string()], None)
                 .unwrap();
         let context = EnvironmentContext::strict(ExecutableKind::Test, runtime_args).unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&context, &ffx_cmd_line);
 
         let resolution =
             ffx_target::Resolution::mock(|| Err(anyhow::anyhow!("MockConnectionError")));
-        let connector = TargetConnector::from_resolution_for_test(resolution);
-
-        let target_env = target_interface(&fho_env);
-        target_env.set_connector_for_test(connector);
 
         let list_cmd = ListCommand::default();
-        let tool = ListTool { cmd: list_cmd, fho_env, context };
+        let tool = ListTool { cmd: list_cmd, context };
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
-        let res = tool.list_targets_direct(query).await.unwrap();
+        let res = tool.list_targets_direct_with_resolution(query, Some(resolution)).await.unwrap();
 
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
@@ -530,11 +501,9 @@ mod test {
     async fn test_list_direct_strict_no_probe_missing_ssh_priv() {
         let context =
             EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&context, &ffx_cmd_line);
 
         let list_cmd = ListCommand { no_probe: true, ..Default::default() };
-        let tool = ListTool { cmd: list_cmd, fho_env, context };
+        let tool = ListTool { cmd: list_cmd, context };
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
         let res = tool.list_targets_direct(query).await.unwrap();
@@ -548,12 +517,10 @@ mod test {
     async fn test_list_direct_strict_format_addresses_missing_ssh_priv() {
         let context =
             EnvironmentContext::strict(ExecutableKind::Test, ffx_config::ConfigMap::new()).unwrap();
-        let ffx_cmd_line = FfxCommandLine::default();
-        let fho_env = fho::FhoEnvironment::new(&context, &ffx_cmd_line);
 
         let list_cmd =
             ListCommand { format: ffx_list_args::Format::Addresses, ..Default::default() };
-        let tool = ListTool { cmd: list_cmd, fho_env, context };
+        let tool = ListTool { cmd: list_cmd, context };
 
         let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
         let res = tool.list_targets_direct(query).await.unwrap();
@@ -561,5 +528,40 @@ mod test {
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].addresses, vec!["127.0.0.1:8022".parse::<TargetAddr>().unwrap()]);
         assert_eq!(res[0].rcs_state, RemoteControlState::Unknown);
+    }
+
+    #[fuchsia::test]
+    async fn test_list_direct_addr_probe_allowed_under_agent_ownership() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const SSH_PATH_CONFIG_KEY: &str = "ssh.path";
+        let mut builder = ffx_config::test_env();
+        let fake_key = builder.isolate_root().join("fake_ssh_key");
+        std::fs::write(&fake_key, "fake").unwrap();
+        let marker = builder.isolate_root().join("ssh_invoked");
+        let fake_ssh = builder.isolate_root().join("fake_ssh.sh");
+        std::fs::write(&fake_ssh, format!("#!/bin/sh\n: > '{}'\nexit 1\n", marker.display()))
+            .unwrap();
+        std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = builder
+            .runtime_config(ffx_config::keys::AGENT_TARGET_OWNERSHIP, true)
+            .runtime_config(ffx_config::keys::SSH_PRIVATE_KEY, fake_key.to_str().unwrap())
+            .runtime_config(SSH_PATH_CONFIG_KEY, fake_ssh.to_str().unwrap())
+            .env_var("ANTIGRAVITY_AGENT", "1")
+            .env_var("ANTIGRAVITY_CONVERSATION_ID", "session-a")
+            .build()
+            .unwrap();
+        let cmd =
+            ListCommand { nodename: Some("127.0.0.1:8022".to_string()), ..Default::default() };
+        let tool = build_list_tool(cmd, &env);
+
+        let query = TargetInfoQuery::Addr("127.0.0.1:8022".parse().unwrap());
+        let res = tool
+            .list_targets_direct(query)
+            .await
+            .expect("read-only address probe should not be blocked by agent target ownership");
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].rcs_state, RemoteControlState::Down);
+        assert!(marker.exists(), "expected direct SSH probe to be spawned");
     }
 }

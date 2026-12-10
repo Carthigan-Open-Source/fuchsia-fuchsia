@@ -102,11 +102,20 @@ class TestBindManagerBridge final : public driver_manager::BindManagerBridge,
     return zx::ok("");
   }
 
+  // BindManagerBridge implementation:
+  fidl::VectorView<fuchsia_driver_framework::wire::CompositeParent> MatchParentSpecs(
+      fidl::AnyArena& arena,
+      cpp20::span<const fuchsia_driver_framework::NodeProperty2> properties) const override {
+    return composite_manager_.MatchParentSpecs(arena, properties);
+  }
+
   // CompositeManagerBridge implementation:
   void BindNodesForCompositeNodeSpec() override { bind_manager_->TryBindAllAvailable(); }
 
-  void AddSpecToDriverIndex(fuchsia_driver_framework::wire::CompositeNodeSpec spec,
-                            driver_manager::AddToIndexCallback callback) override;
+  void MatchCompositeNodeSpec(std::string name,
+                              cpp20::span<const fuchsia_driver_framework::ParentSpec2> parents,
+                              std::optional<std::string> driver_url_suffix,
+                              driver_manager::MatchCompositeSpecCallback callback) override;
 
   void RequestMatchFromDriverIndex(
       fuchsia_driver_index::wire::MatchDriverArgs args,
@@ -208,8 +217,6 @@ class BindManagerTestBase : public DriverManagerTestBase {
 
   // Invoke DriverIndex reply for a match request for |node|.
   void DriverIndexReplyWithDriver(std::string node);
-  void DriverIndexReplyWithComposite(std::string node,
-                                     std::vector<std::pair<std::string, size_t>> specs);
   void DriverIndexReplyWithNoMatch(std::string node);
 
   void VerifyNoOngoingBind();
@@ -237,12 +244,12 @@ class BindManagerTestBase : public DriverManagerTestBase {
   }
   std::unordered_map<std::string, uint32_t> instance_ids() const { return instance_ids_; }
 
- private:
-  std::shared_ptr<driver_manager::Node> CreateNode(const std::string name, bool enable_multibind);
-
   // Gets the instance ID for |node_name| from |instance_ids_|. Adds a new entry with a
   // unique instance ID if it's missing.
   uint32_t GetOrAddInstanceId(std::string node_name);
+
+ private:
+  std::shared_ptr<driver_manager::Node> CreateNode(const std::string name, bool enable_multibind);
 
   std::unique_ptr<TestDriverIndex> driver_index_;
   std::unique_ptr<TestBindManagerBridge> bridge_;

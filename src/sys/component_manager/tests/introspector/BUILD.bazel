@@ -270,5 +270,4 @@ fx_package(
 fx_test(
     name = "introspector-integration-test",
     package = ":introspector-integration-test-package",
-    visibility = ["//src/sys/component_manager:__pkg__"],
 )

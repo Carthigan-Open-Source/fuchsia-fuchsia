@@ -33,13 +33,10 @@ environment of the driver component.
 
 ### Colocation {:#colocation}
 
-If the `colocate` field is set to the string `true`, the driver will be put in
-the same [driver host][driver-host] as its parent driver if possible. However
-this is advisory. The [driver manager][driver-manager] may still put the driver
-in a separate driver host, for instance, if the parent device has `MUST_ISOLATE`
-set. In DFv1, a driver is always colocated if the parent device is a composite –
-isolation may still be enforced by setting `MUST_ISOLATE` on the primary
-fragment of the composite.
+If the `colocate` field is set to the string `true`, the [driver manager][driver-manager]
+places the driver in the same [driver host][driver-host] as its parent driver.
+Colocation requires that the parent node has a driver host and that host-level
+options (such as `use_dynamic_linker`) match the parent driver host.
 
 ```json5 {:.devsite-disable-click-to-copy}
 {
@@ -79,8 +76,7 @@ The options in this field correspond to the flags defined in this
 
 -   `allow_sync_calls`: This option indicates that the dispatcher may not
     share Zircon threads with other drivers. This setting allows the driver
-    to make synchronous Banjo or FIDL calls on the dispatcher without
-    deadlocking.
+    to make synchronous FIDL calls on the dispatcher without deadlocking.
 
 ### Default dispatcher scheduler role
 
@@ -269,6 +265,47 @@ method is called on it.
 
 If this field is not set, the validations are disabled by default.
 
+### Devfs class names (legacy) {:#devfs-class-names}
+
+Note: `devfs` is deprecated. New drivers should expose FIDL
+[service capabilities][driver-communication] instead of publishing entries under
+`/dev/class`.
+
+The `devfs_class_names` field restricts which `/dev/class/<name>` directories a
+legacy driver component is allowed to publish child nodes into when writing a
+raw `.cml` manifest (for example, in out-of-tree drivers):
+
+```json5 {:.devsite-disable-click-to-copy}
+{
+    program: {
+        runner: "driver",
+        binary: "driver/example.so",
+        bind: "meta/bind/example.bindbc",
+        {{ '<strong>' }}devfs_class_names: [ "adc" ]{{ '</strong>' }}
+    }
+}
+```
+
+The [driver manager][driver-manager] enforces the following rules:
+
+-   `devfs_class_names` must be an array of strings. Any other value type fails
+    driver start with `ZX_ERR_INVALID_ARGS`.
+-   When `Node.AddChild` sets `devfs_args.class_name`, the driver manager finds
+    the owning driver component by walking primary parents while in the
+    `OwnedByParent` state. If the class name is not allowed, or if no owning
+    driver component is found, `Node.AddChild` fails with
+    `NodeError.UNSUPPORTED_ARGS`.
+-   Setting `devfs_class_names` (including an explicit empty array `[]`)
+    means just that list will be used, not the transitional allowlist. Supplying
+    `[]` denies all `/dev/class/<name>` entries while still allowing
+    topological-only `devfs_args` (with `class_name` omitted).
+-   When `devfs_class_names` is omitted, the driver manager currently falls back
+    to the transition allowlist for unmigrated drivers.
+-   Drivers authored in `.dml` must declare
+    `capabilities: [ { devfs_class: ... } ]` instead of writing
+    `program.devfs_class_names` directly. See
+    [Devfs class capabilities][dml-devfs-class].
+
 
 ## Further reading
 
@@ -284,3 +321,5 @@ For more detailed explanation of how drivers are bound, see
 [dispatcher-flags]: /sdk/lib/driver/runtime/include/lib/fdf/types.h
 [fhcp-schema]: /build/drivers/FHCP.json
 [driver-binding]: /docs/concepts/drivers/driver_binding.md
+[driver-communication]: /docs/concepts/drivers/driver_communication.md
+[dml-devfs-class]: /docs/development/drivers/dml_reference.md#devfs-class-capabilities

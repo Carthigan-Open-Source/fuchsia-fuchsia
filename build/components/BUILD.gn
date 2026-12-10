@@ -54,10 +54,3 @@ group("deprecated_structured_config_values_allowlist") {
     "//src/sys/component_manager/tests/structured_config/split_values_and_manifests:*",
   ]
 }
-
-# Deprecated: Use CML defaults or static config capability components instead of
-# fuchsia_structured_config_values2 (https://fxbug.dev/575932542). Do not add
-# new entries to this allowlist.
-group("deprecated_structured_config_values2_allowlist") {
-  visibility = [ "//src/sys/component_manager/tests/structured_config/capabilities/config_capability_values:*" ]
-}

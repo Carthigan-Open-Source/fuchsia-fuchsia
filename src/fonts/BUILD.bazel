@@ -138,6 +138,13 @@ fx_component(
     deps = [":font_provider_packaged_bin"],
 )
 
+fx_package(
+    name = "pkg",
+    package_name = "fonts",
+    components = [":font_provider_cm"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
 fx_packaged_binary(
     name = "font_provider_bin_test_packaged_bin",
     testonly = True,

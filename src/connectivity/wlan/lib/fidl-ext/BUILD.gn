@@ -77,8 +77,4 @@ fuchsia_unittest_package("wlan-fidl-ext-tests") {
   package_name = "wlan-fidl-ext-tests-gn"
   component_name = "wlan-fidl-ext-tests"
   deps = [ ":wlan-fidl-ext_test" ]
-  visibility = [
-    ":*",
-    "//src/connectivity/wlan:*",
-  ]
 }

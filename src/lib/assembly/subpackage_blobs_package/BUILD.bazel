@@ -30,7 +30,6 @@ rustc_library(
 host_rustc_test(
     name = "subpackage_blobs_package_test",
     crate = ":subpackage_blobs_package",
-    visibility = ["//src/lib/assembly:__pkg__"],
     deps = [
         "//src/sys/pkg/lib/far/rust:fuchsia-archive",
         "//third_party/rust_crates/vendor:pretty_assertions",

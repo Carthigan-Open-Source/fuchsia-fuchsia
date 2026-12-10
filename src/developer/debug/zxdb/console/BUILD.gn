@@ -259,6 +259,7 @@ static_library("console") {
     "//third_party/googletest:gtest_prod",
   ]
   friend = [ ":*" ]
+  check_includes_strict = false
 }
 
 source_set("test_support") {
@@ -344,12 +345,10 @@ source_set("tests") {
   ]
   deps = [
     ":console",
-    ":test_support",
     "//sdk/lib/syslog/cpp",
     "//src/developer/debug/ipc",
     "//src/developer/debug/shared",
     "//src/developer/debug/zxdb/client",
-    "//src/developer/debug/zxdb/client:test_support",
     "//src/developer/debug/zxdb/common",
     "//src/developer/debug/zxdb/common:test_support",
     "//src/developer/debug/zxdb/expr",
@@ -363,5 +362,9 @@ source_set("tests") {
     "//src/lib/llvm/host:LLVMBinaryFormat",
     "//third_party/googletest:gtest",
     "//zircon/system/public",
+  ]
+  public_deps = [
+    ":test_support",
+    "//src/developer/debug/zxdb/client:test_support",
   ]
 }

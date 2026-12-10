@@ -3,11 +3,11 @@
 // found in the LICENSE file.
 
 use async_utils::PollExt;
+use core::task::Poll;
 use fuchsia_async as fasync;
+use futures::Future;
 use futures::future::Either;
 use futures::stream::{Stream, StreamExt};
-use futures::task::Poll;
-use futures::Future;
 use std::pin::pin;
 
 ///! Utilities for tests

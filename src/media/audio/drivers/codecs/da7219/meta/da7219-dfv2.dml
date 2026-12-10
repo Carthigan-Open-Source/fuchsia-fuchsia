@@ -8,6 +8,7 @@
     },
     capabilities: [
         { service: "fuchsia.hardware.audio.CodecService" },
+        { devfs_class: "codec" },
     ],
     use: [
         // The bind rules must stay identical to da7219-dfv1.dml: both drivers

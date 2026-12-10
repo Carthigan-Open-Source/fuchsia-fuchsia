@@ -11,6 +11,9 @@ fx_cc_library(
     testonly = True,
     srcs = ["fake_pipe.cc"],
     hdrs = ["fake_pipe.h"],
+    implementation_deps = [
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+    ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//src/devices/lib/goldfish/pipe_io:__pkg__"],
     deps = [

@@ -32,7 +32,6 @@ host_rustc_test(
     crate = ":auth",
     # Avoid colliding with other `auth_test` binaries in the GN output directory.
     crate_name = "auth_lib_test",
-    visibility = ["//src/developer/ffx:__pkg__"],
     deps = [
         "//src/lib/fuchsia",
     ],

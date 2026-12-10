@@ -73,7 +73,7 @@ impl Device for RangedDevice {
         &'life0 self,
         offset: u64,
         buffer: MutableBufferRef<'life1>,
-        _read_opts: ReadOptions,
+        read_opts: ReadOptions,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -81,9 +81,7 @@ impl Device for RangedDevice {
         Self: 'async_trait,
     {
         match self.adjust_offset(offset, buffer.len()) {
-            Ok(adjusted_offset) => {
-                self.source.read_with_opts(adjusted_offset, buffer, ReadOptions::default())
-            }
+            Ok(adjusted_offset) => self.source.read_with_opts(adjusted_offset, buffer, read_opts),
             Err(error) => Box::pin(ready(Err(error))),
         }
     }
@@ -147,14 +145,143 @@ impl Device for RangedDevice {
     fn reopen(&self, read_only: bool) {
         self.source.reopen(read_only)
     }
+
+    #[cfg(target_os = "fuchsia")]
+    fn register_key<'life0, 'async_trait>(
+        &'life0 self,
+        key_token: zx::EventPair,
+    ) -> Pin<Box<dyn Future<Output = Result<u8, zx::Status>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.source.register_key(key_token)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::RangedDevice;
-    use crate::Device;
+    use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef};
     use crate::fake_device::FakeDevice;
+    use crate::{Device, InlineCryptoOptions, ReadOptions, WriteFlags, WriteOptions};
+    use anyhow::Error;
+    use async_trait::async_trait;
+    use fuchsia_sync::Mutex;
+    use std::ops::Range;
     use std::sync::Arc;
+
+    #[derive(Debug, PartialEq)]
+    enum Op {
+        Read(u64, ReadOptions),
+        Write(u64, WriteOptions),
+    }
+
+    /// Wraps a FakeDevice and records the offset and options of every read and write.
+    struct RecordingDevice {
+        inner: FakeDevice,
+        ops: Mutex<Vec<Op>>,
+    }
+
+    #[async_trait]
+    impl Device for RecordingDevice {
+        fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        async fn read_with_opts(
+            &self,
+            offset: u64,
+            buffer: MutableBufferRef<'_>,
+            read_opts: ReadOptions,
+        ) -> Result<(), Error> {
+            self.ops.lock().push(Op::Read(offset, read_opts));
+            self.inner.read_with_opts(offset, buffer, read_opts).await
+        }
+        async fn write_with_opts(
+            &self,
+            offset: u64,
+            buffer: BufferRef<'_>,
+            write_opts: WriteOptions,
+        ) -> Result<(), Error> {
+            self.ops.lock().push(Op::Write(offset, write_opts));
+            self.inner.write_with_opts(offset, buffer, write_opts).await
+        }
+        async fn trim(&self, range: Range<u64>) -> Result<(), Error> {
+            self.inner.trim(range).await
+        }
+        async fn close(&self) -> Result<(), Error> {
+            self.inner.close().await
+        }
+        async fn flush(&self) -> Result<(), Error> {
+            self.inner.flush().await
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn supports_trim(&self) -> bool {
+            false
+        }
+        #[cfg(target_os = "fuchsia")]
+        async fn register_key(&self, _key_token: zx::EventPair) -> Result<u8, zx::Status> {
+            Ok(7)
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_ranged_device_forwards_options() {
+        const BLOCK_SIZE: usize = 512;
+        let device = Arc::new(RecordingDevice {
+            inner: FakeDevice::new(8, BLOCK_SIZE as u32),
+            ops: Mutex::new(Vec::new()),
+        });
+        let sub_device =
+            RangedDevice::new(device.clone(), 2 * BLOCK_SIZE as u64..6 * BLOCK_SIZE as u64)
+                .expect("failed to create new RangedDevice");
+
+        let write_opts = WriteOptions {
+            inline_crypto: InlineCryptoOptions::enabled(3, 0x1234_5678_0000_0042),
+            flags: WriteFlags::FORCE_ACCESS,
+        };
+        let read_opts = ReadOptions { inline_crypto: InlineCryptoOptions::enabled(4, 0x99) };
+        let mut buffer = sub_device.allocate_buffer(BLOCK_SIZE).await;
+        sub_device
+            .write_with_opts(BLOCK_SIZE as u64, buffer.as_ref(), write_opts)
+            .await
+            .expect("write failed");
+        sub_device
+            .read_with_opts(BLOCK_SIZE as u64, buffer.as_mut(), read_opts)
+            .await
+            .expect("read failed");
+
+        // Offsets are translated into the source device; options (including the DUN) are passed
+        // through unchanged.
+        assert_eq!(
+            *device.ops.lock(),
+            vec![
+                Op::Write(3 * BLOCK_SIZE as u64, write_opts),
+                Op::Read(3 * BLOCK_SIZE as u64, read_opts)
+            ]
+        );
+    }
+
+    #[cfg(target_os = "fuchsia")]
+    #[fuchsia::test]
+    async fn test_ranged_device_forwards_register_key() {
+        let device = Arc::new(RecordingDevice {
+            inner: FakeDevice::new(8, 512),
+            ops: Mutex::new(Vec::new()),
+        });
+        let sub_device =
+            RangedDevice::new(device, 0..512).expect("failed to create new RangedDevice");
+        let (token, _peer) = zx::EventPair::create();
+        assert_eq!(sub_device.register_key(token).await, Ok(7));
+    }
 
     #[fuchsia::test]
     async fn test_ranged_device_reads() {

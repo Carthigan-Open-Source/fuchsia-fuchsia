@@ -126,9 +126,5 @@ if (is_host) {
              "//src/lib/fuchsia",
              "//third_party/rust_crates:pretty_assertions",
            ]
-    visibility = [
-      ":*",
-      "//src/developer/ffx:*",
-    ]
   }
 }

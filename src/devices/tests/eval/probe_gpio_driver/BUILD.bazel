@@ -23,6 +23,8 @@ driver_bind_bytecode(
     deps = ["//src/devices/bind/fuchsia"],
 )
 
+# Internal header is in srcs.
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "driver",
     srcs = [

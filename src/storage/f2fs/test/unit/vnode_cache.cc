@@ -7,20 +7,24 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
 namespace f2fs {
 namespace {
 
-class VnodeCacheTest : public SingleFileTest {
- public:
+class VnodeCacheTest : public F2fsTest {
+ protected:
   VnodeCacheTest()
-      : SingleFileTest(S_IFDIR, TestOptions{.mount_options = {{MountOption::kInlineDentry, 0}}}) {}
+      : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)),
+        dir_(env_.CreateDir(root(), "dir")) {}
+
+  Dir &dir() { return *dir_; }
 
   uint32_t GetCachedVnodeCount() {
     uint32_t cached_vnode_count = 0;
-    fs_->GetVCache().ForAllVnodes([&cached_vnode_count](fbl::RefPtr<VnodeF2fs> &vnode) {
+    fs().GetVCache().ForAllVnodes([&cached_vnode_count](fbl::RefPtr<VnodeF2fs> &vnode) {
       ++cached_vnode_count;
       return ZX_OK;
     });
@@ -29,7 +33,7 @@ class VnodeCacheTest : public SingleFileTest {
 
   uint32_t GetDirtyVnodeCount() {
     uint32_t dirty_vnode_count = 0;
-    fs_->GetVCache().ForDirtyVnodesIf(
+    fs().GetVCache().ForDirtyVnodesIf(
         [&dirty_vnode_count](fbl::RefPtr<VnodeF2fs> &vnode) {
           ++dirty_vnode_count;
           return ZX_OK;
@@ -37,10 +41,12 @@ class VnodeCacheTest : public SingleFileTest {
         nullptr);
     return dirty_vnode_count;
   }
+
+  OpenVnode<Dir> dir_;
 };
 
 TEST_F(VnodeCacheTest, Basic) {
-  Dir *test_dir_ptr = &vnode<Dir>();
+  Dir *test_dir_ptr = &dir();
 
   std::unordered_set<std::string> child_set = {"a", "b", "c", "d", "e"};
   std::vector<ino_t> child_ino_set(0);
@@ -67,10 +73,10 @@ TEST_F(VnodeCacheTest, Basic) {
   ASSERT_EQ(test_dir_ptr->GetSize(), kBlockSize);
 
   // flush dirty vnodes.
-  fs_->SyncFs();
+  fs().SyncFs();
 
   // check if dirty vnodes are removed from dirty_list_
-  ASSERT_TRUE(fs_->GetVCache().IsDirtyListEmpty());
+  ASSERT_TRUE(fs().GetVCache().IsDirtyListEmpty());
   for (auto iter : child_set) {
     fbl::RefPtr<fs::Vnode> vn;
     FileTester::Lookup(test_dir_ptr, iter, &vn);
@@ -89,7 +95,7 @@ TEST_F(VnodeCacheTest, Basic) {
   deleted_child_set.push_back("d");
 
   // free nids for b and d.
-  fs_->SyncFs();
+  fs().SyncFs();
 
   // check if nodemgr and vnode cache remove b and d.
   int i = 0;
@@ -101,9 +107,9 @@ TEST_F(VnodeCacheTest, Basic) {
       ASSERT_FALSE(vn);
       ino_t ino = child_ino_set.at(i);
       fbl::RefPtr<VnodeF2fs> vn2;
-      ASSERT_EQ(fs_->GetVCache().Lookup(ino, &vn2), ZX_ERR_NOT_FOUND);
+      ASSERT_EQ(fs().GetVCache().Lookup(ino, &vn2), ZX_ERR_NOT_FOUND);
       NodeInfo ni;
-      fs_->GetNodeManager().GetNodeInfo(ino, ni);
+      fs().GetNodeManager().GetNodeInfo(ino, ni);
       ASSERT_FALSE(ni.blk_addr);
     } else {
       ASSERT_TRUE(vn);
@@ -114,9 +120,9 @@ TEST_F(VnodeCacheTest, Basic) {
       vn->Close();
       ino_t ino = child_ino_set.at(i);
       fbl::RefPtr<VnodeF2fs> vn2;
-      ASSERT_EQ(fs_->GetVCache().Lookup(ino, &vn2), ZX_OK);
+      ASSERT_EQ(fs().GetVCache().Lookup(ino, &vn2), ZX_OK);
       NodeInfo ni;
-      fs_->GetNodeManager().GetNodeInfo(ino, ni);
+      fs().GetNodeManager().GetNodeInfo(ino, ni);
       ASSERT_TRUE(ni.blk_addr);
     }
     ++i;
@@ -128,52 +134,52 @@ TEST_F(VnodeCacheTest, VnodeCacheExceptionCase) {
   // Check Create() exception
   ASSERT_EQ(GetDirtyVnodeCount(), 2U);
   ASSERT_EQ(GetCachedVnodeCount(), 2U);
-  ASSERT_EQ(fs_->GetVnode(fs_->GetSuperblockInfo().GetNodeIno()).status_value(), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetVnode(fs().GetSuperblockInfo().GetNodeIno()).status_value(), ZX_ERR_NOT_FOUND);
 
   // Check Add() exception
-  auto &test_vnode = vnode<Dir>();
+  auto &test_vnode = dir();
   ASSERT_EQ(GetDirtyVnodeCount(), 2U);
   ASSERT_EQ(GetCachedVnodeCount(), 2U);
-  ASSERT_EQ(fs_->GetVCache().Add(&test_vnode), ZX_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(fs().GetVCache().Add(&test_vnode), ZX_ERR_ALREADY_EXISTS);
   ASSERT_EQ(GetDirtyVnodeCount(), 2U);
   ASSERT_EQ(GetCachedVnodeCount(), 2U);
 
   // Check AddDirty() exception
-  ASSERT_EQ(fs_->GetVCache().AddDirty(test_vnode), ZX_ERR_ALREADY_EXISTS);
+  ASSERT_EQ(fs().GetVCache().AddDirty(test_vnode), ZX_ERR_ALREADY_EXISTS);
   ASSERT_EQ(GetDirtyVnodeCount(), 2U);
   ASSERT_EQ(GetCachedVnodeCount(), 2U);
 
   // Check ForAllVnodes() callback function
   ASSERT_EQ(
-      fs_->GetVCache().ForAllVnodes([](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_STOP; }),
+      fs().GetVCache().ForAllVnodes([](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_STOP; }),
       ZX_OK);
 
-  ASSERT_EQ(fs_->GetVCache().ForAllVnodes(
+  ASSERT_EQ(fs().GetVCache().ForAllVnodes(
                 [](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_INVALID_ARGS; }),
             ZX_ERR_INVALID_ARGS);
 
   ASSERT_EQ(
-      fs_->GetVCache().ForDirtyVnodesIf([](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_STOP; },
+      fs().GetVCache().ForDirtyVnodesIf([](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_STOP; },
                                         [](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_OK; }),
       ZX_OK);
 
-  ASSERT_EQ(fs_->GetVCache().ForDirtyVnodesIf(
+  ASSERT_EQ(fs().GetVCache().ForDirtyVnodesIf(
                 [](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_ERR_INVALID_ARGS; },
                 [](fbl::RefPtr<VnodeF2fs> &vnode) { return ZX_OK; }),
             ZX_ERR_INVALID_ARGS);
 
   // Check Reset()
-  fs_->Sync();
+  fs().Sync();
   ASSERT_EQ(GetDirtyVnodeCount(), 0U);
   ASSERT_EQ(GetCachedVnodeCount(), 2U);
 
-  fs_->GetVCache().Reset();
+  fs().GetVCache().Reset();
   ASSERT_EQ(GetDirtyVnodeCount(), 0U);
   ASSERT_EQ(GetCachedVnodeCount(), 0U);
 }
 
 TEST_F(VnodeCacheTest, VnodeActivation) {
-  Dir *test_dir_ptr = &vnode<Dir>();
+  Dir *test_dir_ptr = &dir();
 
   std::string child_name = "file";
   FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
@@ -190,7 +196,7 @@ TEST_F(VnodeCacheTest, VnodeActivation) {
   // "file" is active as VnodeCache::dirty_list_ keeps its ref.
   ASSERT_TRUE(raw_pointer->IsActive());
 
-  fs_->SyncFs();
+  fs().SyncFs();
   // "file" is inactive after checkpoint writes its vnode to disk.
   ASSERT_FALSE(raw_pointer->IsActive());
 
@@ -198,13 +204,13 @@ TEST_F(VnodeCacheTest, VnodeActivation) {
   std::thread thread1 = std::thread([&]() {
     int iter = 10000;
     while (--iter) {
-      ASSERT_TRUE(fs_->GetVnode(raw_pointer->Ino()).is_ok());
+      ASSERT_TRUE(fs().GetVnode(raw_pointer->Ino()).is_ok());
     }
   });
   std::thread thread2 = std::thread([&]() {
     int iter = 10000;
     while (--iter) {
-      ASSERT_TRUE(fs_->GetVnode(raw_pointer->Ino()).is_ok());
+      ASSERT_TRUE(fs().GetVnode(raw_pointer->Ino()).is_ok());
     }
   });
 
@@ -215,7 +221,7 @@ TEST_F(VnodeCacheTest, VnodeActivation) {
 }
 
 TEST_F(VnodeCacheTest, PageUseAfterFree) {
-  Dir *test_dir_ptr = &vnode<Dir>();
+  Dir *test_dir_ptr = &dir();
 
   std::string child_name = "uaf_dir";
   FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
@@ -229,7 +235,7 @@ TEST_F(VnodeCacheTest, PageUseAfterFree) {
   fbl::RefPtr<Page> page = locked_page.release();
 
   // Flush dirty vnodes so that test_f2fs_vnode is clean and removed from dirty_list_.
-  fs_->SyncFs();
+  fs().SyncFs();
 
   auto raw_pointer = test_f2fs_vnode.get();
   const ino_t target_ino = raw_pointer->Ino();
@@ -242,12 +248,12 @@ TEST_F(VnodeCacheTest, PageUseAfterFree) {
 
   {
     fs::SharedLock lock(f2fs::GetGlobalLock());
-    fs_->GetVCache().Shrink();
+    fs().GetVCache().Shrink();
   }
 
   // The vnode must still be present in the cache.
   fbl::RefPtr<VnodeF2fs> lookup_vnode;
-  ASSERT_EQ(fs_->GetVCache().Lookup(target_ino, &lookup_vnode), ZX_OK);
+  ASSERT_EQ(fs().GetVCache().Lookup(target_ino, &lookup_vnode), ZX_OK);
   ASSERT_EQ(lookup_vnode.get(), raw_pointer);
   lookup_vnode.reset();
 
@@ -260,7 +266,7 @@ TEST_F(VnodeCacheTest, PageUseAfterFree) {
   page.reset();
 
   // Checkpoint to flush dirty directory pages and clear dirty_list_.
-  fs_->SyncFs();
+  fs().SyncFs();
 
   // Now the vnode should be inactive since no pages or handles reference it.
   ASSERT_FALSE(raw_pointer->IsActive());
@@ -268,13 +274,13 @@ TEST_F(VnodeCacheTest, PageUseAfterFree) {
   // Shrink should now safely evict the inactive vnode.
   {
     fs::SharedLock lock(f2fs::GetGlobalLock());
-    fs_->GetVCache().Shrink();
+    fs().GetVCache().Shrink();
   }
-  ASSERT_EQ(fs_->GetVCache().Lookup(target_ino, &lookup_vnode), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetVCache().Lookup(target_ino, &lookup_vnode), ZX_ERR_NOT_FOUND);
 }
 
 TEST_F(VnodeCacheTest, PageDowngradeDeadlockAvoidance) {
-  Dir *test_dir_ptr = &vnode<Dir>();
+  Dir *test_dir_ptr = &dir();
 
   std::string child_name = "deadlock_dir";
   FileTester::CreateChild(test_dir_ptr, S_IFDIR, child_name);
@@ -288,7 +294,7 @@ TEST_F(VnodeCacheTest, PageDowngradeDeadlockAvoidance) {
   fbl::RefPtr<Page> page = locked_page.release();
 
   // Flush dirty vnodes so that test_f2fs_vnode is clean and removed from dirty_list_.
-  fs_->SyncFs();
+  fs().SyncFs();
 
   auto raw_pointer = test_f2fs_vnode.get();
   const ino_t target_ino = raw_pointer->Ino();
@@ -303,9 +309,9 @@ TEST_F(VnodeCacheTest, PageDowngradeDeadlockAvoidance) {
   // EvictCleanPages() requires exclusive tree_lock_.
   // Verify that Downgrade() drops tree_lock_ before the vnode reference is destroyed,
   // avoiding a re-entrant deadlock.
-  fs_->SetMemoryPressure(MemoryPressure::kHigh);
+  fs().SetMemoryPressure(MemoryPressure::kHigh);
   page.reset();
-  fs_->SetMemoryPressure(MemoryPressure::kUnknown);
+  fs().SetMemoryPressure(MemoryPressure::kUnknown);
 
   // Now the vnode should be inactive and its clean page evicted.
   ASSERT_FALSE(raw_pointer->IsActive());
@@ -313,10 +319,10 @@ TEST_F(VnodeCacheTest, PageDowngradeDeadlockAvoidance) {
   // Shrink should safely evict the inactive vnode.
   {
     fs::SharedLock lock(f2fs::GetGlobalLock());
-    fs_->GetVCache().Shrink();
+    fs().GetVCache().Shrink();
   }
   fbl::RefPtr<VnodeF2fs> lookup_vnode;
-  ASSERT_EQ(fs_->GetVCache().Lookup(target_ino, &lookup_vnode), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(fs().GetVCache().Lookup(target_ino, &lookup_vnode), ZX_ERR_NOT_FOUND);
 }
 
 }  // namespace

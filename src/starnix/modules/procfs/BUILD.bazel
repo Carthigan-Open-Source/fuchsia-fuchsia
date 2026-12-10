@@ -86,13 +86,16 @@ rustc_library(
     ],
 )
 
-# TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
-# @bazel2gn:raw_attribute:exclude_toolchain_tags = [ "asan", "hwasan" ]
 # @bazel2gn:raw_attribute:output_name = "starnix_modules_procfs_lib_test"
 rustc_test(
     name = "procfs_test",
     crate = ":procfs",
     edition = "2024",
+    # TODO(https://fxbug.dev/42059075): Re-enable starnix in these environments.
+    exclude_toolchain_tags = [
+        "asan",
+        "hwasan",
+    ],
     lint_config = "//src/starnix/config:starnix_clippy_lints_test",
     deps = [
         "//src/lib/fuchsia",

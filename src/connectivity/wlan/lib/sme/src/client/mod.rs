@@ -429,14 +429,14 @@ impl ConnectFailure {
                 code: fidl_ieee80211::StatusCode::ChallengeFailure,
             }) => true,
 
-            // For WPA3, the AP will not respond to SAE authentication frames
-            // if it detects an invalid credential, so we expect the connection
-            // attempt to time out.
+            // For WPA3, an AP may drop SAE authentication frames for invalid
+            // credentials, causing multiple failed attempts to report
+            // RejectedSequenceTimeout. ResponseTimeout is excluded because it
+            // only indicates a single-frame timeout, which can be transient RF
+            // loss rather than a bad password.
             ConnectFailure::AssociationFailure(AssociationFailure {
                 bss_protection: BssProtection::Wpa3Personal | BssProtection::Wpa2Wpa3Personal,
-                code:
-                    fidl_ieee80211::StatusCode::RejectedSequenceTimeout
-                    | fidl_ieee80211::StatusCode::ResponseTimeout,
+                code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
             }) => true,
             _ => false,
         }
@@ -516,8 +516,7 @@ impl RoamFailure {
                         // WPA3
                         BssProtection::Wpa3Personal | BssProtection::Wpa2Wpa3Personal => {
                             match self.status_code {
-                                fidl_ieee80211::StatusCode::RejectedSequenceTimeout
-                                | fidl_ieee80211::StatusCode::ResponseTimeout => true,
+                                fidl_ieee80211::StatusCode::RejectedSequenceTimeout => true,
                                 _ => false,
                             }
                         }
@@ -1529,7 +1528,6 @@ mod tests {
     }
 
     #[test_case(fidl_ieee80211::StatusCode::RejectedSequenceTimeout)]
-    #[test_case(fidl_ieee80211::StatusCode::ResponseTimeout)]
     fn test_connect_detection_of_rejected_wpa3_credentials(code: fidl_ieee80211::StatusCode) {
         let bss = fake_bss_description!(Wpa3);
         let failure = ConnectFailure::AssociationFailure(AssociationFailure {
@@ -1541,7 +1539,6 @@ mod tests {
     }
 
     #[test_case(fidl_ieee80211::StatusCode::RejectedSequenceTimeout)]
-    #[test_case(fidl_ieee80211::StatusCode::ResponseTimeout)]
     fn test_roam_detection_of_rejected_wpa3_credentials(status_code: fidl_ieee80211::StatusCode) {
         let selected_bss = fake_bss_description!(Wpa3);
         let disconnect_info = fidl_sme::DisconnectInfo {
@@ -1629,19 +1626,23 @@ mod tests {
         assert!(!failure.likely_due_to_credential_rejected());
     }
 
-    #[test]
-    fn test_connect_no_detection_of_rejected_wpa3_credentials() {
+    #[test_case(fidl_ieee80211::StatusCode::RefusedUnauthenticatedAccessNotSupported)]
+    #[test_case(fidl_ieee80211::StatusCode::ResponseTimeout)]
+    fn test_connect_no_detection_of_rejected_wpa3_credentials(code: fidl_ieee80211::StatusCode) {
         let bss = fake_bss_description!(Wpa3);
         let failure = ConnectFailure::AssociationFailure(AssociationFailure {
             bss_protection: bss.protection(),
-            code: fidl_ieee80211::StatusCode::RefusedUnauthenticatedAccessNotSupported,
+            code,
         });
 
         assert!(!failure.likely_due_to_credential_rejected());
     }
 
-    #[test]
-    fn test_roam_no_detection_of_rejected_wpa3_credentials() {
+    #[test_case(fidl_ieee80211::StatusCode::RefusedUnauthenticatedAccessNotSupported)]
+    #[test_case(fidl_ieee80211::StatusCode::ResponseTimeout)]
+    fn test_roam_no_detection_of_rejected_wpa3_credentials(
+        status_code: fidl_ieee80211::StatusCode,
+    ) {
         let selected_bss = fake_bss_description!(Wpa3);
         let disconnect_info = fidl_sme::DisconnectInfo {
             is_sme_reconnecting: false,
@@ -1651,7 +1652,7 @@ mod tests {
             }),
         };
         let failure = RoamFailure {
-            status_code: fidl_ieee80211::StatusCode::RefusedUnauthenticatedAccessNotSupported,
+            status_code,
             failure_type: RoamFailureType::ReassociationFailure,
             selected_bssid: selected_bss.bssid,
             disconnect_info,

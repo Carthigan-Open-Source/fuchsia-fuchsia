@@ -24,6 +24,7 @@ impl<
 > DatagramSpecBoundStateContext<I, UninstantiableWrapper<P>, BC> for S
 {
     type IpSocketsCtx<'a> = P::IpSocketsCtx<'a>;
+    type TransportCtx<'a> = P::TransportCtx<'a>;
     type DualStackContext = P::DualStackContext;
     type NonDualStackContext = P::NonDualStackContext;
     fn dual_stack_context(
@@ -57,7 +58,7 @@ impl<
     ) -> O {
         core_ctx.uninstantiable_unreachable()
     }
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut UninstantiableWrapper<P>,
         _cb: F,
     ) -> O {
@@ -87,6 +88,7 @@ impl<
 > DualStackDatagramSpecBoundStateContext<I, UninstantiableWrapper<P>, BC> for S
 {
     type IpSocketsCtx<'a> = UninstantiableWrapper<P::IpSocketsCtx<'a>>;
+    type TransportCtx<'a> = UninstantiableWrapper<P::TransportCtx<'a>>;
 
     fn dual_stack_enabled(
         core_ctx: &UninstantiableWrapper<P>,
@@ -146,7 +148,7 @@ impl<
         core_ctx.uninstantiable_unreachable()
     }
 
-    fn with_transport_context<O, F: FnOnce(&mut Self::IpSocketsCtx<'_>) -> O>(
+    fn with_transport_context<O, F: FnOnce(&mut Self::TransportCtx<'_>) -> O>(
         core_ctx: &mut UninstantiableWrapper<P>,
         _cb: F,
     ) -> O {

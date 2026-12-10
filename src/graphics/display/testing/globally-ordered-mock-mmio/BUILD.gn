@@ -96,10 +96,6 @@ fuchsia_unittest_package("globally-ordered-mock-mmio-unittests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/graphics/display:*",
-  ]
 }
 if (is_fuchsia) {
   rustc_test("globally_ordered_mock_mmio_integration_test_bin") {

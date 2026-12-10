@@ -10,6 +10,7 @@ blocklist = [
     "fuchsia.googlesource.com/third_party/github.com/PCRE2Project/pcre2",
     "fuchsia.googlesource.com/third_party/github.com/GNOME/gvdb",
     "fuchsia.googlesource.com/third_party/github.com/tensorflow/tensorflow",
+    "fuchsia.googlesource.com/third_party/github.com/SELinuxProject/selinux",
 ]
 
 def blocklist_mirrors(ctx):

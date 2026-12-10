@@ -33,5 +33,4 @@ measure_tape(
 fx_unittest_package(
     name = "hlcpp-tests-package",
     unit_tests = [":hlcpp-tests"],
-    visibility = ["//tools/fidl/measure-tape:__pkg__"],
 )

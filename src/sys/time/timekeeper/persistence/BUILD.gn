@@ -94,8 +94,4 @@ fuchsia_unittest_package("time-persistence-tests") {
       max_severity = "ERROR"
     }
   }
-  visibility = [
-    ":*",
-    "//src/sys:*",
-  ]
 }

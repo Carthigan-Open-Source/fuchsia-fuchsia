@@ -16,16 +16,21 @@ from honeydew.affordances.connectivity.thread.errors import (
 )
 from honeydew.affordances.connectivity.thread.types import ThreadRole
 from honeydew.affordances.connectivity.thread.utils import ot_cli
+from honeydew.utils import serial_utils
+
+_FACTORY_RESET_POLL_ERRORS: tuple[type[Exception], ...] = (
+    HoneydewThreadError,
+    *serial_utils.SERIAL_ERRORS,
+)
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
-_DEFAULT_BAUDRATE = 115200
-_DEFAULT_TIMEOUT_SEC = 10.0
-# Per-read timeout for pyserial's select()-backed readline(). Data returns
-# immediately upon '\n'; when idle, readline() unblocks after 200ms so
-# send_ot_cli_command() can check its per-command deadline without
-# busy-waiting.
-_SERIAL_READ_TIMEOUT_SEC = 0.2
+DEFAULT_BAUDRATE: int = serial_utils.DEFAULT_BAUDRATE
+DEFAULT_TIMEOUT_SEC: float = 10.0
+_FACTORY_RESET_TIMEOUT_SEC = 15.0
+_FACTORY_RESET_SETTLE_SEC = 0.5
+_FACTORY_RESET_RETRY_DELAY_SEC = 0.25
+_FACTORY_RESET_PROBE_TIMEOUT_SEC = 2.0
 # Strips VT100/ANSI escape sequences (e.g. color codes and line-erase codes)
 # that Zephyr/nRF Connect SDK shells emit on the raw serial wire. Terminal
 # emulators such as picocom hide these automatically, while pyserial returns
@@ -39,8 +44,8 @@ class Nrf52840Device:
     def __init__(
         self,
         serial_port: str,
-        baudrate: int = _DEFAULT_BAUDRATE,
-        timeout: float = _DEFAULT_TIMEOUT_SEC,
+        baudrate: int = DEFAULT_BAUDRATE,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
         serial_conn: serial.Serial | None = None,
     ) -> None:
         """Initializes an nRF52840 OpenThread CLI serial controller.
@@ -49,9 +54,9 @@ class Nrf52840Device:
             serial_port: Path to the USB serial device node (e.g.
                 `"/dev/ttyACM0"` or `"/dev/serial/by-id/..."`).
             baudrate: UART baud rate in bits per second. Defaults to
-                `_DEFAULT_BAUDRATE` (115200).
+                `DEFAULT_BAUDRATE` (115200).
             timeout: Default command and write timeout in seconds.
-                Defaults to `_DEFAULT_TIMEOUT_SEC` (10.0s).
+                Defaults to `DEFAULT_TIMEOUT_SEC` (10.0s).
             serial_conn: Optional pre-opened `serial.Serial` connection
                 (primarily for injecting a mock in unit tests). When `None`,
                 opens a `serial.Serial` connection to `serial_port`.
@@ -59,16 +64,21 @@ class Nrf52840Device:
         self.serial_port: str = serial_port
         self.baudrate: int = baudrate
         self.timeout: float = timeout
-        self._use_ot_prefix: bool = False
+        # None until the first unprefixed CLI round-trip determines whether
+        # this firmware is a Zephyr shell (True, requiring an `ot ` prefix) or
+        # bare OpenThread CLI (False).
+        self._use_ot_prefix: bool | None = None
         self._serial: serial.Serial = (
-            serial_conn
-            if serial_conn is not None
-            else serial.Serial(
-                port=serial_port,
-                baudrate=baudrate,
-                timeout=_SERIAL_READ_TIMEOUT_SEC,
-                write_timeout=timeout,
-            )
+            serial_conn if serial_conn is not None else self._open_serial()
+        )
+
+    def _open_serial(self) -> serial.Serial:
+        """Opens a new `serial.Serial` connection to `self.serial_port`."""
+        return serial_utils.open_serial(
+            port=self.serial_port,
+            baudrate=self.baudrate,
+            timeout=serial_utils.DEFAULT_READ_TIMEOUT_SEC,
+            write_timeout=self.timeout,
         )
 
     def close(self) -> None:
@@ -83,7 +93,8 @@ class Nrf52840Device:
         cmd_stripped = command.strip()
         wire_cmd = (
             f"ot {cmd_stripped}"
-            if self._use_ot_prefix and not cmd_stripped.startswith("ot ")
+            if self._use_ot_prefix is True
+            and not cmd_stripped.startswith("ot ")
             else cmd_stripped
         )
         cmd_timeout = timeout if timeout is not None else self.timeout
@@ -95,7 +106,7 @@ class Nrf52840Device:
             self._serial.reset_input_buffer()
             self._serial.write(f"{wire_cmd}\r\n".encode("utf-8"))
             self._serial.flush()
-        except Exception as err:
+        except serial_utils.SERIAL_ERRORS as err:
             raise HoneydewThreadError(
                 f"Failed to write OT CLI command '{wire_cmd}' on {self.serial_port}: {err}"
             ) from err
@@ -105,10 +116,10 @@ class Nrf52840Device:
         while time.monotonic() < deadline:
             try:
                 # Unblocks immediately on '\n', or returns b"" after
-                # _SERIAL_READ_TIMEOUT_SEC (0.2s) when idle so the loop can
+                # DEFAULT_READ_TIMEOUT_SEC (0.2s) when idle so the loop can
                 # re-check `deadline` without busy-waiting.
                 raw_line = self._serial.readline()
-            except Exception as err:
+            except serial_utils.SERIAL_ERRORS as err:
                 raise HoneydewThreadError(
                     f"Failed reading serial output for '{wire_cmd}' on {self.serial_port}: {err}"
                 ) from err
@@ -140,16 +151,29 @@ class Nrf52840Device:
             if not lines and line in (cmd_stripped, wire_cmd):
                 continue
 
-            if not self._use_ot_prefix and line.endswith(": command not found"):
+            if self._use_ot_prefix is not True and line.endswith(
+                ": command not found"
+            ):
                 _LOGGER.info(
                     "Detected Zephyr shell on %s; switching to 'ot ' command prefix",
                     self.serial_port,
                 )
                 self._use_ot_prefix = True
-                return self.send_ot_cli_command(command, timeout=timeout)
+                # Reuse the caller's remaining timeout budget instead of
+                # starting a fresh full timeout, and avoid transmitting a retry
+                # once the deadline has already expired.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    lines.append(line)
+                    break
+                return self.send_ot_cli_command(command, timeout=remaining)
 
             lines.append(line)
             if line == "Done" or line.startswith("Error "):
+                if self._use_ot_prefix is None and not cmd_stripped.startswith(
+                    "ot "
+                ):
+                    self._use_ot_prefix = False
                 return "\n".join(
                     ot_cli.parse_response(cmd_stripped, "\n".join(lines))
                 )
@@ -183,3 +207,151 @@ class Nrf52840Device:
                 self.send_ot_cli_command(cmd)
             except ThreadCommandError:
                 pass
+
+    def factory_reset(
+        self, timeout: float = _FACTORY_RESET_TIMEOUT_SEC
+    ) -> None:
+        """Wipes all persistent OpenThread settings and reboots the nRF52840.
+
+        Sends `factoryreset` (or `ot factoryreset` on Zephyr shells), which
+        clears all non-volatile flash settings (active/pending datasets, keys,
+        network info) and triggers a full MCU reboot (`otPlatReset`), resetting
+        all RAM state (UDP sockets, SRP client, mode, filters, addresses).
+        Closes and reopens the serial port to handle USB CDC-ACM re-enumeration
+        and waits until the CLI responds in the `disabled` state.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the device to reboot
+                and return to the `disabled` state. Defaults to
+                `_FACTORY_RESET_TIMEOUT_SEC` (15.0s).
+
+        Raises:
+            HoneydewThreadError: If the device cannot be contacted before reset
+                or fails to reconnect in the `disabled` state before `timeout`.
+        """
+        deadline = time.monotonic() + timeout
+        if deadline - time.monotonic() <= 0:
+            raise HoneydewThreadError(
+                f"Timed out after {timeout}s before starting factoryreset on {self.serial_port}"
+            )
+        if not self._serial.is_open:
+            try:
+                self._serial = self._open_serial()
+            except serial_utils.SERIAL_ERRORS as err:
+                raise HoneydewThreadError(
+                    f"Failed to reopen {self.serial_port} before factoryreset: {err}"
+                ) from err
+
+        # On first contact (`_use_ot_prefix is None`), probe `state` to detect
+        # whether the firmware requires the Zephyr shell `ot ` prefix before
+        # sending `factoryreset` directly below (otherwise a Zephyr shell would
+        # reject bare `factoryreset` with "command not found" and skip the
+        # reset). Ignore `ThreadCommandError` (e.g. `Error 13: InvalidState` if
+        # left in `diag` mode), since prefix detection has already completed.
+        # Once detected, skip the probe on subsequent resets so `factoryreset`
+        # can still preempt a pending async CLI command (such as `ping` or
+        # `scan`).
+        if self._use_ot_prefix is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HoneydewThreadError(
+                    f"Timed out after {timeout}s before probing {self.serial_port} "
+                    f"for factoryreset"
+                )
+            try:
+                self.send_ot_cli_command(
+                    "state", timeout=min(self.timeout, remaining)
+                )
+            except ThreadCommandError:
+                pass
+
+        if deadline - time.monotonic() <= 0:
+            raise HoneydewThreadError(
+                f"Timed out after {timeout}s before writing factoryreset on {self.serial_port}"
+            )
+
+        # Write directly instead of calling send_ot_cli_command(): `factoryreset`
+        # reboots the MCU immediately without printing `Done` and drops the USB
+        # CDC-ACM link, so waiting for a CLI terminator would always fail.
+        wire_cmd = (
+            "ot factoryreset" if self._use_ot_prefix is True else "factoryreset"
+        )
+        _LOGGER.info(
+            "Factory-resetting nRF52840 on %s via '%s'",
+            self.serial_port,
+            wire_cmd,
+        )
+        try:
+            self._serial.reset_input_buffer()
+            self._serial.write(f"{wire_cmd}\r\n".encode("utf-8"))
+        except serial_utils.SERIAL_ERRORS as err:
+            self.close()
+            raise HoneydewThreadError(
+                f"Failed to write '{wire_cmd}' on {self.serial_port}: {err}"
+            ) from err
+        try:
+            self._serial.flush()
+        except serial_utils.SERIAL_ERRORS as err:
+            # On native USB CDC-ACM dongles, the MCU can reset and drop the USB
+            # link while flushing; proceed to close and wait for re-enumeration.
+            _LOGGER.debug(
+                "Serial error while flushing '%s' on %s (expected on USB reset): %s",
+                wire_cmd,
+                self.serial_port,
+                err,
+            )
+
+        self.close()
+        # Allow USB CDC-ACM disconnect/reboot to begin before polling so we do
+        # not accidentally reopen the pre-reset port handle.
+        settle = min(
+            _FACTORY_RESET_SETTLE_SEC, max(0.0, deadline - time.monotonic())
+        )
+        if settle > 0:
+            time.sleep(settle)
+
+        last_err: Exception | None = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            opened = False
+            ready = False
+            try:
+                self._serial = self._open_serial()
+                opened = True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                output = self.send_ot_cli_command(
+                    "state",
+                    timeout=min(_FACTORY_RESET_PROBE_TIMEOUT_SEC, remaining),
+                )
+                role = ot_cli.parse_role("state", output)
+                # After a factory reset wipes the persistent dataset and reboots
+                # the MCU, OpenThread boots into `disabled` (network interface
+                # down, no active Thread role). Requiring `DISABLED` confirms we
+                # are talking to the freshly reset stack rather than a stale
+                # pre-reset handle or a node that failed to clear its dataset.
+                if role == ThreadRole.DISABLED:
+                    ready = True
+                    return
+                last_err = HoneydewThreadError(
+                    f"Expected 'disabled' role after factoryreset on "
+                    f"{self.serial_port}, got {role}"
+                )
+            except _FACTORY_RESET_POLL_ERRORS as err:
+                last_err = err
+            finally:
+                if opened and not ready:
+                    self.close()
+
+            sleep_sec = min(
+                _FACTORY_RESET_RETRY_DELAY_SEC,
+                deadline - time.monotonic(),
+            )
+            if sleep_sec <= 0:
+                break
+            time.sleep(sleep_sec)
+
+        raise HoneydewThreadError(
+            f"Timed out after {timeout}s waiting for {self.serial_port} to "
+            f"reconnect in 'disabled' state after factoryreset"
+        ) from last_err

@@ -8,6 +8,8 @@ load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package
 
 package(default_applicable_licenses = ["//:license"])
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "sdio",
     srcs = [
@@ -20,9 +22,12 @@ fx_cc_binary(
         "//sdk/fidl/fuchsia.hardware.sdio:fuchsia.hardware.sdio_cpp",
         "//sdk/lib/component/incoming/cpp",
         "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/zx",
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "sdio-test-bin",
     srcs = [

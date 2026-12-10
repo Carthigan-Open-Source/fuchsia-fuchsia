@@ -10,8 +10,6 @@
 #include <lib/async/cpp/wait.h>
 #include <lib/ddk/driver.h>
 #include <lib/fdio/directory.h>
-#include <lib/fidl/coding.h>
-#include <lib/fidl/txn_header.h>
 #include <lib/zx/channel.h>
 #include <stdio.h>
 #include <string.h>

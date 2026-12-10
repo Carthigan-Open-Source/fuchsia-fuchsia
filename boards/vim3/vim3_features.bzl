@@ -5,6 +5,7 @@
 load("@fuchsia_build_info//:args.bzl", "compilation_mode")
 
 BASE_PROVIDED_FEATURES = [
+    "fuchsia::adc",
     "fuchsia::hrtimer",
     "fuchsia::paver",
     "fuchsia::pmm_checker",

@@ -67,6 +67,7 @@ python_c_extension(
     deps = [
         ":fuchsia_controller_abi",
         "//sdk/fidl/fuchsia.fdomain:fuchsia.fdomain_cpp",
+        "//sdk/lib/stdcompat",
         "//sdk/lib/zircon-assert",
         "//src/developer/fuchsia-controller:lib",
         "//zircon/system/public",

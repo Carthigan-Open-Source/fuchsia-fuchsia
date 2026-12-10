@@ -112,8 +112,4 @@ fuchsia_unittest_package("display-utils-test") {
   package_name = "display-utils-test-gn"
   component_name = "display-utils-test"
   deps = [ ":display-utils_test" ]
-  visibility = [
-    ":*",
-    "//src/graphics:*",
-  ]
 }

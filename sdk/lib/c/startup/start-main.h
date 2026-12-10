@@ -42,8 +42,8 @@ void SetStartHandles(zx::process process_self, zx::vmar allocation_vmar)
 // phase one to start handling the process bootstrap protocol and yield `hook`,
 // which is propagated to the phase-two <zircon/startup.h> functions.
 [[noreturn]] void __libc_start_main(  // NOLINT(bugprone-reserved-identifier)
-    void* hook, zx_handle_t svc_server_end, MainFunction* main)
-    LIBC_ASM_LINKAGE_DECLARE(start_main);
+    void* hook, zx_handle_t svc_server_end, zx_handle_t ldsvc_client_end,  //
+    MainFunction* main) LIBC_ASM_LINKAGE_DECLARE(start_main);
 
 // This calls the <zircon/sanitizer.h> __sanitizer_module_loaded hook for every
 // module dl_iterate_phdr would report.  This is called in phase two before

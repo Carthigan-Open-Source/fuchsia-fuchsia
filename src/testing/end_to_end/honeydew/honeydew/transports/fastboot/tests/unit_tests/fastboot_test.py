@@ -1205,6 +1205,10 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         """Test case for Fastboot._boot_to_fastboot_mode_using_serial()"""
         serial_transport = mock.MagicMock(spec=serial_interface.Serial)
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+        call_order = mock.Mock()
+        call_order.attach_mock(power_switch.power_off, "power_off")
+        call_order.attach_mock(mock_sleep, "sleep")
+        call_order.attach_mock(power_switch.power_on, "power_on")
 
         self.fastboot_obj._boot_to_fastboot_mode_using_serial(
             serial_transport=serial_transport, power_switch=power_switch
@@ -1213,6 +1217,14 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         self.ffx_obj.notify_intentional_disconnect.assert_called_once()
         power_switch.power_off.assert_called_once_with()
         power_switch.power_on.assert_called_once_with()
+        self.assertSequenceEqual(
+            call_order.mock_calls[:3],
+            (
+                mock.call.power_off(),
+                mock.call.sleep(fastboot._POWER_OFF_SLEEP_SECS),
+                mock.call.power_on(),
+            ),
+        )
         mock_time.assert_called()
         mock_sleep.assert_called()
 
@@ -1273,8 +1285,8 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test case for Fastboot._boot_to_fastboot_mode_using_serial() capping
         the serial send loop to the remaining timeout."""
-        # Deadline is at t=5; power cycling finishes at t=2, leaving 3s (< 10s).
-        mock_time.monotonic.side_effect = [0.0, 2.0]
+        # Deadline is at t=20; power cycling finishes at t=17, leaving 3s (< 10s).
+        mock_time.monotonic.side_effect = [0.0, 17.0]
         mock_time.time.side_effect = [100.0, 101.0, 102.0, 103.0]
         serial_transport = mock.MagicMock(spec=serial_interface.Serial)
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
@@ -1282,11 +1294,18 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
         self.fastboot_obj._boot_to_fastboot_mode_using_serial(
             serial_transport=serial_transport,
             power_switch=power_switch,
-            timeout=5,
+            timeout=20,
         )
 
         self.assertEqual(serial_transport.send.call_count, 2)
-        self.assertEqual(mock_time.sleep.call_count, 2)
+        self.assertSequenceEqual(
+            mock_time.sleep.call_args_list,
+            (
+                mock.call(fastboot._POWER_OFF_SLEEP_SECS),
+                mock.call(0.2),
+                mock.call(0.2),
+            ),
+        )
 
     @mock.patch.object(fastboot, "time", autospec=True)
     def test_boot_to_fastboot_mode_using_serial_timeout_after_power_cycle(
@@ -1294,7 +1313,7 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         """Test case for Fastboot._boot_to_fastboot_mode_using_serial() raising
         HoneydewTimeoutError when power cycling exhausts the timeout."""
-        mock_time.monotonic.side_effect = [0.0, 5.0]
+        mock_time.monotonic.side_effect = [0.0, 20.0]
         serial_transport = mock.MagicMock(spec=serial_interface.Serial)
         power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
 
@@ -1302,7 +1321,7 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
             self.fastboot_obj._boot_to_fastboot_mode_using_serial(
                 serial_transport=serial_transport,
                 power_switch=power_switch,
-                timeout=5,
+                timeout=20,
             )
 
         serial_transport.send.assert_not_called()
@@ -1318,6 +1337,25 @@ class FastbootTests(unittest.IsolatedAsyncioTestCase):
                 serial_transport=serial_transport,
                 power_switch=power_switch,
                 timeout=0,
+            )
+
+        power_switch.power_off.assert_not_called()
+        power_switch.power_on.assert_not_called()
+        serial_transport.send.assert_not_called()
+
+    def test_boot_to_fastboot_mode_using_serial_insufficient_timeout(
+        self,
+    ) -> None:
+        """Test case for Fastboot._boot_to_fastboot_mode_using_serial() failing
+        fast without power cycling when timeout <= _POWER_OFF_SLEEP_SECS."""
+        serial_transport = mock.MagicMock(spec=serial_interface.Serial)
+        power_switch = mock.MagicMock(spec=power_switch_interface.PowerSwitch)
+
+        with self.assertRaises(errors.HoneydewTimeoutError):
+            self.fastboot_obj._boot_to_fastboot_mode_using_serial(
+                serial_transport=serial_transport,
+                power_switch=power_switch,
+                timeout=fastboot._POWER_OFF_SLEEP_SECS,
             )
 
         power_switch.power_off.assert_not_called()

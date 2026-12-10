@@ -53,9 +53,5 @@ if (is_host) {
   go_test("logger_tests") {
     sources = [ "logger_test.go" ]
     embed = [ ":logger" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

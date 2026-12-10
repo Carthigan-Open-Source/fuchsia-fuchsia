@@ -73,7 +73,7 @@
     <project name="third_party/android.googlesource.com/platform/packages/modules/Bluetooth"
              path="third_party/android/platform/packages/modules/Bluetooth/src"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/packages/modules/Bluetooth"
-             revision="4eb3c74a4af627363e356eec8c615ea5c4815063"/>
+             revision="e0984755a97f669905a2f0e52dc085c975ead7b4"/>
     <project name="third_party/android.googlesource.com/platform/system/core"
              path="third_party/android/platform/system/core"
              remote="https://fuchsia.googlesource.com/third_party/android.googlesource.com/platform/system/core"
@@ -91,6 +91,11 @@
              remote="https://fuchsia.googlesource.com/third_party/bcmdhd"
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="d0740d3747717e7315ee447e4ad863b86004788e"/>
+    <project name="bluetooth"
+             path="third_party/bluetooth/src"
+             remote="https://bluetooth.googlesource.com/bluetooth"
+             gerrithost="https://bluetooth-review.googlesource.com"
+             revision="b341682dd99058baa9b5c4c1922f97bbf432ad95"/>
     <project name="boringssl"
              path="third_party/boringssl/src"
              remote="https://boringssl.googlesource.com/boringssl"
@@ -103,7 +108,7 @@
     <project name="third_party/crashpad"
              path="third_party/crashpad/src"
              remote="https://fuchsia.googlesource.com/third_party/crashpad"
-             revision="4adc4dda10a314a87c5f04dbab0fef45d64121c8"
+             revision="0d052c87d0b1af68088a5cd4f2611baecd2ee451"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="chromium/mini_chromium"
              path="third_party/mini_chromium/src"
@@ -119,7 +124,7 @@
              path="third_party/curl/src"
              remote="https://fuchsia.googlesource.com/third_party/curl"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="3163ec065643ba20709f190111f42c3e1fe95273"/>
+             revision="e84766b621302deca6061aa5687a24e73bfaabbe"/>
     <project name="third_party/github.com/google/emboss"
              path="third_party/github.com/google/emboss/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/emboss"
@@ -146,7 +151,7 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="4101822bb8ddea40c4a7ff919f814659170c9216"/>
     <project name="third_party/freetype2"
-             path="third_party/freetype2"
+             path="third_party/freetype2/src"
              remote="https://fuchsia.googlesource.com/third_party/freetype2"
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="377e8abc5949250e296b3f5bc48ba327cc5a544d"/>
@@ -181,10 +186,10 @@
              gerrithost="https://fuchsia-review.googlesource.com"
              revision="82db04bce8cc07e0e2da70b0d6175e537c6e88ae"/>
     <project name="third_party/glfw"
-             path="third_party/glfw"
+             path="third_party/glfw/src"
              remote="https://fuchsia.googlesource.com/third_party/glfw"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="6159689235e6ac8a61d575cb05e93ac558622653"/>
+             revision="0a49ef0a00baa3ab520ddc452f0e3b1e099c5589"/>
     <project name="third_party/github.com/ARM-software/HWCPipe"
              path="third_party/github.com/ARM-software/HWCPipe"
              remote="https://fuchsia.googlesource.com/third_party/github.com/ARM-software/HWCPipe"
@@ -287,11 +292,11 @@
     <project name="linux-syscall-support"
              path="third_party/linux-syscall-support/src"
              remote="https://chromium.googlesource.com/linux-syscall-support"
-             revision="29164a80da4d41134950d76d55199ea33fbb9613"/>
+             revision="b4205548fe543c342787e15901f3bc7fad83bbb2"/>
     <project name="llvm-project/libc"
              path="third_party/llvm-libc/src"
              remote="https://llvm.googlesource.com/llvm-project/libc"
-             revision="c306cdb19466d9905519d8e40ddc2252ed439eac"/>
+             revision="ed92f0ba0ab127422f6fd721bbc5cee74a86d000"/>
     <project name="third_party/luci-go"
              path="third_party/luci-go"
              revision="08cf78a72edb46eb528fd9b223105276b4116a44"
@@ -320,7 +325,7 @@
     <project name="third_party/mesa"
              path="third_party/mesa-migrating/src"
              remote="https://fuchsia.googlesource.com/third_party/mesa"
-             revision="7fc78e9c757236935a6d8b82554de292356cefef"
+             revision="12e945d155a69801c7ef6c8de16f332ee3609353"
              gerrithost="https://fuchsia-review.googlesource.com"/>
     <project name="third_party/github.com/jd/tenacity"
              path="third_party/github.com/jd/tenacity/src"
@@ -406,12 +411,12 @@
              path="third_party/perfetto"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/perfetto"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="c08bce1177386ac10290c1715df522d2528f3000" />
+             revision="1c5552801019779396683c9e4dd3e5f1cdaad96e" />
     <project name="third_party/pigweed"
              path="third_party/pigweed/src"
              remote="https://fuchsia.googlesource.com/third_party/pigweed.googlesource.com/pigweed/pigweed"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="743bc680b708036c8e792e6ea816da1e7e8bf157"/>
+             revision="f3a66565bb5557ec40eb8c72fd8de009021dbf46"/>
     <project name="third_party/github.com/google/python_portpicker"
              path="third_party/python_portpicker/src"
              remote="https://fuchsia.googlesource.com/third_party/github.com/google/python_portpicker"
@@ -523,7 +528,7 @@
              path="third_party/openweave-core"
              remote="https://fuchsia.googlesource.com/third_party/openweave-core"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="e9e642b5cd1f3701deaff2a2f67b654c72bca671"/>
+             revision="e0a9a038d482c1af9c94f98b6d7b2795654a99e3"/>
     <project name="third_party/vboot_reference"
              path="third_party/vboot_reference"
              remote="https://fuchsia.googlesource.com/third_party/vboot_reference"
@@ -574,7 +579,7 @@
              path="third_party/zlib"
              remote="https://fuchsia.googlesource.com/third_party/zlib"
              gerrithost="https://fuchsia-review.googlesource.com"
-             revision="3ee049020ceb58dcde03a44855e9528d3b9476d5"/>
+             revision="fb89a6130353ff50b7e79aad2e26fc2c997af077"/>
     <project name="third_party/zstd"
              path="third_party/zstd/src"
              remote="https://fuchsia.googlesource.com/third_party/zstd"

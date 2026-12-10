@@ -48,9 +48,5 @@ if (is_host) {
   go_test("streams_tests") {
     sources = [ "streams_test.go" ]
     embed = [ ":streams" ]
-    visibility = [
-      ":*",
-      "//tools:*",
-    ]
   }
 }

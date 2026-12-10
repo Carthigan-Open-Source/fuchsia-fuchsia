@@ -8,9 +8,11 @@
 #include <endian.h>
 #include <fcntl.h>
 #include <fidl/fuchsia.device/cpp/wire.h>
+#include <fidl/fuchsia.hardware.hidbus/cpp/wire.h>
 #include <fidl/fuchsia.hardware.input/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.peripheral/cpp/wire.h>
 #include <fidl/fuchsia.hardware.usb.virtual.bus/cpp/wire.h>
+#include <fuchsia/hardware/usb/c/banjo.h>
 #include <fuchsia/hardware/usb/cpp/banjo.h>
 #include <lib/async-loop/cpp/loop.h>
 #include <lib/component/incoming/cpp/directory.h>
@@ -26,15 +28,23 @@
 #include <lib/hid/boot.h>
 #include <lib/sync/cpp/completion.h>
 #include <lib/usb-virtual-bus-launcher/usb-virtual-bus-launcher.h>
+#include <lib/zx/result.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zircon/compiler.h>
+#include <zircon/errors.h>
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fbl/string.h>
@@ -309,6 +319,71 @@ constexpr PackedBootMouseReportDescriptor kBootMouseReportDesc = {
 };
 static_assert(sizeof(kBootMouseReportDesc) == 50);
 
+class FakeUsbStringProtocol {
+ public:
+  void Set(uint8_t desc_id, zx::result<std::string> value,
+           std::optional<size_t> actual_size_override = std::nullopt) {
+    entries_.insert_or_assign(desc_id, Entry{
+                                           .value = std::move(value),
+                                           .actual_size_override = actual_size_override,
+                                       });
+  }
+
+  ddk::UsbProtocolClient client() {
+    static constexpr usb_protocol_ops_t kOps = {
+        .get_string_descriptor = [](void* ctx, uint8_t desc_id, uint16_t lang_id,
+                                    uint16_t* out_lang_id, uint8_t* out_string_buffer,
+                                    size_t string_size, size_t* out_string_actual) {
+          return static_cast<FakeUsbStringProtocol*>(ctx)->GetStringDescriptor(
+              desc_id, lang_id, out_lang_id, out_string_buffer, string_size, out_string_actual);
+        },
+    };
+    const usb_protocol_t proto{.ops = &kOps, .ctx = this};
+    return ddk::UsbProtocolClient(&proto);
+  }
+
+  zx_status_t GetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
+                                  uint8_t* out_string_buffer, size_t string_size,
+                                  size_t* out_string_actual) {
+    if (out_lang_id == nullptr || out_string_actual == nullptr) {
+      return ZX_ERR_INVALID_ARGS;
+    }
+    queries_.emplace_back(desc_id, lang_id);
+    auto it = entries_.find(desc_id);
+    if (it == entries_.end()) {
+      return ZX_ERR_NOT_SUPPORTED;
+    }
+    if (it->second.value.is_error()) {
+      return it->second.value.status_value();
+    }
+    const std::string& value = it->second.value.value();
+    if (value.size() > string_size) {
+      *out_string_actual = value.size();
+      return ZX_ERR_BUFFER_TOO_SMALL;
+    }
+    if (!value.empty()) {
+      if (out_string_buffer == nullptr) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      std::ranges::copy(value, out_string_buffer);
+    }
+    *out_lang_id = lang_id;
+    *out_string_actual = it->second.actual_size_override.value_or(value.size());
+    return ZX_OK;
+  }
+
+  const std::vector<std::pair<uint8_t, uint16_t>>& queries() const { return queries_; }
+
+ private:
+  struct Entry {
+    zx::result<std::string> value;
+    std::optional<size_t> actual_size_override;
+  };
+
+  std::unordered_map<uint8_t, Entry> entries_;
+  std::vector<std::pair<uint8_t, uint16_t>> queries_;
+};
+
 class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
                          public fake_usb_endpoint::FakeUsbFidlProvider<fuchsia_hardware_usb::Usb> {
  public:
@@ -343,44 +418,40 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
     } __PACKED;
 
     PackedHidInterfaceDescriptors packed = {
-        .interface =
-            {
-                .b_length = sizeof(usb_interface_descriptor_t),
-                .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-                .b_interface_number = kInterfaceNumber,
-                .b_alternate_setting = 0,
-                .b_num_endpoints = 2,
-                .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kHid),
-                .b_interface_sub_class = 0,
-                .b_interface_protocol = 0,
-                .i_interface = 0,
-            },
-        .ep_in =
-            {
-                .b_length = sizeof(usb_endpoint_descriptor_t),
-                .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                .b_endpoint_address = kEpInAddr,
-                .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
-                .w_max_packet_size = htole16(64),
-                .b_interval = 4,
-            },
-        .ep_out =
-            {
-                .b_length = sizeof(usb_endpoint_descriptor_t),
-                .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-                .b_endpoint_address = kEpOutAddr,
-                .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
-                .w_max_packet_size = htole16(64),
-                .b_interval = 4,
-            },
-        .hid =
-            {
-                .bLength = sizeof(usb_hid_descriptor_t) + sizeof(usb_hid_descriptor_entry_t),
-                .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kHid),
-                .bcdHID = htole16(0x0111),
-                .bCountryCode = 0,
-                .bNumDescriptors = 1,
-            },
+        .interface = {
+            .b_length = sizeof(usb_interface_descriptor_t),
+            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+            .b_interface_number = kInterfaceNumber,
+            .b_alternate_setting = 0,
+            .b_num_endpoints = 2,
+            .b_interface_class = fidl::ToUnderlying(fdescriptor::UsbClass::kHid),
+            .b_interface_sub_class = 0,
+            .b_interface_protocol = 0,
+            .i_interface = 0,
+        },
+        .ep_in = {
+            .b_length = sizeof(usb_endpoint_descriptor_t),
+            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+            .b_endpoint_address = kEpInAddr,
+            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+            .w_max_packet_size = htole16(64),
+            .b_interval = 4,
+        },
+        .ep_out = {
+            .b_length = sizeof(usb_endpoint_descriptor_t),
+            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+            .b_endpoint_address = kEpOutAddr,
+            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kInterrupt),
+            .w_max_packet_size = htole16(64),
+            .b_interval = 4,
+        },
+        .hid = {
+            .bLength = sizeof(usb_hid_descriptor_t) + sizeof(usb_hid_descriptor_entry_t),
+            .bDescriptorType = fidl::ToUnderlying(fdescriptor::DescriptorType::kHid),
+            .bcdHID = htole16(0x0111),
+            .bCountryCode = 0,
+            .bNumDescriptors = 1,
+        },
     };
     const usb_hid_descriptor_entry_t hid_entry = {
         .bDescriptorType = static_cast<uint8_t>(fhidbus::wire::HidDescriptorType::kReport),
@@ -395,6 +466,29 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   void SetReportDescriptorControlStatus(zx_status_t status) {
     std::lock_guard<std::mutex> lock(mutex_);
     report_desc_status_ = status;
+  }
+
+  void SetStringDescriptorIndices(uint8_t i_manufacturer, uint8_t i_product,
+                                  uint8_t i_serial_number) {
+    std::scoped_lock lock(mutex_);
+    i_manufacturer_ = i_manufacturer;
+    i_product_ = i_product;
+    i_serial_number_ = i_serial_number;
+  }
+
+  void SetStringDescriptor(uint8_t desc_id, zx::result<std::string> value) {
+    std::scoped_lock lock(mutex_);
+    string_descriptors_.Set(desc_id, std::move(value));
+  }
+
+  std::vector<uint8_t> queried_string_ids() {
+    std::scoped_lock lock(mutex_);
+    std::vector<uint8_t> ids;
+    ids.reserve(string_descriptors_.queries().size());
+    for (const auto& [desc_id, lang_id] : string_descriptors_.queries()) {
+      ids.push_back(desc_id);
+    }
+    return ids;
   }
 
   std::optional<uint16_t> last_report_desc_w_index() {
@@ -449,6 +543,7 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   size_t UsbGetMaxTransferSize(uint8_t ep_address) { return 64; }
   uint32_t UsbGetDeviceId() { return 1; }
   void UsbGetDeviceDescriptor(usb_device_descriptor_t* out_desc) {
+    std::scoped_lock lock(mutex_);
     *out_desc = usb_device_descriptor_t{
         .b_length = sizeof(usb_device_descriptor_t),
         .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kDevice),
@@ -457,6 +552,9 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
         .id_vendor = htole16(0x1050),
         .id_product = htole16(0x0407),
         .bcd_device = htole16(0x0500),
+        .i_manufacturer = i_manufacturer_,
+        .i_product = i_product_,
+        .i_serial_number = i_serial_number_,
         .b_num_configurations = 1,
     };
   }
@@ -480,7 +578,9 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   zx_status_t UsbGetStringDescriptor(uint8_t desc_id, uint16_t lang_id, uint16_t* out_lang_id,
                                      uint8_t* out_string_buffer, size_t string_size,
                                      size_t* out_string_actual) {
-    return ZX_ERR_NOT_SUPPORTED;
+    std::scoped_lock lock(mutex_);
+    return string_descriptors_.GetStringDescriptor(desc_id, lang_id, out_lang_id, out_string_buffer,
+                                                   string_size, out_string_actual);
   }
   zx_status_t UsbCancelAll(uint8_t ep_address) { return ZX_OK; }
   uint64_t UsbGetCurrentFrame() { return 0; }
@@ -493,6 +593,10 @@ class FakeUsbHidDevice : public ddk::UsbProtocol<FakeUsbHidDevice>,
   std::vector<uint8_t> report_desc_ __TA_GUARDED(mutex_);
   zx_status_t report_desc_status_ __TA_GUARDED(mutex_) = ZX_OK;
   std::optional<uint16_t> last_report_desc_w_index_ __TA_GUARDED(mutex_);
+  uint8_t i_manufacturer_ __TA_GUARDED(mutex_) = 0;
+  uint8_t i_product_ __TA_GUARDED(mutex_) = 0;
+  uint8_t i_serial_number_ __TA_GUARDED(mutex_) = 0;
+  FakeUsbStringProtocol string_descriptors_ __TA_GUARDED(mutex_);
 };
 
 class UsbHidTestEnvironment : public fdf_testing::Environment {
@@ -615,6 +719,11 @@ TEST_F(UsbHidDriverUnitTest, BindsStandardHidInterfaceAndPublishesHidbus) {
   EXPECT_EQ(query.value()->info.vendor_id(), 0x1050u);
   EXPECT_EQ(query.value()->info.product_id(), 0x0407u);
   EXPECT_EQ(query.value()->info.dev_num(), FakeUsbHidDevice::kInterfaceNumber);
+  EXPECT_FALSE(query.value()->info.has_manufacturer_name());
+  EXPECT_FALSE(query.value()->info.has_product_name());
+  EXPECT_FALSE(query.value()->info.has_serial_number());
+  driver_test_.RunInEnvironmentTypeContext(
+      [](UsbHidTestEnvironment& env) { EXPECT_TRUE(env.fake_usb().queried_string_ids().empty()); });
 }
 
 TEST_F(UsbHidDriverUnitTest, BindsWhenReportDescriptorReadReturnsShortTransfer) {
@@ -711,6 +820,194 @@ TEST_F(UsbHidDriverUnitTest, StopsCleanlyWithInFlightInterruptAndSetReport) {
 
   hidbus.AsyncTeardown();
   client_loop.Shutdown();
+}
+
+TEST_F(UsbHidDriverUnitTest, PopulatesPresentStringDescriptorsAndSkipsAbsentOnes) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    env.fake_usb().SetReportDescriptor(AsBytes(kBootMouseReportDesc));
+    env.fake_usb().SetStringDescriptorIndices(/*i_manufacturer=*/1, /*i_product=*/2,
+                                              /*i_serial_number=*/0);
+    env.fake_usb().SetStringDescriptor(1, zx::ok(std::string("Gravis")));
+    env.fake_usb().SetStringDescriptor(2, zx::ok(std::string("GamePad Pro USB")));
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpInAddr);
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpOutAddr);
+  });
+
+  ASSERT_OK(driver_test_.StartDriver());
+
+  zx::result hidbus_client = driver_test_.Connect<fhidbus::Service::Device>();
+  ASSERT_OK(hidbus_client);
+
+  fidl::WireResult query = fidl::WireCall(*hidbus_client)->Query();
+  ASSERT_OK(query.status());
+  ASSERT_TRUE(query->is_ok());
+  const fhidbus::wire::HidInfo& info = query->value()->info;
+  ASSERT_TRUE(info.has_manufacturer_name());
+  EXPECT_EQ(info.manufacturer_name().get(), "Gravis");
+  ASSERT_TRUE(info.has_product_name());
+  EXPECT_EQ(info.product_name().get(), "GamePad Pro USB");
+  EXPECT_FALSE(info.has_serial_number());
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    const std::vector<uint8_t> queried = env.fake_usb().queried_string_ids();
+    EXPECT_EQ(queried, (std::vector<uint8_t>{1, 2}));
+  });
+}
+
+TEST_F(UsbHidDriverUnitTest, StartsCleanlyWhenPresentStringDescriptorFails) {
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    env.fake_usb().SetReportDescriptor(AsBytes(kBootMouseReportDesc));
+    env.fake_usb().SetStringDescriptorIndices(/*i_manufacturer=*/1, /*i_product=*/2,
+                                              /*i_serial_number=*/3);
+    env.fake_usb().SetStringDescriptor(1, zx::ok(std::string("Gravis")));
+    env.fake_usb().SetStringDescriptor(2, zx::error(ZX_ERR_IO));
+    env.fake_usb().SetStringDescriptor(3, zx::ok(std::string("SN-123")));
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpInAddr);
+    env.fake_usb().ExpectConnectToEndpoint(FakeUsbHidDevice::kEpOutAddr);
+  });
+
+  ASSERT_OK(driver_test_.StartDriver());
+
+  zx::result hidbus_client = driver_test_.Connect<fhidbus::Service::Device>();
+  ASSERT_OK(hidbus_client);
+
+  fidl::WireResult query = fidl::WireCall(*hidbus_client)->Query();
+  ASSERT_OK(query.status());
+  ASSERT_TRUE(query->is_ok());
+  const fhidbus::wire::HidInfo& info = query->value()->info;
+  ASSERT_TRUE(info.has_manufacturer_name());
+  EXPECT_EQ(info.manufacturer_name().get(), "Gravis");
+  EXPECT_FALSE(info.has_product_name());
+  ASSERT_TRUE(info.has_serial_number());
+  EXPECT_EQ(info.serial_number().get(), "SN-123");
+
+  driver_test_.RunInEnvironmentTypeContext([](UsbHidTestEnvironment& env) {
+    const std::vector<uint8_t> queried = env.fake_usb().queried_string_ids();
+    EXPECT_EQ(queried, (std::vector<uint8_t>{1, 2, 3}));
+  });
+}
+
+TEST(UsbHidStringDescriptorTest, GetUsbStringDescriptorReturnsNulloptForZeroIndex) {
+  FakeUsbStringProtocol fake_usb;
+  const ddk::UsbProtocolClient usb = fake_usb.client();
+
+  zx::result<std::optional<std::string>> absent =
+      usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 0);
+  ASSERT_OK(absent.status_value());
+  EXPECT_FALSE(absent.value().has_value());
+  EXPECT_TRUE(fake_usb.queries().empty());
+}
+
+TEST(UsbHidStringDescriptorTest, GetUsbStringDescriptorValidatesLengthLangIdAndErrors) {
+  constexpr size_t kMaxStringLength = fhidbus::wire::kMaxNameLength;
+  constexpr uint16_t kEnglishUsLangId = 0x0409;
+  const std::string max_len_value(kMaxStringLength, 'a');
+  const std::string too_long_value(kMaxStringLength + 1, 'b');
+
+  FakeUsbStringProtocol fake_usb;
+  fake_usb.Set(1, zx::ok(std::string("Gravis")));
+  fake_usb.Set(2, zx::ok(max_len_value));
+  fake_usb.Set(3, zx::ok(std::string()));
+  fake_usb.Set(4, zx::error(ZX_ERR_IO));
+  fake_usb.Set(5, zx::ok(std::string("x")), kMaxStringLength + 1);
+  fake_usb.Set(6, zx::ok(too_long_value));
+  const ddk::UsbProtocolClient usb = fake_usb.client();
+
+  zx::result<std::optional<std::string>> present =
+      usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 1);
+  ASSERT_OK(present.status_value());
+  EXPECT_EQ(present.value(), std::optional<std::string>("Gravis"));
+
+  zx::result<std::optional<std::string>> max_len =
+      usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 2);
+  ASSERT_OK(max_len.status_value());
+  EXPECT_EQ(max_len.value(), std::optional<std::string>(max_len_value));
+
+  zx::result<std::optional<std::string>> empty = usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 3);
+  EXPECT_EQ(empty.status_value(), ZX_ERR_UNAVAILABLE);
+
+  zx::result<std::optional<std::string>> err = usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 4);
+  EXPECT_EQ(err.status_value(), ZX_ERR_IO);
+
+  zx::result<std::optional<std::string>> oversized_actual =
+      usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 5);
+  EXPECT_EQ(oversized_actual.status_value(), ZX_ERR_IO);
+
+  zx::result<std::optional<std::string>> too_small =
+      usb_hid::UsbHidbus::GetUsbStringDescriptor(usb, 6);
+  EXPECT_EQ(too_small.status_value(), ZX_ERR_BUFFER_TOO_SMALL);
+
+  const std::vector<std::pair<uint8_t, uint16_t>> expected_queries = {
+      {1, kEnglishUsLangId}, {2, kEnglishUsLangId}, {3, kEnglishUsLangId},
+      {4, kEnglishUsLangId}, {5, kEnglishUsLangId}, {6, kEnglishUsLangId},
+  };
+  EXPECT_EQ(fake_usb.queries(), expected_queries);
+}
+
+TEST(UsbHidStringDescriptorTest, PopulateOptionalStringDescriptorsSkipsAbsentWithoutWarning) {
+  FakeUsbStringProtocol fake_usb;
+  fake_usb.Set(1, zx::ok(std::string("Gravis")));
+  fake_usb.Set(2, zx::ok(std::string("GamePad Pro USB")));
+  const usb_device_descriptor_t device_desc{
+      .i_manufacturer = 1,
+      .i_product = 2,
+      .i_serial_number = 0,
+  };
+
+  fidl::Arena<> arena;
+  auto builder = fhidbus::wire::HidInfo::Builder(arena);
+  std::vector<std::pair<std::string, zx_status_t>> warnings;
+  usb_hid::UsbHidbus::PopulateOptionalStringDescriptors(
+      fake_usb.client(), device_desc, arena, builder,
+      [&warnings](std::string_view name, zx_status_t status) {
+        warnings.emplace_back(std::string(name), status);
+      });
+
+  const fhidbus::wire::HidInfo info = builder.Build();
+  EXPECT_TRUE(warnings.empty());
+  ASSERT_TRUE(info.has_manufacturer_name());
+  EXPECT_EQ(info.manufacturer_name().get(), "Gravis");
+  ASSERT_TRUE(info.has_product_name());
+  EXPECT_EQ(info.product_name().get(), "GamePad Pro USB");
+  constexpr uint16_t kEnglishUsLangId = 0x0409;
+  EXPECT_FALSE(info.has_serial_number());
+  const std::vector<std::pair<uint8_t, uint16_t>> expected_queries = {
+      {1, kEnglishUsLangId},
+      {2, kEnglishUsLangId},
+  };
+  EXPECT_EQ(fake_usb.queries(), expected_queries);
+}
+
+TEST(UsbHidStringDescriptorTest, PopulateOptionalStringDescriptorsReportsDeclaredFetchFailures) {
+  FakeUsbStringProtocol fake_usb;
+  fake_usb.Set(1, zx::error(ZX_ERR_TIMED_OUT));
+  fake_usb.Set(2, zx::error(ZX_ERR_IO));
+  fake_usb.Set(3, zx::error(ZX_ERR_UNAVAILABLE));
+  const usb_device_descriptor_t device_desc{
+      .i_manufacturer = 1,
+      .i_product = 2,
+      .i_serial_number = 3,
+  };
+
+  fidl::Arena<> arena;
+  auto builder = fhidbus::wire::HidInfo::Builder(arena);
+  std::vector<std::pair<std::string, zx_status_t>> warnings;
+  usb_hid::UsbHidbus::PopulateOptionalStringDescriptors(
+      fake_usb.client(), device_desc, arena, builder,
+      [&warnings](std::string_view name, zx_status_t status) {
+        warnings.emplace_back(std::string(name), status);
+      });
+
+  const fhidbus::wire::HidInfo info = builder.Build();
+  EXPECT_FALSE(info.has_manufacturer_name());
+  EXPECT_FALSE(info.has_product_name());
+  EXPECT_FALSE(info.has_serial_number());
+  const std::vector<std::pair<std::string, zx_status_t>> expected_warnings = {
+      {"manufacturer name", ZX_ERR_TIMED_OUT},
+      {"product name", ZX_ERR_IO},
+      {"serial number", ZX_ERR_UNAVAILABLE},
+  };
+  EXPECT_EQ(warnings, expected_warnings);
 }
 
 }  // namespace

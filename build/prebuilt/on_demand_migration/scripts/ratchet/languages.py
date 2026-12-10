@@ -52,7 +52,7 @@ _CODE_RE = re.compile(
     r"""(?:["'`]|(?:\$\{?(?!cipd_prebuilt_root\b)[A-Za-z0-9_]+\}?/))(?!\$\{cipd_prebuilt_root\})(?:/?\.\.?/)*(?://:?)?prebuilts?/[A-Za-z0-9_$]|(?:\$\{?PREBUILT_)"""
 )
 _CIPD_PREBUILT_CALL_RE = re.compile(
-    r"\bcipd_prebuilt(?:_file|_directory)?\s*\("
+    r"\bcipd_prebuilt(?:_file|_directory|_license)?\s*\("
 )
 _STRING_OR_HASH_COMMENT_RE = re.compile(
     r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|(?P<comment>#.*)'

@@ -6,11 +6,12 @@ import("//build/components.gni")
 import("//build/rust/rustc_test.gni")
 
 # The library is defined in BUILD.bazel. The unit tests stay in GN: they depend
-# on //src/devices/bin/driver_runtime (via //sdk/lib/driver/component/rust),
-# which is not built by Bazel yet.
+# on //src/devices/bin/driver_runtime (for TestHarness), which is not built by
+# Bazel for tests yet.
 rustc_test("rust_test") {
   sources = [ "src/lib.rs" ]
   edition = "2024"
+  link_deps = [ "//src/devices/bin/driver_runtime" ]
   deps = [
     "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_rust_next",
     "//sdk/fidl/fuchsia.hardware.power:fuchsia.hardware.power_rust",

@@ -9,9 +9,11 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 
 #include "src/starnix/tests/syscalls/cpp/test_helper.h"
@@ -176,5 +178,42 @@ TEST(ReadWriteTest, TruncateWriteAtomicity) {
   ssize_t n = read(fd, read_buf, kBufferSize);
   if (n > 0) {
     EXPECT_NE(read_buf[0], 0) << "Found hole at beginning of file!";
+  }
+}
+
+TEST(ReadWriteTest, WriteOSyncAndODSyncRegularFifoAndDevNull) {
+  test_helper::ScopedTempDir temp_dir;
+  constexpr char kPayload[] = "sync-test";
+  constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
+
+  for (int sync_flag : {O_SYNC, O_DSYNC}) {
+    // Regular file.
+    std::string reg_path = temp_dir.path() + "/reg_" + std::to_string(sync_flag);
+    fbl::unique_fd reg_fd(open(reg_path.c_str(), O_CREAT | O_RDWR | sync_flag, 0600));
+    ASSERT_TRUE(reg_fd.is_valid()) << strerror(errno);
+    EXPECT_EQ(write(reg_fd.get(), kPayload, 0), 0);
+    EXPECT_EQ(write(reg_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+
+    char buf[kPayloadLen] = {};
+    ASSERT_EQ(pread(reg_fd.get(), buf, kPayloadLen, 0), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_EQ(memcmp(buf, kPayload, kPayloadLen), 0);
+
+    // FIFO (ignores O_SYNC / O_DSYNC rather than failing with EINVAL).
+    std::string fifo_path = temp_dir.path() + "/fifo_" + std::to_string(sync_flag);
+    ASSERT_EQ(mkfifo(fifo_path.c_str(), 0600), 0) << strerror(errno);
+    fbl::unique_fd fifo_r(open(fifo_path.c_str(), O_RDONLY | O_NONBLOCK));
+    ASSERT_TRUE(fifo_r.is_valid()) << strerror(errno);
+    fbl::unique_fd fifo_w(open(fifo_path.c_str(), O_WRONLY | sync_flag));
+    ASSERT_TRUE(fifo_w.is_valid()) << strerror(errno);
+    EXPECT_EQ(write(fifo_w.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+
+    char fifo_buf[kPayloadLen] = {};
+    ASSERT_EQ(read(fifo_r.get(), fifo_buf, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
+    EXPECT_EQ(memcmp(fifo_buf, kPayload, kPayloadLen), 0);
+
+    // /dev/null (character device ignores O_SYNC / O_DSYNC).
+    fbl::unique_fd null_fd(open("/dev/null", O_WRONLY | sync_flag));
+    ASSERT_TRUE(null_fd.is_valid()) << strerror(errno);
+    EXPECT_EQ(write(null_fd.get(), kPayload, kPayloadLen), static_cast<ssize_t>(kPayloadLen));
   }
 }

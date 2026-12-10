@@ -1,0 +1,20 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+host_py_test(
+    name = "charger_test",
+    srcs = ["charger_test.py"],
+    test_args = ["-v"],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.power.charger:fuchsia.hardware.power.charger_python",
+        "//src/developer/fuchsia-controller:fidl_bindings",
+        "//src/developer/fuchsia-controller:fuchsia_controller_py",
+        "//src/testing/end_to_end/honeydew",
+        "//third_party/mobly",
+    ],
+)

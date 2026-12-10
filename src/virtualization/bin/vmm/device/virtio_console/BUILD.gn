@@ -85,10 +85,6 @@ fuchsia_unittest_package("virtio_console_unittests") {
   package_name = "virtio_console_unittests-gn"
   component_name = "virtio_console_unittests"
   deps = [ ":virtio_console_bin_test" ]
-  visibility = [
-    ":*",
-    "//src/virtualization:*",
-  ]
 }
 
 fuchsia_component_manifest("virtio_console_manifest") {

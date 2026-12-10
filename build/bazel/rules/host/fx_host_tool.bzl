@@ -94,7 +94,7 @@ fx_python_stdlib_zip = rule(
 )
 
 # Attributes to skip when walking the dependency graph (see //build/bazel/aspects:utils.bzl).
-_IGNORED_ATTR_NAMES = ("disable_build_flags",)
+_IGNORED_ATTR_NAMES = ("disable_build_flags", "variant_packaging_info")
 
 def _is_main_repo_source_file(f):
     if not f.is_source:
