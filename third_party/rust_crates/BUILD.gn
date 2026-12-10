@@ -400,11 +400,11 @@ group("cipher-0.5.2") {
 }
 
 group("clap") {
-  public_deps = [ ":clap-v4_6_9" ]
+  public_deps = [ ":clap-v4_6_10" ]
 }
 
-group("clap-4.6.9") {
-  public_deps = [ ":clap-v4_6_9" ]
+group("clap-4.6.10") {
+  public_deps = [ ":clap-v4_6_10" ]
 }
 
 group("cmac") {
@@ -6061,33 +6061,33 @@ rustc_library("cipher-v0_5_2") {
   applicable_licenses = [ ":cipher-v0_5_2.license" ]
 }
 
-license("clap-v4_6_9.license") {
+license("clap-v4_6_10.license") {
   public_package_name = "clap"
   license_files = [
-    "//third_party/rust_crates/vendor/clap-4.6.9/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/clap-4.6.9/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/clap-4.6.10/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/clap-4.6.10/LICENSE-MIT",
   ]
 }
 
-rustc_library("clap-v4_6_9") {
+rustc_library("clap-v4_6_10") {
   crate_name = "clap"
-  source_root = "//third_party/rust_crates/vendor/clap-4.6.9/src/lib.rs"
-  output_name = "clap-12225800ba807c82"
+  source_root = "//third_party/rust_crates/vendor/clap-4.6.10/src/lib.rs"
+  output_name = "clap-dc834e88daeec22f"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
   configs -= [ "//build/config/rust:2018_idioms" ]
 
   deps = []
-  deps += [ ":clap_builder-v4_6_7" ]
+  deps += [ ":clap_builder-v4_6_10" ]
   deps += [ ":clap_derive-v4_6_9($host_toolchain)" ]
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=12225800ba807c82",
-    "-Cextra-filename=-12225800ba807c82",
+    "-Cmetadata=dc834e88daeec22f",
+    "-Cextra-filename=-dc834e88daeec22f",
     "--cfg=feature=\"derive\"",
     "--cfg=feature=\"error-context\"",
     "--cfg=feature=\"help\"",
@@ -6098,21 +6098,22 @@ rustc_library("clap-v4_6_9") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":clap-v4_6_9.license" ]
+  applicable_licenses = [ ":clap-v4_6_10.license" ]
 }
 
-license("clap_builder-v4_6_7.license") {
+license("clap_builder-v4_6_10.license") {
   public_package_name = "clap_builder"
   license_files = [
-    "//third_party/rust_crates/vendor/clap_builder-4.6.7/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/clap_builder-4.6.7/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/clap_builder-4.6.10/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/clap_builder-4.6.10/LICENSE-MIT",
   ]
 }
 
-rustc_library("clap_builder-v4_6_7") {
+rustc_library("clap_builder-v4_6_10") {
   crate_name = "clap_builder"
-  source_root = "//third_party/rust_crates/vendor/clap_builder-4.6.7/src/lib.rs"
-  output_name = "clap_builder-b60ba786fda5f17b"
+  source_root =
+      "//third_party/rust_crates/vendor/clap_builder-4.6.10/src/lib.rs"
+  output_name = "clap_builder-981d8ba99572cbd1"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -6127,8 +6128,8 @@ rustc_library("clap_builder-v4_6_7") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=b60ba786fda5f17b",
-    "-Cextra-filename=-b60ba786fda5f17b",
+    "-Cmetadata=981d8ba99572cbd1",
+    "-Cextra-filename=-981d8ba99572cbd1",
     "--cfg=feature=\"error-context\"",
     "--cfg=feature=\"help\"",
     "--cfg=feature=\"std\"",
@@ -6138,7 +6139,7 @@ rustc_library("clap_builder-v4_6_7") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":clap_builder-v4_6_7.license" ]
+  applicable_licenses = [ ":clap_builder-v4_6_10.license" ]
 }
 
 license("clap_derive-v4_6_9.license") {
@@ -6798,7 +6799,7 @@ rustc_library("criterion-v0_8_2") {
   deps += [ ":anes-v0_1_6" ]
   deps += [ ":cast-v0_3_0" ]
   deps += [ ":ciborium-v0_2_2" ]
-  deps += [ ":clap-v4_6_9" ]
+  deps += [ ":clap-v4_6_10" ]
   deps += [ ":criterion-plot-v0_8_2" ]
   deps += [ ":itertools-v0_13_0" ]
   deps += [ ":num-traits-v0_2_19" ]
