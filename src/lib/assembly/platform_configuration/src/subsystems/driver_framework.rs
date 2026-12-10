@@ -205,6 +205,12 @@ impl
             }
         }
 
+        if context.board_config.provides_feature(BoardFeature::Adc)
+            && *context.feature_set_level != FeatureSetLevel::Embeddable
+        {
+            builder.platform_bundle("adc_driver")?;
+        }
+
         let interconnect = context.board_config.provides_feature(BoardFeature::Interconnect);
         if interconnect {
             builder.platform_bundle("interconnect_driver")?;

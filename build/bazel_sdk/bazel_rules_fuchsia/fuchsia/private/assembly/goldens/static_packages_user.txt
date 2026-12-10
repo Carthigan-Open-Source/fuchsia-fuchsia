@@ -83,6 +83,7 @@ serial
 ?session_manager
 ?setui_service
 ?soundplayer
+spi
 ?starnix
 ?stash
 ?system-recovery-config

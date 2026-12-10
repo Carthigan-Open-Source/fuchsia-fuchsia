@@ -53,8 +53,8 @@
             "fuchsia-boot:///aml-gpio#meta/aml-gpio.cm",
             "fuchsia-boot:///aml-spi#meta/aml-spi.cm",
             "fuchsia-boot:///gpio#meta/gpio.cm",
-            "fuchsia-boot:///spi#meta/spi.cm",
-            "fuchsia-pkg://fuchsia.com/openthread-sherlock#meta/ot-radio-sherlock.cm"
+            "fuchsia-pkg://fuchsia.com/openthread-sherlock#meta/ot-radio-sherlock.cm",
+            "fuchsia-pkg://fuchsia.com/spi#meta/spi.cm"
         ]
     },
     {

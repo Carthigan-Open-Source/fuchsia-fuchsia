@@ -102,6 +102,7 @@ serial
 snapshot
 ?sockscripter
 ?soundplayer
+spi
 sshd-host
 ?starnix
 ?start_sl4f

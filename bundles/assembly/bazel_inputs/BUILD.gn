@@ -170,6 +170,10 @@ group("display_drivers_base") {
   deps = [ "//bundles/assembly/bazel_inputs/src/graphics/display/drivers/coordinator:package" ]
 }
 
+group("adc_driver") {
+  deps = []
+}
+
 group("pwm_driver") {
   deps = []
 }

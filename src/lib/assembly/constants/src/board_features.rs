@@ -9,6 +9,8 @@
 /// The list of known features that a board can provide to the product.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BoardFeature {
+    /// Analog-to-Digital Converter (ADC) core driver support.
+    Adc,
     /// Always-on counter used for timekeeping instead of a persistent RTC.
     AlwaysOnCounter,
     /// Display backlight control via `fuchsia.hardware.backlight.Service`.
@@ -142,6 +144,7 @@ pub enum BoardFeature {
 impl AsRef<str> for BoardFeature {
     fn as_ref(&self) -> &str {
         match self {
+            Self::Adc => "fuchsia::adc",
             Self::AlwaysOnCounter => "fuchsia::always_on_counter",
             Self::Backlight => "fuchsia::backlight",
             Self::Hrtimer => "fuchsia::hrtimer",

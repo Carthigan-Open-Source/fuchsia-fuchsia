@@ -83,6 +83,7 @@ bringup_platform_aib_names = [
     "no_update_checker",
 
     # Platform drivers.
+    "adc_driver",
     "registers_driver",
     "bt_transport_uart_driver",
     "bus_pci_driver",

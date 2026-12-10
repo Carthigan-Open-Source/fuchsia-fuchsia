@@ -71,7 +71,7 @@ driver_component(
     ],
 )
 
-# Included in the `bootstrap` Assembly Input Bundle.
+# Included in the `adc_driver` Assembly Input Bundle.
 fx_package(
     name = "package",
     package_name = "adc",
