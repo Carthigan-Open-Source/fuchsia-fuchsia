@@ -34,3 +34,30 @@ host_py_test(
         "//build/beads/scripts:compare_utils",
     ],
 )
+
+filegroup(
+    name = "beads_host_binaries",
+    testonly = True,
+    srcs = [
+        "//build/beads/verifications/cc:beads_cc_example_bin",
+        "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "//build/beads/verifications/rust:beads_rust_example_bin",
+        "//build/beads/verifications/rust:beads_rust_example_bin_with_linker_args",
+        "//build/beads/verifications/rust:beads_rust_example_cdylib",
+    ],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//visibility:private"],
+)
+
+filegroup(
+    name = "beads_fuchsia_binaries",
+    testonly = True,
+    srcs = [
+        "//build/beads/verifications/cc:beads_cc_example_bin",
+        "//build/beads/verifications/cc:beads_cc_example_shlib",
+        "//build/beads/verifications/rust:beads_rust_example_bin",
+        "//build/beads/verifications/rust:beads_rust_example_cdylib",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+)
