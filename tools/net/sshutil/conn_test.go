@@ -357,3 +357,91 @@ func TestRun(t *testing.T) {
 		}
 	})
 }
+
+type countingResolver struct {
+	addr  net.Addr
+	calls int
+}
+
+func (r *countingResolver) Resolve(ctx context.Context) (net.Addr, error) {
+	r.calls++
+	return r.addr, nil
+}
+
+func TestConnectHandshakeRetry(t *testing.T) {
+	const maxAttempts = 5
+	tests := []struct {
+		name        string
+		authFailure bool
+		wantCalls   int
+	}{
+		{
+			name:        "aborts on authentication failure",
+			authFailure: true,
+			wantCalls:   1,
+		},
+		{
+			name:        "retries non-auth handshake failure",
+			authFailure: false,
+			wantCalls:   maxAttempts,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			serverConfig, clientConfig, err := genSSHConfig()
+			if err != nil {
+				t.Fatalf("failed to create ssh config: %s", err)
+			}
+			if tc.authFailure {
+				// genSSHConfig sets MaxAuthTries to 1, which causes the server to
+				// disconnect with "too many authentication failures" instead of replying
+				// with an auth failure ("unable to authenticate").
+				serverConfig.MaxAuthTries = 2
+				clientConfig.Auth = []ssh.AuthMethod{ssh.Password("wrong-password")}
+			}
+
+			listener, err := net.Listen("tcp", ":0")
+			if err != nil {
+				t.Fatalf("failed to listen on port: %s", err)
+			}
+			done := make(chan struct{})
+			t.Cleanup(func() {
+				_ = listener.Close()
+				<-done
+			})
+
+			go func() {
+				defer close(done)
+				for {
+					tcpConn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					if tc.authFailure {
+						_, _, _, _ = ssh.NewServerConn(tcpConn, serverConfig)
+					}
+					_ = tcpConn.Close()
+				}
+			}()
+
+			resolver := &countingResolver{addr: listener.Addr()}
+			backoff := retry.WithMaxAttempts(retry.NewConstantBackoff(time.Millisecond), maxAttempts)
+
+			conn, err := connect(t.Context(), resolver, clientConfig, backoff, "")
+			if conn != nil {
+				_ = conn.Close()
+				t.Fatalf("expected connect to fail")
+			}
+			if err == nil {
+				t.Fatalf("expected error from connect, got nil")
+			}
+			if got := IsAuthError(err); got != tc.authFailure {
+				t.Fatalf("IsAuthError(%v) = %t, want %t", err, got, tc.authFailure)
+			}
+			if resolver.calls != tc.wantCalls {
+				t.Fatalf("resolver.calls = %d, want %d", resolver.calls, tc.wantCalls)
+			}
+		})
+	}
+}

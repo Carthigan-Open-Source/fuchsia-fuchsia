@@ -111,6 +111,13 @@ func connect(ctx context.Context, resolver Resolver, config *ssh.ClientConfig, b
 		logger.Debugf(ctx, "trying to connect to %s... (%s)", addr, name)
 		client, err = connectToSSH(ctx, addr, config)
 		if err != nil {
+			// Before sshd-host binds TCP port 22, it provisions
+			// authorized_keys synchronously. If the SSH handshake fails to
+			// authenticate, the key is missing for this boot and further
+			// retries cannot succeed.
+			if IsAuthError(err) {
+				return retry.Fatal(err)
+			}
 			return err
 		}
 		logger.Debugf(ctx, "connected to %s (%s)", addr, name)

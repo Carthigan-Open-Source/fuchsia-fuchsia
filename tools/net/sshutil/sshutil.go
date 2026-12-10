@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"strings"
 	"time"
 
 	"go.fuchsia.dev/fuchsia/tools/lib/retry"
@@ -69,6 +70,14 @@ func (e ConnectionError) Error() string {
 func IsConnectionError(err error) bool {
 	var connErr ConnectionError
 	return errors.As(err, &connErr)
+}
+
+// IsAuthError reports whether err is or includes an SSH authentication failure.
+// It checks the substring returned by golang.org/x/crypto/ssh because that
+// package does not export a sentinel error type and callers may include auth
+// errors with %v rather than %w (for example, post-reboot retry context).
+func IsAuthError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "ssh: unable to authenticate")
 }
 
 // GeneratePrivateKey generates a private SSH key.

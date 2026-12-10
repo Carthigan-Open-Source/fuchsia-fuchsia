@@ -851,15 +851,15 @@ func (r *RunCommand) createTestbedConfig(baseTargets []targets.Base) ([]any, str
 	return testbedConfig, f.Name(), nil
 }
 
-// connectToSSH connects to the target over SSH. If the initial connection
-// attempt fails with a connection timeout while the parent context is still
-// valid, it attempts a single target reboot/recovery and retries once.
+// connectToSSH connects to the target over SSH. For non-netboot targets, if the
+// initial connection times out while the parent context is valid, the function
+// reboots the target and retries the connection once.
 func (r *RunCommand) connectToSSH(ctx context.Context, t targets.FuchsiaTarget) (*sshutil.Client, error) {
 	client, err := t.SSHClient()
 	if err == nil {
 		return client, nil
 	}
-	if isSSHConnectTimeout(err) && ctx.Err() == nil {
+	if !r.netboot && isSSHConnectTimeout(err) && ctx.Err() == nil {
 		logger.Warningf(ctx, "SSH connection to %s timed out (%s); attempting target recovery and retry", t.Nodename(), err)
 		if rebootErr := r.rebootTarget(ctx, t); rebootErr != nil {
 			logger.Warningf(ctx, "failed to recover target %s: %s", t.Nodename(), rebootErr)
@@ -868,7 +868,14 @@ func (r *RunCommand) connectToSSH(ctx context.Context, t targets.FuchsiaTarget) 
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		return t.SSHClient()
+		retryClient, retryErr := t.SSHClient()
+		if retryErr == nil {
+			return retryClient, nil
+		}
+		// Keep the initial boot timeout as the primary error. If the first
+		// boot fails before the target writes staged authorized_keys to /data,
+		// the recovery reboot clears the keys and causes an authentication error.
+		return nil, fmt.Errorf("%w (post-reboot retry failed: %v)", err, retryErr)
 	}
 	return nil, err
 }
