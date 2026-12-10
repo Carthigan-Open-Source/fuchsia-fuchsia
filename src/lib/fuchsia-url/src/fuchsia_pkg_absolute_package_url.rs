@@ -26,17 +26,15 @@ pub enum FuchsiaPkgAbsolutePackageUrl {
 impl FuchsiaPkgAbsolutePackageUrl {
     pub(crate) fn from_parts(parts: UrlParts<'_>) -> Result<Self, ParseError> {
         let UrlParts { scheme, host, path, hash, resource, .. } = parts;
-        let repo = RepositoryUrl::new(
-            scheme.ok_or(ParseError::MissingScheme)?,
-            host.ok_or(ParseError::MissingHost)?,
-        )?;
-        if resource.is_some() {
-            return Err(ParseError::CannotContainResource);
-        }
+        let repo = RepositoryUrl::from_parts(scheme, host)?;
         let Some(path) = path else {
             return Err(ParseError::MissingName);
         };
-        Self::new_with_path(repo, path.as_ref(), hash)
+        let url = Self::new_with_path(repo, path.as_ref(), hash)?;
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
+        }
+        Ok(url)
     }
 
     /// Parse a "fuchsia-pkg://" URL that locates an optionally pinned package.

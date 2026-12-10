@@ -25,8 +25,7 @@ impl RepositoryUrl {
     /// Parse a "fuchsia-pkg://" URL that locates a package repository.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
         let UrlParts { scheme, host, path, hash, resource, .. } = UrlParts::parse(url)?;
-        let scheme = scheme.ok_or(ParseError::MissingScheme)?;
-        let host = host.ok_or(ParseError::MissingHost)?;
+        let repo = Self::from_parts(scheme, host)?;
         if path.is_some() {
             return Err(ParseError::ExtraPathSegments);
         }
@@ -36,15 +35,17 @@ impl RepositoryUrl {
         if resource.is_some() {
             return Err(ParseError::CannotContainResource);
         }
-        Self::new(scheme, host)
+        Ok(repo)
     }
 
-    pub(crate) fn new(scheme: &str, host: Host) -> Result<Self, ParseError> {
-        if scheme != SCHEME {
+    /// Creates a `RepositoryUrl` from the scheme and host of a parsed URL, checking the scheme
+    /// before the host.
+    pub(crate) fn from_parts(scheme: Option<&str>, host: Option<Host>) -> Result<Self, ParseError> {
+        if scheme.ok_or(ParseError::MissingScheme)? != SCHEME {
             return Err(ParseError::InvalidScheme);
         }
 
-        Ok(Self { host })
+        Ok(Self { host: host.ok_or(ParseError::MissingHost)? })
     }
 
     /// The hostname of the URL.

@@ -36,12 +36,12 @@ impl BuiltinUrl {
             return Err(ParseError::HostMustBeEmpty);
         }
 
-        if hash.is_some() {
-            return Err(ParseError::CannotContainHash);
-        }
-
         if path.is_some() {
             return Err(ParseError::PathMustBeRoot);
+        }
+
+        if hash.is_some() {
+            return Err(ParseError::CannotContainHash);
         }
 
         Ok(Self { resource })

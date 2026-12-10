@@ -4,7 +4,9 @@
 
 use crate::errors::ParseError;
 use crate::parse::{PackageName, PackageVariant};
-use crate::{FuchsiaPkgAbsolutePackageUrl, FuchsiaPkgUnpinnedAbsolutePackageUrl, RepositoryUrl};
+use crate::{
+    FuchsiaPkgAbsolutePackageUrl, FuchsiaPkgUnpinnedAbsolutePackageUrl, RepositoryUrl, UrlParts,
+};
 use fuchsia_hash::Hash;
 
 /// A URL locating a Fuchsia package. Must have a hash.
@@ -42,10 +44,17 @@ impl FuchsiaPkgPinnedAbsolutePackageUrl {
 
     /// Parse a "fuchsia-pkg://" URL that locates a pinned (has a hash query parameter) package.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        match FuchsiaPkgAbsolutePackageUrl::parse(url)? {
-            FuchsiaPkgAbsolutePackageUrl::Unpinned(_) => Err(ParseError::MissingHash),
-            FuchsiaPkgAbsolutePackageUrl::Pinned(pinned) => Ok(pinned),
+        let mut parts = UrlParts::parse(url)?;
+        // Check for a missing hash before a resource to keep a consistent error order.
+        let resource = parts.resource.take();
+        let pinned = match FuchsiaPkgAbsolutePackageUrl::from_parts(parts)? {
+            FuchsiaPkgAbsolutePackageUrl::Unpinned(_) => return Err(ParseError::MissingHash),
+            FuchsiaPkgAbsolutePackageUrl::Pinned(pinned) => pinned,
+        };
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
         }
+        Ok(pinned)
     }
 
     /// Create a `FuchsiaPkgPinnedAbsolutePackageUrl` from an unpinned url and a hash.

@@ -36,10 +36,7 @@ impl FuchsiaPkgAbsoluteComponentUrl {
 
     pub(crate) fn from_parts(parts: UrlParts<'_>) -> Result<Self, ParseError> {
         let UrlParts { scheme, host, path, hash, resource, .. } = parts;
-        let repo = RepositoryUrl::new(
-            scheme.ok_or(ParseError::MissingScheme)?,
-            host.ok_or(ParseError::MissingHost)?,
-        )?;
+        let repo = RepositoryUrl::from_parts(scheme, host)?;
         let Some(path) = path else {
             return Err(ParseError::MissingName)?;
         };

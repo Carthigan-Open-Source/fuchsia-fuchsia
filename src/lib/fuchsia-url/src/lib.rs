@@ -1660,6 +1660,118 @@ mod test_ord {
 }
 
 #[cfg(test)]
+mod test_error_order {
+    use super::*;
+    use assert_matches::assert_matches;
+
+    const HASH_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // URL types check the parts of a URL in the order in which they appear: the scheme, host, path,
+    // hash, and resource.
+
+    #[test]
+    fn scheme_before_host() {
+        assert_matches!(RepositoryUrl::parse("fuchsia-boot://"), Err(ParseError::InvalidScheme));
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-boot:///name"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-boot:///name"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            FuchsiaPkgPinnedAbsolutePackageUrl::parse(&format!(
+                "fuchsia-boot:///name?hash={HASH_HEX}"
+            )),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsoluteComponentUrl::parse("fuchsia-boot:///name#meta/a.cm"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            FuchsiaPkgPackageUrl::parse("fuchsia-boot:///name"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            FuchsiaPkgComponentUrl::parse("fuchsia-boot:///name#meta/a.cm"),
+            Err(ParseError::InvalidScheme)
+        );
+    }
+
+    #[test]
+    fn scheme_before_path_hash_and_resource() {
+        assert_matches!(
+            RepositoryUrl::parse("fuchsia-boot://example.org/name"),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            RepositoryUrl::parse(&format!("fuchsia-boot://example.org?hash={HASH_HEX}")),
+            Err(ParseError::InvalidScheme)
+        );
+        assert_matches!(
+            RepositoryUrl::parse("fuchsia-boot://example.org#meta/a.cm"),
+            Err(ParseError::InvalidScheme)
+        );
+    }
+
+    #[test]
+    fn path_before_hash_and_resource() {
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org#meta/a.cm"),
+            Err(ParseError::MissingName)
+        );
+        assert_matches!(
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/a/b/c#meta/a.cm"),
+            Err(ParseError::ExtraPathSegments)
+        );
+        assert_matches!(
+            FuchsiaPkgPackageUrl::parse("fuchsia-pkg://example.org/#meta/a.cm"),
+            Err(ParseError::MissingName)
+        );
+        assert_matches!(
+            builtin_url::BuiltinUrl::parse(&format!("fuchsia-builtin:///name?hash={HASH_HEX}")),
+            Err(ParseError::PathMustBeRoot)
+        );
+
+        macro_rules! assert_relative_err {
+            ($url:expr, $err:pat) => {
+                let url: &str = $url;
+                assert_matches!(RelativePackageUrl::parse(url), Err($err), "input: {url:?}");
+                assert_matches!(FuchsiaPkgPackageUrl::parse(url), Err($err), "input: {url:?}");
+            };
+        }
+        assert_relative_err!(&format!("?hash={HASH_HEX}"), ParseError::MissingName);
+        assert_relative_err!("#meta/a.cm", ParseError::MissingName);
+        assert_relative_err!(
+            &format!("name/0?hash={HASH_HEX}"),
+            ParseError::RelativePathCannotSpecifyVariant
+        );
+        assert_relative_err!("name/0#meta/a.cm", ParseError::RelativePathCannotSpecifyVariant);
+        assert_relative_err!(&format!("a/b/c?hash={HASH_HEX}"), ParseError::ExtraPathSegments);
+        assert_matches!(
+            RelativeComponentUrl::parse(&format!("name/0?hash={HASH_HEX}#meta/a.cm")),
+            Err(ParseError::RelativePathCannotSpecifyVariant)
+        );
+    }
+
+    #[test]
+    fn hash_before_resource() {
+        assert_matches!(
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(&format!(
+                "fuchsia-pkg://example.org/name?hash={HASH_HEX}#meta/a.cm"
+            )),
+            Err(ParseError::CannotContainHash)
+        );
+        assert_matches!(
+            FuchsiaPkgPinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/name#meta/a.cm"),
+            Err(ParseError::MissingHash)
+        );
+    }
+}
+
+#[cfg(test)]
 mod test_query {
     use super::*;
     use assert_matches::assert_matches;

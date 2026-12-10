@@ -4,7 +4,7 @@
 
 use crate::errors::ParseError;
 use crate::parse::{PackageName, PackageVariant};
-use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl};
+use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl, UrlParts};
 
 /// A URL locating a Fuchsia package. Cannot have a hash.
 /// Has the form "fuchsia-pkg://<repository>/<name>[/variant]" where:
@@ -35,10 +35,17 @@ impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
 
     /// Parse a "fuchsia-pkg://" URL that locates an unpinned (no hash query parameter) package.
     pub fn parse(url: &str) -> Result<Self, ParseError> {
-        match FuchsiaPkgAbsolutePackageUrl::parse(url)? {
-            FuchsiaPkgAbsolutePackageUrl::Unpinned(unpinned) => Ok(unpinned),
-            FuchsiaPkgAbsolutePackageUrl::Pinned(_) => Err(ParseError::CannotContainHash),
+        let mut parts = UrlParts::parse(url)?;
+        // Check for a hash before a resource to keep a consistent error order.
+        let resource = parts.resource.take();
+        let unpinned = match FuchsiaPkgAbsolutePackageUrl::from_parts(parts)? {
+            FuchsiaPkgAbsolutePackageUrl::Unpinned(unpinned) => unpinned,
+            FuchsiaPkgAbsolutePackageUrl::Pinned(_) => return Err(ParseError::CannotContainHash),
+        };
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
         }
+        Ok(unpinned)
     }
 
     /// The Repository URL behind this URL (this URL without the path).

@@ -38,18 +38,18 @@ impl RelativePackageUrl {
         if is_relative_with_leading_slash {
             return Err(ParseError::AbsolutePathNotSupported);
         }
-        if hash.is_some() {
-            return Err(ParseError::CannotContainHash);
-        }
-        if resource.is_some() {
-            return Err(ParseError::CannotContainResource);
-        }
         let Some(path) = path else {
             return Err(ParseError::MissingName);
         };
         let (name, variant) = crate::parse_path_to_name_and_variant(path.as_ref())?;
         if variant.is_some() {
             return Err(ParseError::RelativePathCannotSpecifyVariant);
+        }
+        if hash.is_some() {
+            return Err(ParseError::CannotContainHash);
+        }
+        if resource.is_some() {
+            return Err(ParseError::CannotContainResource);
         }
         Ok(Self { path: name })
     }
