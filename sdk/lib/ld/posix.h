@@ -17,7 +17,11 @@
 
 namespace ld {
 
-using StartupModule = StartupLoadModule<elfldltl::MmapLoader<>>;
+// This needs no additional methods.
+class StartupModule : public StartupModuleBase<StartupModule, elfldltl::MmapLoader<>> {
+ public:
+  using StartupModuleBase::StartupModuleBase;
+};
 
 // The auxiliary vector on the stack is a sequence of tag, value pairs.
 using Auxv = std::array<uintptr_t, 2>;

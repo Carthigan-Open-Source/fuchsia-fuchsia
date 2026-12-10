@@ -29,8 +29,6 @@
 namespace ld {
 namespace {
 
-using VmoFile = elfldltl::VmoFile<Diagnostics>;
-
 // For the initial-exec allocator, always get individual pages and populate
 // page tables eagerly for each page as it's mapped.  The page will always be
 // written immediately after it's allocated, so faulting it in is just slower.
@@ -269,6 +267,10 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   mutable_abi.preinit_array = main.preinit_array;
   mutable_abi.stack_size = main.stack_size.value_or(0);
 
+  // The loader service channel is owned by StartupLoaderService for this
+  // session and then recovered via Finish() to pass on to the user entry point.
+  StartupLoaderService ldsvc{std::move(startup.ldsvc)};
+
   // It doesn't matter whether or how this dynamic linker binary itself is
   // instrumented.  It's only the executable's instrumentation details that
   // affect what DT_NEEDED libraries it wants to select.  This is indicated by
@@ -280,23 +282,16 @@ extern "C" StartLdResult StartLd(zx_handle_t handle, void* vdso) {
   // The loader service only hears about this if and when the first dependency
   // that isn't preloaded is actually requested.  So a session with no such
   // dependencies neither sends a wasted message nor needs the channel at all.
-  auto fetch = [&startup, config = ExecutableLdsvcConfig(main.interp)](
-                   Diagnostics& diag, Soname soname,
-                   StartupModule& module) mutable -> fit::result<bool, VmoFile> {
-    if (!config.empty()) [[unlikely]] {
-      startup.ConfigLdsvc(diag, std::exchange(config, {}));
-    }
-    if (zx::vmo vmo = startup.GetLibraryVmo(diag, soname.c_str())) {
-      return fit::ok(VmoFile{std::move(vmo), diag});
-    }
-    return fit::error{true};
-  };
-
-  StartupModule::LinkModules(diag, scratch, initial_exec, main.module, NoPrefetch, fetch, bootstrap,
-                             main.needed_count, startup.vmar);
+  StartupModule::LinkModules(diag, scratch, initial_exec, main.module,
+                             ldsvc.prefetch_function(ExecutableLdsvcConfig(main.interp)),
+                             ldsvc.fetch_function(), bootstrap, main.needed_count, startup.vmar);
 
   // Bail out before relocation if there were any loading errors.
   CheckErrors(diag);
+
+  // Recover the loader service channel now that all startup requests are
+  // complete (draining any unread Config() reply) for handoff to user code.
+  startup.ldsvc = std::move(ldsvc).Finish();
 
   if constexpr (kProtectData) {
     // Now that startup is completed, protect not only the RELRO, but also all

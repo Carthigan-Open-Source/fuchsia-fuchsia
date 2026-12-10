@@ -458,6 +458,7 @@ source_set("zircon.headers") {
   visibility = [ "./*" ]
   public = [ "zircon.h" ]
   public_deps = [
+    ":fuchsia-ldsvc.headers",
     ":ld-log-zircon.headers",
     ":startup-load",
     "//src/lib/elfldltl",
@@ -467,16 +468,12 @@ source_set("zircon.headers") {
 source_set("zircon") {
   visibility = [ ":*" ]
   public_deps = [ ":zircon.headers" ]
-  sources = [
-    "ldsvc.cc",
-    "procargs.cc",
-  ]
+  sources = [ "procargs.cc" ]
   deps = [
     ":processargs",
     ":startup-diagnostics",
     ":startup-diagnostics.headers",
     "//src/lib/elfldltl:headers",
-    "//zircon/system/ulib/ldmsg",
     "//zircon/system/ulib/zircon-internal",
   ]
 }
@@ -524,6 +521,7 @@ shared_library("ld-startup") {
     deps += [
       ":allocator",
       ":fuchsia-debugdata",
+      ":fuchsia-ldsvc",
       ":startup-bootstrap",
       ":startup-diagnostics.headers",
       ":zircon",
