@@ -154,7 +154,6 @@ zx::result<> UsbVirtualBus::Start(fdf::DriverContext context) {
 
   fdfw::DevfsAddArgs devfs_args{{
       .connector = std::move(connector.value()),
-      .class_name = "usb-virtual-bus",
       .connector_supports = fdfs::ConnectionType::kController,
   }};
 
