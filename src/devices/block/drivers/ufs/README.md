@@ -60,7 +60,7 @@ fuchsia.hardware.  |   fuchsia.hardware. |     | fuchsia.hardware.
                    v                     v     v
       scsi-block-device-0-<lun>      ufs.rpmb  (FIDL clients)
                    |
-                   | devfs class "block" (fuchsia.storage.block/Block)
+                   | devfs topological node (fuchsia.storage.block/Block)
                    v
                  block
 ```

@@ -150,8 +150,8 @@ use crate::rpmb::UfsRpmbServer;
 use crate::server::UfsServer;
 use crate::transfer_request_processor::TransferRequestProcessor;
 use fdf_component::{
-    Driver, DriverContext, DriverError, Node, NodeBuilder, NodeClientEnd, NodeControllerClientEnd,
-    ServiceOffer, driver_register,
+    DevfsAddArgs, Driver, DriverContext, DriverError, Node, NodeBuilder, NodeClientEnd,
+    NodeControllerClientEnd, ServiceOffer, driver_register,
 };
 use fdf_power::{Suspendable, SuspendableDriver};
 use fidl::endpoints::{RequestStream, ServerEnd, create_endpoints};
@@ -710,7 +710,10 @@ impl UfsDriver {
             let (connector, connector_server) = create_endpoints::<fdevfs::ConnectorMarker>();
 
             let block_args = NodeBuilder::new("block")
-                .add_devfs_connector("block", connector.into_channel())
+                .devfs_args(DevfsAddArgs {
+                    connector: Some(fidl_next::ClientEnd::from_untyped(connector.into_channel())),
+                    ..Default::default()
+                })
                 .build();
 
             let scsi_node = Node::from(scsi_node);
