@@ -22,7 +22,7 @@ use starnix_core::vfs::pseudo::simple_file::SimpleFileNode;
 use starnix_core::vfs::pseudo::vec_directory::{VecDirectory, VecDirectoryEntry};
 use starnix_core::vfs::{
     AppendLockWriteGuard, CacheMode, CheckAccessReason, DirEntry, DirEntryOps, DirectoryEntryType,
-    DirentSink, FallocMode, FdNumber, FileObject, FileObjectState, FileOps, FileSystem,
+    DirentSink, FallocMode, FdNumber, FileHandle, FileObject, FileObjectState, FileOps, FileSystem,
     FileSystemHandle, FileSystemOps, FileSystemOptions, FsLockDepType, FsNode, FsNodeAttrFlags,
     FsNodeFlags, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, FsString, NamespaceNode,
     PeekBufferSegmentsCallback, RenameContext, RevalidateResult, SeekTarget, StatxFlags,
@@ -196,6 +196,22 @@ impl FileOps for DevFuse {
             FUSE_DEV_IOC_PASSTHROUGH_OPEN_V2 => {
                 let fd = current_task.read_object::<FdNumber>(arg.into())?;
                 let fd = current_task.files().get(fd)?;
+                // Reject non-regular files (including `/dev/fuse` and `/dev/loopN`), non-seekable
+                // or seekless files, files whose writes do not advance the seek offset (since
+                // `FuseFileObject` exposes seekable persistent-offset semantics), nested FUSE
+                // files, stacked filesystems (such as `overlayfs`), and files with an active
+                // backing file so passthrough delegation cannot form cyclic or unboundedly deep
+                // chains.
+                if !fd.node().is_reg()
+                    || !fd.ops().is_seekable()
+                    || !fd.ops().has_persistent_offsets()
+                    || !fd.ops().writes_update_seek_offset()
+                    || fd.fs.downcast_ops::<FuseFs>().is_some()
+                    || fd.fs.stack_depth() > 0
+                    || fd.ops().backing_file().is_some()
+                {
+                    return error!(EINVAL);
+                }
                 let id = {
                     let mut connection = self.connection.lock();
                     let (mut id, _) = connection.last_passthrough_id.overflowing_add(1);
@@ -990,6 +1006,12 @@ impl FileOps for FuseFileObject {
             return error!(EIO);
         }
         if let Some(file_object) = self.passthrough_file.upgrade() {
+            if !file_object.can_read() {
+                return error!(EBADF);
+            }
+            // Delegate directly to `ops().read()` after checking open flags to avoid re-running
+            // `security::file_permission` under the caller's credentials on the daemon's backing
+            // fd.
             return file_object.ops().read(&file_object, current_task, offset, data);
         }
 
@@ -1085,6 +1107,12 @@ impl FileOps for FuseFileObject {
             return error!(EIO);
         }
         if let Some(file_object) = self.passthrough_file.upgrade() {
+            if !file_object.can_write() {
+                return error!(EBADF);
+            }
+            // Delegate directly to `ops().write()` after checking open flags to avoid re-running
+            // `security::file_permission` under the caller's credentials or re-applying the
+            // backing fd's `O_APPEND` / privilege-bit logic.
             let written = file_object.ops().write(&file_object, current_task, offset, data)?;
             if written > 0 {
                 node.invalidate_attributes();
@@ -1247,23 +1275,39 @@ impl FileOps for FuseFileObject {
         Ok(())
     }
 
+    fn backing_file(&self) -> Option<FileHandle> {
+        self.passthrough_file.upgrade()
+    }
+
     fn get_memory(
         &self,
-        _file: &FileObject,
+        file: &FileObject,
         current_task: &CurrentTask,
         length: Option<usize>,
         prot: ProtectionFlags,
     ) -> Result<Arc<MemoryObject>, Errno> {
-        if let Some(file_object) = self.passthrough_file.upgrade() {
-            return file_object.ops().get_memory(&file_object, current_task, length, prot);
+        if !file.node().is_reg() {
+            return error!(ENODEV);
         }
-        error!(ENODEV)
+        // Intentionally do not reject `is_bad()` here: on Linux, `mmap(2)` on a bad passthrough
+        // inode still delegates to the backing file (verified against Linux in
+        // `FuseServerTest.PassthroughBadInode`).
+        let Some(file_object) = self.passthrough_file.upgrade() else {
+            return error!(ENODEV);
+        };
+        file_object.get_memory(current_task, length, prot)
+    }
+
+    fn can_map_executable(&self) -> bool {
+        // Capability checks across backing chains are performed iteratively by
+        // `FileObject::can_map_executable()` via `backing_files()`.
+        self.passthrough_file.strong_count() > 0
     }
 
     fn supports_shared_mmap_write_upgrade(&self) -> bool {
-        self.passthrough_file
-            .upgrade()
-            .is_some_and(|f| f.ops().supports_shared_mmap_write_upgrade())
+        // Capability checks across backing chains are performed iteratively by
+        // `FileObject::supports_shared_mmap_write_upgrade()` via `backing_files()`.
+        self.passthrough_file.strong_count() > 0
     }
 
     fn wait_async(
@@ -1703,7 +1747,10 @@ impl FsNodeOps for FuseNode {
         let passthrough_fh = unsafe { open_out.__bindgen_anon_1.passthrough_fh };
         let passthrough_file = if passthrough_fh != 0 {
             let mut connection = self.connection.lock();
-            connection.registered_passthrough.remove(&passthrough_fh).unwrap_or_default()
+            let removed = connection.registered_passthrough.remove(&passthrough_fh);
+            // Only attach passthrough backing files to regular FUSE nodes; ignore `passthrough_fh`
+            // on directories or special files while still removing the registration entry.
+            if mode.is_reg() { removed.unwrap_or_default() } else { Weak::new() }
         } else {
             Weak::new()
         };
@@ -1759,6 +1806,16 @@ impl FsNodeOps for FuseNode {
                         let FuseResponse::Create(response) = response else {
                             return error!(EINVAL);
                         };
+                        // SAFETY: The data has been read with zerocopy which ensures every bit has
+                        // been initialized.
+                        let passthrough_fh =
+                            unsafe { response.open.__bindgen_anon_1.passthrough_fh };
+                        if passthrough_fh != 0 {
+                            // `mknod` immediately releases the handle returned by `FUSE_CREATE`
+                            // without constructing a `FuseFileObject`, so drain any registered
+                            // passthrough entry before validating or releasing.
+                            connection.registered_passthrough.remove(&passthrough_fh);
+                        }
                         validate_new_entry(&response.entry, FileMode::IFREG)?;
 
                         let fuse_node = FuseNode::new(
