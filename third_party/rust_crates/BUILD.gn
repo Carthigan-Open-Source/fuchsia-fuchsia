@@ -1743,24 +1743,6 @@ group("range-alloc-0.1.5") {
   public_deps = [ ":range-alloc-v0_1_5" ]
 }
 
-group("rapidhash_1_4") {
-  public_deps = [ ":rapidhash-v1_4_0" ]
-
-  visibility = [
-    ":*",
-    "//src/storage/fxfs:*",
-  ]
-}
-
-group("rapidhash-1.4.0") {
-  public_deps = [ ":rapidhash-v1_4_0" ]
-
-  visibility = [
-    ":*",
-    "//src/storage/fxfs:*",
-  ]
-}
-
 group("rapidhash") {
   public_deps = [ ":rapidhash-v4_5_1" ]
 }
@@ -17930,41 +17912,6 @@ rustc_library("range-alloc-v0_1_5") {
   visibility = [ ":*" ]
 
   applicable_licenses = [ ":range-alloc-v0_1_5.license" ]
-}
-
-license("rapidhash-v1_4_0.license") {
-  public_package_name = "rapidhash"
-  license_files = [
-    "//third_party/rust_crates/forks/rapidhash-1.4.0/LICENSE-APACHE",
-    "//third_party/rust_crates/forks/rapidhash-1.4.0/LICENSE-MIT",
-  ]
-}
-
-rustc_library("rapidhash-v1_4_0") {
-  crate_name = "rapidhash"
-  source_root = "//third_party/rust_crates/forks/rapidhash-1.4.0/src/lib.rs"
-  output_name = "rapidhash-808a02235bdf7873"
-  edition = "2021"
-  disable_clippy = true
-  enforce_source_listing = false
-  configs -= [ "//build/config/rust:2018_idioms" ]
-
-  deps = []
-
-  rustenv = []
-
-  rustflags = [
-    "--cap-lints=allow",
-    "-Cmetadata=808a02235bdf7873",
-    "-Cextra-filename=-808a02235bdf7873",
-    "--cfg=feature=\"default\"",
-    "--cfg=feature=\"std\"",
-    "--cfg=feature=\"unsafe\"",
-  ]
-
-  visibility = [ ":*" ]
-
-  applicable_licenses = [ ":rapidhash-v1_4_0.license" ]
 }
 
 license("rapidhash-v4_5_1.license") {
