@@ -42,8 +42,7 @@ class SyncCompletionHandler
 };
 
 // Wraps an async_loop dispatcher so tests can force async_cancel_wait() to return
-// ZX_ERR_NOT_FOUND while a channel-readable packet is already queued, exercising the race
-// where AsyncBinding::MessageHandler() runs after ReplaceBinding() invalidated BindingProxy.
+// ZX_ERR_NOT_FOUND while a channel-readable packet is already queued.
 struct NoCancelWaitDispatcher final : public async::DispatcherStub {
   explicit NoCancelWaitDispatcher(async_dispatcher_t* inner_disp) : inner(inner_disp) {}
 
@@ -196,24 +195,16 @@ class FakeEndpoint : public usb::EndpointServer {
   }
   void QueueRequests(QueueRequestsRequest& request,
                      QueueRequestsCompleter::Sync& completer) override {
-    fit::function<void()> hook;
-    {
-      std::lock_guard<std::mutex> lock(queue_hook_lock_);
-      hook = std::move(queue_hook_);
-    }
-    if (hook) {
-      hook();
-    }
     queued_requests_.Push(request.req());
     queue_requests_count_.fetch_add(1, std::memory_order_relaxed);
   }
 
   usb::FidlRequest PopQueuedRequest() { return queued_requests_.Pop(); }
 
-  void SetQueueHook(fit::function<void()> hook) {
-    std::lock_guard<std::mutex> lock(queue_hook_lock_);
-    queue_hook_ = std::move(hook);
+  void DenyCancelWaitForTesting(bool deny) {
+    wrapped_dispatcher_.deny_cancel_wait.store(deny, std::memory_order_release);
   }
+
   void CancelAll(CancelAllCompleter::Sync& completer) override {
     cancel_all_count_.fetch_add(1, std::memory_order_relaxed);
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
@@ -223,36 +214,35 @@ class FakeEndpoint : public usb::EndpointServer {
     OnUnbound(fidl::UnbindInfo::Close(ZX_OK), std::move(server_end));
   }
 
-  void TriggerReplaceBinding(fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-                             zx_status_t close_epitaph) {
-    PostAndWait([this, server = std::move(server_end), close_epitaph] mutable {
-      ReplaceBinding(active_dispatcher_, std::move(server), close_epitaph);
-    });
-  }
-
-  void ReplaceBindingDenyingCancelWait(
-      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-      zx_status_t close_epitaph) {
-    wrapped_dispatcher_.deny_cancel_wait.store(true, std::memory_order_release);
-    ReplaceBinding(active_dispatcher_, std::move(server_end), close_epitaph);
-    wrapped_dispatcher_.deny_cancel_wait.store(false, std::memory_order_release);
-  }
-
-  void SetPreUnboundHook(fit::function<void()> hook) {
-    PostAndWait([this, hook = std::move(hook)] mutable { pre_unbound_hook_ = std::move(hook); });
-  }
-
-  void TriggerReplaceBindingDirect(
-      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
-      zx_status_t close_epitaph) {
-    ReplaceBinding(active_dispatcher_, std::move(server_end), close_epitaph);
-  }
-
   void TriggerConnectDirect(fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) {
-    PostAndWait([this, server = std::move(server_end)] mutable {
-      Connect(active_dispatcher_, std::move(server));
-    });
+    auto done = std::make_shared<sync_completion_t>();
+    ASSERT_OK(
+        async::PostTask(loop_.dispatcher(), [this, server = std::move(server_end), done]() mutable {
+          Connect(active_dispatcher_, std::move(server));
+          sync_completion_signal(done.get());
+        }));
+    ASSERT_OK(sync_completion_wait(done.get(), ZX_TIME_INFINITE));
   }
+
+  void TriggerDisconnectAndTryConnect(
+      fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end,
+      zx_status_t close_epitaph) {
+    struct State {
+      sync_completion_t done;
+      zx_status_t status = ZX_ERR_INTERNAL;
+    };
+    auto state = std::make_shared<State>();
+    ASSERT_OK(async::PostTask(
+        loop_.dispatcher(), [this, server = std::move(server_end), close_epitaph, state]() mutable {
+          Disconnect(close_epitaph);
+          state->status = TryConnect(active_dispatcher_, std::move(server));
+          sync_completion_signal(&state->done);
+        }));
+    ASSERT_OK(sync_completion_wait(&state->done, ZX_TIME_INFINITE));
+    ASSERT_OK(state->status);
+  }
+
+  void Shutdown() { loop_.Shutdown(); }
 
   void TriggerTagRequest(usb::FidlRequest& req) { TagRequest(req); }
 
@@ -286,22 +276,8 @@ class FakeEndpoint : public usb::EndpointServer {
     return has_pending_requests_.load(std::memory_order_acquire);
   }
 
- private:
-  void PostAndWait(fit::closure fn) {
-    auto done = std::make_shared<sync_completion_t>();
-    ASSERT_OK(async::PostTask(loop_.dispatcher(), [fn = std::move(fn), done] mutable {
-      fn();
-      sync_completion_signal(done.get());
-    }));
-    ASSERT_OK(sync_completion_wait(done.get(), zx::sec(30).get()));
-  }
-
   void OnUnbound(fidl::UnbindInfo info,
                  fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) override {
-    if (pre_unbound_hook_) {
-      auto hook = std::move(pre_unbound_hook_);
-      hook();
-    }
     if (!skip_base_on_unbound_.load(std::memory_order_acquire)) {
       usb::EndpointServer::OnUnbound(info, std::move(server_end));
     }
@@ -309,7 +285,7 @@ class FakeEndpoint : public usb::EndpointServer {
     sync_completion_signal(&unbound_);
   }
 
-  fit::function<void()> pre_unbound_hook_;
+ private:
   std::atomic<bool> skip_base_on_unbound_{false};
   std::atomic<bool> has_pending_requests_{false};
   std::atomic<size_t> unbound_count_{0};
@@ -320,8 +296,6 @@ class FakeEndpoint : public usb::EndpointServer {
   std::atomic<size_t> get_alignment_info_count_{0};
   std::atomic<size_t> queue_requests_count_{0};
   std::atomic<size_t> cancel_all_count_{0};
-  std::mutex queue_hook_lock_;
-  fit::function<void()> queue_hook_;
   QueuedRequestBuffer queued_requests_;
 };
 
@@ -1173,164 +1147,6 @@ TEST_F(UsbEndpointServerTest, GetMappedSucceedsForInFlightRequestAfterClientUnbi
   EXPECT_STATUS(ep_->GetMapped(12).status_value(), ZX_ERR_NOT_FOUND);
 }
 
-TEST_F(UsbEndpointServerTest, ReplaceBindingClearsDeferredCompletionsAndClosesSupersededClient) {
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
-  VerifyRegisteredVmos(1);
-
-  // Buffer a deferred ZX_OK completion on the first client; ReplaceBinding() must clear
-  // completions_ so the replacement binding never observes this stale 123-byte completion.
-  ep_->RequestComplete(
-      ZX_OK, 123,
-      usb::FidlRequest(std::move(fuchsia_hardware_usb_request::Request().defer_completion(true))));
-  EXPECT_EQ(event_handler_.completion_count_.load(), 0u);
-
-  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      ep_->TriggerReplaceBinding(std::move(endpoints2.server), ZX_ERR_IO_NOT_PRESENT));
-
-  // Superseded client must unbind with the requested epitaph and no flushed completion, while its
-  // idle VMO is unpinned and subclass `OnUnbound()` is NOT invoked for the superseded binding.
-  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, zx::sec(30).get()));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
-  EXPECT_FALSE(sync_completion_signaled(&ep_->unbound_));
-  EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_IO_NOT_PRESENT);
-  EXPECT_EQ(event_handler_.completion_count_.load(), 0u);
-  VerifyRegisteredVmos(0);
-
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {8}));
-  VerifyRegisteredVmos(1);
-
-  ep_->RequestComplete(ZX_OK, 456,
-                       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false));
-  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client2, 456u));
-
-  // Unbinding the active replacement client invokes OnUnbound() and unpins its VMOs.
-  client2 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  VerifyRegisteredVmos(0);
-}
-
-TEST_F(UsbEndpointServerTest, ReplaceBindingRetainsInFlightVmoAndUnpinsIdleVmo) {
-  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
-  vmo_info.emplace_back(
-      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(10).size(zx_system_get_page_size())));
-  vmo_info.emplace_back(
-      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size())));
-
-  struct RegisterState {
-    sync_completion_t wait;
-    std::atomic<bool> registered{false};
-    zx::vmo in_flight_vmo;
-  };
-  auto state = std::make_shared<RegisterState>();
-  client_->RegisterVmos({std::move(vmo_info)})
-      .Then([state](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
-        EXPECT_TRUE(result.is_ok());
-        if (result.is_ok()) {
-          EXPECT_EQ(result->vmos().size(), 2u);
-          for (auto& handle : result->vmos()) {
-            if (handle.id() == 12u && handle.vmo().has_value()) {
-              state->in_flight_vmo = std::move(handle.vmo().value());
-            }
-          }
-          state->registered.store(result->vmos().size() == 2u, std::memory_order_release);
-        }
-        sync_completion_signal(&state->wait);
-      });
-  ASSERT_OK(sync_completion_wait(&state->wait, zx::sec(30).get()));
-  ASSERT_TRUE(state->registered.load(std::memory_order_acquire));
-  ASSERT_TRUE(state->in_flight_vmo.is_valid());
-  VerifyRegisteredVmos(2);
-
-  uint8_t pattern[] = {0xAA, 0xBB, 0xCC, 0xDD};
-  ASSERT_OK(state->in_flight_vmo.write(pattern, 0, sizeof(pattern)));
-
-  usb::FidlRequest req;
-  req->defer_completion(false);
-  req.add_vmo_id(12, 1024, 0);
-  usb::RequestVariant req_var(std::move(req));
-  ASSERT_OK(ep_->get_iter(req_var, zx_system_get_page_size()));
-
-  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      ep_->TriggerReplaceBinding(std::move(endpoints2.server), ZX_ERR_CANCELED));
-  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, zx::sec(30).get()));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
-  EXPECT_FALSE(sync_completion_signaled(&ep_->unbound_));
-  EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_CANCELED);
-
-  // Idle VMO 10 must be unpinned immediately and registered_vmos_ must be emptied; in-flight VMO
-  // 12 must still be resolvable via unregistered_in_flight_vmos_ before client2 registers.
-  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
-  VerifyRegisteredVmos(1);
-  EXPECT_STATUS(ep_->GetMapped(10).status_value(), ZX_ERR_NOT_FOUND);
-  EXPECT_OK(ep_->GetMapped(12));
-
-  // Register overlapping VMO IDs (including conflicting ID 12) on the replacement client BEFORE
-  // inspecting the prior client's in-flight request, verifying that VMO ID reuse across bindings
-  // does not alias client2's mapping.
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
-  std::vector<zx::vmo> client2_vmos;
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {10, 12}, &client2_vmos));
-  ASSERT_EQ(client2_vmos.size(), 2u);
-  uint8_t replacement_pattern[] = {0x11, 0x22, 0x33, 0x44};
-  ASSERT_OK(client2_vmos[1].write(replacement_pattern, 0, sizeof(replacement_pattern)));
-
-  EXPECT_EQ(ep_->GetRegisteredVmosInfo().size(), 2u);
-  VerifyRegisteredVmos(3);
-  EXPECT_OK(ep_->GetMapped(10));
-  EXPECT_OK(ep_->GetMapped(12));
-
-  auto& fidl_req = std::get<usb::FidlRequest>(req_var);
-  ASSERT_OK(fidl_req.CacheFlushInvalidate(
-      [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
-  uint8_t buf[4] = {};
-  auto copy_res = fidl_req.CachedCopyFrom(
-      0, buf, sizeof(buf), [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
-  ASSERT_OK(copy_res);
-  ASSERT_EQ(copy_res.value().size(), 1u);
-  ASSERT_EQ(copy_res.value()[0], 4u);
-  EXPECT_EQ(buf[0], 0xAA);
-  EXPECT_EQ(buf[1], 0xBB);
-  EXPECT_EQ(buf[2], 0xCC);
-  EXPECT_EQ(buf[3], 0xDD);
-
-  const uint8_t write_pattern[] = {0x5A, 0x6B, 0x7C, 0x8D};
-  auto copy_to_res =
-      fidl_req.CachedCopyTo(0, write_pattern, sizeof(write_pattern),
-                            [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
-  ASSERT_OK(copy_to_res);
-  ASSERT_EQ(copy_to_res.value().size(), 1u);
-  ASSERT_EQ(copy_to_res.value()[0], 4u);
-
-  uint8_t client1_readback[4] = {};
-  uint8_t client2_readback[4] = {};
-  ASSERT_OK(state->in_flight_vmo.read(client1_readback, 0, sizeof(client1_readback)));
-  ASSERT_OK(client2_vmos[1].read(client2_readback, 0, sizeof(client2_readback)));
-  EXPECT_EQ(client1_readback[0], 0x5A);
-  EXPECT_EQ(client1_readback[1], 0x6B);
-  EXPECT_EQ(client1_readback[2], 0x7C);
-  EXPECT_EQ(client1_readback[3], 0x8D);
-  EXPECT_EQ(client2_readback[0], 0x11);
-  EXPECT_EQ(client2_readback[1], 0x22);
-  EXPECT_EQ(client2_readback[2], 0x33);
-  EXPECT_EQ(client2_readback[3], 0x44);
-
-  // Completing/aborting the prior client's canceled request via RequestComplete() must drop the
-  // stale completion without sending spurious events onto client2 and release client1's in-flight
-  // VMO 12 while preserving client2's VMOs 10 and 12.
-  ep_->RequestComplete(ZX_ERR_CANCELED, 0, std::move(req_var));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
-  EXPECT_OK(ep_->GetMapped(12));
-  EXPECT_OK(ep_->GetMapped(10));
-  VerifyRegisteredVmos(2);
-  zx_signals_t spurious_signals = 0;
-  EXPECT_STATUS(client2.client_end().channel().wait_one(
-                    ZX_CHANNEL_READABLE, zx::time::infinite_past(), &spurious_signals),
-                ZX_ERR_TIMED_OUT);
-}
-
 TEST_F(UsbEndpointServerTest, BindingProxyForwardsActiveRequests) {
   auto invoke_and_expect_not_supported = [](auto make_call) {
     auto done = std::make_shared<sync_completion_t>();
@@ -1358,259 +1174,6 @@ TEST_F(UsbEndpointServerTest, BindingProxyForwardsActiveRequests) {
   ASSERT_NO_FATAL_FAILURE(invoke_and_expect_not_supported([&] { return client_->CancelAll(); }));
   EXPECT_EQ(ep_->queue_requests_count(), 1u);
   EXPECT_EQ(ep_->cancel_all_count(), 1u);
-}
-
-TEST_F(UsbEndpointServerTest, ReplaceBindingBlocksQueuedSupersededMessages) {
-  enum class SupersededMethod {
-    kGetInfo,
-    kGetAlignmentInfo,
-    kRegisterVmos,
-    kUnregisterVmos,
-    kQueueRequests,
-    kCancelAll,
-  };
-  constexpr zx_status_t kExpectedEpitaph = ZX_ERR_IO_NOT_PRESENT;
-
-  struct MethodCase {
-    SupersededMethod method;
-    const char* name;
-  };
-  constexpr MethodCase kMethodCases[] = {
-      {SupersededMethod::kGetInfo, "GetInfo"},
-      {SupersededMethod::kGetAlignmentInfo, "GetAlignmentInfo"},
-      {SupersededMethod::kRegisterVmos, "RegisterVmos"},
-      {SupersededMethod::kUnregisterVmos, "UnregisterVmos"},
-      {SupersededMethod::kQueueRequests, "QueueRequests"},
-      {SupersededMethod::kCancelAll, "CancelAll"},
-  };
-
-  for (const auto& [method, name] : kMethodCases) {
-    SCOPED_TRACE(name);
-    auto ep_endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-    auto eh = std::make_shared<EventHandler>();
-    auto ep = std::make_unique<FakeEndpoint>(fake_bti_, 0, std::move(ep_endpoints.server),
-                                             usb::ScatterGatherSupport::kSupported,
-                                             /*wrap_cancel_wait=*/true);
-    fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> cli(
-        std::move(ep_endpoints.client), client_loop_.dispatcher(), eh.get(),
-        fidl::ShareUntilTeardown(eh));
-
-    auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-    struct BarrierState {
-      sync_completion_t loop_entered;
-      sync_completion_t request_written;
-      sync_completion_t replace_done;
-    };
-    auto barrier = std::make_shared<BarrierState>();
-    bool task_posted = false;
-    auto release_barrier = fit::defer([barrier, &task_posted] {
-      sync_completion_signal(&barrier->request_written);
-      if (task_posted) {
-        EXPECT_OK(sync_completion_wait(&barrier->replace_done, zx::sec(30).get()));
-      }
-    });
-
-    zx_status_t post_status = async::PostTask(
-        ep->dispatcher(),
-        [ep_ptr = ep.get(), barrier, server2 = std::move(endpoints2.server)] mutable {
-          sync_completion_signal(&barrier->loop_entered);
-          EXPECT_OK(sync_completion_wait(&barrier->request_written, zx::sec(30).get()));
-          // Force async_cancel_wait() to return ZX_ERR_NOT_FOUND so the queued channel message
-          // still dispatches through the invalidated BindingProxy on the next loop turn.
-          ep_ptr->ReplaceBindingDenyingCancelWait(std::move(server2), kExpectedEpitaph);
-          sync_completion_signal(&barrier->replace_done);
-        });
-    ASSERT_OK(post_status);
-    task_posted = true;
-    ASSERT_OK(sync_completion_wait(&barrier->loop_entered, zx::sec(30).get()));
-
-    struct CallOutcome {
-      sync_completion_t done;
-      std::atomic<bool> is_error{false};
-      std::atomic<zx_status_t> status{ZX_OK};
-    };
-    auto outcome = std::make_shared<CallOutcome>();
-    auto record = [outcome](const auto& res) {
-      outcome->is_error.store(res.is_error(), std::memory_order_release);
-      if (res.is_error()) {
-        if constexpr (requires { res.error_value().framework_error(); }) {
-          if (res.error_value().is_framework_error()) {
-            outcome->status.store(res.error_value().framework_error().status(),
-                                  std::memory_order_release);
-          }
-        } else {
-          outcome->status.store(res.error_value().status(), std::memory_order_release);
-        }
-      }
-      sync_completion_signal(&outcome->done);
-    };
-
-    switch (method) {
-      case SupersededMethod::kGetInfo:
-        cli->GetInfo().Then(record);
-        break;
-      case SupersededMethod::kGetAlignmentInfo:
-        cli->GetAlignmentInfo().Then(record);
-        break;
-      case SupersededMethod::kRegisterVmos: {
-        std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
-        vmos.emplace_back(std::move(
-            fuchsia_hardware_usb_endpoint::VmoInfo().id(99).size(zx_system_get_page_size())));
-        cli->RegisterVmos({std::move(vmos)}).Then(record);
-        break;
-      }
-      case SupersededMethod::kUnregisterVmos:
-        cli->UnregisterVmos({{99}}).Then(record);
-        break;
-      case SupersededMethod::kQueueRequests:
-        ASSERT_TRUE(cli->QueueRequests({}).is_ok());
-        break;
-      case SupersededMethod::kCancelAll:
-        cli->CancelAll().Then(record);
-        break;
-    }
-
-    // Ensure the client channel write has completed before letting ReplaceBinding() execute.
-    sync_completion_signal(&barrier->request_written);
-    ASSERT_OK(sync_completion_wait(&barrier->replace_done, zx::sec(30).get()));
-    ASSERT_OK(sync_completion_wait(&eh->fidl_error_, zx::sec(30).get()));
-    ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(ep->dispatcher()));
-    if (method != SupersededMethod::kQueueRequests) {
-      ASSERT_OK(sync_completion_wait(&outcome->done, zx::sec(30).get()));
-      EXPECT_TRUE(outcome->is_error.load(std::memory_order_acquire));
-      EXPECT_STATUS(outcome->status.load(std::memory_order_acquire), kExpectedEpitaph);
-    }
-
-    EXPECT_STATUS(eh->fidl_error_status_.load(), kExpectedEpitaph);
-    EXPECT_GE(ep->cancel_wait_denied_count(), 1u);
-    EXPECT_EQ(ep->get_info_count(), 0u);
-    EXPECT_EQ(ep->get_alignment_info_count(), 0u);
-    EXPECT_EQ(ep->queue_requests_count(), 0u);
-    EXPECT_EQ(ep->cancel_all_count(), 0u);
-    EXPECT_FALSE(sync_completion_signaled(&ep->unbound_));
-    EXPECT_TRUE(ep->GetRegisteredVmosInfo().empty());
-
-    // Replacement client can register VMO ID 99 cleanly and unbinds normally when closed.
-    fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
-    ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {99}));
-    client2 = {};
-    ASSERT_OK(sync_completion_wait(&ep->unbound_, zx::sec(30).get()));
-  }
-}
-
-TEST_F(UsbEndpointServerTest, ReplaceBindingWhenUnboundAndConsecutiveReplacements) {
-  // ReplaceBinding() on a freshly constructed EndpointServer before Connect() has ever been called.
-  client_ = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  ep_.reset();
-
-  auto fresh_ep = std::make_unique<FakeEndpoint>(
-      fake_bti_, 0, fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint>{});
-
-  // Calling TagRequest() or get_iter() while unbound before Connect() must keep origin_active_
-  // null without dereferencing active_proxy_.
-  usb::FidlRequest initial_unbound_req;
-  initial_unbound_req->defer_completion(false);
-  initial_unbound_req.add_vmo_id(1, 64, 0);
-  fresh_ep->TriggerTagRequest(initial_unbound_req);
-  EXPECT_EQ(initial_unbound_req.origin_active(), nullptr);
-  usb::RequestVariant initial_unbound_var(std::move(initial_unbound_req));
-  EXPECT_STATUS(fresh_ep->get_iter(initial_unbound_var, zx_system_get_page_size()),
-                ZX_ERR_NOT_FOUND);
-
-  auto ep_a = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(fresh_ep->TriggerReplaceBinding(std::move(ep_a.server), ZX_ERR_CANCELED));
-  auto eh_a = std::make_shared<EventHandler>();
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_a(
-      std::move(ep_a.client), client_loop_.dispatcher(), eh_a.get(),
-      fidl::ShareUntilTeardown(eh_a));
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_a, {1}));
-  VerifyRegisteredVmos(1);
-
-  // Initial ReplaceBinding() before any prior binding existed must not latch binding_replaced_, so
-  // untagged off-RPC requests on the initial binding still resolve VMOs and complete.
-  usb::FidlRequest initial_off_rpc;
-  initial_off_rpc->defer_completion(false);
-  initial_off_rpc.add_vmo_id(1, 64, 0);
-  usb::RequestVariant initial_off_rpc_var(std::move(initial_off_rpc));
-  ASSERT_OK(fresh_ep->get_iter(initial_off_rpc_var, zx_system_get_page_size()));
-  fresh_ep->RequestComplete(ZX_OK, 17, std::move(initial_off_rpc_var));
-  ASSERT_OK(sync_completion_wait(&eh_a->received_on_completion_, zx::sec(30).get()));
-  EXPECT_EQ(eh_a->completion_count_.load(), 1u);
-  EXPECT_EQ(eh_a->request_count_.load(), 1u);
-
-  // Consecutive replacement A -> B -> C must close each superseded binding with its requested
-  // epitaph and keep subclass OnUnbound() suppressed until C closes.
-  auto ep_b = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      fresh_ep->TriggerReplaceBinding(std::move(ep_b.server), ZX_ERR_IO_NOT_PRESENT));
-  ASSERT_OK(sync_completion_wait(&eh_a->fidl_error_, zx::sec(30).get()));
-  EXPECT_STATUS(eh_a->fidl_error_status_.load(), ZX_ERR_IO_NOT_PRESENT);
-
-  auto eh_b = std::make_shared<EventHandler>();
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client_b(
-      std::move(ep_b.client), client_loop_.dispatcher(), eh_b.get(),
-      fidl::ShareUntilTeardown(eh_b));
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_b, {2}));
-
-  // Once ReplaceBinding() supersedes an existing binding, binding_replaced_ must latch and reject
-  // subsequent untagged off-RPC requests.
-  ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(fresh_ep.get(), 2, 33));
-
-  auto ep_c = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      fresh_ep->TriggerReplaceBinding(std::move(ep_c.server), ZX_ERR_ACCESS_DENIED));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(fresh_ep->dispatcher()));
-  EXPECT_FALSE(sync_completion_signaled(&fresh_ep->unbound_));
-  ASSERT_OK(sync_completion_wait(&eh_b->fidl_error_, zx::sec(30).get()));
-  EXPECT_STATUS(eh_b->fidl_error_status_.load(), ZX_ERR_ACCESS_DENIED);
-
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_c(std::move(ep_c.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_c, {3}));
-  VerifyRegisteredVmos(1);
-
-  client_c = {};
-  ASSERT_OK(sync_completion_wait(&fresh_ep->unbound_, zx::sec(30).get()));
-  VerifyRegisteredVmos(0);
-
-  // Also verify ReplaceBinding() when previously bound and later cleanly unbound via OnUnbound().
-  sync_completion_reset(&fresh_ep->unbound_);
-  auto ep_d = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      fresh_ep->TriggerReplaceBinding(std::move(ep_d.server), ZX_ERR_IO_NOT_PRESENT));
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_d(std::move(ep_d.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_d, {4}));
-  VerifyRegisteredVmos(1);
-  client_d = {};
-  ASSERT_OK(sync_completion_wait(&fresh_ep->unbound_, zx::sec(30).get()));
-  VerifyRegisteredVmos(0);
-}
-
-TEST_F(UsbEndpointServerTest, SubclassOnUnboundReplaceBindingPreservesReplacementState) {
-  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(
-      ep_->SetPreUnboundHook([this, server2 = std::move(endpoints2.server)] mutable {
-        // Call ReplaceBinding() on the synchronized dispatcher while inside subclass OnUnbound();
-        // EndpointServer::OnUnbound() must not retire or wipe the replacement binding.
-        ep_->TriggerReplaceBindingDirect(std::move(server2), ZX_ERR_CANCELED);
-      }));
-
-  client_ = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  sync_completion_reset(&ep_->unbound_);
-
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {7}));
-  VerifyRegisteredVmos(1);
-
-  ep_->RequestComplete(ZX_OK, 88,
-                       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false));
-
-  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client2, 88u));
-
-  client2 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  VerifyRegisteredVmos(0);
 }
 
 TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBeforeCallback) {
@@ -1641,8 +1204,8 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   // Buffer a deferred completion while client2 is bound with SkipBaseOnUnbound(true), then unbind
   // client2 and send a delayed in-flight RequestComplete() afterwards; BindServerLocked must retire
   // binding_ref_/active_proxy_ beforehand so delayed completions are dropped, and Connect() for
-  // client3 must drain stale deferred completions and idle VMOs left behind by skipping base
-  // OnUnbound().
+  // client3 must clear stale deferred completions and quarantine idle VMOs left behind by skipping
+  // base OnUnbound() until UnpinDeferredVmos() runs.
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {6}));
   VerifyRegisteredVmos(1);
   // After normal OnUnbound() + Connect(), RetireActiveBindingLocked() latched binding_replaced_ so
@@ -1671,8 +1234,8 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   VerifyRegisteredVmos(1);
 
   ep_->RequestComplete(ZX_OK, 42, std::move(req2_var));
-  // VMO 6 remains pinned until ep3 Connect() drains registered_vmos_ (since SkipBaseOnUnbound
-  // skipped EndpointServer::OnUnbound()).
+  // VMO 6 remains pinned until ep3 Connect() quarantines registered_vmos_ into deferred_unpin_vmos_
+  // and UnpinDeferredVmos() runs (since SkipBaseOnUnbound skipped EndpointServer::OnUnbound()).
   VerifyRegisteredVmos(1);
 
   // An untagged request arriving while unbound after OnUnbound() must return ZX_ERR_CANCELED
@@ -1697,6 +1260,11 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   ep_->SetSkipBaseOnUnbound(false);
   auto ep3 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep3.server)));
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(1);
+  ep_->UnpinDeferredVmos();
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
   VerifyRegisteredVmos(0);
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client3(std::move(ep3.client));
   // Delayed completion from superseded client2 arriving AFTER client3 connected (so binding_ref_
@@ -1712,129 +1280,6 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   VerifyRegisteredVmos(0);
 }
 
-TEST_F(UsbEndpointServerTest, OverlappingConnectPreservesOnUnboundWithoutWipingNewBinding) {
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {1, 9}));
-  VerifyRegisteredVmos(2);
-  const size_t before_unbound = ep_->unbound_count();
-
-  usb::FidlRequest old_req;
-  old_req->defer_completion(false);
-  old_req.add_vmo_id(1, 64, 0);
-  usb::RequestVariant old_req_var(std::move(old_req));
-  ASSERT_OK(ep_->get_iter(old_req_var, zx_system_get_page_size()));
-  auto old_origin = std::get<usb::FidlRequest>(old_req_var).origin_active();
-  ASSERT_NE(old_origin, nullptr);
-  EXPECT_TRUE(old_origin->load(std::memory_order_acquire));
-
-  usb::FidlRequest pre_overlap_deferred;
-  pre_overlap_deferred->defer_completion(false);
-  pre_overlap_deferred.add_vmo_id(1, 64, 0);
-  ep_->TriggerTagRequest(pre_overlap_deferred);
-  auto pre_overlap_origin = pre_overlap_deferred.origin_active();
-  ASSERT_NE(pre_overlap_origin, nullptr);
-
-  // An overlapping Connect() moves the displaced binding to legacy_bindings_ with
-  // RejectRequests(ZX_ERR_PEER_CLOSED) and drains idle VMOs (9) while keeping in-flight VMOs (1)
-  // pinned so the replacement client can even reuse VmoId 1, while invoking OnUnbound() for both
-  // bindings (preventing subclass state/refcount leaks) without wiping newer binding state.
-  // Even before client_ closes, requests belonging to the displaced proxy must be rejected by
-  // get_iter() and dropped by RequestComplete() so they cannot route onto client2.
-  auto ep2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep2.server)));
-  VerifyRegisteredVmos(1);
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(ep2.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {1, 2}));
-  VerifyRegisteredVmos(3);
-
-  // Immediately after overlapping Connect() (before OnUnbound or ReplaceBinding), binding_replaced_
-  // must already reject untagged off-RPC requests against client2's registered VMOs.
-  ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(ep_.get(), 1, 66));
-
-  usb::RequestVariant pre_overlap_var(std::move(pre_overlap_deferred));
-  EXPECT_STATUS(ep_->get_iter(pre_overlap_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
-  ep_->RequestComplete(ZX_OK, 79, std::move(pre_overlap_var));
-
-  // New FIDL requests sent on the displaced client_ must be rejected by BindingProxy rather than
-  // dispatched to |server_|, while client_'s resulting teardown still fires OnUnbound().
-  const size_t get_info_before = ep_->get_info_count();
-  struct RejectedState {
-    sync_completion_t done;
-    std::atomic<zx_status_t> status{ZX_OK};
-  };
-  auto rejected = std::make_shared<RejectedState>();
-  client_->GetInfo().Then(
-      [rejected](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::GetInfo>& res) {
-        if (res.is_error() && res.error_value().is_framework_error()) {
-          rejected->status.store(res.error_value().framework_error().status(),
-                                 std::memory_order_release);
-        }
-        sync_completion_signal(&rejected->done);
-      });
-  ASSERT_OK(sync_completion_wait(&rejected->done, zx::sec(30).get()));
-  EXPECT_STATUS(rejected->status.load(std::memory_order_acquire), ZX_ERR_PEER_CLOSED);
-  EXPECT_EQ(ep_->get_info_count(), get_info_before);
-
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  sync_completion_reset(&ep_->unbound_);
-  EXPECT_EQ(ep_->unbound_count(), before_unbound + 1);
-  EXPECT_FALSE(old_origin->load(std::memory_order_acquire));
-  VerifyRegisteredVmos(3);
-
-  ep_->RequestComplete(ZX_OK, 88, std::move(old_req_var));
-  VerifyRegisteredVmos(2);
-  ep_->RequestComplete(ZX_OK, 55,
-                       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false));
-  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client2, 55u));
-
-  client2 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  EXPECT_EQ(ep_->unbound_count(), before_unbound + 2);
-  VerifyRegisteredVmos(0);
-}
-
-TEST_F(UsbEndpointServerTest, DisplacedLegacyUnbindAfterSkippedNewerOnUnboundDoesNotDrainState) {
-  const size_t before_unbound = ep_->unbound_count();
-
-  // Displace client_ (legacy binding A) with binding B via overlapping Connect().
-  auto ep_b = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep_b.server)));
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_b(std::move(ep_b.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_b, {4}));
-  VerifyRegisteredVmos(1);
-
-  // Buffer a deferred completion on B and skip EndpointServer::OnUnbound() when B unbinds, leaving
-  // B's VMO and completion around with active_proxy_ == nullptr and !binding_ref_.has_value().
-  ep_->RequestComplete(ZX_OK, 77,
-                       SendAndPopRequest(client_b, ep_.get(), /*defer_completion=*/true));
-  ep_->SetSkipBaseOnUnbound(true);
-  client_b = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  sync_completion_reset(&ep_->unbound_);
-  EXPECT_EQ(ep_->unbound_count(), before_unbound + 1);
-  VerifyRegisteredVmos(1);
-
-  // When displaced legacy binding A later unbinds and calls EndpointServer::OnUnbound(), it must
-  // return early rather than draining B's state even though no active replacement binding remains.
-  ep_->SetSkipBaseOnUnbound(false);
-  client_ = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  sync_completion_reset(&ep_->unbound_);
-  EXPECT_EQ(ep_->unbound_count(), before_unbound + 2);
-  VerifyRegisteredVmos(1);
-
-  // Connecting a fresh client cleans up B's skipped VMO/completion state and works normally.
-  auto ep_c = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep_c.server)));
-  VerifyRegisteredVmos(0);
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_c(std::move(ep_c.client));
-  ep_->RequestComplete(ZX_OK, 91,
-                       SendAndPopRequest(client_c, ep_.get(), /*defer_completion=*/false));
-  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client_c, 91u));
-
-  client_c = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-}
-
 class TaggedEndpoint final : public usb::EndpointServer {
  public:
   explicit TaggedEndpoint(const zx::bti& bti)
@@ -1846,11 +1291,6 @@ class TaggedEndpoint final : public usb::EndpointServer {
   }
 
   void Tag(usb::FidlRequest& req) { TagRequest(req); }
-  void Supersede(async_dispatcher_t* dispatcher,
-                 fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server,
-                 zx_status_t epitaph) {
-    ReplaceBinding(dispatcher, std::move(server), epitaph);
-  }
 
   void GetInfo(GetInfoCompleter::Sync& completer) override {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
@@ -1868,119 +1308,54 @@ class TaggedEndpoint final : public usb::EndpointServer {
   QueuedRequestBuffer queued_requests_;
 };
 
-TEST_F(UsbEndpointServerTest, OverlappingConnectThenReplaceBindingAndDestroyCloseAllBindings) {
-  // ReplaceBinding() after overlapping Connect() calls must invalidate and close ALL prior
-  // bindings (not only the latest one) with |close_epitaph| without triggering OnUnbound().
+TEST_F(UsbEndpointServerTest, SubclassOnUnboundTryConnectPreservesNewBinding) {
+  class ReconnectOnUnboundEndpoint final : public FakeEndpoint {
+   public:
+    ReconnectOnUnboundEndpoint(const zx::bti& bti,
+                               fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> initial,
+                               fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> next)
+        : FakeEndpoint(bti, 0, {}), next_server_(std::move(next)) {
+      TriggerConnectDirect(std::move(initial));
+    }
+
+    ~ReconnectOnUnboundEndpoint() override { Shutdown(); }
+
+   protected:
+    void OnUnbound(fidl::UnbindInfo info,
+                   fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end) override {
+      if (next_server_.is_valid()) {
+        EXPECT_OK(TryConnect(dispatcher(), std::move(next_server_)));
+      }
+      FakeEndpoint::OnUnbound(info, std::move(server_end));
+    }
+
+   private:
+    fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> next_server_;
+  };
+
+  ep_.reset();
   client_ = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  sync_completion_reset(&ep_->unbound_);
 
-  const size_t before_unbound = ep_->unbound_count();
-  auto ep1 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep1.server)));
-  auto eh1 = std::make_shared<EventHandler>();
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client1(
-      std::move(ep1.client), client_loop_.dispatcher(), eh1.get(), fidl::ShareUntilTeardown(eh1));
+  auto endpoints1 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto ep = std::make_unique<ReconnectOnUnboundEndpoint>(fake_bti_, std::move(endpoints1.server),
+                                                         std::move(endpoints2.server));
 
-  usb::FidlRequest req1 = SendAndPopRequest(client1, ep_.get(), /*defer_completion=*/false);
-  ep_->TriggerTagRequest(req1);
-  auto token1 = req1.origin_active();
-  ASSERT_NE(token1, nullptr);
-  EXPECT_TRUE(token1->load(std::memory_order_acquire));
+  endpoints1.client.reset();
+  ASSERT_OK(sync_completion_wait(&ep->unbound_, ZX_TIME_INFINITE));
+  sync_completion_reset(&ep->unbound_);
+  EXPECT_TRUE(ep->IsBound());
 
-  auto ep2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep2.server)));
-  auto eh2 = std::make_shared<EventHandler>();
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(
-      std::move(ep2.client), client_loop_.dispatcher(), eh2.get(), fidl::ShareUntilTeardown(eh2));
-
-  // Re-tagging req1 after an overlapping Connect() must preserve token1 rather than overwriting it.
-  ep_->TriggerTagRequest(req1);
-  EXPECT_EQ(req1.origin_active(), token1);
-
-  usb::FidlRequest req2 = SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false);
-  ep_->TriggerTagRequest(req2);
-  auto token2 = req2.origin_active();
-  ASSERT_NE(token2, nullptr);
-  EXPECT_TRUE(token2->load(std::memory_order_acquire));
-
-  auto ep3 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerReplaceBinding(std::move(ep3.server), ZX_ERR_ACCESS_DENIED));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
-
-  EXPECT_FALSE(token1->load(std::memory_order_acquire));
-  EXPECT_FALSE(token2->load(std::memory_order_acquire));
-  EXPECT_EQ(ep_->unbound_count(), before_unbound);
-
-  ASSERT_OK(sync_completion_wait(&eh1->fidl_error_, zx::sec(30).get()));
-  EXPECT_STATUS(eh1->fidl_error_status_.load(), ZX_ERR_ACCESS_DENIED);
-  ASSERT_OK(sync_completion_wait(&eh2->fidl_error_, zx::sec(30).get()));
-  EXPECT_STATUS(eh2->fidl_error_status_.load(), ZX_ERR_ACCESS_DENIED);
-
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client3(std::move(ep3.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client3, {3}));
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {7}));
   VerifyRegisteredVmos(1);
 
-  // Overlapping Connect(ep4) drains idle VMO 3 from displaced client3 so client4 can reuse ID 3;
-  // closing client4 then cleans up client4's VMO 3 while client3 remains in legacy_bindings_ and
-  // still fires OnUnbound() when closed later.
-  sync_completion_reset(&ep_->unbound_);
-  auto ep4 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerConnectDirect(std::move(ep4.server)));
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client4(std::move(ep4.client));
-  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client4, {3}));
-  VerifyRegisteredVmos(1);
-  client4 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
+  ep->RequestComplete(ZX_OK, 88, SendAndPopRequest(client2, ep.get(), /*defer_completion=*/false));
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client2, 88u));
+
+  client2 = {};
+  ASSERT_OK(sync_completion_wait(&ep->unbound_, ZX_TIME_INFINITE));
   VerifyRegisteredVmos(0);
-
-  sync_completion_reset(&ep_->unbound_);
-  client3 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
-  VerifyRegisteredVmos(0);
-
-  // ~EndpointServer() while multiple overlapping Connect() bindings are still open must likewise
-  // invalidate and unbind all tracked bindings safely without UAF on subsequent dispatch.
-  async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
-  server_loop.StartThread("overlap-destroy-ep-loop");
-  auto overlap_ep = std::make_unique<TaggedEndpoint>(fake_bti_);
-  sync_completion_t destroyed;
-  auto finish_loop = fit::defer([&] { server_loop.Shutdown(); });
-
-  auto overlap_ep1 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  auto overlap_ep2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  overlap_ep->Bind(server_loop.dispatcher(), std::move(overlap_ep1.server));
-  usb::FidlRequest destroy_req1;
-  overlap_ep->Tag(destroy_req1);
-  auto destroy_token1 = destroy_req1.origin_active();
-  ASSERT_NE(destroy_token1, nullptr);
-
-  overlap_ep->Bind(server_loop.dispatcher(), std::move(overlap_ep2.server));
-  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> overlap_client2(
-      std::move(overlap_ep2.client));
-  usb::FidlRequest destroy_req2 =
-      SendAndPopRequest(overlap_client2, overlap_ep.get(), /*defer_completion=*/false);
-  overlap_ep->Tag(destroy_req2);
-  auto destroy_token2 = destroy_req2.origin_active();
-  ASSERT_NE(destroy_token2, nullptr);
-
-  ASSERT_OK(async::PostTask(server_loop.dispatcher(), [&] {
-    overlap_ep.reset();
-    sync_completion_signal(&destroyed);
-  }));
-  ASSERT_OK(sync_completion_wait(&destroyed, zx::sec(30).get()));
-  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(server_loop.dispatcher()));
-
-  EXPECT_FALSE(destroy_token1->load(std::memory_order_acquire));
-  EXPECT_FALSE(destroy_token2->load(std::memory_order_acquire));
-  zx_signals_t observed = 0;
-  ASSERT_OK(overlap_ep1.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                  zx::deadline_after(zx::sec(30)), &observed));
-  EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
-  observed = 0;
-  ASSERT_OK(overlap_client2.client_end().channel().wait_one(
-      ZX_CHANNEL_PEER_CLOSED, zx::deadline_after(zx::sec(30)), &observed));
-  EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
 }
 
 TEST_F(UsbEndpointServerTest, SubclassOnUnboundCanDestroyServerSafely) {
@@ -1997,10 +1372,11 @@ TEST_F(UsbEndpointServerTest, SubclassOnUnboundCanDestroyServerSafely) {
       Connect(dispatcher, std::move(server));
     }
 
-    void Supersede(async_dispatcher_t* dispatcher,
-                   fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server,
-                   zx_status_t epitaph) {
-      ReplaceBinding(dispatcher, std::move(server), epitaph);
+    void DisconnectAndRebind(async_dispatcher_t* dispatcher,
+                             fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server,
+                             zx_status_t epitaph) {
+      Disconnect(epitaph);
+      ASSERT_OK(TryConnect(dispatcher, std::move(server)));
     }
 
     void GetInfo(GetInfoCompleter::Sync& completer) override {
@@ -2076,20 +1452,21 @@ TEST_F(UsbEndpointServerTest, SubclassOnUnboundCanDestroyServerSafely) {
   self_ep = std::make_unique<SelfDestructEndpoint>(fake_bti_, &self_ep, &destroyed);
   self_ep->Bind(&deferred_dispatcher, std::move(endpoints_a.server));
 
-  // Intercept and defer a's Close() teardown PostTask during ReplaceBinding() so a's teardown
+  // Intercept and defer a's Close() teardown PostTask during Disconnect() so a's teardown
   // executes deterministically AFTER b closes and OnUnbound() destroys self_ep. Declare
   // finish_loop after replaced/destroyed/self_ep so external_loop.Shutdown() joins before they
   // go out of scope even on early return.
-  sync_completion_t replaced;
+  sync_completion_t rebound;
   auto finish_loop = fit::defer([&] { external_loop.Shutdown(); });
   ASSERT_OK(async::PostTask(external_loop.dispatcher(), [&] {
     deferred_dispatcher.hold_tasks.store(true, std::memory_order_release);
-    self_ep->Supersede(&deferred_dispatcher, std::move(endpoints_b.server), ZX_ERR_CANCELED);
+    self_ep->DisconnectAndRebind(&deferred_dispatcher, std::move(endpoints_b.server),
+                                 ZX_ERR_CANCELED);
     deferred_dispatcher.hold_tasks.store(false, std::memory_order_release);
-    sync_completion_signal(&replaced);
+    sync_completion_signal(&rebound);
   }));
-  ASSERT_OK(sync_completion_wait(&replaced, zx::sec(30).get()));
-  ASSERT_OK(sync_completion_wait(&deferred_dispatcher.task_held, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&rebound, ZX_TIME_INFINITE));
+  ASSERT_OK(sync_completion_wait(&deferred_dispatcher.task_held, ZX_TIME_INFINITE));
   EXPECT_GE(deferred_dispatcher.held_count(), 1u);
 
   endpoints_b.client.reset();
@@ -2138,11 +1515,12 @@ TEST_F(UsbEndpointServerTest, DestroyServerWhileBoundInvalidatesActiveProxy) {
   EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
 }
 
-TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterReplaceBinding) {
+TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterDisconnectAndReconnect) {
   async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
-  server_loop.StartThread("tagged-replace-ep-loop");
+  server_loop.StartThread("tagged-disconnect-ep-loop");
   auto tagged_ep = std::make_unique<TaggedEndpoint>(fake_bti_);
-  sync_completion_t replaced;
+  sync_completion_t reconnected;
+  zx_status_t reconnect_status = ZX_ERR_INTERNAL;
   auto finish_loop = fit::defer([&] {
     server_loop.Shutdown();
     tagged_ep.reset();
@@ -2163,17 +1541,20 @@ TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterReplaceBindi
   ASSERT_NE(token_a, nullptr);
   EXPECT_TRUE(token_a->load(std::memory_order_acquire));
 
-  // Supersede binding A via ReplaceBinding() on the dispatcher thread, then register colliding
-  // vmo_id 10 on binding B.
+  // Disconnect binding A and reconnect binding B via TryConnect() on the dispatcher thread, then
+  // register colliding vmo_id 10 on binding B.
   ASSERT_OK(
       async::PostTask(server_loop.dispatcher(), [&, server_b = std::move(ep_b.server)]() mutable {
-        tagged_ep->Supersede(server_loop.dispatcher(), std::move(server_b), ZX_ERR_CANCELED);
-        sync_completion_signal(&replaced);
+        tagged_ep->Disconnect(ZX_ERR_CANCELED);
+        reconnect_status = tagged_ep->TryConnect(server_loop.dispatcher(), std::move(server_b));
+        sync_completion_signal(&reconnected);
       }));
-  ASSERT_OK(sync_completion_wait(&replaced, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&reconnected, ZX_TIME_INFINITE));
+  ASSERT_OK(reconnect_status);
   EXPECT_FALSE(token_a->load(std::memory_order_acquire));
 
-  // Calling TagRequest() again after ReplaceBinding() must keep token_a rather than overwriting it.
+  // Calling TagRequest() again after Disconnect() + TryConnect() must keep token_a rather than
+  // overwriting it.
   tagged_ep->Tag(deferred_req);
   EXPECT_EQ(deferred_req.origin_active(), token_a);
   EXPECT_FALSE(token_a->load(std::memory_order_acquire));
@@ -2181,8 +1562,8 @@ TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterReplaceBindi
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_b(std::move(ep_b.client));
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_b, {10}));
 
-  // Deferred get_iter() must reject the superseded tagged request with ZX_ERR_CANCELED rather than
-  // overwriting origin_active_ or resolving client B's colliding VMO 10.
+  // Deferred get_iter() must reject the disconnected tagged request with ZX_ERR_CANCELED rather
+  // than overwriting origin_active_ or resolving client B's colliding VMO 10.
   usb::RequestVariant deferred_var(std::move(deferred_req));
   EXPECT_STATUS(tagged_ep->get_iter(deferred_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
   EXPECT_EQ(std::get<usb::FidlRequest>(deferred_var).origin_active(), token_a);
@@ -2276,32 +1657,75 @@ TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndTakeRequestC
   EXPECT_EQ(fallback_lookups, 5u);
 }
 
-TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplaceBinding) {
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {10}));
+TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconnect) {
+  class HookFakeEndpoint final : public FakeEndpoint {
+   public:
+    HookFakeEndpoint(const zx::bti& bti, uint8_t ep_addr,
+                     fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server)
+        : FakeEndpoint(bti, ep_addr, {}) {
+      TriggerConnectDirect(std::move(server));
+    }
+
+    ~HookFakeEndpoint() override { Shutdown(); }
+
+    void QueueRequests(QueueRequestsRequest& request,
+                       QueueRequestsCompleter::Sync& completer) override {
+      fit::function<void()> hook;
+      {
+        std::lock_guard<std::mutex> lock(hook_lock_);
+        hook = std::move(queue_hook_);
+      }
+      if (hook) {
+        hook();
+      }
+      FakeEndpoint::QueueRequests(request, completer);
+    }
+
+    void SetQueueHook(fit::function<void()> hook) {
+      std::lock_guard<std::mutex> lock(hook_lock_);
+      queue_hook_ = std::move(hook);
+    }
+
+   private:
+    std::mutex hook_lock_;
+    fit::function<void()> queue_hook_;
+  };
+
+  ep_.reset();
+  client_ = {};
+
+  auto ep_ends = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  auto ep = std::make_unique<HookFakeEndpoint>(fake_bti_, 0, std::move(ep_ends.server));
+  auto eh1 = std::make_shared<EventHandler>();
+  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client1(
+      std::move(ep_ends.client), client_loop_.dispatcher(), eh1.get(),
+      fidl::ShareUntilTeardown(eh1));
+  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client1, {10}));
 
   // 1. Newly constructed FidlRequest in QueueRequests() is automatically stamped via ScopedOrigin
   // even when the subclass never calls TagRequest().
   usb::FidlRequest deferred_a =
-      SendAndPopRequest(client_, ep_.get(), /*defer_completion=*/false, 10, 64);
+      SendAndPopRequest(client1, ep.get(), /*defer_completion=*/false, 10, 64);
   auto token_a = deferred_a.origin_active();
   ASSERT_NE(token_a, nullptr);
   EXPECT_TRUE(token_a->load(std::memory_order_acquire));
 
   auto ep2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  ASSERT_NO_FATAL_FAILURE(ep_->TriggerReplaceBinding(std::move(ep2.server), ZX_ERR_CANCELED));
-  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, zx::sec(30).get()));
+  ASSERT_NO_FATAL_FAILURE(
+      ep->TriggerDisconnectAndTryConnect(std::move(ep2.server), ZX_ERR_CANCELED));
+  ASSERT_OK(sync_completion_wait(&eh1->fidl_error_, ZX_TIME_INFINITE));
   EXPECT_FALSE(token_a->load(std::memory_order_acquire));
 
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(ep2.client));
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {10}));
 
   usb::RequestVariant deferred_a_var(std::move(deferred_a));
-  EXPECT_STATUS(ep_->get_iter(deferred_a_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
-  ep_->RequestComplete(ZX_ERR_CANCELED, 0, std::move(deferred_a_var));
+  EXPECT_STATUS(ep->get_iter(deferred_a_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
+  ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(deferred_a_var));
 
   // 2. Once binding_replaced_ is set, untagged off-RPC requests cannot be adopted by TagRequest(),
   // resolved by get_iter(), or completed onto the active replacement binding.
-  ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(ep_.get(), 10, 55));
+  ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(ep.get(), 10, 55));
 
   // 3. Reusing a pre-allocated untagged FidlRequest synchronously inside client2's QueueRequests()
   // succeeds via TagRequest() because ScopedOrigin identifies the active replacement binding.
@@ -2315,7 +1739,7 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   tagged_state->req.add_vmo_id(10, 64, 0);
   tagged_state->stale_req.set_origin_active(token_a);
   EXPECT_EQ(tagged_state->req.origin_active(), nullptr);
-  ep_->SetQueueHook([ep_ptr = ep_.get(), tagged_state] {
+  ep->SetQueueHook([ep_ptr = ep.get(), tagged_state] {
     ep_ptr->TriggerTagRequest(tagged_state->req);
     // Re-tagging a previously tagged request even during an active replacement QueueRequests()
     // call must preserve its original token rather than overwriting it.
@@ -2324,15 +1748,15 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   });
   ASSERT_TRUE(client2->QueueRequests(fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{})
                   .is_ok());
-  ASSERT_OK(sync_completion_wait(&tagged_state->done, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&tagged_state->done, ZX_TIME_INFINITE));
   ASSERT_NE(tagged_state->req.origin_active(), nullptr);
   EXPECT_TRUE(tagged_state->req.origin_active()->load(std::memory_order_acquire));
   EXPECT_EQ(tagged_state->stale_req.origin_active(), token_a);
   EXPECT_FALSE(token_a->load(std::memory_order_acquire));
 
   usb::RequestVariant pooled_var(std::move(tagged_state->req));
-  ASSERT_OK(ep_->get_iter(pooled_var, zx_system_get_page_size()));
-  ep_->RequestComplete(ZX_OK, 77, std::move(pooled_var));
+  ASSERT_OK(ep->get_iter(pooled_var, zx_system_get_page_size()));
+  ep->RequestComplete(ZX_OK, 77, std::move(pooled_var));
 
   // 4. Reusing a pre-allocated untagged FidlRequest directly via get_iter() and RequestComplete()
   // inside client2's QueueRequests() (without calling TagRequest() first) also succeeds because
@@ -2346,7 +1770,7 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   direct_state->req->defer_completion(false);
   direct_state->req.add_vmo_id(10, 64, 0);
   EXPECT_EQ(direct_state->req.origin_active(), nullptr);
-  ep_->SetQueueHook([ep_ptr = ep_.get(), direct_state] {
+  ep->SetQueueHook([ep_ptr = ep.get(), direct_state] {
     usb::RequestVariant direct_var(std::move(direct_state->req));
     direct_state->iter_status.store(
         ep_ptr->get_iter(direct_var, zx_system_get_page_size()).status_value(),
@@ -2356,18 +1780,14 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   });
   ASSERT_TRUE(client2->QueueRequests(fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{})
                   .is_ok());
-  ASSERT_OK(sync_completion_wait(&direct_state->done, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&direct_state->done, ZX_TIME_INFINITE));
   EXPECT_OK(direct_state->iter_status.load(std::memory_order_acquire));
 
   SyncCompletionHandler handler2;
   zx_signals_t observed = 0;
-  ASSERT_OK(client2.client_end().channel().wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
-                                                    zx::deadline_after(zx::sec(30)), &observed));
-  ASSERT_NE(observed & ZX_CHANNEL_READABLE, 0u);
-  ASSERT_TRUE(client2.HandleOneEvent(handler2).ok());
   while (handler2.transfer_sizes.size() < 2u) {
     ASSERT_OK(client2.client_end().channel().wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
-                                                      zx::deadline_after(zx::sec(30)), &observed));
+                                                      zx::time::infinite(), &observed));
     ASSERT_NE(observed & ZX_CHANNEL_READABLE, 0u);
     ASSERT_TRUE(client2.HandleOneEvent(handler2).ok());
   }
@@ -2383,12 +1803,12 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
     bool has_origin = true;
   };
   auto post_task_state = std::make_shared<PostTaskOriginState>();
-  ASSERT_OK(async::PostTask(ep_->dispatcher(), [post_task_state] {
+  ASSERT_OK(async::PostTask(ep->dispatcher(), [post_task_state] {
     usb::FidlRequest after_rpc;
     post_task_state->has_origin = (after_rpc.origin_active() != nullptr);
     sync_completion_signal(&post_task_state->done);
   }));
-  ASSERT_OK(sync_completion_wait(&post_task_state->done, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&post_task_state->done, ZX_TIME_INFINITE));
   EXPECT_FALSE(post_task_state->has_origin);
   {
     auto outer = std::make_shared<std::atomic<bool>>(true);
@@ -2406,7 +1826,8 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
   // 6. A foreign EndpointServer's active ScopedOrigin must not authorize untagged requests on
   // another EndpointServer once binding_replaced_ is set -- both while bound and while unbound.
   auto foreign_ep_ends = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  auto foreign_ep = std::make_unique<FakeEndpoint>(fake_bti_, 1, std::move(foreign_ep_ends.server));
+  auto foreign_ep =
+      std::make_unique<HookFakeEndpoint>(fake_bti_, 1, std::move(foreign_ep_ends.server));
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> foreign_client(
       std::move(foreign_ep_ends.client));
 
@@ -2420,7 +1841,7 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
     foreign_state->prebuilt_untagged.add_vmo_id(10, 64, 0);
     ASSERT_EQ(foreign_state->prebuilt_untagged.origin_active(), nullptr);
 
-    foreign_ep->SetQueueHook([target_ep = ep_.get(), foreign_state, check_constructed] {
+    foreign_ep->SetQueueHook([target_ep = ep.get(), foreign_state, check_constructed] {
       auto signal_done =
           fit::defer([foreign_state] { sync_completion_signal(&foreign_state->done); });
       ASSERT_NO_FATAL_FAILURE(ExpectRequestRejectedAndUnadopted(
@@ -2438,14 +1859,14 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndReplace
     ASSERT_TRUE(
         foreign_client->QueueRequests(fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{})
             .is_ok());
-    ASSERT_OK(sync_completion_wait(&foreign_state->done, zx::sec(30).get()));
+    ASSERT_OK(sync_completion_wait(&foreign_state->done, ZX_TIME_INFINITE));
   };
 
   ASSERT_NO_FATAL_FAILURE(check_foreign_mismatch(/*check_constructed=*/true));
 
-  sync_completion_reset(&ep_->unbound_);
+  sync_completion_reset(&ep->unbound_);
   client2 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&ep->unbound_, ZX_TIME_INFINITE));
   ASSERT_NO_FATAL_FAILURE(check_foreign_mismatch(/*check_constructed=*/false));
 }
 
@@ -2651,27 +2072,273 @@ TEST_F(UsbEndpointServerTest, TryConnectRejectsInvalidServerEndWithoutMutatingSt
   EXPECT_FALSE(ep_->IsBound());
 }
 
+TEST_F(UsbEndpointServerTest, DisconnectBlocksQueuedMessages) {
+  enum class DisconnectedMethod {
+    kGetInfo,
+    kGetAlignmentInfo,
+    kRegisterVmos,
+    kUnregisterVmos,
+    kQueueRequests,
+    kCancelAll,
+  };
+  constexpr zx_status_t kExpectedEpitaph = ZX_ERR_IO_NOT_PRESENT;
+
+  struct MethodCase {
+    DisconnectedMethod method;
+    const char* name;
+  };
+  constexpr MethodCase kMethodCases[] = {
+      {DisconnectedMethod::kGetInfo, "GetInfo"},
+      {DisconnectedMethod::kGetAlignmentInfo, "GetAlignmentInfo"},
+      {DisconnectedMethod::kRegisterVmos, "RegisterVmos"},
+      {DisconnectedMethod::kUnregisterVmos, "UnregisterVmos"},
+      {DisconnectedMethod::kQueueRequests, "QueueRequests"},
+      {DisconnectedMethod::kCancelAll, "CancelAll"},
+  };
+
+  ep_.reset();
+  client_ = {};
+
+  for (const auto& [method, name] : kMethodCases) {
+    SCOPED_TRACE(name);
+    auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+    auto ep = std::make_unique<FakeEndpoint>(fake_bti_, 0, std::move(endpoints.server),
+                                             usb::ScatterGatherSupport::kSupported,
+                                             /*wrap_cancel_wait=*/true);
+    auto eh = std::make_shared<EventHandler>();
+    fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client(
+        std::move(endpoints.client), client_loop_.dispatcher(), eh.get(),
+        fidl::ShareUntilTeardown(eh));
+
+    // Block the server dispatcher while the client queues a request, then Disconnect() with
+    // async_cancel_wait denied so MessageHandler runs after BindingProxy was invalidated.
+    sync_completion_t dispatcher_blocked;
+    sync_completion_t allow_disconnect;
+    sync_completion_t disconnect_done;
+    auto release_server = fit::defer([&] { sync_completion_signal(&allow_disconnect); });
+    ASSERT_OK(async::PostTask(ep->dispatcher(), [&] {
+      sync_completion_signal(&dispatcher_blocked);
+      sync_completion_wait(&allow_disconnect, ZX_TIME_INFINITE);
+      ep->DenyCancelWaitForTesting(true);
+      ep->Disconnect(kExpectedEpitaph);
+      ep->DenyCancelWaitForTesting(false);
+      sync_completion_signal(&disconnect_done);
+    }));
+    ASSERT_OK(sync_completion_wait(&dispatcher_blocked, ZX_TIME_INFINITE));
+
+    struct CallOutcome {
+      sync_completion_t done;
+      std::atomic<bool> is_error{false};
+      std::atomic<zx_status_t> status{ZX_OK};
+    };
+    auto outcome = std::make_shared<CallOutcome>();
+    auto record = [outcome](const auto& res) {
+      outcome->is_error.store(res.is_error(), std::memory_order_release);
+      if (res.is_error()) {
+        if constexpr (requires { res.error_value().framework_error(); }) {
+          if (res.error_value().is_framework_error()) {
+            outcome->status.store(res.error_value().framework_error().status(),
+                                  std::memory_order_release);
+          }
+        } else {
+          outcome->status.store(res.error_value().status(), std::memory_order_release);
+        }
+      }
+      sync_completion_signal(&outcome->done);
+    };
+
+    switch (method) {
+      case DisconnectedMethod::kGetInfo:
+        client->GetInfo().Then(record);
+        break;
+      case DisconnectedMethod::kGetAlignmentInfo:
+        client->GetAlignmentInfo().Then(record);
+        break;
+      case DisconnectedMethod::kRegisterVmos: {
+        std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmos;
+        vmos.emplace_back(std::move(
+            fuchsia_hardware_usb_endpoint::VmoInfo().id(99).size(zx_system_get_page_size())));
+        client->RegisterVmos({std::move(vmos)}).Then(record);
+        break;
+      }
+      case DisconnectedMethod::kUnregisterVmos:
+        client->UnregisterVmos({{99}}).Then(record);
+        break;
+      case DisconnectedMethod::kQueueRequests:
+        ASSERT_TRUE(client->QueueRequests({}).is_ok());
+        break;
+      case DisconnectedMethod::kCancelAll:
+        client->CancelAll().Then(record);
+        break;
+    }
+
+    sync_completion_signal(&allow_disconnect);
+    ASSERT_OK(sync_completion_wait(&disconnect_done, ZX_TIME_INFINITE));
+    ASSERT_OK(sync_completion_wait(&eh->fidl_error_, ZX_TIME_INFINITE));
+    if (method != DisconnectedMethod::kQueueRequests) {
+      ASSERT_OK(sync_completion_wait(&outcome->done, ZX_TIME_INFINITE));
+      EXPECT_TRUE(outcome->is_error.load(std::memory_order_acquire));
+      EXPECT_STATUS(outcome->status.load(std::memory_order_acquire), kExpectedEpitaph);
+    }
+    ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(ep->dispatcher()));
+
+    EXPECT_STATUS(eh->fidl_error_status_.load(), kExpectedEpitaph);
+    EXPECT_GE(ep->cancel_wait_denied_count(), 1u);
+    EXPECT_EQ(ep->get_info_count(), 0u);
+    EXPECT_EQ(ep->get_alignment_info_count(), 0u);
+    EXPECT_EQ(ep->queue_requests_count(), 0u);
+    EXPECT_EQ(ep->cancel_all_count(), 0u);
+    EXPECT_EQ(ep->unbound_count(), 0u);
+    EXPECT_TRUE(ep->GetRegisteredVmosInfo().empty());
+  }
+}
+
+TEST_F(UsbEndpointServerTest, DisconnectRetainsInFlightVmoAndQuarantinesIdleVmo) {
+  std::vector<fuchsia_hardware_usb_endpoint::VmoInfo> vmo_info;
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(10).size(zx_system_get_page_size())));
+  vmo_info.emplace_back(
+      std::move(fuchsia_hardware_usb_endpoint::VmoInfo().id(12).size(zx_system_get_page_size())));
+
+  struct RegisterState {
+    sync_completion_t wait;
+    std::atomic<bool> registered{false};
+    zx::vmo in_flight_vmo;
+  };
+  auto state = std::make_shared<RegisterState>();
+  client_->RegisterVmos({std::move(vmo_info)})
+      .Then([state](fidl::Result<fuchsia_hardware_usb_endpoint::Endpoint::RegisterVmos>& result) {
+        EXPECT_TRUE(result.is_ok());
+        if (result.is_ok()) {
+          EXPECT_EQ(result->vmos().size(), 2u);
+          for (auto& handle : result->vmos()) {
+            if (handle.id() == 12u && handle.vmo().has_value()) {
+              state->in_flight_vmo = std::move(handle.vmo().value());
+            }
+          }
+          state->registered.store(result->vmos().size() == 2u, std::memory_order_release);
+        }
+        sync_completion_signal(&state->wait);
+      });
+  ASSERT_OK(sync_completion_wait(&state->wait, ZX_TIME_INFINITE));
+  ASSERT_TRUE(state->registered.load(std::memory_order_acquire));
+  ASSERT_TRUE(state->in_flight_vmo.is_valid());
+  VerifyRegisteredVmos(2);
+
+  uint8_t pattern[] = {0xAA, 0xBB, 0xCC, 0xDD};
+  ASSERT_OK(state->in_flight_vmo.write(pattern, 0, sizeof(pattern)));
+
+  usb::FidlRequest req;
+  req->defer_completion(false);
+  req.add_vmo_id(12, 1024, 0);
+  usb::RequestVariant req_var(std::move(req));
+  ASSERT_OK(ep_->get_iter(req_var, zx_system_get_page_size()));
+
+  auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(
+      ep_->TriggerDisconnectAndTryConnect(std::move(endpoints2.server), ZX_ERR_CANCELED));
+  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, ZX_TIME_INFINITE));
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
+  EXPECT_EQ(ep_->unbound_count(), 0u);
+  EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_CANCELED);
+
+  // Disconnect() moves registered VMOs into deferred_unpin_vmos_ until UnpinDeferredVmos() runs.
+  EXPECT_TRUE(ep_->GetRegisteredVmosInfo().empty());
+  EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
+  VerifyRegisteredVmos(2);
+  EXPECT_OK(ep_->GetMapped(10));
+  EXPECT_OK(ep_->GetMapped(12));
+
+  // Register overlapping VMO IDs (including conflicting ID 12) on the new client and unpin
+  // quarantined VMOs BEFORE inspecting client1's in-flight request, verifying idle VMO 10 unpins
+  // while in-flight VMO 12 moves to unregistered_in_flight_vmos_ without aliasing client2.
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
+  std::vector<zx::vmo> client2_vmos;
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {10, 12}, &client2_vmos));
+  ASSERT_EQ(client2_vmos.size(), 2u);
+  uint8_t replacement_pattern[] = {0x11, 0x22, 0x33, 0x44};
+  ASSERT_OK(client2_vmos[1].write(replacement_pattern, 0, sizeof(replacement_pattern)));
+
+  ep_->UnpinDeferredVmos();
+  EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
+  EXPECT_EQ(ep_->GetRegisteredVmosInfo().size(), 2u);
+  VerifyRegisteredVmos(3);
+  EXPECT_OK(ep_->GetMapped(10));
+  EXPECT_OK(ep_->GetMapped(12));
+
+  auto& fidl_req = std::get<usb::FidlRequest>(req_var);
+  ASSERT_OK(fidl_req.CacheFlushInvalidate(
+      [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); }));
+  uint8_t buf[4] = {};
+  auto copy_res = fidl_req.CachedCopyFrom(
+      0, buf, sizeof(buf), [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
+  ASSERT_OK(copy_res);
+  ASSERT_EQ(copy_res.value().size(), 1u);
+  ASSERT_EQ(copy_res.value()[0], 4u);
+  EXPECT_EQ(buf[0], 0xAA);
+  EXPECT_EQ(buf[1], 0xBB);
+  EXPECT_EQ(buf[2], 0xCC);
+  EXPECT_EQ(buf[3], 0xDD);
+
+  const uint8_t write_pattern[] = {0x5A, 0x6B, 0x7C, 0x8D};
+  auto copy_to_res =
+      fidl_req.CachedCopyTo(0, write_pattern, sizeof(write_pattern),
+                            [this](frequest::VmoId vmo_id) { return ep_->GetMapped(vmo_id); });
+  ASSERT_OK(copy_to_res);
+  ASSERT_EQ(copy_to_res.value().size(), 1u);
+  ASSERT_EQ(copy_to_res.value()[0], 4u);
+
+  uint8_t client1_readback[4] = {};
+  uint8_t client2_readback[4] = {};
+  ASSERT_OK(state->in_flight_vmo.read(client1_readback, 0, sizeof(client1_readback)));
+  ASSERT_OK(client2_vmos[1].read(client2_readback, 0, sizeof(client2_readback)));
+  EXPECT_EQ(client1_readback[0], 0x5A);
+  EXPECT_EQ(client1_readback[1], 0x6B);
+  EXPECT_EQ(client1_readback[2], 0x7C);
+  EXPECT_EQ(client1_readback[3], 0x8D);
+  EXPECT_EQ(client2_readback[0], 0x11);
+  EXPECT_EQ(client2_readback[1], 0x22);
+  EXPECT_EQ(client2_readback[2], 0x33);
+  EXPECT_EQ(client2_readback[3], 0x44);
+
+  // Completing/aborting the prior client's canceled request via RequestComplete() must drop the
+  // stale completion without sending spurious events onto client2 and release client1's in-flight
+  // VMO 12 while preserving client2's VMOs 10 and 12.
+  ep_->RequestComplete(ZX_ERR_CANCELED, 0, std::move(req_var));
+  ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher());
+  EXPECT_OK(ep_->GetMapped(12));
+  EXPECT_OK(ep_->GetMapped(10));
+  VerifyRegisteredVmos(2);
+  zx_signals_t spurious_signals = 0;
+  EXPECT_STATUS(client2.client_end().channel().wait_one(
+                    ZX_CHANNEL_READABLE, zx::time::infinite_past(), &spurious_signals),
+                ZX_ERR_TIMED_OUT);
+}
+
 TEST_F(UsbEndpointServerTest, DisconnectAndReconnectQuarantinesVmosUntilIdleTest) {
   const size_t page_size = zx_system_get_page_size();
   ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client_, {8}));
   VerifyRegisteredVmos(1);
   EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
 
-  // Disconnect() closes the previous binding with ZX_ERR_CANCELED, skips OnUnbound(), and
-  // quarantines registered VMOs until the controller explicitly calls UnpinDeferredVmos().
+  // Disconnect() closes the previous binding with ZX_ERR_CANCELED, skips OnUnbound(), clears
+  // buffered deferred completions, and quarantines registered VMOs until UnpinDeferredVmos().
+  ep_->RequestComplete(
+      ZX_OK, 123,
+      usb::FidlRequest(std::move(fuchsia_hardware_usb_request::Request().defer_completion(true))));
   EXPECT_TRUE(ep_->IsBound());
   ep_->Disconnect();
   EXPECT_FALSE(ep_->IsBound());
-  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, zx::sec(10).get()));
+  ASSERT_OK(sync_completion_wait(&event_handler_.fidl_error_, ZX_TIME_INFINITE));
   EXPECT_STATUS(event_handler_.fidl_error_status_.load(), ZX_ERR_CANCELED);
+  EXPECT_EQ(event_handler_.completion_count_.load(), 0u);
   EXPECT_EQ(ep_->unbound_count(), 0u);
   EXPECT_TRUE(ep_->HasDeferredUnpinVmos());
   VerifyRegisteredVmos(1);
   EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
 
   auto endpoints2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
-  fidl::SharedClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client),
-                                                                      client_loop_.dispatcher());
+  fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(endpoints2.client));
 
   ASSERT_OK(ep_->TryConnect(ep_->dispatcher(), std::move(endpoints2.server)));
   EXPECT_TRUE(ep_->IsBound());
@@ -2680,10 +2347,16 @@ TEST_F(UsbEndpointServerTest, DisconnectAndReconnectQuarantinesVmosUntilIdleTest
   EXPECT_EQ(ep_->GetTotalPinnedBytes(), page_size);
 
   // Re-registering the same VMO ID on the new session succeeds while the old VMO is quarantined.
-  ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client2, {8}));
+  ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {8}));
   VerifyRegisteredVmos(2);
   EXPECT_EQ(ep_->GetTotalPinnedBytes(), 2 * page_size);
   EXPECT_EQ(ep_->unbound_count(), 0u);
+
+  // Completing a request on client2 only delivers the new 456-byte completion, confirming the
+  // stale 123-byte deferred completion from the disconnected session was dropped.
+  ep_->RequestComplete(ZX_OK, 456,
+                       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false));
+  ASSERT_NO_FATAL_FAILURE(ExpectSingleCompletion(client2, 456u));
 
   ep_->UnpinDeferredVmos();
   EXPECT_FALSE(ep_->HasDeferredUnpinVmos());
