@@ -31,9 +31,15 @@ def main():
         [args.readelf, "-d", args.input],
         encoding="ascii",
     )
-    for line in readelf_output.splitlines():
-        if m := PATTERN.search(line):
-            args.output.write(m.group(1) + "\n")
+    # Sort entries so the golden check is independent of linker input order
+    # differences between GN and Bazel builds.
+    entries = sorted(
+        m.group(1)
+        for line in readelf_output.splitlines()
+        if (m := PATTERN.search(line))
+    )
+    for entry in entries:
+        args.output.write(entry + "\n")
 
     return 0
 
