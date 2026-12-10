@@ -55,5 +55,14 @@
             to: "#fastboot-usb",
             availability: "optional",
         },
+        {
+            directory: "block",
+            from: "parent",
+            as: "block_ota",
+            to: "#fastboot-usb",
+            subdir: "ota",
+            availability: "optional",
+            source_availability: "unknown",
+        },
     ],
 }

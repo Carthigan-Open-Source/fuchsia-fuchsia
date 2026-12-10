@@ -23,7 +23,10 @@ group("tests") {
   # TODO(b/318877902): fastboot-tcp-unittests failed in core.x64-thinlto
   # builder.
   if (!_is_thinlto) {
-    deps += [ ":fastboot-tcp-unittests" ]
+    deps += [
+      ":fastboot-tcp-unittests",
+      ":package",
+    ]
   }
 }
 

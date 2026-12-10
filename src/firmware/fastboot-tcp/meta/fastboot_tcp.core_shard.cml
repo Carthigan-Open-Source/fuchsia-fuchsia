@@ -29,11 +29,6 @@
             to: "#fastboot-tcp",
         },
         {
-            dictionary: "diagnostics",
-            from: "parent",
-            to: [ "#bt-map-mce" ],
-        },
-        {
             protocol: "fuchsia.buildinfo.Provider",
             from: "#build-info",
             to: "#fastboot-tcp",
@@ -43,6 +38,16 @@
             from: "parent",
             to: [ "#fastboot-tcp" ],
             availability: "optional",
+            source_availability: "unknown",
+        },
+        {
+            directory: "block",
+            from: "parent",
+            as: "block_ota",
+            to: "#fastboot-tcp",
+            subdir: "ota",
+            availability: "optional",
+            source_availability: "unknown",
         },
     ],
 }
