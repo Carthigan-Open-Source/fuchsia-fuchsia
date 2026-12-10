@@ -14,7 +14,7 @@ use fuchsia_hash::Hash;
 ///   * "variant" is an optional valid package variant
 ///   * "hash" is a valid package hash
 /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FuchsiaPkgPinnedAbsolutePackageUrl {
     unpinned: FuchsiaPkgUnpinnedAbsolutePackageUrl,
     hash: Hash,
@@ -73,6 +73,28 @@ impl FuchsiaPkgPinnedAbsolutePackageUrl {
     pub fn set_repository(&mut self, repository: RepositoryUrl) -> &mut Self {
         self.unpinned.set_repository(repository);
         self
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let hash = self.hash.as_bytes().iter().flat_map(|&byte| {
+            [HEX_DIGITS[usize::from(byte >> 4)], HEX_DIGITS[usize::from(byte & 0xf)]]
+        });
+        self.unpinned.canonical_bytes().chain(b"?hash=".iter().copied()).chain(hash)
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form.
+impl Ord for FuchsiaPkgPinnedAbsolutePackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgPinnedAbsolutePackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

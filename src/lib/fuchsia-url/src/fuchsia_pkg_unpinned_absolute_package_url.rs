@@ -12,7 +12,7 @@ use crate::{FuchsiaPkgAbsolutePackageUrl, RepositoryUrl};
 ///   * "name" is a valid package name
 ///   * "variant" is an optional valid package variant
 /// https://fuchsia.dev/fuchsia-src/concepts/packages/package_url
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FuchsiaPkgUnpinnedAbsolutePackageUrl {
     repo: RepositoryUrl,
     name: PackageName,
@@ -74,6 +74,36 @@ impl FuchsiaPkgUnpinnedAbsolutePackageUrl {
     pub fn clear_variant(&mut self) -> &mut Self {
         self.variant = None;
         self
+    }
+
+    /// The bytes of this URL's `Display` form, which determine its order.
+    pub(crate) fn canonical_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let variant =
+            self.variant.iter().flat_map(|variant| [b"/".as_slice(), variant.as_ref().as_bytes()]);
+        [
+            crate::repository_url::SCHEME.as_bytes(),
+            b"://".as_slice(),
+            self.repo.host().as_bytes(),
+            b"/".as_slice(),
+            self.name.as_ref().as_bytes(),
+        ]
+        .into_iter()
+        .chain(variant)
+        .flatten()
+        .copied()
+    }
+}
+
+/// Orders URLs by the bytes of their `Display` form.
+impl Ord for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.canonical_bytes().cmp(other.canonical_bytes())
+    }
+}
+
+impl PartialOrd for FuchsiaPkgUnpinnedAbsolutePackageUrl {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

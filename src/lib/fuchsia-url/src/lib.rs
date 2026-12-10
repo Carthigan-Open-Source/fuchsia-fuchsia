@@ -1343,6 +1343,277 @@ mod test_relative {
 }
 
 #[cfg(test)]
+mod test_ord {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn byte_wise_ord_across_url_types() {
+        // `'/'` (0x2F) > `'-'` (0x2D) in raw ASCII, so `"fuchsia-pkg://example.org/a/0"` >
+        // `"fuchsia-pkg://example.org/a-b"` in byte-wise order.
+        let u1 =
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/a/0").unwrap();
+        let u2 =
+            FuchsiaPkgUnpinnedAbsolutePackageUrl::parse("fuchsia-pkg://example.org/a-b").unwrap();
+        assert!(u1.to_string() > u2.to_string());
+        assert!(u1 > u2);
+
+        // Regression test: ordered sets of URLs sort identically to their `Display` strings.
+        let set: BTreeSet<FuchsiaPkgUnpinnedAbsolutePackageUrl> = [
+            "fuchsia-pkg://h/pkg",
+            "fuchsia-pkg://h/pkg/0",
+            "fuchsia-pkg://h/pkg-b",
+            "fuchsia-pkg://a/x",
+            "fuchsia-pkg://a.b/x",
+        ]
+        .into_iter()
+        .map(|s| FuchsiaPkgUnpinnedAbsolutePackageUrl::parse(s).unwrap())
+        .collect();
+        let ordered_strs: Vec<String> = set.iter().map(|u| u.to_string()).collect();
+        assert_eq!(
+            ordered_strs,
+            vec![
+                "fuchsia-pkg://a.b/x",
+                "fuchsia-pkg://a/x",
+                "fuchsia-pkg://h/pkg",
+                "fuchsia-pkg://h/pkg-b",
+                "fuchsia-pkg://h/pkg/0",
+            ]
+        );
+        for u in &set {
+            assert!(set.contains(u));
+        }
+
+        let hash_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let p1 = FuchsiaPkgPinnedAbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://example.org/a/0?hash={hash_hex}"
+        ))
+        .unwrap();
+        let p2 = FuchsiaPkgPinnedAbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://example.org/a-b?hash={hash_hex}"
+        ))
+        .unwrap();
+        assert!(p1.to_string() > p2.to_string());
+        assert!(p1 > p2);
+
+        let abs_pkg1 =
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/a/0").unwrap();
+        let abs_pkg2 =
+            FuchsiaPkgAbsolutePackageUrl::parse("fuchsia-pkg://example.org/a-b").unwrap();
+        let abs_pkg1_pinned = FuchsiaPkgAbsolutePackageUrl::parse(&format!(
+            "fuchsia-pkg://example.org/a/0?hash={hash_hex}"
+        ))
+        .unwrap();
+        assert!(abs_pkg1 > abs_pkg2);
+        assert!(abs_pkg1 < abs_pkg1_pinned);
+        assert!(abs_pkg1_pinned > abs_pkg2);
+
+        // Component URLs compare their package URL, `'#'`, and decoded resource byte-wise (`'#'`
+        // 0x23 < `'-'` 0x2D < `'/'` 0x2F).
+        let c1 = FuchsiaPkgAbsoluteComponentUrl::parse("fuchsia-pkg://example.org/a/0#z").unwrap();
+        let c2 = FuchsiaPkgAbsoluteComponentUrl::parse("fuchsia-pkg://example.org/a-b#a").unwrap();
+        assert!(c1.to_string() > c2.to_string());
+        assert!(c1 > c2);
+
+        let rc1 = RelativeComponentUrl::parse("a#z").unwrap();
+        let rc2 = RelativeComponentUrl::parse("a-b#a").unwrap();
+        assert!(rc1.to_string() < rc2.to_string());
+        assert!(rc1 < rc2);
+
+        // Enum URLs also compare byte-wise, so absolute and relative URLs are interleaved.
+        let enum_abs = FuchsiaPkgPackageUrl::parse("fuchsia-pkg://z.org/z").unwrap();
+        let enum_rel_a = FuchsiaPkgPackageUrl::parse("a").unwrap();
+        let enum_rel_z = FuchsiaPkgPackageUrl::parse("z").unwrap();
+        assert!(enum_rel_a < enum_abs);
+        assert!(enum_abs < enum_rel_z);
+
+        let comp_enum_abs = FuchsiaPkgComponentUrl::parse("fuchsia-pkg://z.org/z#z").unwrap();
+        let comp_enum_rel_a = FuchsiaPkgComponentUrl::parse("a#a").unwrap();
+        let comp_enum_rel_z = FuchsiaPkgComponentUrl::parse("z#a").unwrap();
+        assert!(comp_enum_rel_a < comp_enum_abs);
+        assert!(comp_enum_abs < comp_enum_rel_z);
+    }
+
+    fn assert_ord_matches_key<T: Ord + std::fmt::Debug>(
+        mut urls: Vec<T>,
+        key: impl Fn(&T) -> String,
+    ) {
+        let mut expected: Vec<String> = urls.iter().map(&key).collect();
+        expected.sort();
+
+        urls.sort();
+        assert_eq!(urls.iter().map(&key).collect::<Vec<_>>(), expected);
+
+        for a in &urls {
+            let key_a = key(a);
+            for b in &urls {
+                let key_b = key(b);
+                let expected_ord = key_a.as_bytes().cmp(key_b.as_bytes());
+                assert_eq!(a.cmp(b), expected_ord, "Ord mismatch for {a:?} vs {b:?}");
+                assert_eq!(
+                    a.partial_cmp(b),
+                    Some(expected_ord),
+                    "PartialOrd mismatch for {a:?} vs {b:?}"
+                );
+                assert_eq!(
+                    a == b,
+                    expected_ord == std::cmp::Ordering::Equal,
+                    "Eq/Ord mismatch for {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn package_url_ord_matches_display_order() {
+        let hash_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let unpinned_urls = [
+            "fuchsia-pkg://a/x".to_string(),
+            "fuchsia-pkg://a.b/x".to_string(),
+            "fuchsia-pkg://a-b/x".to_string(),
+            "fuchsia-pkg://h/foo".to_string(),
+            "fuchsia-pkg://h/foo/0".to_string(),
+            "fuchsia-pkg://h/foo-bar/0".to_string(),
+            "fuchsia-pkg://h/foo.bar/0".to_string(),
+            "fuchsia-pkg://h/foo_bar/0".to_string(),
+        ];
+
+        // Cover high/low nibble ordering (0x01 vs 0x10), decimal-to-hex transitions (0x09 vs 0x0a,
+        // 0x90 vs 0xa0), and trailing-byte differences in pinned hashes.
+        let hashes = [
+            "0".repeat(64),
+            format!("{}01", "0".repeat(62)),
+            format!("{}09", "0".repeat(62)),
+            format!("{}0a", "0".repeat(62)),
+            format!("{}10", "0".repeat(62)),
+            format!("01{}", "0".repeat(62)),
+            format!("09{}", "0".repeat(62)),
+            format!("0a{}", "0".repeat(62)),
+            format!("10{}", "0".repeat(62)),
+            format!("90{}", "0".repeat(62)),
+            format!("a0{}", "0".repeat(62)),
+            hash_hex.to_string(),
+            "f".repeat(64),
+        ];
+        let mut pinned_urls: Vec<String> =
+            hashes.iter().map(|hash| format!("fuchsia-pkg://h/foo?hash={hash}")).collect();
+        pinned_urls.extend([
+            format!("fuchsia-pkg://h/foo/0?hash={hash_hex}"),
+            format!("fuchsia-pkg://h/foo-bar?hash={hash_hex}"),
+            format!("fuchsia-pkg://h/foo.bar?hash={hash_hex}"),
+            format!("fuchsia-pkg://h/foo_bar?hash={hash_hex}"),
+        ]);
+
+        let unpinned: Vec<FuchsiaPkgUnpinnedAbsolutePackageUrl> =
+            unpinned_urls.iter().map(|url| url.parse().unwrap()).collect();
+        assert_ord_matches_key(unpinned, ToString::to_string);
+
+        let pinned: Vec<FuchsiaPkgPinnedAbsolutePackageUrl> =
+            pinned_urls.iter().map(|url| url.parse().unwrap()).collect();
+        assert_ord_matches_key(pinned, ToString::to_string);
+
+        let absolute_urls: Vec<String> =
+            unpinned_urls.iter().chain(&pinned_urls).cloned().collect();
+        let absolute: Vec<FuchsiaPkgAbsolutePackageUrl> =
+            absolute_urls.iter().map(|url| url.parse().unwrap()).collect();
+        assert_ord_matches_key(absolute, ToString::to_string);
+
+        // Include relative package names sharing the `"fuchsia-pkg"` scheme prefix with characters
+        // bracketing `':'` (0x3A): end-of-string, `'-'` (0x2D), `'.'` (0x2E), `'9'` (0x39), `'_'`
+        // (0x5F), and `'a'` (0x61).
+        let relative_urls = [
+            "foo",
+            "fuchsia-pkg",
+            "fuchsia-pkg-a",
+            "fuchsia-pkg.a",
+            "fuchsia-pkg9",
+            "fuchsia-pkg_a",
+            "fuchsia-pkga",
+            "zzz",
+        ];
+        let package: Vec<FuchsiaPkgPackageUrl> = absolute_urls
+            .iter()
+            .map(String::as_str)
+            .chain(relative_urls)
+            .map(|url| url.parse().unwrap())
+            .collect();
+        assert_ord_matches_key(package, ToString::to_string);
+    }
+
+    #[test]
+    fn component_url_ord_matches_decoded_canonical_order() {
+        let hash_01 = format!("01{}", "0".repeat(62));
+        let hash_09 = format!("09{}", "0".repeat(62));
+        let hash_0a = format!("0a{}", "0".repeat(62));
+        let hash_10 = format!("10{}", "0".repeat(62));
+
+        // Cover package-URL prefix boundaries across `'#'` (0x23 < `'-'` < `'.'` < `'/'` < `'?'` <
+        // `'_'`), pinned hash nibbles, and decoded resource bytes.
+        let absolute_urls = [
+            "fuchsia-pkg://a/p#z".to_string(),
+            "fuchsia-pkg://a/p#a".to_string(),
+            "fuchsia-pkg://a/p#meta/a%20b.cm".to_string(),
+            "fuchsia-pkg://a/p#meta/a!b.cm".to_string(),
+            "fuchsia-pkg://a/p-b#a".to_string(),
+            "fuchsia-pkg://a/p.b#a".to_string(),
+            "fuchsia-pkg://a/p/0#z".to_string(),
+            format!("fuchsia-pkg://a/p/0?hash={hash_01}#a"),
+            format!("fuchsia-pkg://a/p?hash={hash_01}#z"),
+            format!("fuchsia-pkg://a/p?hash={hash_09}#z"),
+            format!("fuchsia-pkg://a/p?hash={hash_0a}#a"),
+            format!("fuchsia-pkg://a/p?hash={hash_10}#a"),
+            "fuchsia-pkg://a/p_b#a".to_string(),
+        ];
+
+        let absolute: Vec<FuchsiaPkgAbsoluteComponentUrl> =
+            absolute_urls.iter().map(|url| url.parse().unwrap()).collect();
+        assert_ord_matches_key(absolute, |url| {
+            format!("{}#{}", url.package_url(), url.resource().as_ref())
+        });
+
+        let relative_urls = [
+            "a#z",
+            "a-b#a",
+            "fuchsia-pkg#z",
+            "fuchsia-pkg-a#a",
+            "fuchsia-pkg.a#a",
+            "fuchsia-pkg9#a",
+            "fuchsia-pkg_a#a",
+            "fuchsia-pkga#a",
+            "p#meta/a%20b.cm",
+            "p#meta/a!b.cm",
+            "zzz#a",
+        ];
+        let component: Vec<FuchsiaPkgComponentUrl> = absolute_urls
+            .iter()
+            .map(String::as_str)
+            .chain(relative_urls)
+            .map(|url| url.parse().unwrap())
+            .collect();
+        assert_ord_matches_key(component, |url| {
+            format!("{}#{}", url.package_url(), url.resource().as_ref())
+        });
+    }
+
+    #[test]
+    fn component_url_ord_compares_decoded_resource_bytes() {
+        let with_space =
+            FuchsiaPkgAbsoluteComponentUrl::parse("fuchsia-pkg://a.com/p#meta/a%20b.cm").unwrap();
+        let with_bang =
+            FuchsiaPkgAbsoluteComponentUrl::parse("fuchsia-pkg://a.com/p#meta/a!b.cm").unwrap();
+
+        // Decoded resources compare `' '` (`0x20`) < `'!'` (`0x21`), whereas percent-encoded
+        // `Display` output compares `'%'` (`0x25`) > `'!'` (`0x21`).
+        assert!(with_space < with_bang);
+        assert!(with_space.to_string() > with_bang.to_string());
+        assert!(
+            FuchsiaPkgComponentUrl::parse("fuchsia-pkg://a.com/p#meta/a%20b.cm").unwrap()
+                < FuchsiaPkgComponentUrl::parse("fuchsia-pkg://a.com/p#meta/a!b.cm").unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
 mod test_query {
     use super::*;
     use assert_matches::assert_matches;
