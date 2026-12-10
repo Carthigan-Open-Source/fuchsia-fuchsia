@@ -17,6 +17,9 @@ async fn main() {
         set_scheduler_profile: true,
         disable_inspect_and_config: false,
         fail_secure_required_immediately: false,
+        max_allocation_size: None,
+        eager_commit_non_cpu_gfx: None,
+        vmo_zeroing_worker_count: None,
     };
 
     let server = SysmemServer::create(create_args)

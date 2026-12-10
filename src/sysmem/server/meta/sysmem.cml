@@ -172,6 +172,30 @@
             default: false,
         },
         {
+            // If true, non-contiguous System RAM (heap id 0) collections with
+            // no CPU usage (`cpu == 0`) and Vulkan or display usage eagerly
+            // commit and use `ZX_CACHE_POLICY_WRITE_COMBINING` (when supported
+            // by Zircon), and `cpu == 0 && vulkan != 0` collections prefer
+            // `CoherencyDomain::Ram`. Defaults to false so emulators and
+            // software Vulkan renderers stay `Cached` unless a board opts in.
+            config: "fuchsia.sysmem.EagerCommitNonCpuGfx",
+            key: "eager_commit_non_cpu_gfx",
+            type: "bool",
+            availability: "optional",
+            default: false,
+        },
+        {
+            // Maximum number of lazily-spawned worker threads in
+            // `VmoZeroingPool` used to offload eager VMO commit and cache
+            // maintenance (clamped at runtime to `[1, num_cpus]`). Defaults
+            // to 4 when unset.
+            config: "fuchsia.sysmem.VmoZeroingWorkerCount",
+            key: "vmo_zeroing_worker_count",
+            type: "uint32",
+            availability: "optional",
+            default: 4,
+        },
+        {
             // This dir has a config.sysmem_config_persistent_fidl file with
             // de-duped format cost entries (and potentially other things that
             // make sense to plumb this way).

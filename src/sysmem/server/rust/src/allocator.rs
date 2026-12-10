@@ -380,13 +380,18 @@ fn handle_get_vmo_info(
         // a VMO against itself (or another buffer in the same collection) never double-borrows.
         // Clients typically call `GetVmoInfo` up to once per buffer and cache the result, so
         // cloning here isn't likely to be a problem.
-        let mut this_settings =
-            lbc.borrow().single_buffer_settings().cloned().ok_or(fsysmem2::Error::Unspecified)?;
-        let mut other_settings = other_lbc
-            .borrow()
-            .single_buffer_settings()
-            .cloned()
-            .ok_or(fsysmem2::Error::Unspecified)?;
+        let (mut this_settings, this_is_wc) = {
+            let lbc_ref = lbc.borrow();
+            let settings =
+                lbc_ref.single_buffer_settings().cloned().ok_or(fsysmem2::Error::Unspecified)?;
+            (settings, lbc_ref.is_write_combining())
+        };
+        let (mut other_settings, other_is_wc) = {
+            let other_ref = other_lbc.borrow();
+            let settings =
+                other_ref.single_buffer_settings().cloned().ok_or(fsysmem2::Error::Unspecified)?;
+            (settings, other_ref.is_write_combining())
+        };
 
         // Ignoring size can be useful for video decoder input buffers where input buffer sizes may
         // vary when buffers are from separate `BufferCollection`s, while other buffer properties
@@ -401,7 +406,11 @@ fn handle_get_vmo_info(
                 bs.raw_vmo_size = None;
             }
         }
-        response.vmo_settings_match = Some(other_settings == this_settings);
+        // Also require matching `is_write_combining` so a client that validated
+        // `constraints_to_check` (with `usage.cpu != 0`) on a `Cached` `Ram`-domain VMO cannot
+        // match a `WriteCombining` VMO with identical `SingleBufferSettings`.
+        response.vmo_settings_match =
+            Some(this_is_wc == other_is_wc && other_settings == this_settings);
     }
 
     Ok(response)

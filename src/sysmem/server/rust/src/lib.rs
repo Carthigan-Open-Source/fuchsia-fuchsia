@@ -24,6 +24,7 @@ pub(crate) mod sysmem;
 pub(crate) mod table_diff;
 pub(crate) mod usage_pixel_format_cost;
 pub(crate) mod utils;
+pub(crate) mod vmo_zeroing_pool;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -33,10 +34,12 @@ use crate::logical_buffer_collection::SysmemHost;
 
 pub use crate::sysmem::CreateArgs;
 
-/// Public RAII handle to a running single-threaded `sysmem` server instance.
+/// Public RAII handle to a running `sysmem` server instance.
 ///
-/// Dropping `SysmemServer` invokes [`SysmemServer::shutdown`] (which is idempotent), tearing down
-/// all active collections, background tasks, and allocators cleanly.
+/// FIDL handling and collection state run single-threaded on the calling thread's
+/// `fuchsia_async::LocalExecutor`. Offloaded eager VMO commits use a lazily-spawned background
+/// worker pool (`VmoZeroingPool`); [`SysmemServer::shutdown`] and `Drop` block synchronously to
+/// join any spawned worker threads before tearing down active collections, tasks, and allocators.
 pub struct SysmemServer {
     inner: Rc<RefCell<sysmem::Sysmem>>,
 }
@@ -88,6 +91,9 @@ impl SysmemServer {
     }
 
     /// Idempotently tears down all active collections, tasks, and allocators owned by this server.
+    ///
+    /// Blocks synchronously to stop and join any spawned background VMO-zeroing worker threads
+    /// before aborting the server's async scope and releasing allocators.
     pub fn shutdown(&self) {
         sysmem::Sysmem::shutdown(&self.inner);
     }

@@ -2068,9 +2068,12 @@ pub fn get_heap(
     Err(zx::Status::NOT_FOUND)
 }
 
-/// Selects the coherency domain given aggregated `constraints` and the chosen `allocator`.
+/// Selects the coherency domain given aggregated `constraints`, `buffer_settings`,
+/// `eager_commit_non_cpu_gfx`, and the chosen `allocator`.
 pub fn get_coherency_domain(
     constraints: &fsysmem2::BufferCollectionConstraints,
+    buffer_settings: &fsysmem2::BufferMemorySettings,
+    eager_commit_non_cpu_gfx: bool,
     allocator: &dyn MemoryAllocator,
 ) -> Option<fsysmem2::CoherencyDomain> {
     let bmc = constraints.buffer_memory_constraints.as_ref().expect("bmc present");
@@ -2080,13 +2083,21 @@ pub fn get_coherency_domain(
         .as_ref()
         .expect("coherency_domain_support present");
 
-    // Display controllers generally aren't cache coherent, so prefer RAM coherency domain for now.
+    let is_non_contiguous_system_ram = crate::utils::is_non_contiguous_system_ram(buffer_settings);
+
+    // Display controllers generally aren't cache coherent, and when `eager_commit_non_cpu_gfx`
+    // is enabled, non-contiguous System RAM (`heap.id == 0`) non-CPU Vulkan collections use
+    // `WriteCombining` (when supported by Zircon), so prefer RAM coherency domain when supported.
     //
     // TODO(https://fxbug.dev/587282662): Base on the system in use.
-    if constraints.usage.as_ref().and_then(|u| u.display).unwrap_or(0) != 0
-        && cds.ram_supported.unwrap_or(false)
-        && bmc.ram_domain_supported.unwrap()
-    {
+    let prefer_ram = constraints.usage.as_ref().is_some_and(|u| {
+        u.display.unwrap_or(0) != 0
+            || (eager_commit_non_cpu_gfx
+                && is_non_contiguous_system_ram
+                && u.cpu.unwrap_or(0) == 0
+                && u.vulkan.unwrap_or(0) != 0)
+    });
+    if prefer_ram && cds.ram_supported.unwrap_or(false) && bmc.ram_domain_supported.unwrap() {
         return Some(fsysmem2::CoherencyDomain::Ram);
     }
     if cds.cpu_supported.unwrap_or(false) && bmc.cpu_domain_supported.unwrap() {
@@ -2529,8 +2540,91 @@ mod tests {
             }),
             ..Default::default()
         };
+        let system_ram_settings = fsysmem2::BufferMemorySettings {
+            is_physically_contiguous: Some(false),
+            heap: Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0)),
+            ..Default::default()
+        };
         assert_eq!(
-            get_coherency_domain(&constraints, &alloc),
+            get_coherency_domain(
+                &constraints,
+                &system_ram_settings,
+                /*eager_commit_non_cpu_gfx=*/ true,
+                &alloc,
+            ),
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+    }
+
+    #[fuchsia::test]
+    fn get_coherency_domain_vulkan_ram_preference_scope_and_config() {
+        let dual_domain_alloc = StubAllocator {
+            props: build_heap_properties_with_coherency_domain_support(
+                /*cpu_supported=*/ true, /*ram_supported=*/ true,
+                /*inaccessible_supported=*/ false, /*need_clear=*/ false,
+                /*need_flush=*/ false,
+            ),
+        };
+        let make_constraints =
+            |usage: fsysmem2::BufferUsage| fsysmem2::BufferCollectionConstraints {
+                usage: Some(usage),
+                buffer_memory_constraints: Some(fsysmem2::BufferMemoryConstraints {
+                    cpu_domain_supported: Some(true),
+                    ram_domain_supported: Some(true),
+                    inaccessible_domain_supported: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+        let non_contig_sysram = fsysmem2::BufferMemorySettings {
+            is_physically_contiguous: Some(false),
+            heap: Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0)),
+            ..Default::default()
+        };
+        let contig_sysram = fsysmem2::BufferMemorySettings {
+            is_physically_contiguous: Some(true),
+            heap: Some(sysmem_version::make_heap(sysmem_heap::HEAP_TYPE_SYSTEM_RAM, 0)),
+            ..Default::default()
+        };
+        let external_heap = fsysmem2::BufferMemorySettings {
+            is_physically_contiguous: Some(false),
+            heap: Some(sysmem_version::make_heap("fuchsia.goldfish.HostVisible", 0)),
+            ..Default::default()
+        };
+
+        let non_cpu_vulkan = make_constraints(fsysmem2::BufferUsage {
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        // Non-contiguous System RAM (id == 0) + config enabled -> Ram.
+        assert_eq!(
+            get_coherency_domain(&non_cpu_vulkan, &non_contig_sysram, true, &dual_domain_alloc),
+            Some(fsysmem2::CoherencyDomain::Ram)
+        );
+        // Same constraints with config disabled -> Cpu.
+        assert_eq!(
+            get_coherency_domain(&non_cpu_vulkan, &non_contig_sysram, false, &dual_domain_alloc),
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+        // Physically contiguous System RAM -> Cpu even when config enabled.
+        assert_eq!(
+            get_coherency_domain(&non_cpu_vulkan, &contig_sysram, true, &dual_domain_alloc),
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+        // External dual-domain heap (e.g. goldfish HostVisible) -> Cpu even when config enabled.
+        assert_eq!(
+            get_coherency_domain(&non_cpu_vulkan, &external_heap, true, &dual_domain_alloc),
+            Some(fsysmem2::CoherencyDomain::Cpu)
+        );
+
+        // CPU + Vulkan (display == 0) with both domains supported -> Cpu even when config enabled.
+        let cpu_and_vulkan = make_constraints(fsysmem2::BufferUsage {
+            cpu: Some(fsysmem2::CPU_USAGE_READ_OFTEN),
+            vulkan: Some(fsysmem2::VULKAN_IMAGE_USAGE_COLOR_ATTACHMENT),
+            ..Default::default()
+        });
+        assert_eq!(
+            get_coherency_domain(&cpu_and_vulkan, &non_contig_sysram, true, &dual_domain_alloc),
             Some(fsysmem2::CoherencyDomain::Cpu)
         );
     }
