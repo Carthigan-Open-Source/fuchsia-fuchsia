@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Tests and correctness proofs for `//sdk/vx/tcb/machine/arm64:machine`."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_proof_test.bzl", "lean_proof_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
+# `formal_verification` Jiri attribute.
+lean_proof_test(
+    name = "machine_test",
+    size = "small",
+    src = "MachineTest.lean",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = ["//sdk/vx/tcb/machine/arm64:machine"],
+)

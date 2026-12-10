@@ -22,7 +22,14 @@ A target's role is inferred from its Bazel package path (and validated against
 any explicit `role` attribute):
 
 * `trusted`: packages under `//sdk/vx/tcb/` without a `specs/`, `proofs/`, or
-  `tests/` path segment.
+  `tests/` path segment, plus explicit `role = "trusted"` targets on
+  allowlisted Linux-free architectural source prefixes in
+  `//third_party/arm64-semantics` (`src/Arm64/Trusted/{ISA,Pure}*` and
+  `src/Specs/Dsl/{SepLogic,Core}.lean`). This source-prefix allowlist in
+  `//build/vx:lean_roles.bzl` (paired with `lean --deps` strict direct imports)
+  is the primary guarantee keeping non-allowlisted vendored modules out of the
+  TCB; targets in `//third_party/arm64-semantics` default to `proof` when
+  `role` is omitted so `ProofLib` targets cannot become trusted implicitly.
 * `spec`: packages containing a `specs/` path segment under `//sdk/`, `//src/`,
   or `//examples/` (plus `//build/vx/tests/` rule fixtures).
 * `proof`: packages containing a `proofs/` path segment, or packages outside
@@ -32,6 +39,21 @@ any explicit `role` attribute):
 
 Nested role segments (such as `specs/proofs` or `proofs/tests`) are rejected
 outside `//build/vx/tests/` fixtures.
+
+### Vendored `module` Support (`is_module` and `strip_import_prefix`)
+
+`lean_library` supports two attributes for vendored Lean 4 packages under
+`//third_party/`:
+
+* `is_module = True`: Declares and propagates the additional artifacts emitted
+  by Lean 4 `module` files (`.olean.server`, `.olean.private`, `.ir`, and
+  `.ir.sig`). Compilation verifies that `.olean.private` is emitted if and only
+  if `is_module = True`, catching mismatches even under `--spawn_strategy=local`.
+* `strip_import_prefix`: Strips a normalized package-relative prefix (such as
+  `"src"`) when computing the Lean module root. Restricted to `//third_party/`
+  packages and blocked from producing module roots that could shadow Lean's
+  standard library (`Init`, `Std`, `Lean`, `Lake`) or first-party repository
+  roots (`sdk`, `src`, `examples`, `tools`, `build`, `third_party`).
 
 ### Soundness Enforcement (No Regex Source Scanning)
 
@@ -59,5 +81,8 @@ soundness directly through Lean's parser, kernel replay tool, and compiled
      `propext`, `Classical.choice`, `Quot.sound` -- rejecting `sorryAx` and
      `native_decide` even if a dependency set `warnings_as_errors = False` or
      `set_option warningAsError false`).
-   * `trusted` and `spec` modules additionally reject `Lean`/`Lake` imports and
+   * `trusted` and `spec` modules additionally reject `Lean`/`Lake` imports,
+     any non-stdlib (`Init`/`Std`) import in `md.imports` whose audited role is
+     not `trusted` (for `trusted`) or `trusted`/`spec` (for `spec`, acting as an
+     `.olean`-level backstop behind `lean_roles.bzl` and `lean --deps`), and
      `unsafe`, `opaque`, and `partial` declarations.

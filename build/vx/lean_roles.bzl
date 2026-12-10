@@ -9,7 +9,8 @@ arrows point from dependency to dependent, so `test` may depend on `proof`,
 `spec`, and `trusted`, while `trusted` may only depend on `trusted`):
 
 - `trusted`: packages under `//sdk/vx/tcb/` without a `specs/`, `proofs/`, or
-  `tests/` path segment.
+  `tests/` path segment, or explicit `role = "trusted"` targets on allowlisted
+  Linux-free architectural source prefixes in `//third_party/arm64-semantics`.
 - `spec`: packages inside a `specs/` segment under `//sdk/`, `//src/`,
   `//examples/`, or `//build/vx/tests/`.
 - `proof`: packages inside a `proofs/` segment, or packages outside
@@ -45,6 +46,22 @@ _SPEC_ROOTS = (
     "examples",
 )
 
+# Vendored packages and package-relative source prefixes permitted to declare
+# explicit `role = "trusted"` targets (restricted to pure architectural ISA and
+# core separation-logic DSL files, excluding Linux OS/syscall models and
+# `ProofLib`). Targets in these packages still default to `proof` when `role`
+# is omitted so untrusted proof libraries cannot accidentally enter the TCB.
+_TRUSTED_VENDORED_SRC_PREFIXES = {
+    "third_party/arm64-semantics": (
+        "src/Arm64/Trusted/ISA.lean",
+        "src/Arm64/Trusted/ISA/",
+        "src/Arm64/Trusted/Pure.lean",
+        "src/Arm64/Trusted/Pure/",
+        "src/Specs/Dsl/SepLogic.lean",
+        "src/Specs/Dsl/Core.lean",
+    ),
+}
+
 def _is_sdk_vx_tcb_pkg(pkg_segs):
     return (
         len(pkg_segs) >= 3 and
@@ -61,13 +78,27 @@ def _is_fixture_pkg(pkg_segs):
         pkg_segs[2] == "tests"
     )
 
-def validate_role_for_package(label_str, pkg, explicit):
+def _matches_trusted_vendored_src(pkg, src_rel):
+    prefixes = _TRUSTED_VENDORED_SRC_PREFIXES.get(pkg)
+    if prefixes == None or not src_rel:
+        return False
+    for pfx in prefixes:
+        if pfx.endswith(".lean"):
+            if src_rel == pfx:
+                return True
+        elif src_rel.startswith(pfx):
+            return True
+    return False
+
+def validate_role_for_package(label_str, pkg, explicit, *, src_rel = ""):
     """Validates and infers the trust role for a Lean target in `pkg`.
 
     Args:
       label_str: Canonical label string used in error diagnostics.
       pkg: Repository-relative Bazel package path (without leading `//`).
       explicit: Explicit `role` attribute string, or `""` to infer from `pkg`.
+      src_rel: Package-relative `.lean` source path (required when `explicit`
+        is `"trusted"` in an allowlisted vendored package).
 
     Returns:
       A `(role, err)` pair where `role` is the resolved role string and `err`
@@ -99,6 +130,7 @@ def validate_role_for_package(label_str, pkg, explicit):
         )
 
     is_sdk_tcb = _is_sdk_vx_tcb_pkg(pkg_segs)
+    is_vendored_pkg = pkg in _TRUSTED_VENDORED_SRC_PREFIXES
     dir_role = ""
     dir_seg = ""
     if role_segs:
@@ -122,10 +154,20 @@ def validate_role_for_package(label_str, pkg, explicit):
     else:
         role = inferred
 
-    if role == "trusted" and (not is_sdk_tcb or dir_role != "trusted"):
-        return "", (
-            "{}: role = \"trusted\" is only allowed under `//sdk/vx/tcb/`."
-        ).format(label_str)
+    if role == "trusted":
+        if is_sdk_tcb and dir_role == "trusted":
+            pass
+        elif is_vendored_pkg and not dir_role:
+            if not _matches_trusted_vendored_src(pkg, src_rel):
+                return "", (
+                    "{}: `src` ('{}') in //{} is not an allowlisted Linux-free " +
+                    "architectural TCB file."
+                ).format(label_str, src_rel, pkg)
+        else:
+            return "", (
+                "{}: role = \"trusted\" is only allowed under `//sdk/vx/tcb/` " +
+                "(or explicitly on allowlisted architectural ISA sources)."
+            ).format(label_str)
 
     if role == "spec":
         if dir_role != "spec":
@@ -188,7 +230,7 @@ def validate_role_deps(label_str, role, dep_roles, *, warnings_as_errors):
 
     return None
 
-def check_lean_role(label, explicit_role, dep_roles, *, warnings_as_errors):
+def check_lean_role(label, explicit_role, dep_roles, *, warnings_as_errors, src_rel = ""):
     """Checks package placement and dependency roles for a Lean target.
 
     Calls `fail()` if the package placement, `warnings_as_errors` setting, or
@@ -199,12 +241,18 @@ def check_lean_role(label, explicit_role, dep_roles, *, warnings_as_errors):
       explicit_role: Explicit `role` string, or `""` to infer from `label`.
       dep_roles: Sequence of `(dep_label_str, dep_role)` pairs for direct deps.
       warnings_as_errors: Whether Lean warnings are treated as errors.
+      src_rel: Package-relative `.lean` source path.
 
     Returns:
       The resolved trust role string.
     """
     label_str = str(label)
-    role, err = validate_role_for_package(label_str, label.package, explicit_role)
+    role, err = validate_role_for_package(
+        label_str,
+        label.package,
+        explicit_role,
+        src_rel = src_rel,
+    )
     if err != None:
         fail(err)
     dep_err = validate_role_deps(

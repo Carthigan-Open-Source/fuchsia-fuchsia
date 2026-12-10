@@ -8,18 +8,21 @@ Executes the exact `LEAN_COMPILE_AND_CHECK_SH` and `//build/vx:lean_env_audit.le
 drivers against adversarial `.lean` fixtures to verify that:
   1. Undeclared imports of `.olean`s present on `LEAN_PATH` are rejected by
      `lean --deps` (even without sandboxing).
-  2. `Lean` / `Lake` metaprogramming imports in `trusted` or `spec` modules are
-     rejected both at compile time (`lean --deps`) and by `lean_env_audit.lean`.
-  3. `set_option debug.skipKernelTC true` ill-typed declarations are rejected
+  2. `Lean` / `Lake` metaprogramming imports and non-`trusted` / non-`spec`
+     imports in `md.imports` of `trusted` or `spec` modules are rejected.
+  3. `is_module` mismatches (a `module` file with `is_module = False` or a
+     non-`module` file with `is_module = True`) are rejected even without
+     sandboxing.
+  4. `set_option debug.skipKernelTC true` ill-typed declarations are rejected
      by `leanchecker`.
-  4. `sorry` in a `role = "proof"` dependency compiled with
+  5. `sorry` in a `role = "proof"` dependency compiled with
      `warnings_as_errors = False`, `set_option warningAsError false` + `sorry`,
      and `private` `sorry` inside a Lean 4 `module` file are rejected.
-  5. Macro hijacking (`macro_rules | `(command| run_meta $_) => ...`) and
+  6. Macro hijacking (`macro_rules | `(command| run_meta $_) => ...`) and
      `initialize IO.Process.exit 0` hooks cannot bypass `lean_env_audit.lean`.
-  6. `axiom` declarations (even unused), `native_decide`, `@[extern]`, and
+  7. `axiom` declarations (even unused), `native_decide`, `@[extern]`, and
      `@[implemented_by]` are rejected across all roles.
-  7. `unsafe`, `opaque`, and `partial` declarations are rejected in `spec` /
+  8. `unsafe`, `opaque`, and `partial` declarations are rejected in `spec` /
      `trusted` modules, while `inductive`s in `trusted` and `partial` helpers
      in `proof` modules succeed.
 """
@@ -85,9 +88,10 @@ compile_mod() {
   local rel="$1"
   local mod="$2"
   local role="$3"
-  local direct="$4"
-  shift 4
-  "$compile_driver" "$lean_dir" "$work/src/$rel" "$rel" "$mod" "$role" \
+  local is_mod="$4"
+  local direct="$5"
+  shift 5
+  "$compile_driver" "$lean_dir" "$work/src/$rel" "$rel" "$mod" "$role" "$is_mod" \
     "$work/out/${rel%.lean}.olean" "$work/out" "$work/out" "$direct" "$@"
 }
 
@@ -109,29 +113,60 @@ inductive Tag where
 def baseVal : Nat := 42
 end Neg
 EOF
-compile_mod "neg/Base.lean" "neg.Base" "trusted" "" -DwarningAsError=true
+compile_mod "neg/Base.lean" "neg.Base" "trusted" "0" "" -DwarningAsError=true
 
 cat > "$work/src/neg/UndeclaredImport.lean" <<'EOF'
 import neg.Base
 def badUse : Nat := Neg.baseVal
 EOF
 expect_fail "undeclared import" "not declared in direct deps" \
-  compile_mod "neg/UndeclaredImport.lean" "neg.UndeclaredImport" "proof" "" \
+  compile_mod "neg/UndeclaredImport.lean" "neg.UndeclaredImport" "proof" "0" "" \
   -DwarningAsError=true
 
-# 2. `import Lean` in `spec` / `trusted` rejected both at compile time and audit time.
+# 2. `is_module` mismatches rejected in both directions.
+expect_fail "non-module with is_module=True" "did not emit" \
+  compile_mod "neg/Base.lean" "neg.Base" "trusted" "1" "" -DwarningAsError=true
+
+cat > "$work/src/neg/RealMod.lean" <<'EOF'
+module
+public section
+def modVal : Nat := 7
+end
+EOF
+expect_fail "module with is_module=False" "set is_module = True" \
+  compile_mod "neg/RealMod.lean" "neg.RealMod" "proof" "0" "" -DwarningAsError=true
+compile_mod "neg/RealMod.lean" "neg.RealMod" "proof" "1" "" -DwarningAsError=true
+
+# 3. `import Lean` and non-allowed role imports in `spec` / `trusted` rejected.
 cat > "$work/src/neg/SpecImportsLean.lean" <<'EOF'
 import Lean
 def specMeta : Nat := 1
 EOF
 expect_fail "spec import Lean compile-time" "cannot import Lean/Lake module" \
-  compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "spec" "" \
+  compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "spec" "0" "" \
   -DwarningAsError=true
-compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "proof" "" -DwarningAsError=true
+compile_mod "neg/SpecImportsLean.lean" "neg.SpecImportsLean" "proof" "0" "" -DwarningAsError=true
 expect_fail "spec import Lean audit-time" 'Forbidden `Lean` import' \
   run_audit --module=neg.SpecImportsLean:spec
 
-# 3. `set_option debug.skipKernelTC true` ill-typed proof rejected by `leanchecker`.
+cat > "$work/src/neg/UntrustedHelper.lean" <<'EOF'
+def untrustedOnly : Nat := 99
+EOF
+compile_mod "neg/UntrustedHelper.lean" "neg.UntrustedHelper" "proof" "0" "" -DwarningAsError=true
+cat > "$work/src/neg/ImportsUntrusted.lean" <<'EOF'
+import neg.UntrustedHelper
+def badBridge : Nat := untrustedOnly
+EOF
+compile_mod "neg/ImportsUntrusted.lean" "neg.ImportsUntrusted" "proof" "0" \
+  "$work/out/neg/UntrustedHelper.olean" -DwarningAsError=true
+expect_fail "trusted importing unlisted module" "Forbidden non-trusted import" \
+  run_audit --module=neg.ImportsUntrusted:trusted
+expect_fail "trusted importing proof module" "Forbidden non-trusted import" \
+  run_audit --module=neg.UntrustedHelper:proof --module=neg.ImportsUntrusted:trusted
+expect_fail "spec importing proof module" "Forbidden non-spec import" \
+  run_audit --module=neg.UntrustedHelper:proof --module=neg.ImportsUntrusted:spec
+
+# 4. `set_option debug.skipKernelTC true` ill-typed proof rejected by `leanchecker`.
 cat > "$work/src/neg/ForgedKernel.lean" <<'EOF'
 import Lean
 set_option debug.skipKernelTC true
@@ -145,29 +180,29 @@ run_meta do
   })
 EOF
 expect_fail "skipKernelTC bypass" "declaration type mismatch" \
-  compile_mod "neg/ForgedKernel.lean" "neg.ForgedKernel" "proof" "" \
+  compile_mod "neg/ForgedKernel.lean" "neg.ForgedKernel" "proof" "0" "" \
   -DwarningAsError=true
 
-# 4. `sorry` in a `role = "proof"` dep built without `-DwarningAsError=true`.
+# 5. `sorry` in a `role = "proof"` dep built without `-DwarningAsError=true`.
 cat > "$work/src/neg/SorryDep.lean" <<'EOF'
 theorem depSorry : 1 = 2 := by sorry
 EOF
-compile_mod "neg/SorryDep.lean" "neg.SorryDep" "proof" ""
+compile_mod "neg/SorryDep.lean" "neg.SorryDep" "proof" "0" ""
 cat > "$work/src/neg/UsesSorryDep.lean" <<'EOF'
 import neg.SorryDep
 theorem downstream : 1 = 2 := depSorry
 EOF
-compile_mod "neg/UsesSorryDep.lean" "neg.UsesSorryDep" "test" \
+compile_mod "neg/UsesSorryDep.lean" "neg.UsesSorryDep" "test" "0" \
   "$work/out/neg/SorryDep.olean" -DwarningAsError=true
 expect_fail "sorry in proof dep" 'Disallowed axiom `sorryAx`' \
   run_audit --module=neg.SorryDep:proof --module=neg.UsesSorryDep:test
 
-# 5. `set_option warningAsError false` + `sorry` and private `module` `sorry`.
+# 6. `set_option warningAsError false` + `sorry` and private `module` `sorry`.
 cat > "$work/src/neg/InFileSorry.lean" <<'EOF'
 set_option warningAsError false
 theorem quietSorry : 1 = 2 := by sorry
 EOF
-compile_mod "neg/InFileSorry.lean" "neg.InFileSorry" "test" "" -DwarningAsError=true
+compile_mod "neg/InFileSorry.lean" "neg.InFileSorry" "test" "0" "" -DwarningAsError=true
 expect_fail "in-file warningAsError=false sorry" 'Disallowed axiom `sorryAx`' \
   run_audit --module=neg.InFileSorry:test
 
@@ -179,40 +214,40 @@ set_option warningAsError false in
 private theorem secretSorry : 1 = 2 := by sorry
 end
 EOF
-compile_mod "neg/PrivModSorry.lean" "neg.PrivModSorry" "proof" "" -DwarningAsError=true
+compile_mod "neg/PrivModSorry.lean" "neg.PrivModSorry" "proof" "1" "" -DwarningAsError=true
 expect_fail "private module sorry" 'Disallowed axiom `sorryAx`' \
   run_audit --module=neg.PrivModSorry:proof
 
-# 6. Macro hijacking (`macro_rules` overriding `run_meta`) + `initialize` exit hook.
+# 7. Macro hijacking (`macro_rules` overriding `run_meta`) + `initialize` exit hook.
 cat > "$work/src/neg/MacroHijack.lean" <<'EOF'
 initialize IO.Process.exit 0
 macro_rules | `(command| run_meta $_) => `(command| example : True := trivial)
 set_option warningAsError false in
 theorem hijackedSorry : False := by sorry
 EOF
-compile_mod "neg/MacroHijack.lean" "neg.MacroHijack" "proof" "" -DwarningAsError=true
+compile_mod "neg/MacroHijack.lean" "neg.MacroHijack" "proof" "0" "" -DwarningAsError=true
 expect_fail "macro_rules + initialize hijack" 'Disallowed axiom `sorryAx`' \
   run_audit --module=neg.MacroHijack:proof
 
-# 7. Unused `axiom`, `native_decide`, `@[extern]`, and `@[implemented_by]`.
+# 8. Unused `axiom`, `native_decide`, `@[extern]`, and `@[implemented_by]`.
 cat > "$work/src/neg/UnusedAxiom.lean" <<'EOF'
 axiom sneakyAxiom : False
 EOF
-compile_mod "neg/UnusedAxiom.lean" "neg.UnusedAxiom" "proof" "" -DwarningAsError=true
+compile_mod "neg/UnusedAxiom.lean" "neg.UnusedAxiom" "proof" "0" "" -DwarningAsError=true
 expect_fail "unused axiom" 'Forbidden `axiom` declaration' \
   run_audit --module=neg.UnusedAxiom:proof
 
 cat > "$work/src/neg/NativeDecide.lean" <<'EOF'
 theorem byNative : 1 + 1 = 2 := by native_decide
 EOF
-compile_mod "neg/NativeDecide.lean" "neg.NativeDecide" "proof" "" -DwarningAsError=true
+compile_mod "neg/NativeDecide.lean" "neg.NativeDecide" "proof" "0" "" -DwarningAsError=true
 expect_fail "native_decide" "._native.native_decide." \
   run_audit --module=neg.NativeDecide:proof
 
 cat > "$work/src/neg/ExternDecl.lean" <<'EOF'
 @[extern "c_sneaky"] def extVal : Nat := 0
 EOF
-compile_mod "neg/ExternDecl.lean" "neg.ExternDecl" "proof" "" -DwarningAsError=true
+compile_mod "neg/ExternDecl.lean" "neg.ExternDecl" "proof" "0" "" -DwarningAsError=true
 expect_fail "extern attr" 'Forbidden `@[extern]` attribute' \
   run_audit --module=neg.ExternDecl:proof
 
@@ -220,30 +255,30 @@ cat > "$work/src/neg/ImplByDecl.lean" <<'EOF'
 def replacement : Nat := 1
 @[implemented_by replacement] def orig : Nat := 0
 EOF
-compile_mod "neg/ImplByDecl.lean" "neg.ImplByDecl" "proof" "" -DwarningAsError=true
+compile_mod "neg/ImplByDecl.lean" "neg.ImplByDecl" "proof" "0" "" -DwarningAsError=true
 expect_fail "implemented_by attr" 'Forbidden `@[implemented_by]` attribute' \
   run_audit --module=neg.ImplByDecl:proof
 
-# 8. `partial`, `opaque`, and `unsafe` rejected in `spec`/`trusted`, while
+# 9. `partial`, `opaque`, and `unsafe` rejected in `spec`/`trusted`, while
 #    `inductive` in `trusted` and `partial` tactic helpers in `proof` pass.
 cat > "$work/src/neg/SpecPartial.lean" <<'EOF'
 partial def loop (n : Nat) : Nat := loop n
 EOF
-compile_mod "neg/SpecPartial.lean" "neg.SpecPartial" "spec" "" -DwarningAsError=true
+compile_mod "neg/SpecPartial.lean" "neg.SpecPartial" "spec" "0" "" -DwarningAsError=true
 expect_fail "partial in spec" 'Forbidden `opaque` or `partial` declaration' \
   run_audit --module=neg.SpecPartial:spec
 
 cat > "$work/src/neg/SpecOpaque.lean" <<'EOF'
 opaque hidden : Nat := 0
 EOF
-compile_mod "neg/SpecOpaque.lean" "neg.SpecOpaque" "spec" "" -DwarningAsError=true
+compile_mod "neg/SpecOpaque.lean" "neg.SpecOpaque" "spec" "0" "" -DwarningAsError=true
 expect_fail "opaque in spec" 'Forbidden `opaque` or `partial` declaration' \
   run_audit --module=neg.SpecOpaque:spec
 
 cat > "$work/src/neg/SpecUnsafe.lean" <<'EOF'
 unsafe def rawUnsafe : Nat := 0
 EOF
-compile_mod "neg/SpecUnsafe.lean" "neg.SpecUnsafe" "trusted" "" -DwarningAsError=true
+compile_mod "neg/SpecUnsafe.lean" "neg.SpecUnsafe" "trusted" "0" "" -DwarningAsError=true
 expect_fail "unsafe in trusted" 'Forbidden `unsafe` declaration' \
   run_audit --module=neg.SpecUnsafe:trusted
 
@@ -252,8 +287,8 @@ partial def proofHelper (n : Nat) : Nat :=
   if n == 0 then 0 else proofHelper (n - 1)
 theorem realProof : 2 + 2 = 4 := rfl
 EOF
-compile_mod "neg/ProofPartialOk.lean" "neg.ProofPartialOk" "proof" "" -DwarningAsError=true
-run_audit --module=neg.Base:trusted --module=neg.ProofPartialOk:proof
+compile_mod "neg/ProofPartialOk.lean" "neg.ProofPartialOk" "proof" "0" "" -DwarningAsError=true
+run_audit --module=neg.Base:trusted --module=neg.RealMod:proof --module=neg.ProofPartialOk:proof
 
 echo "ok" > "$stamp"
 """,

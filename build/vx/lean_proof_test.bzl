@@ -56,7 +56,7 @@ def _lean_proof_test_runner_impl(ctx):
     )
 
     audit_stamp = ctx.actions.declare_file(ctx.label.name + "_env_audit.ok")
-    all_module_roles = deps.module_roles.to_list() + [(mod_name, "test")]
+    all_module_roles = deps.module_roles.to_list() + [(mod_name, "test", out_olean.short_path)]
     all_oleans = depset(direct = [out_olean], transitive = [deps.oleans])
     all_olean_roots = depset(direct = [out_olean_root], transitive = [deps.olean_roots])
 

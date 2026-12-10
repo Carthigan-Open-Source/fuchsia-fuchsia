@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""Trusted Lean 4 Linux-free AArch64 machine aliases and Fuchsia ABI policy."""
+
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Tagged manual while `//build/prebuilt/third_party/lean` is gated behind the optional
+# `formal_verification` Jiri attribute.
+lean_library(
+    name = "machine",
+    src = "Machine.lean",
+    role = "trusted",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx:__subpackages__"],
+    deps = [
+        "//third_party/arm64-semantics:arm64_trusted_isa",
+        "//third_party/arm64-semantics:specs_dsl_core",
+    ],
+)

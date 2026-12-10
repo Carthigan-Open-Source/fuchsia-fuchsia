@@ -51,6 +51,9 @@ def main (args : List String) : IO Unit := do
   if auditedModules.isEmpty then
     throw (IO.userError "no --module arguments supplied")
 
+  let roleOf? (m : Name) : Option String :=
+    (auditedModules.find? (·.1 == m)).map (·.2)
+
   let imports : Array Import := auditedModules.map fun (m, _) =>
     { module := m, importAll := true }
   let env ← importModules imports {} (loadExts := false)
@@ -65,6 +68,14 @@ def main (args : List String) : IO Unit := do
         let root := imp.module.getRoot
         if root == `Lean || root == `Lake then
           throw (IO.userError s!"Forbidden `{root}` import `{imp.module}` in `{modName}` (role = {role})")
+        if root != `Init && root != `Std then
+          let allowedImport :=
+            match role, roleOf? imp.module with
+            | "trusted", some "trusted" => true
+            | "spec", some "trusted" | "spec", some "spec" => true
+            | _, _ => false
+          if !allowedImport then
+            throw (IO.userError s!"Forbidden non-{role} import `{imp.module}` in `{modName}` (role = {role})")
     for ci in md.constants do
       let decl := ci.name
       if ci matches .axiomInfo _ then

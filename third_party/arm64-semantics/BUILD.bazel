@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
+load("//build/vx:lean_library.bzl", "lean_library")
 
 package(default_applicable_licenses = [":license"])
 
@@ -325,4 +327,159 @@ filegroup(
         "src/tools/bv-smt/tests/spatial_and_slice.rs",
     ],
     visibility = ["//:__subpackages__"],
+)
+
+# Linux-free trusted AArch64 ISA and byte-codec Lean 4 module subset consumed
+# by `//sdk/vx/tcb`. Tagged manual while `//build/prebuilt/third_party/lean` is gated
+# behind the optional `formal_verification` Jiri attribute.
+
+lean_library(
+    name = "arm64_trusted_pure_bytes",
+    src = "src/Arm64/Trusted/Pure/Bytes.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx/tcb:__subpackages__"],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_syntax",
+    src = "src/Arm64/Trusted/ISA/Syntax.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+lean_library(
+    name = "arm64_trusted_isa_decode",
+    src = "src/Arm64/Trusted/ISA/Decode.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":arm64_trusted_isa_syntax"],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_memory",
+    src = "src/Arm64/Trusted/ISA/Memory.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":arm64_trusted_isa_syntax"],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_state",
+    src = "src/Arm64/Trusted/ISA/State.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":arm64_trusted_isa_memory",
+        ":arm64_trusted_isa_syntax",
+    ],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_float",
+    src = "src/Arm64/Trusted/ISA/Float.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":arm64_trusted_isa_state"],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_eval",
+    src = "src/Arm64/Trusted/ISA/Eval.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":arm64_trusted_isa_float",
+        ":arm64_trusted_isa_memory",
+        ":arm64_trusted_isa_state",
+        ":arm64_trusted_isa_syntax",
+    ],
+)
+
+lean_library(
+    name = "arm64_trusted_isa_semantics",
+    src = "src/Arm64/Trusted/ISA/Semantics.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":arm64_trusted_isa_decode",
+        ":arm64_trusted_isa_eval",
+        ":arm64_trusted_isa_memory",
+        ":arm64_trusted_isa_state",
+        ":arm64_trusted_isa_syntax",
+    ],
+)
+
+lean_library(
+    name = "arm64_trusted_isa",
+    src = "src/Arm64/Trusted/ISA.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx/tcb:__subpackages__"],
+    deps = [
+        ":arm64_trusted_isa_decode",
+        ":arm64_trusted_isa_eval",
+        ":arm64_trusted_isa_float",
+        ":arm64_trusted_isa_memory",
+        ":arm64_trusted_isa_semantics",
+        ":arm64_trusted_isa_state",
+        ":arm64_trusted_isa_syntax",
+    ],
+)
+
+lean_library(
+    name = "specs_dsl_seplogic",
+    src = "src/Specs/Dsl/SepLogic.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [
+        ":arm64_trusted_isa_memory",
+        ":arm64_trusted_isa_semantics",
+        ":arm64_trusted_isa_state",
+    ],
+)
+
+lean_library(
+    name = "specs_dsl_core",
+    src = "src/Specs/Dsl/Core.lean",
+    is_module = True,
+    role = "trusted",
+    strip_import_prefix = "src",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    visibility = ["//sdk/vx/tcb:__subpackages__"],
+    deps = [
+        ":arm64_trusted_isa",
+        ":specs_dsl_seplogic",
+    ],
 )
