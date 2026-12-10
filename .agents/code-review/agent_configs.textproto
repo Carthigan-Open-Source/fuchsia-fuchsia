@@ -60,18 +60,9 @@ configs: {
   }
 }
 
-configs: {
-  id: "fuchsia-python-best-practices"
-  display_name: "Fuchsia Python Best Practices"
-  description: "Fuchsia Python coding conventions, immutability idioms, type annotation rules, exception handling, and unit test mocking."
-  automatic: true
-  skills: "fuchsia-python-best-practices"
-  include_filters: {
-    project: "fuchsia"
-    project: "vendor/google"
-    path_regex: ".*\\.py"
-  }
-}
+# TODO(https://fxbug.dev/595624787): Re-add `fuchsia-python-best-practices`
+# once review severity and exceptions separate blocking defects from
+# authoring-only style preferences.
 
 configs: {
   id: "fuchsia-rust-driver-best-practices"
