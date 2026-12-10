@@ -11,6 +11,13 @@
         {
             protocol: [ "fuchsia.hardware.temperature.Device" ],
         },
+        {
+            devfs_class: [
+                "temperature",
+                "test",
+                "thermal",
+            ],
+        },
     ],
     include_inspect: false,
 }
