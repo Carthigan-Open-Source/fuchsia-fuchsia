@@ -456,6 +456,18 @@ TEST_F(GenericReporterTest, Succeed_FDR) {
       }));
 }
 
+TEST_F(GenericReporterTest, ColdBoot) {
+  SetUpCrashReporter(std::make_unique<stubs::CrashReporterNoFileExpected>());
+  SetUpCobaltServer(std::make_unique<stubs::CobaltLoggerFactory>(dispatcher()));
+
+  ReportOnRebootLog();
+
+  EXPECT_THAT(ReceivedCobaltEvents(),
+              UnorderedElementsAreArray({
+                  cobalt::Event(cobalt::LastRebootReason::kCold, /*count=*/0u),
+              }));
+}
+
 using UngracefulReporterTest = ReporterTest<UngracefulShutdownTestParam>;
 
 std::vector<UngracefulShutdownTestParam> UngracefulShutdownTestCases() {
@@ -519,6 +531,37 @@ std::vector<UngracefulShutdownTestParam> UngracefulShutdownTestCases() {
           cobalt::LastRebootReason::kBrownout,
       },
       {
+          "UserHardReset",
+          "HW REBOOT REASON (USER HARD RESET)\n\n"
+          "ZIRCON REBOOT REASON (UNKNOWN)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920",
+          "FINAL REBOOT REASON (USER HARD RESET)",
+          "fuchsia-hard-reset-user-requested",
+          zx::msec(65487494),
+          zx::msec(64208920),
+          cobalt::LastRebootReason::kUserHardReset,
+      },
+      {
+          "RootJobTermination",
+          "HW REBOOT REASON (WARM BOOT)\n\n"
+          "ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920",
+          "FINAL REBOOT REASON (ROOT JOB TERMINATION)",
+          "fuchsia-root-job-termination",
+          zx::msec(65487494),
+          zx::msec(64208920),
+          cobalt::LastRebootReason::kRootJobTermination,
+      },
+      {
+          "RootJobTerminationWithCriticalProcess",
+          "HW REBOOT REASON (WARM BOOT)\n\n"
+          "ZIRCON REBOOT REASON (USERSPACE ROOT JOB TERMINATION)\n\nUPTIME (ms)\n65487494\nRUNTIME (ms)\n64208920\n"
+          "ROOT JOB TERMINATED BY CRITICAL PROCESS DEATH: foo (1)",
+          "FINAL REBOOT REASON (ROOT JOB TERMINATION)",
+          "fuchsia-reboot-foo-terminated",
+          zx::msec(65487494),
+          zx::msec(64208920),
+          cobalt::LastRebootReason::kRootJobTermination,
+      },
+      {
           "NotParseable",
           "NOT PARSEABLE",
           "FINAL REBOOT REASON (NOT PARSEABLE)",
@@ -579,6 +622,39 @@ std::vector<GracefulShutdownTestParam> GracefulShutdownTestCases() {
           .test_name = "ZbiSwap",
           .graceful_shutdown_reasons = {GracefulShutdownReason::kZbiSwap},
           .output_last_reboot_reason = cobalt::LastRebootReason::kZbiSwap,
+      },
+      {
+          .test_name = "GracefulFdr",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kFdr},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kFactoryDataReset,
+      },
+      {
+          .test_name = "NetstackMigration",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kNetstackMigration},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kNetstackMigration,
+      },
+      {
+          .test_name = "SystemUpdateAndNetstackMigration",
+          .graceful_shutdown_reasons = {
+              GracefulShutdownReason::kSystemUpdate,
+              GracefulShutdownReason::kNetstackMigration,
+          },
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSystemUpdate,
+      },
+      {
+          .test_name = "AndroidNoReason",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kAndroidNoReason},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kAndroidNoReason,
+      },
+      {
+          .test_name = "DeveloperRequest",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kDeveloperRequest},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kDeveloperRequest,
+      },
+      {
+          .test_name = "BatteryDrained",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kBatteryDrained},
+          .output_last_reboot_reason = cobalt::LastRebootReason::kBatteryDrained,
       },
   };
 }
@@ -663,6 +739,58 @@ std::vector<GracefulShutdownWithCrashTestParam> GracefulShutdownWithCrashTestCas
           .reboot_reason = "FINAL REBOOT REASON (HIGH TEMPERATURE)",
           .output_crash_signature = "fuchsia-shutdown-high-temperature",
           .output_last_reboot_reason = cobalt::LastRebootReason::kHighTemperature,
+      },
+      {
+          .test_name = "UnexpectedReasonGraceful",
+          .graceful_shutdown_reasons = {
+              GracefulShutdownReason::kAndroidCriticalProcessFailure,
+              GracefulShutdownReason::kSessionFailure,
+          },
+          .reboot_reason = "FINAL REBOOT REASON (UNEXPECTED REASON GRACEFUL)",
+          .output_crash_signature = "fuchsia-shutdown-unexpected-userspace-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kUnexpectedReasonGraceful,
+      },
+      {
+          .test_name = "AndroidUnexpectedReason",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kAndroidUnexpectedReason},
+          .reboot_reason = "FINAL REBOOT REASON (ANDROID UNEXPECTED REASON)",
+          .output_crash_signature = "fuchsia-shutdown-android-unexpected-reason",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kAndroidUnexpectedReason,
+      },
+      {
+          .test_name = "AndroidRescueParty",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kAndroidRescueParty},
+          .reboot_reason = "FINAL REBOOT REASON (ANDROID RESCUE PARTY)",
+          .output_crash_signature = "fuchsia-shutdown-android-rescue-party",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kAndroidRescueParty,
+      },
+      {
+          .test_name = "AndroidCriticalProcessFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kAndroidCriticalProcessFailure},
+          .reboot_reason = "FINAL REBOOT REASON (ANDROID CRITICAL PROCESS FAILURE)",
+          .output_crash_signature = "fuchsia-shutdown-android-critical-process-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kAndroidCriticalProcessFailure,
+      },
+      {
+          .test_name = "UserRequestDeviceStuck",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kUserRequestDeviceStuck},
+          .reboot_reason = "FINAL REBOOT REASON (USER REQUEST DEVICE STUCK)",
+          .output_crash_signature = "fuchsia-shutdown-user-request-device-stuck",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kUserRequestDeviceStuck,
+      },
+      {
+          .test_name = "SuspensionFailure",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kSuspensionFailure},
+          .reboot_reason = "FINAL REBOOT REASON (SUSPENSION FAILURE)",
+          .output_crash_signature = "fuchsia-shutdown-suspension-failure",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kSuspensionFailure,
+      },
+      {
+          .test_name = "PowerLevelTransitionStuck",
+          .graceful_shutdown_reasons = {GracefulShutdownReason::kPowerLevelTransitionStuck},
+          .reboot_reason = "FINAL REBOOT REASON (POWER LEVEL TRANSITION STUCK)",
+          .output_crash_signature = "fuchsia-shutdown-power-level-transition-stuck",
+          .output_last_reboot_reason = cobalt::LastRebootReason::kPowerLevelTransitionStuck,
       },
       {
           .test_name = "NotSupported",
