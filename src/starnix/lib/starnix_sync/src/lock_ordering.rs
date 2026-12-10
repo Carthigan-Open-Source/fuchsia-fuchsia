@@ -414,6 +414,7 @@ lock_ordering! {
     Terminal(FramebufferViewIdentityLock),
     Terminal(FsNodeCanonicalDirEntryLock),
     Terminal(FsNodeFsVerityLock),
+    Terminal(FsNodePosixAclLock),
     Terminal(FsRegistryLock),
     Terminal(FuchsiaRemoteMemoryLock),
     Terminal(FuchsiaRemoteTargetLock),

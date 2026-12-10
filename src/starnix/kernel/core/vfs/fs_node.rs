@@ -8,6 +8,9 @@ use crate::security::{self, Auditable, PermissionFlags};
 use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::{CurrentTask, WaitQueue, Waiter, register_delayed_release};
 use crate::time::utc;
+use crate::vfs::fs_node_posix_acl::{
+    PosixAclCache, PosixAclCachePolicy, PosixAclKind, PosixAclSetOp,
+};
 use crate::vfs::fsverity::FsVerityState;
 use crate::vfs::pipe::{Pipe, PipeHandle};
 use crate::vfs::rw_queue::{DynamicRwQueue, RwQueueReadGuard, RwQueueWriteGuard};
@@ -16,8 +19,8 @@ use crate::vfs::{
     CanonicalDirEntry, CheckAccessReason, DefaultDirEntryOps, DirEntry, DirEntryHandle,
     DirEntryOps, FileObject, FileObjectState, FileOps, FileSystem, FileSystemHandle,
     FileWriteGuardMode, FileWriteGuardRef, FileWriteGuardState, FsLockDepType, FsStr, FsString,
-    MAX_LFS_FILESIZE, MountInfo, NamespaceNode, OPathOps, OpenAccessCheck, RecordLockCommand,
-    RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
+    MAX_LFS_FILESIZE, MountInfo, NamespaceNode, OPathOps, OpenAccessCheck, PosixAcl,
+    RecordLockCommand, RecordLockOwner, RecordLocks, WeakFileHandle, inotify_hook,
 };
 use atomic_bitflags::atomic_bitflags;
 use bitflags::bitflags;
@@ -31,7 +34,7 @@ use starnix_logging::{log_error, track_stub};
 use starnix_sync::{
     BlockDeviceFsNodeAppendLevel, DynamicLockDepRwLock, FsNodeAppend, FsNodeAppendRecursive,
     FsNodeCanonicalDirEntryLock, FsNodeFlockInfoLock, FsNodeFsVerityLock, FsNodeInfoLevel,
-    FsNodeInfoRecursiveLevel, FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel,
+    FsNodeInfoRecursiveLevel, FsNodePosixAclLock, FsNodeWriteGuardStateLock, FuseFsNodeAppendLevel,
     FuseFsNodeInfoLevel, LockDepMutex, LockDepReadGuard, LockDepWriteGuard, WriteProofToken,
     allow_subclass,
 };
@@ -104,6 +107,35 @@ atomic_bitflags! {
         // with a per-node lock held across the underlying `FsNodeOps` call and evolve capability
         // state to cache `{ Unknown, Known(Option<FileCapabilities>) }`.
         const HAS_NO_PRIVILEGES = 1 << 1;
+
+        /// VFS-managed negative fast-path flag: if set, this node has no extended POSIX.1e access
+        /// ACL (`system.posix_acl_access`).
+        ///
+        /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
+        /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
+        const NO_ACCESS_ACL = 1 << 2;
+
+        /// VFS-managed negative fast-path flag: if set, this node has no POSIX.1e default ACL
+        /// (`system.posix_acl_default`). Always set for non-directories.
+        ///
+        /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
+        /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
+        const NO_DEFAULT_ACL = 1 << 3;
+
+        /// VFS-managed monotonic flag indicating that `FsNodeRareData::posix_acl` has been
+        /// initialized and is safe to access without allocating.
+        ///
+        /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
+        /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
+        const HAS_POSIX_ACL_CACHE = 1 << 4;
+
+        /// VFS-managed immutable flag set for [`PosixAclCachePolicy::Uncached`] nodes: the VFS
+        /// never caches POSIX.1e ACLs on this node and delegates every lookup to
+        /// [`FsNodeOps::get_posix_acl`].
+        ///
+        /// Cleared and initialized automatically by [`FsNode::new_internal`]; callers of
+        /// [`FsNode::new_uncached`] or [`FileSystem::create_node_with_flags`] should not pass it.
+        const DONT_CACHE_POSIX_ACL = 1 << 5;
     }
 }
 
@@ -112,12 +144,12 @@ pub struct FsNode {
     pub ino: ino_t,
 
     /// Flags for this node.
-    flags: AtomicFsNodeFlags,
+    pub(super) flags: AtomicFsNodeFlags,
 
     /// Whether the owning [`FileSystem`] manages inode timestamps (`manages_timestamps() ==
     /// true`), so Starnix skips local ctime/mtime updates. Derived from the filesystem at node
     /// creation and immutable thereafter.
-    fs_manages_timestamps: bool,
+    pub(super) fs_manages_timestamps: bool,
 
     /// Copy of `info.mode` that can be read without taking the `info` lock. Every path that
     /// changes `info.mode` must update it through `sync_cached_mode`. Used for lock-free file type
@@ -143,10 +175,10 @@ pub struct FsNode {
     /// Mutable information about this node.
     ///
     /// This data is used to populate the uapi::stat structure.
-    info: DynamicLockDepRwLock<FsNodeInfo>,
+    pub(super) info: DynamicLockDepRwLock<FsNodeInfo>,
 
     /// Data associated with an FsNode that is rarely needed.
-    rare_data: OnceLock<Box<FsNodeRareData>>,
+    pub(super) rare_data: OnceLock<Box<FsNodeRareData>>,
 
     /// Tracks lock state for this file.
     pub write_guard_state: LockDepMutex<FileWriteGuardState, FsNodeWriteGuardStateLock>,
@@ -165,7 +197,7 @@ pub struct FsNode {
     pub security_state: security::FsNodeState,
 }
 
-struct FsNodeRareData {
+pub(super) struct FsNodeRareData {
     /// The pipe located at this node, if any.
     ///
     /// Used if, and only if, the node has a mode of FileMode::IFIFO.
@@ -189,6 +221,9 @@ struct FsNodeRareData {
 
     /// Inotify watchers on this node. See inotify(7).
     watchers: inotify_hook::InotifyWatchers,
+
+    /// Cached POSIX.1e access and default ACLs for this node.
+    pub(super) posix_acl: LockDepMutex<PosixAclCache, FsNodePosixAclLock>,
 }
 
 impl FsNodeRareData {
@@ -200,6 +235,7 @@ impl FsNodeRareData {
             record_locks: Default::default(),
             link_behavior: Default::default(),
             watchers: inotify_hook::InotifyWatchers::new(fs),
+            posix_acl: Default::default(),
         }
     }
 
@@ -975,6 +1011,48 @@ pub trait FsNodeOps: Send + Sync + AsAny + 'static {
         error!(ENOTSUP)
     }
 
+    /// Returns how the VFS should cache POSIX.1e ACLs on this node.
+    ///
+    /// Both this policy and [`crate::vfs::FileSystemOps::supports_posix_acl`] must remain constant
+    /// for the node's lifetime: [`FsNode::new_internal`] snapshots them into [`FsNodeFlags`] once
+    /// at creation, while [`FsNode::forget_cached_posix_acls`] and [`FsNode::apply_posix_acl_op`]
+    /// re-query them later.
+    ///
+    /// Ignored unless [`crate::vfs::FileSystemOps::supports_posix_acl`] returns `true` for the
+    /// owning filesystem.
+    fn posix_acl_cache_policy(&self) -> PosixAclCachePolicy {
+        PosixAclCachePolicy::Cached
+    }
+
+    /// Reads the POSIX.1e ACL of `kind` from backing storage.
+    ///
+    /// Never called for [`PosixAclCachePolicy::InMemory`], [`FsNodeFlags::IS_PRIVATE`] nodes,
+    /// symlinks, non-directory [`PosixAclKind::Default`], or filesystems where
+    /// `supports_posix_acl()` is `false`.
+    fn get_posix_acl(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _kind: PosixAclKind,
+    ) -> Result<Option<Arc<PosixAcl>>, Errno> {
+        error!(ENOTSUP)
+    }
+
+    /// Persists a POSIX.1e ACL mutation of `kind` to backing storage.
+    ///
+    /// Never called for [`PosixAclCachePolicy::InMemory`], [`FsNodeFlags::IS_PRIVATE`] nodes,
+    /// symlinks, non-directory [`PosixAclKind::Default`], or filesystems where
+    /// `supports_posix_acl()` is `false`.
+    fn set_posix_acl(
+        &self,
+        _node: &FsNode,
+        _current_task: &CurrentTask,
+        _kind: PosixAclKind,
+        _op: PosixAclSetOp,
+    ) -> Result<(), Errno> {
+        error!(ENOTSUP)
+    }
+
     /// Called when the FsNode is freed by the Kernel.
     fn forget(
         self: Box<Self>,
@@ -1370,6 +1448,34 @@ impl FsNode {
             flags |= FsNodeFlags::HAS_NO_PRIVILEGES;
         } else if info.has_suid_or_sgid_bits() {
             flags.remove(FsNodeFlags::HAS_NO_PRIVILEGES);
+        }
+
+        flags.remove(
+            FsNodeFlags::NO_ACCESS_ACL
+                | FsNodeFlags::NO_DEFAULT_ACL
+                | FsNodeFlags::HAS_POSIX_ACL_CACHE
+                | FsNodeFlags::DONT_CACHE_POSIX_ACL,
+        );
+        if !fs.supports_posix_acl() || flags.contains(FsNodeFlags::IS_PRIVATE) || info.mode.is_lnk()
+        {
+            flags |= FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL;
+        } else {
+            match ops.posix_acl_cache_policy() {
+                PosixAclCachePolicy::InMemory => {
+                    flags |= FsNodeFlags::NO_ACCESS_ACL | FsNodeFlags::NO_DEFAULT_ACL;
+                }
+                PosixAclCachePolicy::Uncached => {
+                    flags |= FsNodeFlags::DONT_CACHE_POSIX_ACL;
+                    if !info.mode.is_dir() {
+                        flags |= FsNodeFlags::NO_DEFAULT_ACL;
+                    }
+                }
+                PosixAclCachePolicy::Cached => {
+                    if !info.mode.is_dir() {
+                        flags |= FsNodeFlags::NO_DEFAULT_ACL;
+                    }
+                }
+            }
         }
 
         let is_blk = info.mode.is_blk();
@@ -2467,6 +2573,23 @@ impl FsNode {
         assert!(self.ensure_rare_data().bound_socket.set(socket).is_ok());
     }
 
+    pub(super) fn check_no_exec_seal(
+        &self,
+        old_mode: FileMode,
+        new_mode: FileMode,
+    ) -> Result<(), Errno> {
+        let exec_bits = (FileMode::IXUSR | FileMode::IXGRP | FileMode::IXOTH).bits();
+        if (old_mode.bits() ^ new_mode.bits()) & exec_bits != 0 {
+            let write_guard_state = self.write_guard_state.lock();
+            if let Ok(seals) = write_guard_state.get_seals() {
+                if seals.contains(SealFlags::NO_EXEC) {
+                    return error!(EPERM);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Updates node attributes and persists changes via [`FsNodeOps::update_attributes`].
     ///
     /// Explicit `requested` flags are merged with flags inferred from fields mutated by `mutator`.
@@ -2507,15 +2630,7 @@ impl FsNode {
         let mut new_info = info.clone();
         mutator(&mut new_info)?;
 
-        let exec_bits = (FileMode::IXUSR | FileMode::IXGRP | FileMode::IXOTH).bits();
-        if (info.mode.bits() ^ new_info.mode.bits()) & exec_bits != 0 {
-            let write_guard_state = self.write_guard_state.lock();
-            if let Ok(seals) = write_guard_state.get_seals() {
-                if seals.contains(SealFlags::NO_EXEC) {
-                    return error!(EPERM);
-                }
-            }
-        }
+        self.check_no_exec_seal(info.mode, new_info.mode)?;
 
         // `mutator`s should not update the attribute change time, which is managed by this API.
         assert_eq!(info.time_status_change, new_info.time_status_change);
@@ -3124,7 +3239,7 @@ impl FsNode {
 
     /// Clears [`FsNodeFlags::HAS_NO_PRIVILEGES`] if `info` has `S_ISUID` or `S_ISGID` mode bits
     /// set, so that subsequent modifications will clear them via [`Self::clear_privilege_bits`].
-    fn update_has_no_privileges(&self, info: &FsNodeInfo) {
+    pub(super) fn update_has_no_privileges(&self, info: &FsNodeInfo) {
         if self.is_private() || !info.has_suid_or_sgid_bits() {
             return;
         }
@@ -3256,7 +3371,7 @@ impl FsNode {
         self.ops().node_key(self)
     }
 
-    fn ensure_rare_data(&self) -> &FsNodeRareData {
+    pub(super) fn ensure_rare_data(&self) -> &FsNodeRareData {
         self.rare_data.get_or_init(|| Box::new(FsNodeRareData::new(self.fs.clone())))
     }
 

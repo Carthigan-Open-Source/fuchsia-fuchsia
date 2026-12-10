@@ -196,6 +196,7 @@ rustc_library(
         "vfs/fs_context.rs",
         "vfs/fs_node.rs",
         "vfs/fs_node_cache.rs",
+        "vfs/fs_node_posix_acl.rs",
         "vfs/fs_registry.rs",
         "vfs/fsverity.rs",
         "vfs/inotify_hook.rs",
