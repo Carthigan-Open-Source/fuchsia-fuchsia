@@ -94,6 +94,7 @@ idk_cc_source_library(
     visibility = [
         "//build/bazel/rules/fidl:__subpackages__",
         "//sdk/lib/component/testing/cpp:__pkg__",
+        "//sdk/lib/component/tests:__pkg__",
         "//sdk/lib/fidl/cpp/tests/coding:__pkg__",
         "//sdk/lib/fidl/cpp/tests/dispatcher:__pkg__",
         "//sdk/lib/fidl/cpp/tests/integration:__pkg__",
