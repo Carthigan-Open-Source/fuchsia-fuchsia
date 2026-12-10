@@ -317,6 +317,10 @@ the first argument to `fx`: `fx -t <device name> test ...`.
 To filter test cases, use the `--test-filter` flag. This works for both C++
 (GTest) and Rust tests: `fx test <target> --test-filter <filter_pattern>`.
 
+For running QEMU boot tests (`fx run-boot-test`, `fx core-tests`, `fx qemu`),
+Zircon kernel development, or changing syscall structs, see
+[`zircon/AGENTS.md`](zircon/AGENTS.md).
+
 ### Targets
 
 `ffx target list` will show you if any running Fuchsia development devices are
@@ -354,57 +358,6 @@ _sub-command_ of `ffx log`, _not_ a flag preceded by `--` or `-`.
 serial logs also go to `ffx log` output, but when debugging issues involving a
 device crash or restart, starting `fx serial` before triggering the issue can
 yield more detailed logs than `ffx log`.
-
-### Kernel development
-
-#### Kernel boot tests
-
-`fx run-boot-test` runs kernel boot tests and provides more control over the
-test environment than `fx test`. It is useful to run Zircon's core tests.
-`fx core-tests` wraps `fx run-boot-test core-tests.eng`, and
-`--kernel-unittest <suite>` runs a kernel `ut` suite (C++ or Rust) before the
-core tests.
-
-When running QEMU boot tests (`fx run-boot-test`, `fx core-tests`, `fx qemu`)
-from a shell command harness or other non-interactive shell:
-
-*   **Detach stdin.** QEMU runs with `-nographic`, which connects the serial
-    console to stdin. If it is started from a background job, the shell stops
-    it with SIGTTIN/SIGTTOU (state `T` in `ps`, no CPU time) and it looks like
-    a hang. Start it with `setsid -w ... </dev/null` (use `-w`/`--wait` so `setsid` blocks until completion).
-*   **Disable halt-on-panic.** `fx qemu` (`zircon/scripts/run-zircon`) always
-    adds `kernel.halt-on-panic=true`, so a kernel panic halts in the panic
-    shell and QEMU never exits. Override it with
-    `-c kernel.halt-on-panic=false` (the last value wins). Together with the
-    `-no-reboot` that `fx run-boot-test` passes, a panic then makes QEMU exit.
-    Only leave `kernel.halt-on-panic=true` when you explicitly intend to
-    interact with the panic shell.
-*   **Bound and log.** Wrap the command in `timeout` and redirect its output
-    to a file. Do not pipe it into `grep`, which hides all progress until QEMU
-    exits.
-*   **Check the log, not just the exit code.** Look for `All tests passed`
-    (kernel `ut` suites) and `[  PASSED  ]` (core-tests). A fully passing run
-    can still exit nonzero (e.g. 31 on x64 after `graceful-shutdown`).
-
-```bash
-setsid -w timeout 1800 fx run-boot-test core-tests.eng \
-  -c kernel.halt-on-panic=false --kernel-unittest <suite> \
-  </dev/null > /tmp/boot-test.log 2>&1
-```
-
-#### Core tests
-
-`fx core-tests` runs Zircon core tests and is a good way to verify that
-Zircon core tests have not regressed.
-
-#### Changing syscall structs
-
-Never change the layout, size, or field meaning of a struct that crosses the
-Zircon syscall boundary in place (for example, the `zx_info_*_t` structs used
-by `zx_object_get_info()`, or anything under `zircon/system/public/zircon/` or
-`sdk/rust/zx-types`). Instead, add a new versioned struct and keep the old one
-until no callers use it. Before you make such a change, read
-[`docs/development/kernel/syscall_struct_versioning.md`](docs/development/kernel/syscall_struct_versioning.md).
 
 ### Debugging
 
