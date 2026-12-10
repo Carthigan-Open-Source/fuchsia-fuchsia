@@ -4,27 +4,67 @@
 host-tool builder/stager, metrics engine, built-in subcommand package, and
 standalone reference-doc generator for `fx`.
 
-## Using `fx`
+## Using fx
 
 -   [`fx` Workflows](../../../docs/development/build/fx.md): End-user guide for
     setting up and running `fx` (published to `fuchsia.dev`).
 -   [Devshell Reference](../README.md): Authoring, migrating, and testing
     devshell subcommands and metadata headers.
 
-## Developing `fx_cli`
+## Developing fx_cli
 
--   [Engineering Guide (`AGENTS.md`)](AGENTS.md): Package and ownership map,
-    engineering constraints, verification commands, and the complete
-    documentation index.
--   [Ontology & Conceptual Model](docs/ontology.md): Canonical definitions and
-    relationships for dispatch tiers, registry entries, host-tool bundles,
-    staging, stamps, locks, prebuilt isolation, metrics, and `helpdoc`.
+-   [Engineering Principles (`AGENTS.md`)](AGENTS.md): Enforceable invariants,
+    layering rules, and verification commands for modifying `fx_cli`.
+-   [Ontology & Conceptual Model](docs/ontology.md): Canonical definitions for
+    dispatch tiers, registries, host-tool bundles, staging, stamps, locks,
+    prebuilt isolation, metrics, and `helpdoc`.
 -   [System Architecture](docs/architecture.md): Module dependency DAG,
-    end-to-end dispatch/staging/metrics/docsgen runtime flows, and the
-    layer-by-layer documentation map.
--   [Design 0001: `fx` CLI Restructuring](docs/designs/0001_fx_cli_restructuring.md):
-    Conceptual design rationale (*what* and *why*) behind registry-driven
-    host tools, isolated runtimes, and the Python CLI transition.
--   [Built-in Subcommands (`fx_builtins`)](fx_builtins/README.md): Package
-    layout, `@builtin` registration, concern boundaries, and unit-test commands
-    for the `fx_builtins/` package.
+    end-to-end runtime flows, and layer-by-layer documentation map.
+
+## Design Documents (docs/designs/)
+
+-   [`0001_fx_cli_restructuring.md`](docs/designs/0001_fx_cli_restructuring.md):
+    Code-free conceptual design (*what* and *why*) behind registry-driven host
+    tools, isolated runtimes, and the Python CLI transition.
+
+## Modules & Packages
+
+-   [`fx_builtins/README.md`](fx_builtins/README.md): Subpackage layout,
+    concern boundaries, and unit tests for Python `@builtin` subcommands.
+-   [`__init__.py`](__init__.py): Package docstring marker for `fx_cli`.
+-   [`main.py`](main.py): Front door parsing global flags, handling
+    `fx fx-reentry`, running `-i` loops, and dispatching commands with metrics.
+-   [`locator.py`](locator.py): 5-level vendor-first resolver
+    (`resolve_command`) and `PATH` isolation (`compute_isolated_path`).
+-   [`builder.py`](builder.py): Bazel host-tool builder, stamp and
+    `sources.manifest` verifier, `.build_lock` coordinator, and atomic
+    `out/_fx_host_tools/` stager.
+-   [`registry.py`](registry.py): Schema validator, merger, and `fx registry`
+    CLI (`list`, `add`, `remove`, `check`) for `fx_host_tools.json`.
+-   [`metrics.py`](metrics.py): Stdlib-JSON metrics config, sanitization, event
+    builder, and detached background uploader.
+-   [`metadata.py`](metadata.py): Dependency-free readers and formatters for
+    help text, `BUILTIN_DOCS`, legacy headers, optional features,
+    `platform.sh`, and agent vars.
+-   [`suggestions.py`](suggestions.py): Subcommand discovery and typo
+    suggestions when resolution returns `NOT_FOUND`.
+-   [`helpdoc.py`](helpdoc.py): Standalone Markdown/TOC reference generator,
+    deterministic `.tar.gz` packager, and Ninja depfile emitter.
+-   [`test_utils.py`](test_utils.py): Shared fixtures and helpers for unit
+    tests.
+-   [`BUILD.bazel`](BUILD.bazel): Bazel build/test rules (`host_py_test`,
+    `fx_script_host_tool`, `:runtime_files`), discovered via
+    `//tools:bazel_tests`.
+
+### External Entrypoints & Touchpoints
+
+-   [`scripts/fx`](../../../scripts/fx): Outer shell wrapper, `fx-reentry`
+    fast-path/bash fallback, and legacy shell dispatcher.
+-   [`tools/devshell/helpdoc`](../helpdoc): Standalone Python entrypoint backed
+    by `helpdoc.py`.
+-   [`tools/devshell/build`](../build): Invoked directly by `builder.py` for
+    host-tool Bazel builds.
+-   [`tools/devshell/lib/vars.sh`](../lib/vars.sh): `_fx-metrics-run` direct
+    Python metrics helper and `fx-command-run`/`fx-command-exec` reentry.
+-   [`tools/devshell/fx_host_tools.json`](../fx_host_tools.json): Core
+    declarative host-tool registry.

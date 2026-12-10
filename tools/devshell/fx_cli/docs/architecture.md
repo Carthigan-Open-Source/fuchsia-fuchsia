@@ -165,10 +165,11 @@ must remain decoupled from [`fx_builtins/`](../fx_builtins/README.md).
 
 ## Layer-by-Layer Documentation Map
 
--   **Router**: [`../README.md`](../README.md) -- Entry point splitting user
-    and developer paths.
--   **Agent & Contributor Rules**: [`../AGENTS.md`](../AGENTS.md) -- Ownership
-    map, negative constraints, verification commands, and complete doc index.
+-   **Entry Point & Canonical Index**: [`../README.md`](../README.md) -- Entry
+    point splitting user and developer paths, plus the canonical index of docs,
+    designs, top-level modules, external touchpoints, and packages.
+-   **Agent Guardrails**: [`../AGENTS.md`](../AGENTS.md) -- Lean, enforceable
+    engineering principles, layering invariants, and verification commands.
 -   **Conceptual Model**: [`ontology.md`](ontology.md) -- Authoritative terms
     and relationships.
 -   **Design Rationale**:
