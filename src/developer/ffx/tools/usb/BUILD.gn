@@ -67,6 +67,7 @@ if (is_host) {
       "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust_fdomain",
       "//src/developer/ffx/lib/fho:lib",
       "//src/developer/ffx/lib/rcs:lib",
+      "//src/developer/ffx/lib/safe_string:lib",
       "//src/developer/ffx/lib/target/holders:lib",
       "//src/developer/ffx/lib/writer:lib",
       "//src/lib/fdomain/client",
@@ -87,21 +88,22 @@ if (is_host) {
     ]
     edition = "2024"
     deps = [
-      "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust_fdomain",
-      "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust_fdomain",
-      "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust_fdomain",
-      "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust_fdomain",
-      "//src/developer/ffx/lib/fho:lib",
-      "//src/developer/ffx/lib/rcs:lib",
-      "//src/developer/ffx/lib/target/holders:lib",
-      "//src/developer/ffx/lib/writer:lib",
-      "//src/lib/fdomain/client",
-      "//third_party/rust_crates:anyhow",
-      "//third_party/rust_crates:argh",
-      "//third_party/rust_crates:futures",
-      "//third_party/rust_crates:serde",
-      "//third_party/rust_crates:serde_json",
-    ]
+             "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_rust_fdomain",
+             "//sdk/fidl/fuchsia.diagnostics.host:fuchsia.diagnostics.host_rust_fdomain",
+             "//sdk/fidl/fuchsia.hardware.usb.policy:fuchsia.hardware.usb.policy_rust_fdomain",
+             "//sdk/fidl/fuchsia.usb.policy:fuchsia.usb.policy_rust_fdomain",
+             "//src/developer/ffx/lib/fho:lib",
+             "//src/developer/ffx/lib/rcs:lib",
+             "//src/developer/ffx/lib/safe_string:lib",
+             "//src/developer/ffx/lib/target/holders:lib",
+             "//src/developer/ffx/lib/writer:lib",
+             "//src/lib/fdomain/client",
+             "//third_party/rust_crates:anyhow",
+             "//third_party/rust_crates:argh",
+             "//third_party/rust_crates:futures",
+             "//third_party/rust_crates:serde",
+             "//third_party/rust_crates:serde_json",
+           ] + [ "//src/lib/fuchsia" ]
     output_name = "ffx_usb_lib_test"
     visibility = [
       ":*",
