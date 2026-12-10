@@ -78,6 +78,7 @@ TYPED_TEST(ElfldltlLoadInfoMappedMemoryTests, ReadInBounds) {
   StrictMock<MockDirectMemory> mock_mem;
 
   elfldltl::LoadInfoMappedMemory mapped_mem(load_info, mock_mem);
+  EXPECT_EQ(mapped_mem.base(), load_info.vaddr_start());
 
   // Read from first segment..., .
   EXPECT_CALL(mock_mem, ReadBytes(0, 4096)).Times(1);
@@ -218,6 +219,25 @@ TYPED_TEST(ElfldltlLoadInfoMappedMemoryTests, ReadSegmentGap) {
   // Test a vaddr that falls within the gap in the segments' vaddr ranges.
   EXPECT_EQ(mapped_mem.template ReadArray<const std::byte>(4096), std::nullopt);
   EXPECT_EQ(mapped_mem.template ReadArray<const std::byte>(6144), std::nullopt);
+}
+
+TYPED_TEST(ElfldltlLoadInfoMappedMemoryTests, NonZeroBase) {
+  using Elf = TestFixture::Elf;
+  using ElfLoadInfo = elfldltl::LoadInfo<Elf, elfldltl::StdContainer<std::vector>::Container>;
+  using size_type = Elf::size_type;
+
+  auto diag = ExpectOkDiagnostics();
+  ElfLoadInfo load_info;
+
+  size_type offset = 4096;
+  const auto phdr = ConstantPhdr<Elf>{}(offset);
+  ASSERT_TRUE(
+      elfldltl::DecodePhdrs(diag, std::span{&phdr, 1}, load_info.GetPhdrObserver(kPageSize)));
+  ASSERT_EQ(load_info.vaddr_start(), size_type{4096});
+
+  StrictMock<MockDirectMemory> mock_mem;
+  elfldltl::LoadInfoMappedMemory mapped_mem(load_info, mock_mem);
+  EXPECT_EQ(mapped_mem.base(), size_type{4096});
 }
 
 // Test that reads will not surpass the segment.filesz(), regardless of segment.memsz().
