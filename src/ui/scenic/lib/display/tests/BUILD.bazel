@@ -1,0 +1,31 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "mocks",
+    testonly = True,
+    srcs = ["mock_display_coordinator.cc"],
+    hdrs = ["mock_display_coordinator.h"],
+    implementation_deps = [
+        "//sdk/lib/async-default",
+    ],
+    visibility = [
+        "//src/ui/scenic/lib/display/coordinator_proxy/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/engine/tests:__pkg__",
+        "//src/ui/scenic/lib/flatland/image_import/tests:__pkg__",
+        "//src/ui/scenic/lib/scheduling/tests/mocks:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp_testing",
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//src/lib/fsl",
+        "//src/ui/scenic/lib/display:types",
+    ],
+    alwayslink = True,
+)
