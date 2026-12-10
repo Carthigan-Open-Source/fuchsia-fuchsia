@@ -131,6 +131,8 @@ pub enum BoardFeature {
     VideoEncoders,
     /// Vulkan-capable GPU driver support.
     VulkanGpu,
+    /// Software Vulkan ICD (Lavapipe) support on eng builds.
+    VulkanLavapipe,
     /// WLAN FullMAC driver support.
     WlanFullmac,
     /// WLAN SoftMAC driver support.
@@ -201,6 +203,7 @@ impl AsRef<str> for BoardFeature {
             Self::UtcStartAtStartup => "fuchsia::utc_start_at_startup",
             Self::VideoEncoders => "fuchsia::video_encoders",
             Self::VulkanGpu => "fuchsia::vulkan_gpu",
+            Self::VulkanLavapipe => "fuchsia::vulkan_lavapipe",
             Self::WlanFullmac => "fuchsia::wlan_fullmac",
             Self::WlanSoftmac => "fuchsia::wlan_softmac",
             Self::Xhci => "fuchsia::xhci",

@@ -45,23 +45,15 @@ impl DefineSubsystemConfiguration<(&GraphicsConfig, &PlatformUiConfig)>
             builder.platform_bundle("vulkan_loader")?;
 
             // LINT.IfChange(vulkan_loader_lavapipe)
-            let (default_magma, default_goldfish, default_lavapipe) =
-                match (&context.board_config.arch, context.build_type) {
-                    (Architecture::X64, BuildType::Eng) => {
-                        // On x64 eng builds, allow magma (for published ICDs),
-                        // goldfish, and lavapipe (as fallback).
-                        (true, true, true)
-                    }
-                    (Architecture::X64, _) => {
-                        // In non-eng variants, we do not allow lavapipe.
-                        (false, true, false)
-                    }
-                    _ => {
-                        // We support magma on other architectures, so we prefer it.
-                        (true, true, false)
-                    }
-                };
+            let default_lavapipe = *context.build_type == BuildType::Eng
+                && context.board_config.provides_feature(BoardFeature::VulkanLavapipe);
             // LINT.ThenChange(//src/lib/assembly/platform_configuration/src/subsystems/component.rs:vulkan_loader_lavapipe)
+
+            // On x64 non-eng builds, disable magma by default; enable it on x64 eng
+            // builds (for published ICDs) and on other architectures.
+            let default_magma = context.board_config.arch != Architecture::X64
+                || *context.build_type == BuildType::Eng;
+            let default_goldfish = true;
 
             let allow_magma = graphics_config.vulkan_icd.allow_magma.unwrap_or(default_magma);
             let allow_goldfish =
@@ -550,6 +542,67 @@ mod tests {
             &mut builder,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_vulkan_loader_lavapipe_default_from_board_feature() {
+        let board_config = BoardConfig {
+            arch: Architecture::ARM64,
+            provided_features: vec![
+                BoardFeature::VulkanGpu.as_ref().to_string(),
+                BoardFeature::VulkanLavapipe.as_ref().to_string(),
+            ],
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            ..ConfigurationContext::default_for_tests()
+        };
+        let config = GraphicsConfig { ..Default::default() };
+        let mut builder = ConfigurationBuilderImpl::default();
+        GraphicsSubsystemConfig::define_configuration(
+            &context,
+            &(&config, &PlatformUiConfig::default()),
+            &mut builder,
+        )
+        .unwrap();
+        let config = builder.build();
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.vulkan.loader.AllowLavapipeIcd"),
+            Some(&Config::new_bool(true))
+        );
+        assert!(config.bundles.contains("lavapipe_pkg"));
+    }
+
+    #[test]
+    fn test_vulkan_loader_lavapipe_disabled_without_board_feature() {
+        let board_config = BoardConfig {
+            arch: Architecture::X64,
+            provided_features: vec![BoardFeature::VulkanGpu.as_ref().to_string()],
+            ..Default::default()
+        };
+        let context = ConfigurationContext {
+            feature_set_level: &FeatureSetLevel::Standard,
+            build_type: &BuildType::Eng,
+            board_config: &board_config,
+            ..ConfigurationContext::default_for_tests()
+        };
+        let config = GraphicsConfig { ..Default::default() };
+        let mut builder = ConfigurationBuilderImpl::default();
+        GraphicsSubsystemConfig::define_configuration(
+            &context,
+            &(&config, &PlatformUiConfig::default()),
+            &mut builder,
+        )
+        .unwrap();
+        let config = builder.build();
+        assert_eq!(
+            config.configuration_capabilities.get("fuchsia.vulkan.loader.AllowLavapipeIcd"),
+            Some(&Config::new_bool(false))
+        );
+        assert!(!config.bundles.contains("lavapipe_pkg"));
     }
 
     #[test]
