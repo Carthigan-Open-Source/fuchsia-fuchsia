@@ -959,9 +959,10 @@ TEST_F(FlatlandManagerTest, SkipsOnFramePresentedComparison) {
 }
 
 TEST_F(FlatlandManagerTest, SkipsPresentCreditsComparison) {
-  // Client 1: skips_present_credits = true
+  // Client 1: skips both present credits and `OnNextFrameBegin`.
   flatland::FlatlandConfig config1;
   config1.skips_present_credits = true;
+  config1.skips_on_next_frame_begin = true;
   FlatlandClient flatland1 = CreateFlatland(config1);
   const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
 
@@ -969,9 +970,83 @@ TEST_F(FlatlandManagerTest, SkipsPresentCreditsComparison) {
   flatland1.events().on_next_frame_begin =
       [&began1](fuchsia_ui_composition::OnNextFrameBeginValues values) { began1 = true; };
 
-  // Client 2: skips_present_credits = false
+  // Client 2: skips present credits, but still receives `OnNextFrameBegin`.
   flatland::FlatlandConfig config2;
-  config2.skips_present_credits = false;
+  config2.skips_present_credits = true;
+  config2.skips_on_next_frame_begin = false;
+  FlatlandClient flatland2 = CreateFlatland(config2);
+  const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
+
+  bool began2 = false;
+  flatland2.events().on_next_frame_begin =
+      [&began2](fuchsia_ui_composition::OnNextFrameBeginValues values) { began2 = true; };
+
+  // Client 3: default config (uses present credits and receives `OnNextFrameBegin`).
+  flatland::FlatlandConfig config3;
+  config3.skips_present_credits = false;
+  FlatlandClient flatland3 = CreateFlatland(config3);
+  const scheduling::SessionId id3 = uber_struct_system_->GetLatestInstanceId();
+
+  bool began3 = false;
+  flatland3.events().on_next_frame_begin =
+      [&began3](fuchsia_ui_composition::OnNextFrameBeginValues values) { began3 = true; };
+
+  RunLoopUntilIdle();
+
+  // Present all instances.
+  PRESENT(flatland1, id1, true);
+  PRESENT(flatland2, id2, true);
+  PRESENT(flatland3, id3, true);
+
+  // Update instances to trigger `OnNextFrameBegin`.
+  auto next_present_id1 = PopPendingPresent(id1);
+  auto next_present_id2 = PopPendingPresent(id2);
+  auto next_present_id3 = PopPendingPresent(id3);
+  manager_->UpdateInstances(
+      {{id1, next_present_id1}, {id2, next_present_id2}, {id3, next_present_id3}});
+
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos());
+  manager_->SendHintsToStartRendering();
+
+  // Wait until the event has fired for clients 2 and 3.
+  RunLoopUntil([&began2, &began3] { return began2 && began3; });
+  RunLoopUntilIdle();
+
+  // Verify that client 1 did NOT receive `OnNextFrameBegin`, while clients 2 and 3 did.
+  EXPECT_FALSE(began1);
+  EXPECT_TRUE(began2);
+  EXPECT_TRUE(began3);
+}
+
+TEST_F(FlatlandManagerTest, TrustedSessionSkipsOnNextFrameBeginFastPath) {
+  // Trusted session 1 opts out of both present credits and `OnNextFrameBegin`.
+  flatland::FlatlandConfig config1;
+  config1.skips_present_credits = true;
+  config1.skips_on_next_frame_begin = true;
+  config1.use_trusted_flatland_api = true;
+  FlatlandClient flatland1 = CreateFlatland(config1);
+  const scheduling::SessionId id1 = uber_struct_system_->GetLatestInstanceId();
+
+  bool began1 = false;
+  flatland1.events().on_next_frame_begin =
+      [&began1](fuchsia_ui_composition::OnNextFrameBeginValues values) { began1 = true; };
+
+  RunLoopUntilIdle();
+
+  // While all sessions opt out, `SendHintsToStartRendering()` takes the fast path and skips
+  // `GetFuturePresentationInfos()`.
+  PRESENT(flatland1, id1, true);
+  manager_->UpdateInstances({{id1, PopPendingPresent(id1)}});
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(0);
+  manager_->SendHintsToStartRendering();
+  RunLoopUntilIdle();
+  EXPECT_FALSE(began1);
+  ::testing::Mock::VerifyAndClearExpectations(mock_flatland_presenter_.get());
+
+  // Adding a second, non-opting-out trusted session disables the fast path. Only the second
+  // session receives `OnNextFrameBegin`.
+  flatland::FlatlandConfig config2;
+  config2.use_trusted_flatland_api = true;
   FlatlandClient flatland2 = CreateFlatland(config2);
   const scheduling::SessionId id2 = uber_struct_system_->GetLatestInstanceId();
 
@@ -981,26 +1056,39 @@ TEST_F(FlatlandManagerTest, SkipsPresentCreditsComparison) {
 
   RunLoopUntilIdle();
 
-  // Present both instances.
   PRESENT(flatland1, id1, true);
   PRESENT(flatland2, id2, true);
-
-  // Update instances to trigger credits return.
-  auto next_present_id1 = PopPendingPresent(id1);
-  auto next_present_id2 = PopPendingPresent(id2);
-  manager_->UpdateInstances({{id1, next_present_id1}, {id2, next_present_id2}});
-
-  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos());
+  manager_->UpdateInstances({{id1, PopPendingPresent(id1)}, {id2, PopPendingPresent(id2)}});
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
   manager_->SendHintsToStartRendering();
 
-  // Wait until the event has fired for client 2.
   RunLoopUntil([&began2] { return began2; });
-
-  // Verify that client 1 did NOT receive OnNextFrameBegin.
+  RunLoopUntilIdle();
   EXPECT_FALSE(began1);
-
-  // Verify that client 2 DID receive OnNextFrameBegin.
   EXPECT_TRUE(began2);
+}
+
+TEST_F(FlatlandManagerTest, TrustedSessionSkipsPresentCreditsReceivesOnNextFrameBegin) {
+  flatland::FlatlandConfig config;
+  config.skips_present_credits = true;
+  config.skips_on_next_frame_begin = false;
+  config.use_trusted_flatland_api = true;
+  FlatlandClient flatland = CreateFlatland(config);
+  const scheduling::SessionId id = uber_struct_system_->GetLatestInstanceId();
+
+  bool began = false;
+  flatland.events().on_next_frame_begin =
+      [&began](fuchsia_ui_composition::OnNextFrameBeginValues values) { began = true; };
+
+  RunLoopUntilIdle();
+
+  PRESENT(flatland, id, true);
+  manager_->UpdateInstances({{id, PopPendingPresent(id)}});
+  EXPECT_CALL(*mock_flatland_presenter_, GetFuturePresentationInfos()).Times(1);
+  manager_->SendHintsToStartRendering();
+
+  RunLoopUntil([&began] { return began; });
+  EXPECT_TRUE(began);
 }
 
 TEST_F(FlatlandManagerTest, ViewBoundProtocolsAreRegistered) {

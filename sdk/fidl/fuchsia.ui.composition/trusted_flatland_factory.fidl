@@ -25,8 +25,8 @@ type TrustedFlatlandConfig = resource table {
     ///
     /// If absent, `pass_acquire_fences` is false.
     2: pass_acquire_fences bool;
-    /// If true, the client will not utilize Flatland's built in frame-scheduling mechanism and
-    /// will ignore present credits, instead relying on their own flow control system.
+    /// If true, Scenic skips present-credit checking for [`fuchsia.ui.composition/Flatland.Present`]
+    /// calls, allowing the client to rely on its own flow control system.
     ///
     /// If absent, `skips_present_credits` is false.
     3: skips_present_credits bool;
@@ -43,6 +43,18 @@ type TrustedFlatlandConfig = resource table {
     ///
     /// If absent, `use_flatland2_api` is false.
     5: use_flatland2_api bool;
+
+    /// If true, the client will not receive [`fuchsia.ui.composition/Flatland.OnNextFrameBegin`]
+    /// events.
+    ///
+    /// Must only be true when `skips_present_credits` is also true; otherwise
+    /// [`fuchsia.ui.composition/TrustedFlatlandFactory.CreateFlatland`] returns
+    /// [`fuchsia.ui.composition/TrustedFlatlandFactoryError.BAD_OPERATION`].
+    ///
+    /// During soft transition, if absent, `skips_on_next_frame_begin` temporarily defaults to the
+    /// value of `skips_present_credits`, while setting `skips_on_next_frame_begin` explicitly to
+    /// false still delivers `OnNextFrameBegin`.
+    6: skips_on_next_frame_begin bool;
 };
 
 /// An error that can occur when using the [TrustedFlatlandFactory].

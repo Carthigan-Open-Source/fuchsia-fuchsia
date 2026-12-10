@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <unordered_set>
@@ -16726,6 +16727,59 @@ TEST_F(Flatland2Test, NotifyExpectedPresentForwardsHintsAndSanitizesNegativeValu
 
   EXPECT_FALSE(error_log.has_value());
   EXPECT_FALSE(uber_struct_system_->MustRecomputeSceneState());
+}
+
+TEST_F(FlatlandTest, OnNextFrameBeginRespectsSkipsOnNextFrameBeginConfig) {
+  // Default config delivers `OnNextFrameBegin`.
+  {
+    std::shared_ptr<Flatland> flatland = CreateFlatland();
+    flatland->OnNextFrameBegin(1, {});
+    RunLoopUntilIdle();
+    const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
+    ASSERT_EQ(events.size(), 1ul);
+    EXPECT_EQ(events[0].additional_present_credits(), 1u);
+  }
+
+  // `skips_present_credits = true` with `skips_on_next_frame_begin = true` suppresses
+  // `OnNextFrameBegin`.
+  {
+    std::shared_ptr<Flatland> flatland = CreateFlatland(FlatlandConfig{
+        .skips_present_credits = true,
+        .skips_on_next_frame_begin = true,
+    });
+    flatland->OnNextFrameBegin(1, {});
+    RunLoopUntilIdle();
+    EXPECT_TRUE(GetOnNextFrameBeginEvents(flatland->GetSessionId()).empty());
+  }
+
+  // `skips_present_credits = true` with `skips_on_next_frame_begin = false` delivers
+  // `OnNextFrameBegin`.
+  {
+    std::shared_ptr<Flatland> flatland = CreateFlatland(FlatlandConfig{
+        .skips_present_credits = true,
+        .skips_on_next_frame_begin = false,
+    });
+    flatland->OnNextFrameBegin(1, {});
+    RunLoopUntilIdle();
+    const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
+    ASSERT_EQ(events.size(), 1ul);
+    EXPECT_EQ(events[0].additional_present_credits(), 1u);
+  }
+
+  // `skips_present_credits = true` with `skips_on_next_frame_begin = false` still delivers
+  // `OnNextFrameBegin` when `additional_present_credits` would wrap `present_credits_` (initialized
+  // to `1`) to `0` modulo `2^32`.
+  {
+    std::shared_ptr<Flatland> flatland = CreateFlatland(FlatlandConfig{
+        .skips_present_credits = true,
+        .skips_on_next_frame_begin = false,
+    });
+    flatland->OnNextFrameBegin(std::numeric_limits<uint32_t>::max(), {});
+    RunLoopUntilIdle();
+    const auto& events = GetOnNextFrameBeginEvents(flatland->GetSessionId());
+    ASSERT_EQ(events.size(), 1ul);
+    EXPECT_EQ(events[0].additional_present_credits(), std::numeric_limits<uint32_t>::max());
+  }
 }
 
 }  // namespace flatland::test

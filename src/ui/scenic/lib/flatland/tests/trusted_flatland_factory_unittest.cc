@@ -8,6 +8,9 @@
 #include <lib/fidl/cpp/client.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <array>
+#include <optional>
+
 #include <gtest/gtest.h>
 
 #include "src/ui/scenic/lib/flatland/flatland_manager.h"
@@ -126,45 +129,261 @@ TEST_F(TrustedFlatlandFactoryTest, CreateFlatland) {
 }
 
 TEST_F(TrustedFlatlandFactoryTest, ToInternalConfig) {
-  // Test default values (all absent).
+  auto expect_config = [](const FlatlandConfig& actual, const FlatlandConfig& expected) {
+    EXPECT_EQ(actual.schedule_asap, expected.schedule_asap);
+    EXPECT_EQ(actual.pass_acquire_fences, expected.pass_acquire_fences);
+    EXPECT_EQ(actual.skips_present_credits, expected.skips_present_credits);
+    EXPECT_EQ(actual.skips_on_frame_presented, expected.skips_on_frame_presented);
+    EXPECT_EQ(actual.skips_on_next_frame_begin, expected.skips_on_next_frame_begin);
+    EXPECT_EQ(actual.use_flatland2, expected.use_flatland2);
+    EXPECT_EQ(actual.use_trusted_flatland_api, expected.use_trusted_flatland_api);
+  };
+
+  // All fields absent.
   {
+    SCOPED_TRACE("all absent");
     fuchsia_ui_composition::TrustedFlatlandConfig config;
-    auto internal_config = TrustedFlatlandFactoryImpl::ToInternalConfig(std::move(config));
-    EXPECT_FALSE(internal_config.schedule_asap);
-    EXPECT_FALSE(internal_config.pass_acquire_fences);
-    EXPECT_FALSE(internal_config.skips_present_credits);
-    EXPECT_FALSE(internal_config.skips_on_frame_presented);
-    EXPECT_TRUE(internal_config.use_trusted_flatland_api);
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{.use_trusted_flatland_api = true});
   }
 
-  // Test all true.
+  // All fields explicitly false.
   {
+    SCOPED_TRACE("all explicit false");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.schedule_asap() = false;
+    config.pass_acquire_fences() = false;
+    config.skips_present_credits() = false;
+    config.skips_on_frame_presented() = false;
+    config.skips_on_next_frame_begin() = false;
+    config.use_flatland2_api() = false;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{.use_trusted_flatland_api = true});
+  }
+
+  // All fields true.
+  {
+    SCOPED_TRACE("all true");
     fuchsia_ui_composition::TrustedFlatlandConfig config;
     config.schedule_asap() = true;
     config.pass_acquire_fences() = true;
     config.skips_present_credits() = true;
     config.skips_on_frame_presented() = true;
-
-    auto internal_config = TrustedFlatlandFactoryImpl::ToInternalConfig(std::move(config));
-    EXPECT_TRUE(internal_config.schedule_asap);
-    EXPECT_TRUE(internal_config.pass_acquire_fences);
-    EXPECT_TRUE(internal_config.skips_present_credits);
-    EXPECT_TRUE(internal_config.skips_on_frame_presented);
-    EXPECT_TRUE(internal_config.use_trusted_flatland_api);
+    config.skips_on_next_frame_begin() = true;
+    config.use_flatland2_api() = true;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{
+                      .schedule_asap = true,
+                      .pass_acquire_fences = true,
+                      .skips_present_credits = true,
+                      .skips_on_frame_presented = true,
+                      .skips_on_next_frame_begin = true,
+                      .use_flatland2 = true,
+                      .use_trusted_flatland_api = true,
+                  });
   }
 
-  // Test mix.
+  // Isolated single-field cases.
   {
+    SCOPED_TRACE("schedule_asap only");
     fuchsia_ui_composition::TrustedFlatlandConfig config;
     config.schedule_asap() = true;
-    config.skips_on_frame_presented() = false;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{.schedule_asap = true, .use_trusted_flatland_api = true});
+  }
+  {
+    SCOPED_TRACE("pass_acquire_fences only");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.pass_acquire_fences() = true;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{.pass_acquire_fences = true, .use_trusted_flatland_api = true});
+  }
+  {
+    SCOPED_TRACE("skips_present_credits only");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = true;
+    // During soft transition, absent `skips_on_next_frame_begin` defaults to
+    // `skips_present_credits`.
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{
+                      .skips_present_credits = true,
+                      .skips_on_next_frame_begin = true,
+                      .use_trusted_flatland_api = true,
+                  });
+  }
+  {
+    SCOPED_TRACE("skips_on_frame_presented only");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_on_frame_presented() = true;
+    expect_config(
+        TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+        FlatlandConfig{.skips_on_frame_presented = true, .use_trusted_flatland_api = true});
+  }
+  {
+    SCOPED_TRACE("skips_on_next_frame_begin only");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_on_next_frame_begin() = true;
+    expect_config(
+        TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+        FlatlandConfig{.skips_on_next_frame_begin = true, .use_trusted_flatland_api = true});
+  }
+  {
+    SCOPED_TRACE("use_flatland2_api only");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.use_flatland2_api() = true;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{.use_flatland2 = true, .use_trusted_flatland_api = true});
+  }
 
-    auto internal_config = TrustedFlatlandFactoryImpl::ToInternalConfig(std::move(config));
-    EXPECT_TRUE(internal_config.schedule_asap);
-    EXPECT_FALSE(internal_config.pass_acquire_fences);
-    EXPECT_FALSE(internal_config.skips_present_credits);
-    EXPECT_FALSE(internal_config.skips_on_frame_presented);
-    EXPECT_TRUE(internal_config.use_trusted_flatland_api);
+  // Explicit `skips_on_next_frame_begin = false` overrides the soft-transition default when
+  // `skips_present_credits = true`.
+  {
+    SCOPED_TRACE("skips_present_credits true with explicit skips_on_next_frame_begin false");
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = true;
+    config.skips_on_next_frame_begin() = false;
+    expect_config(TrustedFlatlandFactoryImpl::ToInternalConfig(config),
+                  FlatlandConfig{
+                      .skips_present_credits = true,
+                      .skips_on_next_frame_begin = false,
+                      .use_trusted_flatland_api = true,
+                  });
+  }
+}
+
+TEST_F(TrustedFlatlandFactoryTest, IsValidConfigSkipsOnNextFrameBeginValidation) {
+  constexpr std::array<std::optional<bool>, 3> kValues = {std::nullopt, false, true};
+  auto format_opt = [](std::optional<bool> v) {
+    return v.has_value() ? (*v ? "true" : "false") : "absent";
+  };
+
+  for (std::optional<bool> skips_present_credits : kValues) {
+    for (std::optional<bool> skips_on_next_frame_begin : kValues) {
+      SCOPED_TRACE(::testing::Message()
+                   << "skips_present_credits=" << format_opt(skips_present_credits)
+                   << ", skips_on_next_frame_begin=" << format_opt(skips_on_next_frame_begin));
+      fuchsia_ui_composition::TrustedFlatlandConfig config;
+      if (skips_present_credits.has_value()) {
+        config.skips_present_credits() = *skips_present_credits;
+      }
+      if (skips_on_next_frame_begin.has_value()) {
+        config.skips_on_next_frame_begin() = *skips_on_next_frame_begin;
+      }
+      const bool expected_valid =
+          !(skips_on_next_frame_begin.value_or(false) && !skips_present_credits.value_or(false));
+      EXPECT_EQ(TrustedFlatlandFactoryImpl::IsValidConfig(config), expected_valid);
+    }
+  }
+}
+
+TEST_F(TrustedFlatlandFactoryTest,
+       CreateFlatlandRejectsSkipsOnNextFrameBeginWithoutSkipsPresentCredits) {
+  auto endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::TrustedFlatlandFactory>();
+  ASSERT_TRUE(endpoints.is_ok());
+  factory_->GetHandler()(std::move(endpoints->server));
+  fidl::Client factory_client(std::move(endpoints->client), this->dispatcher());
+
+  // Case 1: `skips_present_credits` absent.
+  {
+    auto flatland_endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>();
+    ASSERT_TRUE(flatland_endpoints.is_ok());
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_on_next_frame_begin() = true;
+
+    bool callback_ran = false;
+    fuchsia_ui_composition::TrustedFlatlandFactoryCreateFlatlandRequest request;
+    request.server_end() = std::move(flatland_endpoints->server);
+    request.config() = std::move(config);
+    factory_client->CreateFlatland(std::move(request)).Then([&callback_ran](auto& result) {
+      callback_ran = true;
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.error_value().is_domain_error());
+      EXPECT_EQ(result.error_value().domain_error(),
+                fuchsia_ui_composition::TrustedFlatlandFactoryError::kBadOperation);
+    });
+
+    RunLoopUntilIdle();
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(flatland_manager_->GetSessionCount(), 0ul);
+  }
+
+  // Case 2: `skips_present_credits` explicitly false.
+  {
+    auto flatland_endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>();
+    ASSERT_TRUE(flatland_endpoints.is_ok());
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = false;
+    config.skips_on_next_frame_begin() = true;
+
+    bool callback_ran = false;
+    fuchsia_ui_composition::TrustedFlatlandFactoryCreateFlatlandRequest request;
+    request.server_end() = std::move(flatland_endpoints->server);
+    request.config() = std::move(config);
+    factory_client->CreateFlatland(std::move(request)).Then([&callback_ran](auto& result) {
+      callback_ran = true;
+      ASSERT_TRUE(result.is_error());
+      ASSERT_TRUE(result.error_value().is_domain_error());
+      EXPECT_EQ(result.error_value().domain_error(),
+                fuchsia_ui_composition::TrustedFlatlandFactoryError::kBadOperation);
+    });
+
+    RunLoopUntilIdle();
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(flatland_manager_->GetSessionCount(), 0ul);
+  }
+}
+
+TEST_F(TrustedFlatlandFactoryTest,
+       CreateFlatlandAcceptsValidSkipsOnNextFrameBeginWithSkipsPresentCredits) {
+  auto endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::TrustedFlatlandFactory>();
+  ASSERT_TRUE(endpoints.is_ok());
+  factory_->GetHandler()(std::move(endpoints->server));
+  fidl::Client factory_client(std::move(endpoints->client), this->dispatcher());
+
+  // Case 1: `skips_present_credits = true`, `skips_on_next_frame_begin = true`.
+  {
+    auto flatland_endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>();
+    ASSERT_TRUE(flatland_endpoints.is_ok());
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = true;
+    config.skips_on_next_frame_begin() = true;
+
+    bool callback_ran = false;
+    fuchsia_ui_composition::TrustedFlatlandFactoryCreateFlatlandRequest request;
+    request.server_end() = std::move(flatland_endpoints->server);
+    request.config() = std::move(config);
+    factory_client->CreateFlatland(std::move(request)).Then([&callback_ran](auto& result) {
+      callback_ran = true;
+      EXPECT_TRUE(result.is_ok());
+    });
+
+    flatland_clients_.emplace_back(std::move(flatland_endpoints->client), this->dispatcher());
+    RunLoopUntilIdle();
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(flatland_manager_->GetSessionCount(), 1ul);
+  }
+
+  // Case 2: `skips_present_credits = true`, `skips_on_next_frame_begin = false`.
+  {
+    auto flatland_endpoints = fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>();
+    ASSERT_TRUE(flatland_endpoints.is_ok());
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = true;
+    config.skips_on_next_frame_begin() = false;
+
+    bool callback_ran = false;
+    fuchsia_ui_composition::TrustedFlatlandFactoryCreateFlatlandRequest request;
+    request.server_end() = std::move(flatland_endpoints->server);
+    request.config() = std::move(config);
+    factory_client->CreateFlatland(std::move(request)).Then([&callback_ran](auto& result) {
+      callback_ran = true;
+      EXPECT_TRUE(result.is_ok());
+    });
+
+    flatland_clients_.emplace_back(std::move(flatland_endpoints->client), this->dispatcher());
+    RunLoopUntilIdle();
+    EXPECT_TRUE(callback_ran);
+    EXPECT_EQ(flatland_manager_->GetSessionCount(), 2ul);
   }
 }
 

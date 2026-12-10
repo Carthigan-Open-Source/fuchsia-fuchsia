@@ -6,6 +6,8 @@
 #include <lib/async/default.h>
 #include <lib/syslog/cpp/macros.h>
 
+#include <optional>
+
 #include <zxtest/zxtest.h>
 
 #include "src/ui/scenic/tests/utils/blocking_present.h"
@@ -40,12 +42,13 @@ struct TestParameters {
     config.skips_present_credits() = other.skips_present_credits();
     config.skips_on_frame_presented() = other.skips_on_frame_presented();
     config.use_flatland2_api() = other.use_flatland2_api();
+    config.skips_on_next_frame_begin() = other.skips_on_next_frame_begin();
     return config;
 
     // This will break if another field is added to `TrustedFlatlandConfig`, to notify us that this
     // function needs updating.
     static_assert(sizeof(fuchsia_ui_composition::TrustedFlatlandConfig) ==
-                  5 * sizeof(std::optional<bool>));
+                  6 * sizeof(std::optional<bool>));
   }
 };
 
@@ -78,8 +81,7 @@ fuchsia_ui_composition::TrustedFlatlandConfig AllOptionsConfig() {
 }  // namespace
 
 // Test fixture that sets up an environment with a Scenic we can connect to.
-class TrustedFlatlandFactoryIntegrationTest : public ScenicCtfTest,
-                                              public zxtest::WithParamInterface<TestParameters> {
+class TrustedFlatlandFactoryIntegrationTest : public ScenicCtfTest {
  protected:
   void SetUp() override {
     ScenicCtfTest::SetUp();
@@ -89,7 +91,11 @@ class TrustedFlatlandFactoryIntegrationTest : public ScenicCtfTest,
   fidl::SyncClient<fuchsia_ui_composition::TrustedFlatlandFactory> factory_;
 };
 
-TEST_P(TrustedFlatlandFactoryIntegrationTest, CreateFlatland) {
+class TrustedFlatlandFactoryParameterizedIntegrationTest
+    : public TrustedFlatlandFactoryIntegrationTest,
+      public zxtest::WithParamInterface<TestParameters> {};
+
+TEST_P(TrustedFlatlandFactoryParameterizedIntegrationTest, CreateFlatland) {
   auto param = GetParam();
 
   auto [flatland_client_end, flatland_server_end] =
@@ -108,12 +114,89 @@ TEST_P(TrustedFlatlandFactoryIntegrationTest, CreateFlatland) {
 }
 
 INSTANTIATE_TEST_SUITE_P(
-    TrustedFlatlandFactoryIntegrationTestWithParams, TrustedFlatlandFactoryIntegrationTest,
+    TrustedFlatlandFactoryIntegrationTestWithParams,
+    TrustedFlatlandFactoryParameterizedIntegrationTest,
     zxtest::Values(TestParameters("DefaultConfig", {}),
                    TestParameters("ScheduleAsap", ScheduleAsapConfig()),
                    TestParameters("DirectAcquireFences", DirectAcquireFencesConfig()),
                    TestParameters("UseFlatland2", UseFlatland2Config()),
                    TestParameters("AllOptions", AllOptionsConfig())),
     [](const zxtest::TestParamInfo<TestParameters>& info) { return info.param.test_name; });
+
+TEST_F(TrustedFlatlandFactoryIntegrationTest,
+       CreateFlatlandRejectsSkipsOnNextFrameBeginWithoutSkipsPresentCredits) {
+  // Absent `skips_present_credits`.
+  {
+    auto [flatland_client_end, flatland_server_end] =
+        fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>().value();
+    std::optional<fidl::UnbindInfo> unbind_info;
+    FlatlandClientWithEventHandler flatland(std::move(flatland_client_end), this->dispatcher());
+    flatland.set_on_close([&unbind_info](fidl::UnbindInfo info) { unbind_info = info; });
+
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_on_next_frame_begin() = true;
+
+    auto result = factory_->CreateFlatland(
+        {{.server_end = std::move(flatland_server_end), .config = std::move(config)}});
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error());
+    EXPECT_EQ(result.error_value().domain_error(),
+              fuchsia_ui_composition::TrustedFlatlandFactoryError::kBadOperation);
+
+    RunLoopUntil([&unbind_info] { return unbind_info.has_value(); });
+    EXPECT_TRUE(unbind_info->is_peer_closed());
+  }
+
+  // Explicitly false `skips_present_credits`.
+  {
+    auto [flatland_client_end, flatland_server_end] =
+        fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>().value();
+    std::optional<fidl::UnbindInfo> unbind_info;
+    FlatlandClientWithEventHandler flatland(std::move(flatland_client_end), this->dispatcher());
+    flatland.set_on_close([&unbind_info](fidl::UnbindInfo info) { unbind_info = info; });
+
+    fuchsia_ui_composition::TrustedFlatlandConfig config;
+    config.skips_present_credits() = false;
+    config.skips_on_next_frame_begin() = true;
+
+    auto result = factory_->CreateFlatland(
+        {{.server_end = std::move(flatland_server_end), .config = std::move(config)}});
+    ASSERT_TRUE(result.is_error());
+    ASSERT_TRUE(result.error_value().is_domain_error());
+    EXPECT_EQ(result.error_value().domain_error(),
+              fuchsia_ui_composition::TrustedFlatlandFactoryError::kBadOperation);
+
+    RunLoopUntil([&unbind_info] { return unbind_info.has_value(); });
+    EXPECT_TRUE(unbind_info->is_peer_closed());
+  }
+}
+
+TEST_F(TrustedFlatlandFactoryIntegrationTest, SkipsOnNextFrameBeginSuppressesEvent) {
+  auto [flatland_client_end, flatland_server_end] =
+      fidl::CreateEndpoints<fuchsia_ui_composition::Flatland>().value();
+  uint32_t frames_presented = 0;
+  FlatlandClientWithEventHandler flatland(std::move(flatland_client_end), this->dispatcher());
+  flatland.set_on_next_frame_begin([](auto&) { FAIL("Unexpected OnNextFrameBegin event"); });
+  flatland.set_on_frame_presented([&frames_presented](auto&) { ++frames_presented; });
+
+  fuchsia_ui_composition::TrustedFlatlandConfig config;
+  config.skips_present_credits() = true;
+  config.skips_on_next_frame_begin() = true;
+
+  auto result = factory_->CreateFlatland(
+      {{.server_end = std::move(flatland_server_end), .config = std::move(config)}});
+  ASSERT_TRUE(result.is_ok());
+
+  for (uint32_t expected_frames = 1; expected_frames <= 2; ++expected_frames) {
+    ASSERT_TRUE(flatland->Clear().is_ok());
+    fuchsia_ui_composition::PresentArgs present_args;
+    present_args.unsquashable(true);
+    ASSERT_TRUE(flatland->Present(std::move(present_args)).is_ok());
+    RunLoopUntil(
+        [&frames_presented, expected_frames] { return frames_presented == expected_frames; });
+  }
+
+  RunLoopUntilIdle();
+}
 
 }  // namespace integration_tests
