@@ -9,11 +9,12 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet};
 
 use super::{
-    RelatedStackChange, STATUS_MERGED, change_branch, change_ref, current_commit_message,
+    ChangeRef, STATUS_MERGED, STATUS_NEW, change_branch, change_ref, current_commit_message,
     latest_revision,
 };
 use crate::gerrit::{ChangeDetail, GerritFetcher, GerritUrl, RelatedChangeAndCommitInfo};
 use crate::git::GitRepo;
+use crate::graph::{DependsOnHost, DependsOnId, PlannedRevert, parse_depends_on};
 use crate::message::ParsedCommitMessage;
 
 /// Gerrit hosts that are always searched for reverse `Depends-on` references.
@@ -56,14 +57,41 @@ impl ChangeKey {
     }
 }
 
+/// How a change entered the revert plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    Explicit,
+    SubmittedTogether,
+    DependsOn,
+    ReverseDependsOn,
+    LocalDependsOn,
+    StackDescendant,
+    Conflict,
+}
+
+impl Origin {
+    pub(super) fn describe(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicitly requested",
+            Self::SubmittedTogether => "submitted_together peer",
+            Self::DependsOn => "Depends-on atomic partner / submission peer",
+            Self::ReverseDependsOn => "reverse Depends-on (Gerrit search)",
+            Self::LocalDependsOn => "reverse Depends-on (local git history)",
+            Self::StackDescendant => "relation-chain descendant (--whole-stack)",
+            Self::Conflict => "downstream conflict resolution",
+        }
+    }
+}
+
 /// A Gerrit change together with the host it lives on.
 #[derive(Debug, Clone)]
 pub(super) struct HostedChange {
     pub(super) host: String,
     pub(super) detail: ChangeDetail,
     /// Local commit that landed the change, when it was discovered from local git history
-    /// (downstream conflict discovery) rather than from Gerrit.
+    /// (downstream conflict discovery or local `Depends-on` scan) rather than from Gerrit.
     pub(super) commit_sha: Option<String>,
+    pub(super) origin: Origin,
 }
 
 impl HostedChange {
@@ -82,8 +110,47 @@ pub(super) struct ActiveRevert {
     pub(super) commit_sha: Option<String>,
 }
 
-/// `(host, change_number)` -> the active revert of that change, or `None` if it is not reverted.
-pub(super) type RevertedCache = HashMap<(String, u64), Option<ActiveRevert>>;
+/// Cached revert state for a `(host, change_number)` on Gerrit.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RevertStatus {
+    /// Active `MERGED` revert (whose own revert chain has not undone it), if any.
+    pub(super) active: Option<ActiveRevert>,
+    /// Open (`NEW`) reverts pointing at this change, sorted by change number.
+    pub(super) open: Vec<ChangeRef>,
+}
+
+/// `(host, change_number)` -> revert status of that change on Gerrit.
+pub(super) type RevertedCache = HashMap<(String, u64), RevertStatus>;
+
+/// Resolved `(host, id)` target of a `Depends-on` footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DepTarget {
+    pub(super) host: String,
+    pub(super) id: DependsOnId,
+}
+
+impl DepTarget {
+    /// Parses a `Depends-on` footer value relative to `default_host`.
+    pub(super) fn parse(dep: &str, default_host: &str) -> Option<Self> {
+        let (dep_host, id) = parse_depends_on(dep)?;
+        let host = match dep_host {
+            DependsOnHost::Same => default_host.to_string(),
+            DependsOnHost::Host(h) => h,
+        };
+        Some(Self { host, id })
+    }
+
+    /// Returns true if this target names `ch` on `host`.
+    pub(super) fn names(&self, host: &str, ch: &ChangeDetail) -> bool {
+        if self.host != host {
+            return false;
+        }
+        match &self.id {
+            DependsOnId::ChangeId(cid) => ch.change_id == *cid,
+            DependsOnId::Number(num) => ch.number != 0 && ch.number == *num,
+        }
+    }
+}
 
 /// Mutable state accumulated while discovering the set of changes to revert.
 #[derive(Debug, Default)]
@@ -100,7 +167,7 @@ pub(super) struct DiscoveryState {
     /// `(host, submission_id)` of submissions with a change that is already reverted on
     /// Gerrit. `revert_submission` would revert that change again, so the remaining changes
     /// of these submissions are reverted individually.
-    pub(super) partial_submissions: HashSet<(String, String)>,
+    partial_submissions: HashSet<(String, String)>,
 }
 
 impl DiscoveryState {
@@ -115,12 +182,48 @@ impl DiscoveryState {
         host: String,
         detail: ChangeDetail,
         commit_sha: Option<String>,
+        origin: Origin,
     ) -> bool {
         if !self.visited.insert(ChangeKey::new(&host, &detail)) {
             return false;
         }
-        self.changes.push(HostedChange { host, detail, commit_sha });
+        self.changes.push(HostedChange { host, detail, commit_sha, origin });
         true
+    }
+
+    pub(super) fn contains(&self, host: &str, detail: &ChangeDetail) -> bool {
+        self.visited.contains(&ChangeKey::new(host, detail))
+    }
+
+    pub(super) fn hosted(&self, planned: &PlannedRevert) -> Option<&HostedChange> {
+        let key = ChangeKey::from_parts(
+            &planned.host,
+            planned.original_change_number,
+            &planned.project,
+            &planned.branch,
+            &planned.original_change_id,
+        );
+        self.changes.iter().find(|hc| hc.key() == key)
+    }
+
+    /// Returns `(host, submission_id)` for every submission that must be reverted individually:
+    /// submissions with a skipped merged-reverted peer (`partial_submissions`) plus submissions
+    /// whose cached revert status reports at least one open (`NEW`) revert. Reads only the cache
+    /// (performs no RPCs).
+    pub(super) fn unrevertible_submissions(&self) -> HashSet<(String, String)> {
+        let mut out = self.partial_submissions.clone();
+        for hc in &self.changes {
+            if hc.detail.number != 0
+                && let Some(sid) = &hc.detail.submission_id
+                && self
+                    .reverted_cache
+                    .get(&(hc.host.clone(), hc.detail.number))
+                    .is_some_and(|status| !status.open.is_empty())
+            {
+                out.insert((hc.host.clone(), sid.clone()));
+            }
+        }
+        out
     }
 }
 
@@ -200,6 +303,41 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
             ));
         }
         Ok(detail)
+    }
+
+    /// Resolves a local commit found by local `Depends-on` scanning to its merged Gerrit change on
+    /// `branch`, or `Ok(None)` when no merged change matches on that branch (e.g. a commit
+    /// inherited from another branch or never uploaded to Gerrit).
+    ///
+    /// A Gerrit query failure or ambiguous Change-Id (without a disambiguating same-host
+    /// `reviewed_on`) is returned as an error.
+    pub(super) fn resolve_local_dependent(
+        &self,
+        host: &str,
+        project: &str,
+        branch: &str,
+        change_id: Option<&str>,
+        reviewed_on: Option<u64>,
+    ) -> Result<Option<ChangeDetail>> {
+        let Some(cid) = change_id.filter(|c| crate::git::is_valid_change_id(c)) else {
+            return Ok(None);
+        };
+        let mut merged = self.merged_changes_by_change_id(host, cid, branch)?;
+        merged.retain(|c| c.project == project);
+        if let Some(num) = reviewed_on {
+            merged.retain(|c| c.number == num);
+            return match merged.into_iter().next() {
+                Some(ch) => Ok(Some(self.with_revisions(host, ch)?)),
+                None => Ok(None),
+            };
+        }
+        match merged.len() {
+            0 => Ok(None),
+            1 => Ok(Some(self.with_revisions(host, merged.remove(0))?)),
+            n => Err(anyhow!(
+                "Change-Id {cid} names {n} merged changes in project '{project}' on branch '{branch}' of {host}"
+            )),
+        }
     }
 
     /// Returns the single merged change on `host` that landed Change-Id `change_id` in
@@ -291,7 +429,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                         host
                     ));
                 }
-                if state.add(host.clone(), detail.clone(), None) {
+                if state.add(host.clone(), detail.clone(), None, Origin::Explicit) {
                     println!(
                         "    + Including user-specified CL: [{}] {} ({} on {})",
                         detail.project, detail.subject, detail.change_id, host
@@ -323,8 +461,8 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
         change_number: u64,
         cache: &mut RevertedCache,
     ) -> Option<ActiveRevert> {
-        match self.lookup_active_revert(host, change_number, cache, 0) {
-            Ok(revert) => revert,
+        match self.revert_status(host, change_number, cache) {
+            Ok(status) => status.active,
             Err(e) => {
                 eprintln!(
                     "Warning: Could not determine whether change {change_number} on {host} has already been reverted; assuming it has not: {e:#}"
@@ -334,46 +472,88 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
         }
     }
 
-    /// Returns the `MERGED` CL on `host` that actively reverts change `change_number` (one whose
-    /// own revert chain, followed up to a fixed depth, does not cancel it), if any.
+    /// Returns the active merged revert and any open (`NEW`) reverts of `change_number` on `host`.
     ///
-    /// Only complete answers are cached: a failed query anywhere in the chain caches nothing
-    /// along the failed path.
-    fn lookup_active_revert(
+    /// Only complete answers are cached: a failed query or an uncached revert chain of at least
+    /// `MAX_REVERT_CHAIN_DEPTH` reverts caches nothing along the failed path and returns an error.
+    pub(super) fn revert_status(
+        &self,
+        host: &str,
+        change_number: u64,
+        cache: &mut RevertedCache,
+    ) -> Result<RevertStatus> {
+        self.lookup_revert_status(host, change_number, cache, 0)
+    }
+
+    fn lookup_revert_status(
         &self,
         host: &str,
         change_number: u64,
         cache: &mut RevertedCache,
         depth: usize,
-    ) -> Result<Option<ActiveRevert>> {
+    ) -> Result<RevertStatus> {
         const MAX_REVERT_CHAIN_DEPTH: usize = 4;
-        if change_number == 0 || depth >= MAX_REVERT_CHAIN_DEPTH {
-            return Ok(None);
+        if change_number == 0 {
+            return Ok(RevertStatus::default());
         }
         let key = (host.to_string(), change_number);
         if let Some(cached) = cache.get(&key) {
             return Ok(cached.clone());
         }
+        if depth >= MAX_REVERT_CHAIN_DEPTH {
+            return Err(anyhow!(
+                "revert chain on {host} has at least {MAX_REVERT_CHAIN_DEPTH} reverts at change {change_number}; cannot tell whether the original change is still reverted"
+            ));
+        }
         // No recursion guard is needed: a revert always has a higher change number than the
         // change it reverts, so the chain cannot cycle, and the depth cap bounds it.
-        let query = format!("status:merged revertof:{change_number}");
-        let mut active = None;
+        let query = format!("revertof:{change_number}");
+        let mut status = RevertStatus::default();
         for rev in self.fetcher.query_changes(host, &query)? {
-            if rev.status == STATUS_MERGED
-                && rev.revert_of == Some(change_number)
-                && rev.number != change_number
-                && self.lookup_active_revert(host, rev.number, cache, depth + 1)?.is_none()
-            {
-                active = Some(ActiveRevert {
-                    commit_sha: latest_revision(&rev).ok(),
+            if rev.revert_of != Some(change_number) || rev.number == change_number {
+                continue;
+            }
+            if rev.status == STATUS_MERGED {
+                if status.active.is_none()
+                    && self
+                        .lookup_revert_status(host, rev.number, cache, depth + 1)?
+                        .active
+                        .is_none()
+                {
+                    status.active = Some(ActiveRevert {
+                        commit_sha: latest_revision(&rev).ok(),
+                        change_id: rev.change_id,
+                        number: rev.number,
+                    });
+                }
+            } else if rev.status == STATUS_NEW {
+                status.open.push(ChangeRef {
+                    host: host.to_string(),
+                    project: rev.project,
                     change_id: rev.change_id,
-                    number: rev.number,
+                    change_number: rev.number,
+                    subject: rev.subject,
                 });
-                break;
             }
         }
-        cache.insert(key, active.clone());
-        Ok(active)
+        status.open.sort_by_key(|r| r.change_number);
+        status.open.dedup_by_key(|r| r.change_number);
+        cache.insert(key, status.clone());
+        Ok(status)
+    }
+
+    /// Returns the merged changes on `target.host` named by `target` on `branch`.
+    fn merged_changes_named(&self, target: &DepTarget, branch: &str) -> Result<Vec<ChangeDetail>> {
+        Ok(self
+            .fetcher
+            .query_changes(&target.host, &format!("change:{}", target.id))?
+            .into_iter()
+            .filter(|c| {
+                c.status == STATUS_MERGED
+                    && change_branch(c) == branch
+                    && target.names(&target.host, c)
+            })
+            .collect())
     }
 
     /// Returns the changes on `host` named by `change_id` (validated by the caller) that merged
@@ -388,14 +568,9 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
         change_id: &str,
         branch: &str,
     ) -> Result<Vec<ChangeDetail>> {
-        Ok(self
-            .fetcher
-            .query_changes(host, &format!("change:{change_id}"))?
-            .into_iter()
-            .filter(|c| {
-                c.change_id == change_id && c.status == STATUS_MERGED && change_branch(c) == branch
-            })
-            .collect())
+        let target =
+            DepTarget { host: host.to_string(), id: DependsOnId::ChangeId(change_id.to_string()) };
+        self.merged_changes_named(&target, branch)
     }
 
     /// Returns `ch` with its revisions (and so its commit message), fetching them from `host` when
@@ -416,7 +591,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
         &self,
         changes: &[HostedChange],
         reverted_cache: &mut RevertedCache,
-    ) -> Result<Vec<RelatedStackChange>> {
+    ) -> Result<Vec<ChangeRef>> {
         let planned: HashSet<ChangeKey> = changes.iter().map(HostedChange::key).collect();
         let mut excluded = Vec::new();
         let mut seen: HashSet<ChangeKey> = HashSet::new();
@@ -437,7 +612,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                 }
                 let project =
                     if !rel.project.is_empty() { rel.project } else { hc.detail.project.clone() };
-                excluded.push(RelatedStackChange {
+                excluded.push(ChangeRef {
                     host: hc.host.clone(),
                     project,
                     change_id: rel.change_id,
@@ -469,8 +644,6 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                 continue;
             }
             let current_ref = change_ref(&current);
-            // How `Depends-on` footers of other changes name `current`.
-            let current_dep_target = (host.clone(), current.change_id.clone());
 
             // 1. Check submitted_together
             let submitted_list =
@@ -496,52 +669,52 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                     );
                     continue;
                 }
-                state.add(host.clone(), ch, None);
+                state.add(host.clone(), ch, None, Origin::SubmittedTogether);
             }
 
-            // 2. Check forward Depends-on references. A Depends-on footer names a Change-Id,
-            // which can name several changes, so the merged changes it names are queried.
+            // 2. Check forward Depends-on references (Change-Id, change number, or Gerrit URL).
             let parsed_msg = ParsedCommitMessage::parse(&current_commit_message(&current));
             for dep in &parsed_msg.depends_on {
-                let Some((dep_host, dep_cid)) = parse_dep_target(&host, dep)
-                    .filter(|(_, cid)| crate::git::is_valid_change_id(cid))
-                else {
+                let Some(target) = DepTarget::parse(dep, &host) else {
                     eprintln!(
                         "Warning: Ignoring malformed Depends-on footer '{dep}' of change {current_ref} on {host}"
                     );
                     continue;
                 };
                 let candidates = self
-                    .merged_changes_by_change_id(&dep_host, &dep_cid, change_branch(&current))
+                    .merged_changes_named(&target, change_branch(&current))
                     .with_context(|| {
                         format!(
-                            "Failed to resolve Depends-on target {dep_cid} on {dep_host} (referenced by {})",
-                            current.change_id
+                            "Failed to resolve Depends-on target {} on {} (referenced by {})",
+                            target.id, target.host, current.change_id
                         )
                     })?;
                 if candidates.is_empty() {
                     eprintln!(
-                        "Warning: Depends-on target {dep_cid} on {dep_host} (referenced by {}) has no visible merged change on branch '{}'; if it is an atomic partner it will not be reverted",
+                        "Warning: Depends-on target {} on {} (referenced by {}) has no visible merged change on branch '{}'; if it is an atomic partner it will not be reverted",
+                        target.id,
+                        target.host,
                         current.change_id,
                         change_branch(&current)
                     );
                     continue;
                 }
                 for dep_change in candidates {
-                    if state.is_visited(&ChangeKey::new(&dep_host, &dep_change)) {
+                    if state.is_visited(&ChangeKey::new(&target.host, &dep_change)) {
                         continue;
                     }
-                    let dep_change = self.with_revisions(&dep_host, dep_change)?;
-                    let same_submission = dep_host == host
+                    let dep_change = self.with_revisions(&target.host, dep_change)?;
+                    let same_submission = target.host == host
                         && current.submission_id.is_some()
                         && dep_change.submission_id == current.submission_id;
                     let dep_parsed =
                         ParsedCommitMessage::parse(&current_commit_message(&dep_change));
-                    let points_back =
-                        depends_on_targets(&dep_parsed, &dep_host).contains(&current_dep_target);
+                    let points_back = depends_on_targets(&dep_parsed, &target.host)
+                        .iter()
+                        .any(|t| t.names(&host, &current));
                     if same_submission || points_back {
                         if self.is_actively_reverted(
-                            &dep_host,
+                            &target.host,
                             &dep_change,
                             &mut state.reverted_cache,
                         ) {
@@ -558,7 +731,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                             dep_change.subject,
                             dep_change.change_id
                         );
-                        state.add(dep_host.clone(), dep_change, None);
+                        state.add(target.host.clone(), dep_change, None, Origin::DependsOn);
                     } else {
                         println!(
                             "    - Not reverting one-way prerequisite [{}] {} ({})",
@@ -604,7 +777,9 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                     let ch = self.with_revisions(&q_host, ch)?;
                     let parsed = ParsedCommitMessage::parse(&current_commit_message(&ch));
                     if parsed.is_roller
-                        || !depends_on_targets(&parsed, &q_host).contains(&current_dep_target)
+                        || !depends_on_targets(&parsed, &q_host)
+                            .iter()
+                            .any(|t| t.names(&host, &current))
                     {
                         continue;
                     }
@@ -619,7 +794,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                         "    + Including reverse dependency [{}] {} ({}) which depends on {}",
                         ch.project, ch.subject, ch.change_id, current.change_id
                     );
-                    state.add(q_host.clone(), ch, None);
+                    state.add(q_host.clone(), ch, None, Origin::ReverseDependsOn);
                 }
             }
 
@@ -659,7 +834,7 @@ impl<'a, F: GerritFetcher> Discovery<'a, F> {
                         "    + Including stack descendant [{}] {} ({})",
                         ch.project, ch.subject, ch.change_id
                     );
-                    state.add(host.clone(), ch, None);
+                    state.add(host.clone(), ch, None, Origin::StackDescendant);
                 }
             }
         }
@@ -727,9 +902,8 @@ fn related_stack_descendants(
     descendants
 }
 
-/// Parses `[<host-prefix>:]<id>` (a `Depends-on` footer value or an `--include` item) into
-/// `(Gerrit host, id)`. Without a prefix the change is on `default_host`. Returns `None` for an
-/// unknown host prefix.
+/// Parses `[<host-prefix>:]<id>` (an `--include` item) into `(Gerrit host, id)`. Without a
+/// prefix the change is on `default_host`. Returns `None` for an unknown host prefix.
 fn parse_dep_target(default_host: &str, dep_value: &str) -> Option<(String, String)> {
     match dep_value.split_once(':') {
         Some((prefix, id)) => Some((
@@ -740,10 +914,10 @@ fn parse_dep_target(default_host: &str, dep_value: &str) -> Option<(String, Stri
     }
 }
 
-/// Returns the (host, Change-Id) targets of the `Depends-on` footers in `parsed` (for a change
-/// hosted on `host`). Footers with an unknown host prefix are ignored.
-fn depends_on_targets(parsed: &ParsedCommitMessage, host: &str) -> Vec<(String, String)> {
-    parsed.depends_on.iter().filter_map(|dep| parse_dep_target(host, dep)).collect()
+/// Returns the resolved targets of the `Depends-on` footers in `parsed` (for a change hosted on
+/// `host`). Malformed footers or footers with unknown host prefixes are ignored.
+pub(super) fn depends_on_targets(parsed: &ParsedCommitMessage, host: &str) -> Vec<DepTarget> {
+    parsed.depends_on.iter().filter_map(|dep| DepTarget::parse(dep, host)).collect()
 }
 
 #[cfg(test)]
@@ -1213,7 +1387,7 @@ mod tests {
     fn test_failed_revert_lookup_is_not_cached() {
         let target = change("fuchsia", 123456, "I_t", "1111", "[core] Target", "sub_t");
         let key = (FUCHSIA_HOST.to_string(), 123456);
-        for failing_query in ["status:merged revertof:800", "status:merged revertof:123456"] {
+        for failing_query in ["revertof:800", "revertof:123456"] {
             let mut fetcher = MockFetcher::default();
             fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![revert_change(800, 123456)]);
             fetcher.failing_queries.insert(failing_query.into());
@@ -1225,7 +1399,7 @@ mod tests {
             fetcher.failing_queries.clear();
             let discovery = Discovery::new(&fetcher);
             assert!(discovery.is_actively_reverted(FUCHSIA_HOST, &target, &mut cache));
-            assert!(cache[&key].is_some(), "{failing_query}: {cache:?}");
+            assert!(cache[&key].active.is_some(), "{failing_query}: {cache:?}");
         }
     }
 
@@ -1392,13 +1566,19 @@ mod tests {
         require_git!();
         let temp_dir = tempfile::tempdir().unwrap();
         let repo = init_checkout(temp_dir.path());
-        let msg = "[core] Target\n\nDepends-on: internal:I_p\nDepends-on: turquoise-internal:not/a/change-id\nChange-Id: I_t";
+        let msg = "[core] Target\n\n\
+            Depends-on: internal:I_p\n\
+            Depends-on: turquoise-internal:not/a/change-id\n\
+            Depends-on: https://chromium-review.googlesource.com/c/x/+/1\n\
+            Change-Id: I_t";
         let sha = commit_files(&repo, &[("a.txt", "a\n")], msg);
         let mut fetcher = MockFetcher::default();
         fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 123456, "I_t", &sha, msg, "sub_t"));
-        // Any attempt to resolve either footer would fail the plan.
+        // Any attempt to resolve any of these footers would fail the plan.
         fetcher.failing_query_hosts.insert(INTERNAL_HOST.into());
+        fetcher.failing_query_hosts.insert("chromium-review.googlesource.com".into());
         fetcher.failing_queries.insert("change:I_p".into());
+        fetcher.failing_queries.insert("change:1".into());
         let plan = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap();
         assert_eq!(plan_ids(&plan), vec![vec!["I_t".to_string()]]);
     }
@@ -1533,5 +1713,235 @@ mod tests {
             ),
             "{err:#}"
         );
+    }
+
+    #[fuchsia::test]
+    fn test_open_revert_recorded_and_change_still_planned() {
+        require_git!();
+        let (temp_dir, mut fetcher, _) = single_change_setup();
+        let mut open1 = revert_change(901, 123456);
+        open1.status = STATUS_NEW.into();
+        let mut open2 = revert_change(902, 123456);
+        open2.status = STATUS_NEW.into();
+        let mut abandoned = revert_change(903, 123456);
+        abandoned.status = "ABANDONED".into();
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![open2, abandoned, open1]);
+
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap();
+        assert_eq!(plan_numbers(&plan), vec![123456]);
+        assert_eq!(plan.guards.open_reverts.len(), 1);
+        let open_nums: Vec<u64> =
+            plan.guards.open_reverts[0].open_reverts.iter().map(|r| r.change_number).collect();
+        // Both open reverts are listed (sorted by number); the abandoned one is ignored.
+        assert_eq!(open_nums, vec![901, 902]);
+    }
+
+    #[fuchsia::test]
+    fn test_abandoned_revert_is_ignored() {
+        require_git!();
+        let (temp_dir, mut fetcher, _) = single_change_setup();
+        let mut abandoned = revert_change(903, 123456);
+        abandoned.status = "ABANDONED".into();
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![abandoned]);
+
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap();
+        assert_eq!(plan_numbers(&plan), vec![123456]);
+        assert!(plan.guards.open_reverts.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_merged_revert_with_open_revert_of_revert_is_still_already_reverted() {
+        require_git!();
+        let (temp_dir, mut fetcher, _) = single_change_setup();
+        let merged_rev = revert_change(800, 123456);
+        let mut open_reland = revert_change(801, 800);
+        open_reland.status = STATUS_NEW.into();
+        fetcher.searchable.insert(FUCHSIA_HOST.into(), vec![merged_rev, open_reland]);
+
+        let err = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap_err();
+        assert!(format!("{err}").contains("has already been reverted on Gerrit"), "{err:#}");
+    }
+
+    #[fuchsia::test]
+    fn test_open_reverted_reverse_dependency_is_planned_and_ordered_first() {
+        require_git!();
+        let (temp_dir, mut fetcher) = reverse_dependency_setup();
+        let mut open_rev = revert_change(950, 401);
+        open_rev.project = "vendor/google".into();
+        open_rev.status = STATUS_NEW.into();
+        fetcher.searchable.get_mut(INTERNAL_HOST).unwrap().push(open_rev);
+
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), TARGET_URL, false)).unwrap();
+        assert_eq!(plan_ids(&plan), vec![vec!["I_r".to_string()], vec!["I_t".to_string()]]);
+        assert_eq!(plan.guards.open_reverts.len(), 1);
+        assert_eq!(plan.guards.open_reverts[0].change.change_number, 401);
+        assert_eq!(plan.guards.open_reverts[0].open_reverts[0].change_number, 950);
+    }
+
+    #[fuchsia::test]
+    fn test_atomic_partner_by_number_and_url() {
+        require_git!();
+        for (a_dep, b_dep) in [
+            ("turquoise-internal:300", "fuchsia:200"),
+            (
+                "https://turquoise-internal-review.googlesource.com/c/vendor/google/+/300",
+                "https://fuchsia-review.googlesource.com/c/fuchsia/+/200/2",
+            ),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let fuchsia = init_checkout(temp_dir.path());
+            let vendor_path = temp_dir.path().join("vendor/google");
+            std::fs::create_dir_all(&vendor_path).unwrap();
+            let vendor = init_checkout(&vendor_path);
+
+            let a_msg = format!("[fidl] A\n\nDepends-on: {a_dep}\nChange-Id: I_a");
+            let b_msg = format!("[vendor] B\n\nDepends-on: {b_dep}\nChange-Id: I_b");
+            let a_sha = commit_files(&fuchsia, &[("a.txt", "a\n")], &a_msg);
+            let b_sha = commit_files(&vendor, &[("b.txt", "b\n")], &b_msg);
+
+            let mut fetcher = MockFetcher::default();
+            fetcher.add_change(FUCHSIA_HOST, change("fuchsia", 200, "I_a", &a_sha, &a_msg, "sa"));
+            fetcher.add_change(
+                INTERNAL_HOST,
+                change("vendor/google", 300, "I_b", &b_sha, &b_msg, "sb"),
+            );
+
+            let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/200";
+            let plan = compute_plan(&fetcher, &options(temp_dir.path(), url, false)).unwrap();
+            assert_eq!(plan.waves.len(), 1, "{a_dep} <-> {b_dep}: {:?}", plan_ids(&plan));
+            let ids: HashSet<&str> =
+                plan.reverts.iter().map(|p| p.original_change_id.as_str()).collect();
+            assert_eq!(ids, HashSet::from(["I_a", "I_b"]));
+            let a = plan.reverts.iter().find(|p| p.original_change_id == "I_a").unwrap();
+            assert_eq!(a.atomic_partners, vec![("turquoise-internal".into(), "I_b".into())]);
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_included_submission_peer_keeps_explicit_origin() {
+        require_git!();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let repo = init_checkout(temp_dir.path());
+        let base_msg = "Base\n\nChange-Id: I_base";
+        let peer_msg = "Revert \"Old\"\n\nChange-Id: I_peer";
+        let base_sha = commit_files(&repo, &[("base.txt", "base\n")], base_msg);
+        let peer_sha = commit_files(&repo, &[("peer.txt", "peer\n")], peer_msg);
+
+        let base = change("fuchsia", 100, "I_base", &base_sha, base_msg, "sub");
+        let mut peer = change("fuchsia", 101, "I_peer", &peer_sha, peer_msg, "sub");
+        peer.revert_of = Some(50);
+
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(FUCHSIA_HOST, base.clone());
+        fetcher.add_change(FUCHSIA_HOST, peer.clone());
+        fetcher
+            .submitted_together
+            .insert((FUCHSIA_HOST.into(), "100".into()), vec![peer.clone(), base.clone()]);
+        fetcher.submitted_together.insert((FUCHSIA_HOST.into(), "101".into()), vec![peer, base]);
+
+        let url = "https://fuchsia-review.googlesource.com/c/fuchsia/+/100";
+        // Without --include, peer is pulled in by submitted_together -> flagged as reland.
+        let plan = compute_plan(&fetcher, &options(temp_dir.path(), url, false)).unwrap();
+        assert_eq!(plan.guards.pulled_in_reverts.len(), 1);
+        assert_eq!(plan.guards.pulled_in_reverts[0].change.change_number, 101);
+
+        // With --include 101, peer keeps Origin::Explicit -> NOT flagged as reland.
+        let mut opts = options(temp_dir.path(), url, false);
+        opts.include = vec!["101".into()];
+        let plan = compute_plan(&fetcher, &opts).unwrap();
+        assert!(plan.guards.pulled_in_reverts.is_empty(), "{:?}", plan.guards.pulled_in_reverts);
+    }
+
+    #[fuchsia::test]
+    fn test_revert_chain_beyond_depth_cap_fails_closed_and_is_not_cached() {
+        let mut fetcher = MockFetcher::default();
+        fetcher.searchable.insert(
+            FUCHSIA_HOST.into(),
+            vec![
+                revert_change(201, 100),
+                revert_change(202, 201),
+                revert_change(203, 202),
+                revert_change(204, 203),
+            ],
+        );
+        let discovery = Discovery::new(&fetcher);
+        let mut cache = RevertedCache::new();
+
+        // Exact 4-revert boundary: 100 -> 201 -> 202 -> 203 -> 204 hits depth 4 and caches
+        // nothing along the failed path.
+        let err = discovery.revert_status(FUCHSIA_HOST, 100, &mut cache).unwrap_err();
+        assert!(format!("{err:#}").contains("at least 4 reverts"), "{err:#}");
+        assert!(cache.is_empty(), "{cache:?}");
+
+        // Caching the boundary change 204 first allows 100 to resolve via the cache hit at depth 4
+        // (4 reverts = even = relanded, so no active revert).
+        let status_204 = discovery.revert_status(FUCHSIA_HOST, 204, &mut cache).unwrap();
+        assert!(status_204.active.is_none());
+        let status_100 = discovery.revert_status(FUCHSIA_HOST, 100, &mut cache).unwrap();
+        assert!(status_100.active.is_none());
+
+        // A 3-revert chain (201 -> 202 -> 203 -> 204) resolves directly on a fresh cache.
+        let mut fresh_cache = RevertedCache::new();
+        let status_201 = discovery.revert_status(FUCHSIA_HOST, 201, &mut fresh_cache).unwrap();
+        assert_eq!(status_201.active.as_ref().map(|a| a.number), Some(202));
+
+        // Depth-5 chain from 100 fails uncached, then succeeds once 202 is cached.
+        fetcher.searchable.get_mut(FUCHSIA_HOST).unwrap().push(revert_change(205, 204));
+        let discovery = Discovery::new(&fetcher);
+        let mut cache = RevertedCache::new();
+        let err = discovery.revert_status(FUCHSIA_HOST, 100, &mut cache).unwrap_err();
+        assert!(format!("{err:#}").contains("at least 4 reverts"), "{err:#}");
+        assert!(cache.is_empty(), "{cache:?}");
+
+        let status_202 = discovery.revert_status(FUCHSIA_HOST, 202, &mut cache).unwrap();
+        assert_eq!(status_202.active.as_ref().map(|a| a.number), Some(203));
+        let status_100 = discovery.revert_status(FUCHSIA_HOST, 100, &mut cache).unwrap();
+        assert_eq!(status_100.active.as_ref().map(|a| a.number), Some(201));
+    }
+
+    fn duplicate_change_id_fetcher() -> MockFetcher {
+        let mut fetcher = MockFetcher::default();
+        fetcher.add_change(
+            FUCHSIA_HOST,
+            change("fuchsia", 100, "I_r", &"1".repeat(40), "Original\n\nChange-Id: I_r", "s100"),
+        );
+        fetcher.add_change(
+            FUCHSIA_HOST,
+            change("fuchsia", 200, "I_r", &"2".repeat(40), "Reland\n\nChange-Id: I_r", "s200"),
+        );
+        fetcher
+    }
+
+    #[fuchsia::test]
+    fn test_resolve_local_dependent_reviewed_on_disambiguates_reland() {
+        let fetcher = duplicate_change_id_fetcher();
+        let discovery = Discovery::new(&fetcher);
+        for num in [100, 200] {
+            let resolved = discovery
+                .resolve_local_dependent(FUCHSIA_HOST, "fuchsia", "main", Some("I_r"), Some(num))
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved.number, num);
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_resolve_local_dependent_unmatched_reviewed_on_is_none() {
+        let fetcher = duplicate_change_id_fetcher();
+        let discovery = Discovery::new(&fetcher);
+        let resolved = discovery
+            .resolve_local_dependent(FUCHSIA_HOST, "fuchsia", "main", Some("I_r"), Some(999))
+            .unwrap();
+        assert!(resolved.is_none(), "{resolved:?}");
+    }
+
+    #[fuchsia::test]
+    fn test_resolve_local_dependent_ambiguous_change_id_is_error() {
+        let fetcher = duplicate_change_id_fetcher();
+        let discovery = Discovery::new(&fetcher);
+        let err = discovery
+            .resolve_local_dependent(FUCHSIA_HOST, "fuchsia", "main", Some("I_r"), None)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("names 2 merged changes"), "{err:#}");
     }
 }

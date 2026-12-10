@@ -65,6 +65,26 @@ struct Args {
     /// revert plan (default: 3)
     #[argh(option, default = "revert::DEFAULT_MAX_DISCOVERED_CLS")]
     max_discovered_cls: usize,
+
+    /// proceed with reverting planned CLs marked `[NoRollback]` (subject tag or `NoRollback:`
+    /// footer)
+    #[argh(switch)]
+    allow_no_rollback: bool,
+
+    /// proceed when a planned CL already has an open (unmerged) revert CL on Gerrit, or when that
+    /// could not be checked, creating another revert
+    #[argh(switch)]
+    allow_duplicate_revert: bool,
+
+    /// proceed when a CL pulled into the plan is itself a revert (reverting it re-lands the change
+    /// it reverted)
+    #[argh(switch)]
+    allow_reland: bool,
+
+    /// number of most recent local commits per repository scanned for `Depends-on` footers naming
+    /// a planned CL (default: 2000; 0 disables the local scan; capped at 100,000)
+    #[argh(option, default = "revert::DEFAULT_DEPENDS_ON_SCAN_DEPTH")]
+    depends_on_scan_depth: usize,
 }
 
 fn main() -> Result<()> {
@@ -82,6 +102,10 @@ fn main() -> Result<()> {
         no_whole_stack: args.no_whole_stack,
         include: args.include,
         max_discovered_cls: args.max_discovered_cls,
+        allow_no_rollback: args.allow_no_rollback,
+        allow_duplicate_revert: args.allow_duplicate_revert,
+        allow_reland: args.allow_reland,
+        depends_on_scan_depth: args.depends_on_scan_depth,
         fuchsia_dir: None,
     };
     engine.run(opts)

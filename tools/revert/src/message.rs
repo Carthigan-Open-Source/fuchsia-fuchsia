@@ -23,6 +23,193 @@ fn is_footer(key: &str, set: &[&str]) -> bool {
     set.iter().any(|candidate| key.eq_ignore_ascii_case(candidate))
 }
 
+/// `[NoRollback]` marker parsed from a commit message's subject and/or footers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoRollback {
+    /// True if the unwrapped subject carries a `[NoRollback]` bracket tag (with an even number of
+    /// leading `Revert` wrappers).
+    pub subject_tag: bool,
+    /// Justification text(s) collected from unquoted `NoRollback:` / `No-Rollback-Justification:`
+    /// footers across the commit message.
+    pub justifications: Vec<String>,
+}
+
+fn is_indented(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t')
+}
+
+/// Returns true if `line` is an unindented `KEY=VALUE` trailer (e.g. `FOO=bar`) with an uppercase
+/// identifier key (`[A-Z][A-Z0-9_]*`).
+fn is_kv_trailer(line: &str) -> bool {
+    let Some((key, _)) = line.trim().split_once('=') else {
+        return false;
+    };
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_unindented_trailer_line(line: &str) -> bool {
+    !is_indented(line)
+        && (parse_footer_line(line).is_some()
+            || parse_no_rollback_footer_line(line).is_some()
+            || is_kv_trailer(line))
+}
+
+fn is_footer_paragraph(para: &[&str]) -> bool {
+    let [first, rest @ ..] = para else {
+        return false;
+    };
+    is_unindented_trailer_line(first)
+        && (rest.iter().any(|l| is_unindented_trailer_line(l))
+            || rest.iter().all(|l| is_indented(l)))
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// Strips mandatory leading whitespace followed by an opening `"` or `\"` wrapper quote.
+fn strip_wrapper_open(s: &str) -> Option<&str> {
+    if !s.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let trimmed = s.trim_start();
+    let after_quote = trimmed.strip_prefix("\\\"").or_else(|| trimmed.strip_prefix('"'))?;
+    Some(after_quote.trim_start())
+}
+
+/// Unwraps leading `Revert "`, `Revert^N "`, `Reland "`, and `Reapply "` wrappers from `subject`,
+/// returning `(revert_count_is_odd, remainder)`.
+fn unwrap_subject_wrappers(subject: &str) -> (bool, &str) {
+    let mut s = subject.trim_start();
+    let mut odd_reverts = false;
+    loop {
+        let (flips_parity, after_prefix) =
+            if let Some(rest) = strip_ascii_prefix_ignore_case(s, "revert") {
+                if let Some(after_caret) = rest.strip_prefix('^') {
+                    let digits_len = after_caret.bytes().take_while(u8::is_ascii_digit).count();
+                    let digits = &after_caret[..digits_len];
+                    if !digits.bytes().any(|b| b != b'0') {
+                        break;
+                    }
+                    // Parity of a positive decimal integer depends only on its last digit.
+                    let is_odd = (digits.as_bytes()[digits_len - 1] - b'0') % 2 == 1;
+                    (is_odd, &after_caret[digits_len..])
+                } else {
+                    (true, rest)
+                }
+            } else if let Some(rest) = strip_ascii_prefix_ignore_case(s, "reland")
+                .or_else(|| strip_ascii_prefix_ignore_case(s, "reapply"))
+            {
+                (false, rest)
+            } else {
+                break;
+            };
+        let Some(inner) = strip_wrapper_open(after_prefix) else {
+            break;
+        };
+        odd_reverts ^= flips_parity;
+        s = inner;
+    }
+    (odd_reverts, s)
+}
+
+fn normalize_no_rollback_token(s: &str) -> String {
+    s.chars().filter(|c| !matches!(c, '-' | '_' | ' ')).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn subject_has_no_rollback_tag(subject: &str) -> bool {
+    let (odd_reverts, remainder) = unwrap_subject_wrappers(subject);
+    if odd_reverts {
+        return false;
+    }
+    remainder.split('[').skip(1).any(|part| {
+        part.split_once(']')
+            .is_some_and(|(tag, _)| normalize_no_rollback_token(tag) == "norollback")
+    })
+}
+
+/// Parses an unindented `NoRollback:` / `No-Rollback-Justification:` footer line, returning the
+/// trimmed inline value if the normalized key is `"norollback"` or `"norollbackjustification"`.
+fn parse_no_rollback_footer_line(line: &str) -> Option<&str> {
+    let (raw_key, raw_val) = line.split_once(':')?;
+    if raw_val.starts_with("//") {
+        return None;
+    }
+    let key = raw_key.trim();
+    if key.is_empty()
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+    {
+        return None;
+    }
+    match normalize_no_rollback_token(key).as_str() {
+        "norollback" | "norollbackjustification" => Some(raw_val.trim()),
+        _ => None,
+    }
+}
+
+impl NoRollback {
+    /// Scans `raw` for a `[NoRollback]` subject tag and/or unquoted `NoRollback:` /
+    /// `No-Rollback-Justification:` footers (including multiline continuations).
+    ///
+    /// Scans unquoted lines across the entire commit message (including above `---PRIVATE---`),
+    /// while stopping multiline justification continuations at blank lines, `>`-quoted lines,
+    /// `---PRIVATE---`, unindented footer lines, and unindented `KEY=VALUE` trailers.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let lines: Vec<&str> = trimmed.lines().collect();
+        if lines.is_empty() {
+            return None;
+        }
+
+        let subject_tag = subject_has_no_rollback_tag(lines[0]);
+        let mut has_footer = false;
+        let mut justifications = Vec::new();
+
+        let mut i = 1;
+        while i < lines.len() {
+            let line = lines[i];
+            if line.trim_start().starts_with('>') || is_indented(line) {
+                i += 1;
+                continue;
+            }
+            let Some(first_val) = parse_no_rollback_footer_line(line) else {
+                i += 1;
+                continue;
+            };
+            has_footer = true;
+            let mut parts: Vec<&str> = Vec::new();
+            if !first_val.is_empty() {
+                parts.push(first_val);
+            }
+            i += 1;
+            while i < lines.len() {
+                let next = lines[i];
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty()
+                    || next_trimmed.starts_with('>')
+                    || next.contains(PRIVATE_MARKER)
+                {
+                    break;
+                }
+                if is_unindented_trailer_line(next) {
+                    break;
+                }
+                parts.push(next_trimmed);
+                i += 1;
+            }
+            let joined = parts.join(" ");
+            if !joined.is_empty() {
+                justifications.push(joined);
+            }
+        }
+
+        (subject_tag || has_footer).then_some(Self { subject_tag, justifications })
+    }
+}
+
 /// Parsed commit message containing subject, body, footers, and extracted dependencies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCommitMessage {
@@ -102,8 +289,7 @@ impl ParsedCommitMessage {
                 }
                 break;
             }
-            let all_footers = para.iter().all(|line| parse_footer_line(line).is_some());
-            if all_footers && !para.is_empty() {
+            if is_footer_paragraph(para) {
                 footer_paragraphs.push(*para);
             } else {
                 break;
@@ -113,7 +299,9 @@ impl ParsedCommitMessage {
 
         for para in footer_paragraphs {
             for line in para {
-                if let Some((k, v)) = parse_footer_line(line) {
+                if !is_indented(line)
+                    && let Some((k, v)) = parse_footer_line(line)
+                {
                     footers.push((k, v));
                 }
             }
@@ -163,7 +351,12 @@ fn parse_footer_line(line: &str) -> Option<(String, String)> {
     {
         return None;
     }
-    let value = trimmed[colon_idx + 1..].trim();
+    let after_colon = &trimmed[colon_idx + 1..];
+    // Reject bare URIs like `https://example.com` (while still allowing `Test: //src/foo:bar`).
+    if after_colon.starts_with("//") {
+        return None;
+    }
+    let value = after_colon.trim();
     Some((key.to_string(), value.to_string()))
 }
 
@@ -545,5 +738,243 @@ Reviewed-on: https://fuchsia-review.googlesource.com/c/integration/+/1888500"#;
 
         let no_footers = format_pure_revert_message("abc1234", "S", "S", "R", &[], None);
         assert!(no_footers.ends_with("Original change's description:\n> S\n"), "{no_footers}");
+    }
+
+    #[fuchsia::test]
+    fn test_parse_no_rollback_subject_tags_and_wrappers() {
+        // Tag variants.
+        for subj in [
+            "[NoRollback][fxfs] Bump on-disk format",
+            "[NoRollBack][fxfs] Bump on-disk format",
+            "[no-rollback] Bump on-disk format",
+            "[no_rollback] Bump on-disk format",
+            "[no rollback] Bump on-disk format",
+            "[roll] Roll fuchsia [NoRollback] Bump version",
+        ] {
+            let nr = NoRollback::parse(subj).unwrap_or_else(|| panic!("expected Some for {subj}"));
+            assert!(nr.subject_tag, "{subj}");
+            assert!(nr.justifications.is_empty(), "{subj}: {:?}", nr.justifications);
+        }
+
+        // Non-tags.
+        for subj in [
+            "[NoRollbackTests] Add tests",
+            "Update NoRollback documentation",
+            "[fxfs] Normal change",
+        ] {
+            assert_eq!(NoRollback::parse(subj), None, "{subj}");
+        }
+
+        // Wrapper parity: odd revert count is NOT tagged (reverting it is a reland); even is.
+        assert_eq!(NoRollback::parse("Revert \"[NoRollback][fxfs] Bump\""), None);
+        assert_eq!(NoRollback::parse("Revert \"Reland \"[NoRollback] Bump\"\""), None);
+        assert_eq!(NoRollback::parse("Revert^3 \"[NoRollback] Bump\""), None);
+        // Very large odd exponent must not flip parity via saturating overflow.
+        assert_eq!(
+            NoRollback::parse("Revert^99999999999999999999999999999 \"[NoRollback] Bump\""),
+            None
+        );
+
+        for subj in [
+            "Revert^2 \"[NoRollback] Bump\"",
+            "Revert^100000000000000000000000000000 \"[NoRollback] Bump\"",
+            "Revert \"Revert \"[NoRollback] Bump\"\"",
+            "Revert \"Revert \\\"[NoRollback] Bump\\\"\"",
+            "Reland \"[NoRollback] Bump\"",
+            "Reapply \"[NoRollback] Bump\"",
+            "revert^2 \"[norollback] Bump\"",
+        ] {
+            let nr = NoRollback::parse(subj).unwrap_or_else(|| panic!("expected Some for {subj}"));
+            assert!(nr.subject_tag, "{subj}");
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_parse_no_rollback_footers_and_continuations() {
+        // Unindented multiline continuation stopping at `Test:`, preserving bare URL continuation.
+        let msg = "[fxfs] Bump format\n\nBody.\n\n\
+            NoRollback: Increments storage version so data\n\
+            written after this cannot be read by older versions.\n\
+            https://example.com/details\n\
+            Test: //src/storage/fxfs:tests\n\
+            Change-Id: I1111111111111111111111111111111111111111";
+        let nr = NoRollback::parse(msg).unwrap();
+        assert!(!nr.subject_tag);
+        assert_eq!(
+            nr.justifications,
+            vec![
+                "Increments storage version so data written after this cannot be read by older versions. https://example.com/details"
+            ]
+        );
+
+        // `No-Rollback-Justification:` followed by `FOO=bar` paragraph.
+        let msg = "[fxfs] Bump format\n\n\
+            No-Rollback-Justification: Persisted state is not\n\
+            backward compatible.\n\
+            FOO=bar\n\n\
+            Test: fx test fxfs\n\
+            Change-Id: I2222222222222222222222222222222222222222";
+        let nr = NoRollback::parse(msg).unwrap();
+        assert_eq!(nr.justifications, vec!["Persisted state is not backward compatible."]);
+
+        // Footer placed above body prose.
+        let msg = "[fxfs] Bump format\n\n\
+            NoRollback: One-way migration\n\
+            must not be rolled back.\n\n\
+            Detailed prose explaining the migration.\n\n\
+            Change-Id: I3333333333333333333333333333333333333333";
+        let nr = NoRollback::parse(msg).unwrap();
+        assert_eq!(nr.justifications, vec!["One-way migration must not be rolled back."]);
+
+        // Indented continuation line containing a colon still continues the justification.
+        let msg = "[fxfs] Bump format\n\n\
+            NoRollback: Format change\n  \
+            note: old binaries cannot read new metadata.\n\
+            Test: fx test foo";
+        let nr = NoRollback::parse(msg).unwrap();
+        assert_eq!(
+            nr.justifications,
+            vec!["Format change note: old binaries cannot read new metadata."]
+        );
+
+        // Quoted `> NoRollback:` inside a revert's embedded original description is ignored.
+        let revert_msg = "Revert \"[NoRollback] Bump\"\n\n\
+            This reverts commit 0123456789abcdef0123456789abcdef01234567.\n\n\
+            Original change's description:\n\
+            > [NoRollback] Bump\n\
+            >\n\
+            > NoRollback: Do not revert.\n\n\
+            Change-Id: I4444444444444444444444444444444444444444";
+        assert_eq!(NoRollback::parse(revert_msg), None);
+
+        // Hypothetical prefix-sharing keys like `No-Rollback-Exempt:` must not match.
+        let exempt_msg = "[core] Change\n\nNo-Rollback-Exempt: false\nChange-Id: I5555";
+        assert_eq!(NoRollback::parse(exempt_msg), None);
+
+        // `---PRIVATE---` stops multiline continuation while unquoted footers on both sides are
+        // still scanned.
+        let roll_msg = "[roll] Roll fuchsia Foo\n\n\
+            NoRollback: Wrapped justification\n\
+            ---PRIVATE---\n\
+            Rolled-Repo: https://fuchsia.googlesource.com/fuchsia\n\
+            No-Rollback-Justification: Outer justification\n\
+            Change-Id: I6666";
+        let nr = NoRollback::parse(roll_msg).unwrap();
+        assert_eq!(nr.justifications, vec!["Wrapped justification", "Outer justification"]);
+    }
+
+    #[fuchsia::test]
+    fn test_wrapped_trailer_does_not_hide_depends_on_or_change_id() {
+        let msg = "[fxfs] Bump version\n\n\
+            Note: this prose paragraph starts with a word and a colon\n\
+            and continues as ordinary prose.\n\n\
+            NoRollback: Increments version so older binaries\n\
+            cannot read newly written data.\n\
+            Depends-on: turquoise-internal:I1111111111111111111111111111111111111111\n\
+            Test: //src/storage/fxfs:tests\n\
+            Change-Id: I2222222222222222222222222222222222222222";
+        let parsed = ParsedCommitMessage::parse(msg);
+        assert_eq!(
+            parsed.depends_on,
+            vec!["turquoise-internal:I1111111111111111111111111111111111111111"]
+        );
+        assert_eq!(parsed.change_id.as_deref(), Some("I2222222222222222222222222222222222222222"));
+        // The `Note:` prose paragraph above is NOT included in `footers`.
+        assert!(!parsed.footers.iter().any(|(k, _)| k == "Note"), "{:?}", parsed.footers);
+        assert!(
+            parsed.footers.iter().any(|(k, v)| k == "Test" && v == "//src/storage/fxfs:tests"),
+            "{:?}",
+            parsed.footers
+        );
+
+        // Author trailer block ending in an unindented wrapped continuation line (followed by
+        // Gerrit's Reviewed-on paragraph).
+        let wrapped_end = "[fxfs] Bump version\n\nBody.\n\n\
+            Depends-on: fuchsia:I1111111111111111111111111111111111111111\n\
+            Change-Id: I2222222222222222222222222222222222222222\n\
+            NoRollback: Increments storage version so older binaries\n\
+            cannot read newly written data.\n\n\
+            Reviewed-on: https://fuchsia-review.googlesource.com/c/fuchsia/+/999";
+        let parsed = ParsedCommitMessage::parse(wrapped_end);
+        assert_eq!(parsed.depends_on, vec!["fuchsia:I1111111111111111111111111111111111111111"]);
+        assert_eq!(parsed.change_id.as_deref(), Some("I2222222222222222222222222222222222222222"));
+
+        // Trailer paragraph starting with a `KEY=VALUE` line (e.g. `FOO=bar`), and standalone
+        // `KEY=VALUE` paragraph separating `Depends-on` from `Change-Id`.
+        let kv_start = "[core] Update\n\nBody.\n\n\
+            FOO=bar\n\
+            Bug: 12345\n\
+            Depends-on: I1111111111111111111111111111111111111111\n\
+            Change-Id: I2222222222222222222222222222222222222222\n\
+            Reviewed-on: https://fuchsia-review.googlesource.com/c/fuchsia/+/999";
+        let parsed = ParsedCommitMessage::parse(kv_start);
+        assert_eq!(parsed.depends_on, vec!["I1111111111111111111111111111111111111111"]);
+        assert_eq!(parsed.change_id.as_deref(), Some("I2222222222222222222222222222222222222222"));
+
+        let kv_between = "[core] Update\n\nBody.\n\n\
+            Depends-on: I1111111111111111111111111111111111111111\n\n\
+            FOO=bar\n\n\
+            Change-Id: I2222222222222222222222222222222222222222";
+        let parsed = ParsedCommitMessage::parse(kv_between);
+        assert_eq!(parsed.depends_on, vec!["I1111111111111111111111111111111111111111"]);
+        assert_eq!(parsed.change_id.as_deref(), Some("I2222222222222222222222222222222222222222"));
+    }
+
+    #[fuchsia::test]
+    fn test_no_rollback_key_variants_start_footer_block() {
+        for key in ["No_Rollback", "No Rollback"] {
+            let msg = format!(
+                "[fxfs] Bump\n\nBody.\n\n\
+                {key}: On-disk bump.\n\
+                Depends-on: fuchsia:I1111111111111111111111111111111111111111\n\
+                Change-Id: I2222222222222222222222222222222222222222"
+            );
+            let parsed = ParsedCommitMessage::parse(&msg);
+            assert_eq!(
+                parsed.depends_on,
+                vec!["fuchsia:I1111111111111111111111111111111111111111"],
+                "{key}"
+            );
+            assert_eq!(
+                parsed.change_id.as_deref(),
+                Some("I2222222222222222222222222222222222222222"),
+                "{key}"
+            );
+            assert_eq!(
+                NoRollback::parse(&msg).unwrap().justifications,
+                vec!["On-disk bump."],
+                "{key}"
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn test_heading_with_bullets_is_not_a_footer_paragraph() {
+        let msg = "[core] Refactor\n\n\
+            Depends-on: I1111111111111111111111111111111111111111\n\n\
+            Changes:\n\
+            - Stop the scan at body paragraphs whose last\n  \
+            bullet wraps.\n\n\
+            Change-Id: I2222222222222222222222222222222222222222";
+        let parsed = ParsedCommitMessage::parse(msg);
+        assert!(parsed.depends_on.is_empty(), "{:?}", parsed.depends_on);
+        assert_eq!(
+            parsed.footers,
+            vec![(
+                "Change-Id".to_string(),
+                "I2222222222222222222222222222222222222222".to_string()
+            )]
+        );
+
+        // Positive control: a single folded trailer with an indented continuation line is still
+        // recognized as a footer paragraph.
+        let folded = "[core] Refactor\n\n\
+            Depends-on: fuchsia:I1111111111111111111111111111111111111111\n\n\
+            NoRollback: long text\n  \
+            folded continuation.\n\n\
+            Change-Id: I2222222222222222222222222222222222222222";
+        let parsed = ParsedCommitMessage::parse(folded);
+        assert_eq!(parsed.depends_on, vec!["fuchsia:I1111111111111111111111111111111111111111"]);
+        assert_eq!(parsed.change_id.as_deref(), Some("I2222222222222222222222222222222222222222"));
     }
 }
