@@ -41,7 +41,12 @@ class SystemInterface;
 
 // Main state and control for the debug agent.
 struct DebugAgentOptions {
+  // Whether to bind the root job's debugger exception channel for process lifecycle events.
   bool monitor_root_job = true;
+  // Whether to also catch architectural and policy exceptions on the root job's debugger channel
+  // during an active debug_ipc session (after OnHello() and until Disconnect()) when
+  // |monitor_root_job| is true.
+  bool catch_root_job_exceptions = false;
 };
 
 class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
@@ -238,6 +243,7 @@ class DebugAgent : public RemoteAPI,  // NOLINT(misc-multiple-inheritance)
   void FinalizeProcessAttach(DebuggedProcess* process, const debug_ipc::AttachConfig& config,
                              debug_ipc::AttachReply* reply);
   debug::Status AttachToRootJob();
+  void UpdateRootJobCatchExceptions();
   debug::Status AttachToExistingJob(zx_koid_t job_koid, const debug_ipc::AttachConfig& config,
                                     debug_ipc::AttachReply* reply);
 

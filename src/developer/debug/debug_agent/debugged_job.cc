@@ -47,6 +47,28 @@ debug::Status DebuggedJob::Init(DebuggedJobCreateInfo&& info) {
   return debug::Status();
 }
 
+debug::Status DebuggedJob::SetCatchExceptions(bool catch_exceptions) {
+  if (!job_handle_) {
+    return debug::Status("DebuggedJob is not initialized.");
+  }
+  if (catch_exceptions_ == catch_exceptions) {
+    return debug::Status();
+  }
+  if (type_ != JobExceptionChannelType::kDebugger) {
+    return debug::Status("Cannot catch exceptions without a debugger job exception channel.");
+  }
+
+  JobHandle::AttachConfig config;
+  config.exception_channel_type = type_;
+  config.catch_exceptions = catch_exceptions;
+  if (debug::Status status = job_handle_->Attach(this, config); status.has_error()) {
+    return status;
+  }
+
+  catch_exceptions_ = catch_exceptions;
+  return debug::Status();
+}
+
 void DebuggedJob::OnProcessStarting(std::unique_ptr<ProcessHandle> process,
                                     std::unique_ptr<ExceptionHandle> exception) {
   FX_DCHECK(debug_agent_);
@@ -80,6 +102,14 @@ void DebuggedJob::OnUnhandledException(std::unique_ptr<ExceptionHandle> exceptio
   // duplicate delivery on the job channel.
   DebuggedProcess* process = debug_agent_->GetDebuggedProcess(pid);
   if (process && process->IsAttached()) {
+    return;
+  }
+
+  // Yield to a distinct catching client job attached to this same job (for example, when both
+  // root_job_ and an explicit attach to root_job_->koid() exist) so root_job_ does not handle
+  // backtrace requests or exceptions owned by jobs_[root_koid].
+  if (DebuggedJob* client_job = debug_agent_->GetDebuggedJob(koid());
+      client_job && client_job != this && client_job->catches_exceptions()) {
     return;
   }
 
@@ -123,8 +153,8 @@ void DebuggedJob::OnUnhandledException(std::unique_ptr<ExceptionHandle> exceptio
   const zx_koid_t process_job_koid =
       process ? process->process_handle().GetJobKoid() : process_handle->GetJobKoid();
 
-  // Yield to any attached descendant job that already catches exceptions so neither the root job
-  // nor an ancestor job reports or holds an exception owned by a narrower job attachment.
+  // Yield to any catching descendant job so neither the root job nor an ancestor job reports or
+  // holds an exception owned by a narrower job attachment.
   if (debug_agent_->IsAttachedToDescendantJobOf(koid(), process_job_koid)) {
     return;
   }

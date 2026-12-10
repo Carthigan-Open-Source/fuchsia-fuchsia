@@ -11,6 +11,7 @@
 #include <zircon/status.h>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -1859,28 +1860,70 @@ TEST_F(DebugAgentTests, Kill) {
 }
 
 TEST_F(DebugAgentTests, MonitorRootJobOption) {
-  {
+  struct Case {
+    const char* name;
+    bool monitor_root_job;
+    bool catch_root_job_exceptions;
+    JobExceptionChannelType expected_type;
+    bool expected_catches_after_hello;
+  };
+  constexpr std::array<Case, 3> kCases = {
+      Case{
+          .name = "MonitorFalseCatchTrue",
+          .monitor_root_job = false,
+          .catch_root_job_exceptions = true,
+          .expected_type = JobExceptionChannelType::kNone,
+          .expected_catches_after_hello = false,
+      },
+      Case{
+          .name = "MonitorTrueCatchFalse",
+          .monitor_root_job = true,
+          .catch_root_job_exceptions = false,
+          .expected_type = JobExceptionChannelType::kDebugger,
+          .expected_catches_after_hello = false,
+      },
+      Case{
+          .name = "MonitorTrueCatchTrue",
+          .monitor_root_job = true,
+          .catch_root_job_exceptions = true,
+          .expected_type = JobExceptionChannelType::kDebugger,
+          .expected_catches_after_hello = true,
+      },
+  };
+
+  for (const Case& tc : kCases) {
+    SCOPED_TRACE(tc.name);
     DebugAgentOptions options;
-    options.monitor_root_job = false;
+    options.monitor_root_job = tc.monitor_root_job;
+    options.catch_root_job_exceptions = tc.catch_root_job_exceptions;
     DebugAgent agent(MockSystemInterface::CreateWithData(), options);
+    auto unset_log_backend = fit::defer([] { debug::LogBackend::Unset(); });
+
     ASSERT_TRUE(agent.AttachToRootJob().ok());
     auto root_koid = agent.system_interface().GetRootJob()->GetKoid();
     EXPECT_EQ(agent.GetDebuggedJob(root_koid), nullptr);
     ASSERT_NE(agent.root_job_, nullptr);
     EXPECT_EQ(agent.root_job_->koid(), root_koid);
-    EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kNone);
+    EXPECT_EQ(agent.root_job_->type(), tc.expected_type);
     EXPECT_FALSE(agent.root_job_->catches_exceptions());
-  }
-  {
-    DebugAgentOptions options;
-    options.monitor_root_job = true;
-    DebugAgent agent(MockSystemInterface::CreateWithData(), options);
-    ASSERT_TRUE(agent.AttachToRootJob().ok());
-    auto root_koid = agent.system_interface().GetRootJob()->GetKoid();
-    EXPECT_EQ(agent.GetDebuggedJob(root_koid), nullptr);
-    ASSERT_NE(agent.root_job_, nullptr);
-    EXPECT_EQ(agent.root_job_->koid(), root_koid);
-    EXPECT_EQ(agent.root_job_->type(), JobExceptionChannelType::kDebugger);
+
+    agent.TakeAndConnectRemoteAPIStream(std::make_unique<MockStreamBackend>());
+    EXPECT_TRUE(agent.is_connected());
+    EXPECT_EQ(agent.GetVersion(), 0u);
+    EXPECT_FALSE(agent.root_job_->catches_exceptions());
+
+    debug_ipc::HelloRequest request;
+    request.version = debug_ipc::kCurrentProtocolVersion;
+    debug_ipc::HelloReply reply;
+    agent.OnHello(request, &reply);
+    EXPECT_GT(agent.GetVersion(), 0u);
+    EXPECT_EQ(agent.root_job_->type(), tc.expected_type);
+    EXPECT_EQ(agent.root_job_->catches_exceptions(), tc.expected_catches_after_hello);
+
+    agent.Disconnect();
+    EXPECT_FALSE(agent.is_connected());
+    EXPECT_EQ(agent.GetVersion(), 0u);
+    EXPECT_EQ(agent.root_job_->type(), tc.expected_type);
     EXPECT_FALSE(agent.root_job_->catches_exceptions());
   }
 }

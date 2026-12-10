@@ -28,6 +28,16 @@
             type: "bool",
             value: false,
         },
+        {
+            config: "fuchsia.debugger.CatchRootJobExceptionsTrue",
+            type: "bool",
+            value: true,
+        },
+        {
+            config: "fuchsia.debugger.CatchRootJobExceptionsFalse",
+            type: "bool",
+            value: false,
+        },
     ],
     use: [
         {

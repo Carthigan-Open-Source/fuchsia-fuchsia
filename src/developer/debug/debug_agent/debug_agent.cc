@@ -164,6 +164,8 @@ void DebugAgent::Disconnect() {
 
   // Release all resources associated with the previous connection.
   buffered_stream_->Reset();
+  ipc_version_ = 0;
+  UpdateRootJobCatchExceptions();
 }
 
 void DebugAgent::ClearState() {
@@ -232,6 +234,7 @@ void DebugAgent::OnHello(const debug_ipc::HelloRequest& request, debug_ipc::Hell
 
   // Only enable log backend after the handshake is finished.
   debug::LogBackend::Set(this, true);
+  UpdateRootJobCatchExceptions();
 }
 
 void DebugAgent::OnStatus(const debug_ipc::StatusRequest& request, debug_ipc::StatusReply* reply) {
@@ -1117,6 +1120,17 @@ debug::Status DebugAgent::AttachToRootJob() {
   FX_DCHECK(root_job_ != nullptr);
 
   return status;
+}
+
+void DebugAgent::UpdateRootJobCatchExceptions() {
+  if (!root_job_ || !options_.monitor_root_job) {
+    return;
+  }
+  const bool should_catch =
+      options_.catch_root_job_exceptions && is_connected() && ipc_version_ > 0;
+  if (debug::Status status = root_job_->SetCatchExceptions(should_catch); status.has_error()) {
+    LOGS(Warn) << "Failed to update root job exception catching: " << status.message();
+  }
 }
 
 debug::Status DebugAgent::AttachToExistingJob(zx_koid_t job_koid,

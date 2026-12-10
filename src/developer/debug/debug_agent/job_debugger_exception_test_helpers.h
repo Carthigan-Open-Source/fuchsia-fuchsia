@@ -21,6 +21,7 @@
 #include "src/developer/debug/debug_agent/debug_agent.h"
 #include "src/developer/debug/debug_agent/debug_agent_observer.h"
 #include "src/developer/debug/debug_agent/debug_agent_server.h"
+#include "src/developer/debug/debug_agent/test_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/lib/fxl/macros.h"
@@ -102,6 +103,8 @@ class RecordingFidlFatalClient : public fidl::AsyncEventHandler<fuchsia_debugger
   void handle_unknown_event(
       fidl::UnknownEventMetadata<fuchsia_debugger::DebugAgent> metadata) override {}
 
+  fidl::Client<fuchsia_debugger::DebugAgent>& client() { return client_; }
+
   const std::vector<fidl::Event<fuchsia_debugger::DebugAgent::OnFatalException>>& exceptions()
       const {
     return exceptions_;
@@ -127,6 +130,26 @@ class ScopedFidlFatalClient {
 
   ~ScopedFidlFatalClient() {
     client_.reset();
+    loop_->RunUntilNoTasks();
+  }
+
+  // Performs a no-op two-way AttachTo("") round-trip (rejected with kNoPattern without mutating
+  // agent state) to drain prior FIDL events on the channel and pending loop tasks.
+  void Sync() {
+    fuchsia_debugger::Filter invalid_filter;
+    invalid_filter.type(fuchsia_debugger::FilterType::kMoniker);
+    bool reply_received = false;
+    client_->client()
+        ->AttachTo(invalid_filter)
+        .Then([&](fidl::Result<fuchsia_debugger::DebugAgent::AttachTo>& result) {
+          EXPECT_TRUE(result.is_error());
+          EXPECT_TRUE(result.error_value().is_domain_error());
+          EXPECT_EQ(result.error_value().domain_error(), fuchsia_debugger::FilterError::kNoPattern);
+          reply_received = true;
+          loop_->QuitNow();
+        });
+    ASSERT_TRUE(RunLoopWithTimeout(*loop_));
+    EXPECT_TRUE(reply_received);
     loop_->RunUntilNoTasks();
   }
 

@@ -58,6 +58,10 @@ class DebuggedJob : public JobExceptionObserver {
   JobExceptionChannelType type() const { return type_; }
   bool catches_exceptions() const { return catch_exceptions_; }
 
+  // Toggles architectural and policy exception catching in place on an already-bound debugger
+  // job channel without tearing down the channel watch.
+  debug::Status SetCatchExceptions(bool catch_exceptions);
+
  private:
   // JobExceptionObserver implementation.
   void OnProcessStarting(std::unique_ptr<ProcessHandle> process,

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <lib/fit/defer.h>
 #include <zircon/types.h>
 
 #include <array>
@@ -35,6 +36,7 @@
 #include "src/developer/debug/debug_agent/test_utils.h"
 #include "src/developer/debug/ipc/protocol.h"
 #include "src/developer/debug/ipc/records.h"
+#include "src/developer/debug/shared/logging/logging.h"
 #include "src/developer/debug/shared/test_with_loop.h"
 
 namespace debug_agent {
@@ -161,6 +163,22 @@ DebuggedProcess* AttachProcess(
     EXPECT_TRUE(proc->IsAttached());
   }
   return proc;
+}
+
+std::unique_ptr<MockDebugAgentHarness> MakeCatchRootJobExceptionsHarness(
+    MockJobHandle** out_root_job_handle = nullptr) {
+  DebugAgentOptions options;
+  options.monitor_root_job = true;
+  options.catch_root_job_exceptions = true;
+  auto harness =
+      std::make_unique<MockDebugAgentHarness>(MockSystemInterface::CreateWithData(), options);
+  if (out_root_job_handle) {
+    DebuggedJob* root_job = harness->root_job();
+    EXPECT_NE(root_job, nullptr);
+    *out_root_job_handle =
+        root_job ? static_cast<MockJobHandle*>(&root_job->job_handle()) : nullptr;
+  }
+  return harness;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -532,11 +550,11 @@ TEST_F(JobDebuggerExceptionTest, CatchingParentJobBlocksDescendantJobAttach) {
   constexpr zx_koid_t kJob1Koid = 8;
   constexpr zx_koid_t kJob11Koid = 13;
 
-  // Root job alone must not block child job attaches.
+  // Root job alone must not block child job attaches, even when catch_root_job_exceptions is true.
   {
-    MockDebugAgentHarness harness;
+    auto harness = MakeCatchRootJobExceptionsHarness();
 
-    MockJobHandle* job1 = AttachClientJob(harness.debug_agent(), kJob1Koid,
+    MockJobHandle* job1 = AttachClientJob(harness->debug_agent(), kJob1Koid,
                                           debug_ipc::AttachConfig::Priority::kStrong);
     ASSERT_NE(job1, nullptr);
     EXPECT_EQ(job1->observer_type(), JobExceptionChannelType::kDebugger);
@@ -548,10 +566,10 @@ TEST_F(JobDebuggerExceptionTest, CatchingParentJobBlocksDescendantJobAttach) {
     child_req.config.target = debug_ipc::TaskType::kJob;
     child_req.config.priority = debug_ipc::AttachConfig::Priority::kWeak;
     debug_ipc::AttachReply child_reply;
-    harness.debug_agent()->OnAttach(child_req, &child_reply);
+    harness->debug_agent()->OnAttach(child_req, &child_reply);
     EXPECT_TRUE(child_reply.status.has_error());
     EXPECT_EQ(child_reply.status.type(), debug::Status::kAlreadyExists);
-    EXPECT_EQ(harness.debug_agent()->GetDebuggedJob(kJob11Koid), nullptr);
+    EXPECT_EQ(harness->debug_agent()->GetDebuggedJob(kJob11Koid), nullptr);
   }
 
   // Minimal parent job attach (kNone) does not block child job attach.
@@ -1102,6 +1120,314 @@ TEST_F(JobDebuggerExceptionTest, KillFailureLimboFallbackRecordsDetachedPendingE
 
   DeliverAndExpectCaught(harness, job_handle, kProcessKoid, kThreadKoid, kSecondExceptionKoid,
                          {"process_starting", "thread_starting", "exception"});
+}
+
+// -------------------------------------------------------------------------------------------------
+// Section C: catch_root_job_exceptions Startup Option & Root-Job Dedup
+// -------------------------------------------------------------------------------------------------
+
+TEST_F(JobDebuggerExceptionTest, CatchRootJobExceptionsDedupWithClientJobAndForwardsBacktrace) {
+  constexpr zx_koid_t kOutsideProcessKoid = 2;
+  constexpr zx_koid_t kOutsideThreadKoid = 3;
+  constexpr zx_koid_t kUnattachedChildJobProcessKoid = 26;
+  constexpr zx_koid_t kUnattachedChildJobThreadKoid = 27;
+  constexpr zx_koid_t kClientJobKoid = 8;
+  constexpr zx_koid_t kClientDirectProcessKoid = 9;
+  constexpr zx_koid_t kClientDirectThreadKoid = 10;
+  constexpr zx_koid_t kClientGrandchildProcessKoid = 14;
+  constexpr zx_koid_t kClientGrandchildThreadKoid = 15;
+
+  MockJobHandle* root_job_handle = nullptr;
+  auto harness = MakeCatchRootJobExceptionsHarness(&root_job_handle);
+  ASSERT_NE(root_job_handle, nullptr);
+  EXPECT_EQ(harness->root_job()->type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(harness->root_job()->catches_exceptions());
+  EXPECT_TRUE(root_job_handle->catch_exceptions());
+
+  MockJobHandle* client_job_handle = AttachClientJob(harness->debug_agent(), kClientJobKoid);
+  ASSERT_NE(client_job_handle, nullptr);
+
+  // Root job skips non-backtrace exceptions for unseen processes under a client-attached child job.
+  DeliverAndExpectTryNext(*harness, root_job_handle, kClientGrandchildProcessKoid,
+                          kClientGrandchildThreadKoid, ZX_KOID_INVALID);
+  EXPECT_TRUE(harness->stream_backend()->exceptions().empty());
+
+  // Root job also skips non-backtrace exceptions after the client job already handled and
+  // forwarded.
+  auto [client_fault_exc, client_fault_tracker] = MakeTrackedException(
+      kClientDirectProcessKoid, kClientDirectThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  client_job_handle->OnException(std::move(client_fault_exc), MockJobExceptionInfo::kException);
+  ASSERT_EQ(harness->stream_backend()->exceptions().size(), 1u);
+  harness->Resume(debug_ipc::ResumeRequest::How::kForwardAndContinue, kClientDirectProcessKoid,
+                  kClientDirectThreadKoid);
+  EXPECT_TRUE(client_fault_tracker->destroyed);
+  EXPECT_EQ(client_fault_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+
+  auto [root_dup_exc, root_dup_tracker] = MakeTrackedException(
+      kClientDirectProcessKoid, kClientDirectThreadKoid, debug_ipc::ExceptionType::kPageFault,
+      debug_ipc::ExceptionStrategy::kSecondChance);
+  root_job_handle->OnException(std::move(root_dup_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(root_dup_tracker->destroyed);
+  EXPECT_EQ(root_dup_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_EQ(harness->stream_backend()->exceptions().size(), 1u);
+
+  // Root job still catches faults for processes outside any client-attached job.
+  auto [outside_exc, outside_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(outside_exc), MockJobExceptionInfo::kException);
+
+  EXPECT_FALSE(outside_tracker->destroyed);
+  ASSERT_EQ(harness->stream_backend()->exceptions().size(), 2u);
+  EXPECT_EQ(harness->stream_backend()->exceptions()[1].thread.id.process, kOutsideProcessKoid);
+  EXPECT_FALSE(harness->stream_backend()->exceptions()[1].job_only);
+
+  DebuggedProcess* outside_proc = harness->debug_agent()->GetDebuggedProcess(kOutsideProcessKoid);
+  ASSERT_NE(outside_proc, nullptr);
+  ASSERT_NE(outside_proc->GetThread(kOutsideThreadKoid), nullptr);
+  EXPECT_TRUE(outside_proc->GetThread(kOutsideThreadKoid)->in_exception());
+
+  harness->Resume(debug_ipc::ResumeRequest::How::kResolveAndContinue, kOutsideProcessKoid,
+                  kOutsideThreadKoid);
+  EXPECT_TRUE(outside_tracker->destroyed);
+  EXPECT_EQ(outside_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+
+  // Root job also catches faults for processes under unattached child jobs (job2 = 25 -> proc 26).
+  auto [unattached_child_exc, unattached_child_tracker] =
+      MakeTrackedException(kUnattachedChildJobProcessKoid, kUnattachedChildJobThreadKoid,
+                           debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(unattached_child_exc), MockJobExceptionInfo::kException);
+
+  EXPECT_FALSE(unattached_child_tracker->destroyed);
+  ASSERT_EQ(harness->stream_backend()->exceptions().size(), 3u);
+  EXPECT_EQ(harness->stream_backend()->exceptions()[2].thread.id.process,
+            kUnattachedChildJobProcessKoid);
+  harness->Resume(debug_ipc::ResumeRequest::How::kResolveAndContinue,
+                  kUnattachedChildJobProcessKoid, kUnattachedChildJobThreadKoid);
+  EXPECT_TRUE(unattached_child_tracker->destroyed);
+  EXPECT_EQ(unattached_child_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+
+  // Backtrace requests under the client job are ignored by the client job and consumed by root.
+  auto [client_bt_exc, client_bt_tracker] =
+      MakeTrackedBacktraceException(kClientDirectProcessKoid, kClientDirectThreadKoid);
+  client_job_handle->OnException(std::move(client_bt_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(client_bt_tracker->destroyed);
+  EXPECT_FALSE(client_bt_tracker->cleanup_called);
+  EXPECT_EQ(client_bt_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+
+  auto [root_bt_exc, root_bt_tracker] =
+      MakeTrackedBacktraceException(kClientDirectProcessKoid, kClientDirectThreadKoid);
+  root_job_handle->OnException(std::move(root_bt_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(root_bt_tracker->destroyed);
+  EXPECT_TRUE(root_bt_tracker->cleanup_called);
+  EXPECT_EQ(root_bt_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+  EXPECT_EQ(harness->stream_backend()->exceptions().size(), 3u);
+}
+
+TEST_F(JobDebuggerExceptionTest, CatchRootJobExceptionsYieldsToExplicitClientRootJobAttach) {
+  constexpr zx_koid_t kRootJobKoid = 1;
+  constexpr zx_koid_t kOutsideProcessKoid = 2;
+  constexpr zx_koid_t kOutsideThreadKoid = 3;
+
+  MockJobHandle* root_job_handle = nullptr;
+  auto harness = MakeCatchRootJobExceptionsHarness(&root_job_handle);
+  ASSERT_NE(root_job_handle, nullptr);
+  ASSERT_TRUE(harness->root_job()->catches_exceptions());
+
+  MockJobHandle* client_root_job_handle = AttachClientJob(harness->debug_agent(), kRootJobKoid);
+  ASSERT_NE(client_root_job_handle, nullptr);
+  DebuggedJob* client_root_job = harness->debug_agent()->GetDebuggedJob(kRootJobKoid);
+  ASSERT_NE(client_root_job, nullptr);
+  EXPECT_NE(client_root_job, harness->root_job());
+  EXPECT_TRUE(client_root_job->catches_exceptions());
+
+  // root_job_ yields to the distinct catching client job attached to the same root job koid.
+  DeliverAndExpectTryNext(*harness, root_job_handle, kOutsideProcessKoid, kOutsideThreadKoid,
+                          ZX_KOID_INVALID);
+  EXPECT_TRUE(harness->stream_backend()->exceptions().empty());
+
+  // The explicit client root job catches the fault normally.
+  auto [client_exc, client_tracker] = MakeTrackedException(kOutsideProcessKoid, kOutsideThreadKoid,
+                                                           debug_ipc::ExceptionType::kPageFault);
+  client_root_job_handle->OnException(std::move(client_exc), MockJobExceptionInfo::kException);
+  EXPECT_FALSE(client_tracker->destroyed);
+  ASSERT_EQ(harness->stream_backend()->exceptions().size(), 1u);
+  EXPECT_EQ(harness->stream_backend()->exceptions()[0].thread.id.process, kOutsideProcessKoid);
+
+  // Forwarding from the client root job must not be re-caught by root_job_.
+  harness->Resume(debug_ipc::ResumeRequest::How::kForwardAndContinue, kOutsideProcessKoid,
+                  kOutsideThreadKoid);
+  EXPECT_TRUE(client_tracker->destroyed);
+  EXPECT_EQ(client_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+
+  auto [forwarded_root_exc, forwarded_root_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault,
+      debug_ipc::ExceptionStrategy::kSecondChance);
+  root_job_handle->OnException(std::move(forwarded_root_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(forwarded_root_tracker->destroyed);
+  EXPECT_EQ(forwarded_root_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_EQ(harness->stream_backend()->exceptions().size(), 1u);
+
+  // Detaching the catching client job restores exception catching on root_job_, and a minimal
+  // client attach to root_job_->koid() (catches_exceptions() == false) does not suppress it.
+  DetachTask(harness->debug_agent(), kRootJobKoid);
+  ASSERT_NE(AttachClientJob(harness->debug_agent(), kRootJobKoid,
+                            debug_ipc::AttachConfig::Priority::kMinimal),
+            nullptr);
+
+  auto [post_detach_exc, post_detach_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(post_detach_exc), MockJobExceptionInfo::kException);
+  EXPECT_FALSE(post_detach_tracker->destroyed);
+  EXPECT_EQ(harness->stream_backend()->exceptions().size(), 2u);
+  harness->Resume(debug_ipc::ResumeRequest::How::kResolveAndContinue, kOutsideProcessKoid,
+                  kOutsideThreadKoid);
+  EXPECT_TRUE(post_detach_tracker->destroyed);
+  EXPECT_EQ(post_detach_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+}
+
+TEST_F(JobDebuggerExceptionTest, DetachFromProcessDoesNotRecatchOnCatchingRootJob) {
+  constexpr zx_koid_t kProcessKoid = 2;
+  constexpr zx_koid_t kThreadKoid = 3;
+  constexpr zx_koid_t kFirstExceptionKoid = 1001;
+  constexpr zx_koid_t kSecondExceptionKoid = 1002;
+
+  MockJobHandle* root_job_handle = nullptr;
+  auto harness = MakeCatchRootJobExceptionsHarness(&root_job_handle);
+  ASSERT_NE(root_job_handle, nullptr);
+  ASSERT_TRUE(harness->root_job()->catches_exceptions());
+
+  ASSERT_NO_FATAL_FAILURE(AttachDeliverAndDetach(*harness, &loop(), kProcessKoid, kThreadKoid,
+                                                 kFirstExceptionKoid, /*backtrace_request=*/false));
+
+  // The detached fault propagating to catching root_job_ must pass through untouched.
+  DeliverAndExpectTryNext(*harness, root_job_handle, kProcessKoid, kThreadKoid,
+                          kFirstExceptionKoid);
+
+  // A subsequent new exception on the detached process is caught by root_job_.
+  DeliverAndExpectCaught(*harness, root_job_handle, kProcessKoid, kThreadKoid, kSecondExceptionKoid,
+                         {"process_starting", "thread_starting", "exception"});
+}
+
+TEST_F(JobDebuggerExceptionTest, CatchRootJobExceptionsGatedByOnHelloAndDisconnect) {
+  constexpr zx_koid_t kOutsideProcessKoid = 2;
+  constexpr zx_koid_t kOutsideThreadKoid = 3;
+
+  DebugAgentOptions options;
+  options.monitor_root_job = true;
+  options.catch_root_job_exceptions = true;
+  DebugAgent agent(MockSystemInterface::CreateWithData(), options);
+  auto unset_log_backend = fit::defer([] { debug::LogBackend::Unset(); });
+
+  RecordingNotificationObserver observer(&agent);
+  ScopedFidlFatalClient fidl_client(&agent, &loop());
+
+  DebuggedJob* root_job = MockDebugAgentHarness::GetRootJob(&agent);
+  ASSERT_NE(root_job, nullptr);
+  auto* root_job_handle = static_cast<MockJobHandle*>(&root_job->job_handle());
+  EXPECT_EQ(root_job->type(), JobExceptionChannelType::kDebugger);
+  EXPECT_FALSE(root_job->catches_exceptions());
+  EXPECT_FALSE(root_job_handle->catch_exceptions());
+
+  // Pre-connect / FIDL-only: root_job_ leaves backtrace_request and faults at kTryNext without
+  // suppressing backtrace requests or emitting OnFatalException.
+  auto [pre_bt_exc, pre_bt_tracker] =
+      MakeTrackedBacktraceException(kOutsideProcessKoid, kOutsideThreadKoid);
+  root_job_handle->OnException(std::move(pre_bt_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(pre_bt_tracker->destroyed);
+  EXPECT_FALSE(pre_bt_tracker->cleanup_called);
+  EXPECT_EQ(pre_bt_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+
+  auto [pre_fault_exc, pre_fault_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(pre_fault_exc), MockJobExceptionInfo::kException);
+  ASSERT_NO_FATAL_FAILURE(fidl_client.Sync());
+  EXPECT_TRUE(pre_fault_tracker->destroyed);
+  EXPECT_EQ(pre_fault_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_EQ(agent.GetDebuggedProcess(kOutsideProcessKoid), nullptr);
+  EXPECT_TRUE(observer.events().empty());
+  EXPECT_TRUE(fidl_client.exceptions().empty());
+
+  // Connect()-to-OnHello() window (is_connected() == true, ipc_version_ == 0): root_job_ must not
+  // catch exceptions and call SendNotification before OnHello() sets ipc_version_ > 0.
+  auto stream_backend = std::make_unique<MockStreamBackend>();
+  MockStreamBackend* backend_ptr = stream_backend.get();
+  agent.TakeAndConnectRemoteAPIStream(std::move(stream_backend));
+  ASSERT_TRUE(agent.is_connected());
+  ASSERT_EQ(agent.GetVersion(), 0u);
+  EXPECT_FALSE(root_job->catches_exceptions());
+  EXPECT_FALSE(root_job_handle->catch_exceptions());
+
+  auto [pre_hello_fault_exc, pre_hello_fault_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(pre_hello_fault_exc), MockJobExceptionInfo::kException);
+  ASSERT_NO_FATAL_FAILURE(fidl_client.Sync());
+  EXPECT_TRUE(pre_hello_fault_tracker->destroyed);
+  EXPECT_EQ(pre_hello_fault_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_EQ(agent.GetDebuggedProcess(kOutsideProcessKoid), nullptr);
+  EXPECT_TRUE(observer.events().empty());
+  EXPECT_TRUE(fidl_client.exceptions().empty());
+
+  // Once OnHello() establishes an active debug_ipc session, root_job_ catches exceptions.
+  debug_ipc::HelloRequest hello_req;
+  hello_req.version = debug_ipc::kCurrentProtocolVersion;
+  debug_ipc::HelloReply hello_reply;
+  agent.OnHello(hello_req, &hello_reply);
+  ASSERT_GT(agent.GetVersion(), 0u);
+  EXPECT_TRUE(root_job->catches_exceptions());
+  EXPECT_TRUE(root_job_handle->catch_exceptions());
+
+  auto [active_bt_exc, active_bt_tracker] =
+      MakeTrackedBacktraceException(kOutsideProcessKoid, kOutsideThreadKoid);
+  root_job_handle->OnException(std::move(active_bt_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(active_bt_tracker->destroyed);
+  EXPECT_TRUE(active_bt_tracker->cleanup_called);
+  EXPECT_EQ(active_bt_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+
+  auto [active_fault_exc, active_fault_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(active_fault_exc), MockJobExceptionInfo::kException);
+  EXPECT_FALSE(active_fault_tracker->destroyed);
+  ASSERT_EQ(backend_ptr->exceptions().size(), 1u);
+  EXPECT_EQ(backend_ptr->exceptions()[0].thread.id.process, kOutsideProcessKoid);
+
+  debug_ipc::ResumeRequest resume_req;
+  resume_req.how = debug_ipc::ResumeRequest::How::kResolveAndContinue;
+  resume_req.ids.push_back({.process = kOutsideProcessKoid, .thread = kOutsideThreadKoid});
+  debug_ipc::ResumeReply resume_reply;
+  agent.OnResume(resume_req, &resume_reply);
+  EXPECT_TRUE(active_fault_tracker->destroyed);
+  EXPECT_EQ(active_fault_tracker->resolution, ExceptionHandle::Resolution::kHandled);
+
+  // Drain the FIDL channel event and DebugAgentServer's posted task before Disconnect().
+  ASSERT_NO_FATAL_FAILURE(fidl_client.Sync());
+  ASSERT_EQ(fidl_client.exceptions().size(), 1u);
+  ASSERT_TRUE(fidl_client.exceptions()[0].thread().has_value());
+  EXPECT_EQ(fidl_client.exceptions()[0].thread().value_or(ZX_KOID_INVALID), kOutsideThreadKoid);
+
+  // Disconnect() immediately disables root_job_ exception catching while preserving kDebugger
+  // watch.
+  agent.Disconnect();
+  EXPECT_FALSE(agent.is_connected());
+  EXPECT_EQ(agent.GetVersion(), 0u);
+  EXPECT_EQ(root_job->type(), JobExceptionChannelType::kDebugger);
+  EXPECT_FALSE(root_job->catches_exceptions());
+  EXPECT_FALSE(root_job_handle->catch_exceptions());
+
+  auto [post_disconnect_bt_exc, post_disconnect_bt_tracker] =
+      MakeTrackedBacktraceException(kOutsideProcessKoid, kOutsideThreadKoid);
+  root_job_handle->OnException(std::move(post_disconnect_bt_exc), MockJobExceptionInfo::kException);
+  EXPECT_TRUE(post_disconnect_bt_tracker->destroyed);
+  EXPECT_FALSE(post_disconnect_bt_tracker->cleanup_called);
+  EXPECT_EQ(post_disconnect_bt_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+
+  auto [post_disconnect_fault_exc, post_disconnect_fault_tracker] = MakeTrackedException(
+      kOutsideProcessKoid, kOutsideThreadKoid, debug_ipc::ExceptionType::kPageFault);
+  root_job_handle->OnException(std::move(post_disconnect_fault_exc),
+                               MockJobExceptionInfo::kException);
+  ASSERT_NO_FATAL_FAILURE(fidl_client.Sync());
+  EXPECT_TRUE(post_disconnect_fault_tracker->destroyed);
+  EXPECT_EQ(post_disconnect_fault_tracker->resolution, ExceptionHandle::Resolution::kTryNext);
+  EXPECT_EQ(fidl_client.exceptions().size(), 1u);
 }
 
 }  // namespace

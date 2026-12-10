@@ -125,8 +125,12 @@ Callers and implementations must preserve these invariants:
   channels; `ZirconJobHandle` and `MockJobHandle` forward them to
   `JobExceptionObserver::OnUnhandledException` when
   `JobHandle::AttachConfig::catch_exceptions` is true (`DebuggedJob` sets it
-  from `DebuggedJobCreateInfo::catch_exceptions`, and `DebugAgent` keeps it
-  `false` on `root_job_`) and otherwise leave them at
+  from `DebuggedJobCreateInfo::catch_exceptions`, and `DebugAgent` initializes
+  `root_job_` with `catch_exceptions = false` and enables it in place via
+  `DebuggedJob::SetCatchExceptions` only while `DebugAgentOptions::catch_root_job_exceptions`
+  and `DebugAgentOptions::monitor_root_job` are true and an active `debug_ipc`
+  session has completed `OnHello()` with `ipc_version_ > 0`, resetting it to
+  `false` on `Disconnect()`) and otherwise leave them at
   `ZX_EXCEPTION_STATE_TRY_NEXT`. Process attachment uses the process debugger
   exception channel instead.
 - `DebuggedJob::OnUnhandledException` ignores exceptions from `debug_agent`'s
@@ -138,17 +142,18 @@ Callers and implementations must preserve these invariants:
   `DebuggedThread::UpdateForSoftwareBreakpoint` can rewind x64 RIP (non-root
   jobs forward them untouched at `TRY_NEXT` to `crashsvc`, whereas catching
   `DebuggedJob` instances matching `DebugAgent::IsRootJob(koid())` (including
-  an explicit `AttachToExistingJob` on `root_job_->koid()`) silently consume
-  them with `HandleBacktraceRequest(true)` and `kHandled` so watchdogs like
-  `storage_watchdog` don't hit `crashsvc` and reboot the device while
-  `DebugAgent::AttachToRootJob()` keeps `catch_exceptions` false on
-  `root_job_`, per https://fxbug.dev/589545046), defers first-chance
-  exceptions on direct-parent `kDebugger` jobs to second chance when no
-  `debug_ipc` client is connected (falling through to notify if `SetStrategy`
-  fails), and lazily tracks unattached processes via `TrackProcess` before
-  forwarding to `DebuggedProcess::OnException`. Child-job processes caught via
-  a direct or ancestor `JOB_DEBUGGER` stay minimally tracked (`!IsAttached()`)
-  and require an explicit in-place `attach <pid>` (`TaskType::kProcess`) for
+  an explicit `AttachToExistingJob` on `root_job_->koid()` and `root_job_`
+  while opt-in root-job exception catching is active after `OnHello()` and until
+  `Disconnect()`) silently consume them with `HandleBacktraceRequest(true)` and
+  `kHandled` so watchdogs like `storage_watchdog` don't hit `crashsvc` and
+  reboot the device while default `root_job_` keeps `catch_exceptions` false,
+  per https://fxbug.dev/589545046), defers first-chance exceptions on
+  direct-parent `kDebugger` jobs to second chance when no `debug_ipc` client is
+  connected (falling through to notify if `SetStrategy` fails), and lazily
+  tracks unattached processes via `TrackProcess` before forwarding to
+  `DebuggedProcess::OnException`. Child-job processes caught via a direct or
+  ancestor `JOB_DEBUGGER` stay minimally tracked (`!IsAttached()`) and require
+  an explicit in-place `attach <pid>` (`TaskType::kProcess`) for
   `PROCESS_DEBUGGER` precedence (for example, to single-step or intercept
   software breakpoints ahead of in-process exception handlers).
 - `DebuggedProcess::DetachFromProcess()` calls

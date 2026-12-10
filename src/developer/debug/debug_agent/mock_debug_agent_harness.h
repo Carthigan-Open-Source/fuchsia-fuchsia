@@ -29,13 +29,15 @@ class MockProcess;
 //   MockThread* thread = process->AddThread(kThreadKoid);
 class MockDebugAgentHarness {
  public:
-  explicit MockDebugAgentHarness(std::unique_ptr<MockSystemInterface> system_interface =
-                                     MockSystemInterface::CreateWithData());
+  explicit MockDebugAgentHarness(
+      std::unique_ptr<MockSystemInterface> system_interface = MockSystemInterface::CreateWithData(),
+      DebugAgentOptions options = {});
   ~MockDebugAgentHarness();
 
   DebugAgent* debug_agent() { return &agent_; }
 
   DebuggedJob* root_job() { return agent_.root_job_.get(); }
+  static DebuggedJob* GetRootJob(DebugAgent* agent) { return agent->root_job_.get(); }
 
   MockSystemInterface* system_interface() { return system_interface_; }
 

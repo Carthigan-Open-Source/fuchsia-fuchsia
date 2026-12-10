@@ -140,6 +140,46 @@ TEST(DebuggedJob, Init_AttachConfig) {
   EXPECT_TRUE(handle_strong_ptr->catch_exceptions());
 }
 
+TEST(DebuggedJob, SetCatchExceptionsInPlaceToggle) {
+  constexpr zx_koid_t kMinimalJobKoid = 1001;
+  constexpr zx_koid_t kDebuggerJobKoid = 1002;
+
+  MockDebugAgentHarness harness;
+
+  // A minimal-priority job has no debugger channel and cannot enable exception catching.
+  auto raw_minimal = std::make_unique<MockJobHandle>(kMinimalJobKoid);
+  auto* minimal_handle = raw_minimal.get();
+  DebuggedJob minimal_job(harness.debug_agent());
+  DebuggedJobCreateInfo minimal_info(std::move(raw_minimal));
+  minimal_info.priority = debug_ipc::AttachConfig::Priority::kMinimal;
+  ASSERT_TRUE(minimal_job.Init(std::move(minimal_info)).ok());
+  EXPECT_TRUE(minimal_job.SetCatchExceptions(false).ok());
+  EXPECT_TRUE(minimal_job.SetCatchExceptions(true).has_error());
+  EXPECT_FALSE(minimal_job.catches_exceptions());
+  EXPECT_FALSE(minimal_handle->catch_exceptions());
+
+  // A kDebugger job updates catch_exceptions on its existing kDebugger config.
+  auto raw_dbg = std::make_unique<MockJobHandle>(kDebuggerJobKoid);
+  auto* dbg_handle = raw_dbg.get();
+  DebuggedJob dbg_job(harness.debug_agent());
+  DebuggedJobCreateInfo dbg_info(std::move(raw_dbg));
+  dbg_info.priority = debug_ipc::AttachConfig::Priority::kWeak;
+  dbg_info.catch_exceptions = false;
+  ASSERT_TRUE(dbg_job.Init(std::move(dbg_info)).ok());
+  EXPECT_FALSE(dbg_job.catches_exceptions());
+  EXPECT_FALSE(dbg_handle->catch_exceptions());
+
+  ASSERT_TRUE(dbg_job.SetCatchExceptions(true).ok());
+  EXPECT_EQ(dbg_job.type(), JobExceptionChannelType::kDebugger);
+  EXPECT_TRUE(dbg_job.catches_exceptions());
+  EXPECT_TRUE(dbg_handle->catch_exceptions());
+
+  ASSERT_TRUE(dbg_job.SetCatchExceptions(false).ok());
+  EXPECT_EQ(dbg_job.type(), JobExceptionChannelType::kDebugger);
+  EXPECT_FALSE(dbg_job.catches_exceptions());
+  EXPECT_FALSE(dbg_handle->catch_exceptions());
+}
+
 class LifetimeCheckingProcessHandle : public MockProcessHandle {
  public:
   LifetimeCheckingProcessHandle(zx_koid_t process_koid, const bool* exception_destroyed)
