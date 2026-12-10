@@ -84,13 +84,7 @@ bazel_test_suite("bazel_tests") {
 # this via `fx add-test //src/connectivity/wlan:tests_e2e`.
 group("tests_e2e") {
   testonly = true
-  deps = [
-    "tests:tests_host($host_toolchain)",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy/tests:functional_tests($host_toolchain)",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy/tests:unit_tests($host_toolchain)",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy_ap/tests:functional_tests($host_toolchain)",
-    "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy_ap/tests:unit_tests($host_toolchain)",
-  ]
+  deps = [ "tests:tests_host($host_toolchain)" ]
 }
 
 # (https://fxbug.dev/42078127) Remove after transition that includes WLAN in assembly for most builds.

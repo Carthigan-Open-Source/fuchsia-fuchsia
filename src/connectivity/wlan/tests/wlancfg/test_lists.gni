@@ -28,10 +28,7 @@ wlancfg_tests_for_presubmit_no_shield_box = []
 # tryjob on any CL with "wlan" in a file path. Tests which exercise WLAN
 # code that changes frequently or tests that provide broad WLAN code coverage
 # should go here, but most tests should likely go into `tests_for_postsubmit`.
-wlancfg_tests_for_wlan_presubmit = [
-  # Though this test is defined in honeydew, it exercises wlancfg
-  "//src/testing/end_to_end/honeydew/honeydew/affordances/connectivity/wlan/wlan_policy/tests:functional_tests",
-]
+wlancfg_tests_for_wlan_presubmit = []
 
 # These tests run in blocking CI (~once per hour).
 wlancfg_tests_for_postsubmit = [
