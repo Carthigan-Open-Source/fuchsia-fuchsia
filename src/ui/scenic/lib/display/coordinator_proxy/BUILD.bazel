@@ -1,0 +1,48 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+# Design: DESIGN.md in this directory.
+fx_cc_library(
+    name = "coordinator_proxy",
+    srcs = [
+        "coordinator_proxy.cc",
+        "internal/layer.cc",
+    ],
+    hdrs = [
+        "coordinator_proxy.h",
+        "internal/check_config_cache.h",
+        "internal/display_equivalence.h",
+        "internal/layer.h",
+        "internal/layer_equivalence.h",
+    ],
+    implementation_deps = [
+        "//src/ui/scenic/lib/utils",
+        "//zircon/system/ulib/trace",
+    ],
+    # TODO(https://fxbug.dev/446717362): Scenic also has a display:: namespace.
+    tags = ["assert_no_deps=//src/graphics/display/lib:__subpackages__"],
+    visibility = [
+        "//src/ui/scenic/lib/display:__subpackages__",
+        "//src/ui/scenic/lib/flatland/engine:__pkg__",
+        "//src/ui/scenic/lib/flatland/image_import:__pkg__",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.display:fuchsia.hardware.display_cpp",
+        "//sdk/fidl/fuchsia.hardware.display.types:fuchsia.hardware.display.types_cpp",
+        "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+        "//sdk/lib/fit",
+        "//sdk/lib/syslog/cpp",
+        "//src/lib/fxl",
+        "//src/ui/scenic/lib/display:types",
+        "//src/ui/scenic/lib/types",
+        "//zircon/system/ulib/inspect",
+        "//zircon/system/ulib/zx",
+    ],
+    alwayslink = True,
+)
