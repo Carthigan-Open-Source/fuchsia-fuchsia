@@ -66,12 +66,12 @@ impl GetPeerAddr for FuchsiaPeerAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::task::Poll;
     use fidl::endpoints::create_proxy_and_stream;
     use fidl_fuchsia_bluetooth_sys::AddressLookupRequest;
     use fuchsia_async as fasync;
     use futures::pin_mut;
     use futures::stream::StreamExt;
-    use futures::task::Poll;
 
     #[test]
     fn test_get_peer_address_success() {

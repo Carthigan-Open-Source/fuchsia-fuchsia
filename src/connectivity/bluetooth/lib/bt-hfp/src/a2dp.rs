@@ -76,9 +76,9 @@ mod tests {
     use super::*;
 
     use async_utils::PollExt;
+    use core::task::Poll;
     use fidl::endpoints::RequestStream;
     use fuchsia_async as fasync;
-    use futures::task::Poll;
     use std::pin::pin;
 
     #[fuchsia::test]

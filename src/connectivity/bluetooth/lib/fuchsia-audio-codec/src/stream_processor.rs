@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use anyhow::{Context as _, Error, format_err};
+use core::task::{Context, Poll, Waker};
 use fidl::endpoints::ClientEnd;
 use fidl_fuchsia_media::*;
 use fidl_fuchsia_mediacodec::*;
@@ -12,7 +13,6 @@ use fuchsia_sync::{Mutex, RwLock};
 use futures::future::{MaybeDone, maybe_done};
 use futures::io::{self, AsyncWrite};
 use futures::stream::{FusedStream, Stream};
-use futures::task::{Context, Poll, Waker};
 use futures::{Future, StreamExt, ready};
 use log::{trace, warn};
 use std::collections::{HashSet, VecDeque};

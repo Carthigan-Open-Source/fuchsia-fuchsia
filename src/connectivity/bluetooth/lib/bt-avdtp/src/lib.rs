@@ -2,12 +2,12 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use core::task::{Context, Poll, Waker};
 use fuchsia_async::{DurationExt, OnTimeout, TimeoutExt};
 use fuchsia_bluetooth::types::Channel;
 use fuchsia_sync::Mutex;
 use futures::future::{FusedFuture, MaybeDone};
 use futures::stream::{FusedStream, Stream, StreamExt};
-use futures::task::{Context, Poll, Waker};
 use futures::{Future, FutureExt, TryFutureExt, ready};
 use log::{info, trace, warn};
 use packet_encoding::{Decodable, Encodable};

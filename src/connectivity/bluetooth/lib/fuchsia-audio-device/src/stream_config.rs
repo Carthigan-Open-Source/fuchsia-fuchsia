@@ -571,9 +571,9 @@ pub(crate) mod tests {
     use fidl_fuchsia_media::{AudioChannelId2, AudioPcmMode2, PcmFormat2};
 
     use async_utils::PollExt;
+    use core::task::Poll;
     use fixture::fixture;
     use futures::future;
-    use futures::task::Poll;
 
     const TEST_UNIQUE_ID: &[u8; 16] = &[5; 16];
     const TEST_CLOCK_DOMAIN: u32 = 0x00010203;

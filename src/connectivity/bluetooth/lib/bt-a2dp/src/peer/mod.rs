@@ -8,6 +8,7 @@ use bt_avdtp::{
     self as avdtp, MediaCodecType, ServiceCapability, ServiceCategory, StreamEndpoint,
     StreamEndpointId,
 };
+use core::task::{Context, Poll};
 use fidl_fuchsia_bluetooth::ChannelParameters;
 use fidl_fuchsia_bluetooth_avrcp as avrcp;
 use fidl_fuchsia_bluetooth_bredr::{
@@ -22,7 +23,6 @@ use fuchsia_sync::Mutex;
 use futures::channel::mpsc;
 use futures::future::{BoxFuture, Either};
 use futures::stream::FuturesUnordered;
-use futures::task::{Context, Poll};
 use futures::{Future, FutureExt, StreamExt, select};
 use log::{debug, info, trace, warn};
 use std::collections::{BTreeMap, HashMap, HashSet};

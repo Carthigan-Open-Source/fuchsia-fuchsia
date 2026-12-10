@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use core::task::{Context, Poll};
 use futures::stream::{FusedStream, Stream};
-use futures::task::{Context, Poll};
 use std::fmt::Debug;
 use std::pin::Pin;
 
@@ -70,11 +70,7 @@ impl<S: Stream + Unpin> Stream for MaybeStream<S> {
 /// items.
 impl<S: FusedStream + Stream + Unpin> FusedStream for MaybeStream<S> {
     fn is_terminated(&self) -> bool {
-        if self.0.is_none() {
-            false
-        } else {
-            self.0.as_ref().unwrap().is_terminated()
-        }
+        if self.0.is_none() { false } else { self.0.as_ref().unwrap().is_terminated() }
     }
 }
 

@@ -284,11 +284,11 @@ impl CodecControl {
 mod tests {
     use super::*;
 
+    use core::task::{Context, Poll};
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_audio_device::ProviderRequestStream;
     use fixture::fixture;
     use futures::FutureExt;
-    use futures::task::{Context, Poll};
 
     use crate::sco::test_utils::connection_for_codec;
 

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use async_utils::hanging_get::server as hanging_server;
+use core::task::{Context, Poll};
 use fidl::endpoints::{ClientEnd, Responder};
 use fidl_fuchsia_hardware_audio::{
     CodecMarker, CodecRequestStream, CodecStartResponder, CodecStopResponder,
@@ -12,7 +13,6 @@ use fidl_fuchsia_hardware_audio_signalprocessing::SignalProcessingRequestStream;
 use fuchsia_async as fasync;
 use fuchsia_sync::Mutex;
 use futures::stream::FusedStream;
-use futures::task::{Context, Poll};
 use futures::{Stream, StreamExt};
 use std::fmt::Debug;
 use std::sync::Arc;

@@ -28,6 +28,7 @@
 //! }
 //!
 
+use core::task::{Context, Poll, Waker};
 use fidl::client::QueryResponseFut;
 use fidl::endpoints::create_request_stream;
 use fidl_fuchsia_bluetooth as fidl_bt;
@@ -35,7 +36,6 @@ use fidl_fuchsia_bluetooth_bredr as bredr;
 use fuchsia_bluetooth::types::{Channel, PeerId};
 use futures::FutureExt;
 use futures::stream::{FusedStream, Stream, StreamExt};
-use futures::task::{Context, Poll, Waker};
 use log::trace;
 use std::pin::Pin;
 

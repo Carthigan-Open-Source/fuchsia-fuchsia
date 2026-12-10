@@ -18,12 +18,12 @@
 //!
 //! Permits taken or seized are not revokable.
 
-use anyhow::{format_err, Error};
+use anyhow::{Error, format_err};
+use core::task::{Context, Poll};
 use fuchsia_sync::Mutex;
 use futures::channel::oneshot;
 use futures::future::FusedFuture;
-use futures::task::{Context, Poll};
-use futures::{ready, Future, FutureExt};
+use futures::{Future, FutureExt, ready};
 use slab::Slab;
 use std::collections::VecDeque;
 use std::pin::Pin;
