@@ -620,3 +620,22 @@ async fn test_set_active_host_already_active_is_noop() {
     let next_request = host_server.next().now_or_never();
     assert!(next_request.is_none(), "Expected no request to host, but got: {:?}", next_request);
 }
+
+#[fuchsia::test]
+async fn rm_device_cancels_gas_proxy() {
+    let dispatcher = hd_test::make_simple_test_dispatcher();
+    let host_id = HostId(1);
+    let (_host_server, host_device, gas_endpoints, _bonding) =
+        hd_test::create_and_add_test_host_to_dispatcher(host_id, &dispatcher)
+            .await
+            .expect("add test host succeeds");
+    let gas_service = gas_endpoints.service.expect("GAS service published");
+    let mut gatt_server = gas_endpoints.gatt_server.expect("GATT server captured");
+
+    assert!(!gas_service.is_closed());
+
+    dispatcher.rm_device(host_device.path()).await;
+
+    assert_matches!(gas_service.on_closed().await, Ok(_));
+    assert_matches!(gatt_server.next().await, None);
+}

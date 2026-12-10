@@ -378,7 +378,7 @@ impl Drop for SuppressConnectionsSession {
         let mut write = self.dispatcher_state.write();
         if let Some(host_id) = write.suppress_connections.stop_suppression_session() {
             if let Some(fut) = write.restore_host_connectable(host_id) {
-                fasync::Task::spawn(fut).detach();
+                let _ = write.scope.spawn(fut);
             }
         }
     }
@@ -499,14 +499,13 @@ impl Drop for DiscoverableSession {
     fn drop(&mut self) {
         let mut write = self.dispatcher_state.write();
         if let Some(host_id) = write.discoverable.stop_discoverable_session() {
-            if let Some(host) = write.host_devices.get(&host_id).cloned() {
-                let fut = host.set_discoverable(false);
-                fasync::Task::spawn(async move {
+            if let Some(entry) = write.host_devices.get(&host_id) {
+                let fut = entry.device.set_discoverable(false);
+                let _ = write.scope.spawn(async move {
                     if let Err(e) = fut.await {
                         warn!("Unexpected error response when disabling discoverable: {:?}", e);
                     }
-                })
-                .detach();
+                });
             }
         }
     }
@@ -557,6 +556,11 @@ impl HostDispatcherInspect {
     }
 }
 
+struct HostEntry {
+    device: HostDevice,
+    _gas_proxy_task: fasync::Task<()>,
+}
+
 struct ActivePairingDispatcher {
     handle: PairingDispatcherHandle,
     _task: fasync::Task<()>,
@@ -566,7 +570,7 @@ struct ActivePairingDispatcher {
 /// It appears as a Host to higher level systems, and is responsible for
 /// routing commands to the appropriate HostAdapter
 struct HostDispatcherState {
-    host_devices: HashMap<HostId, HostDevice>,
+    host_devices: HashMap<HostId, HostEntry>,
     initializing_hosts: HashMap<HostId, Address>,
     active_id: Option<HostId>,
 
@@ -597,6 +601,8 @@ struct HostDispatcherState {
     host_requests: Slab<Waker>,
 
     inspect: HostDispatcherInspect,
+
+    scope: fasync::Scope,
 }
 
 impl HostDispatcherState {
@@ -613,7 +619,7 @@ impl HostDispatcherState {
             }
 
             // Shut down the previously active host.
-            let _ = self.host_devices[&id].shutdown();
+            let _ = self.host_devices[&id].device.shutdown();
         }
 
         self.set_active_id(Some(adapter_id));
@@ -642,10 +648,10 @@ impl HostDispatcherState {
                 self.pairing_dispatcher = None;
                 let (mut dispatcher, mut handle) = PairingDispatcher::new(delegate, input, output);
                 let _ = dispatcher.iattach(&self.inspect._inspect, "pairing_delegate");
-                for host in self.host_devices.values() {
-                    handle.add_host(host.id(), host.proxy().clone());
+                for entry in self.host_devices.values() {
+                    handle.add_host(entry.device.id(), entry.device.proxy().clone());
                 }
-                let task = fasync::Task::spawn(dispatcher.run());
+                let task = self.scope.compute(dispatcher.run());
                 self.pairing_dispatcher = Some(ActivePairingDispatcher { handle, _task: task });
                 Ok(())
             }
@@ -667,7 +673,9 @@ impl HostDispatcherState {
     /// Return the active host. If the Host is currently not set,
     /// it will make the first ID in it's host_devices active
     fn get_active_host(&mut self) -> Option<HostDevice> {
-        self.get_active_id().and_then(|id| self.host_devices.get(&id)).cloned()
+        self.get_active_id()
+            .and_then(|id| self.host_devices.get(&id))
+            .map(|entry| entry.device.clone())
     }
 
     /// Resolves all pending OnAdapterFuture's. Called when we leave the init period (by seeing the
@@ -685,7 +693,7 @@ impl HostDispatcherState {
         if self.host_devices.contains_key(&id) || self.initializing_hosts.contains_key(&id) {
             return Err(format_err!("Host with id {id} is already registered or initializing"));
         }
-        if self.host_devices.values().any(|h| h.public_address() == address)
+        if self.host_devices.values().any(|entry| entry.device.public_address() == address)
             || self.initializing_hosts.values().any(|&a| a == address)
         {
             return Err(format_err!(
@@ -696,9 +704,22 @@ impl HostDispatcherState {
         Ok(())
     }
 
-    fn add_host(&mut self, id: HostId, host: HostDevice) {
+    fn add_host(
+        &mut self,
+        id: HostId,
+        host: HostDevice,
+        gas_proxy: generic_access_service::GasProxy,
+    ) -> Option<HostEntry> {
         let _ = self.initializing_hosts.remove(&id);
-        if self.host_devices.insert(id, host).is_some() {
+        let gas_proxy_task = self.scope.compute(gas_proxy.run().map(|r| {
+            r.unwrap_or_else(|err| {
+                warn!("Error passing message through Generic Access proxy: {:?}", err);
+            })
+        }));
+        let replaced = self
+            .host_devices
+            .insert(id, HostEntry { device: host, _gas_proxy_task: gas_proxy_task });
+        if replaced.is_some() {
             warn!("Host replaced: {}", id)
         } else {
             info!("Host added: {}", id);
@@ -715,6 +736,8 @@ impl HostDispatcherState {
 
         // Resolve pending adapter futures.
         self.resolve_host_requests();
+
+        replaced
     }
 
     /// Updates the active adapter and notifies listeners & host watchers.
@@ -734,11 +757,11 @@ impl HostDispatcherState {
         let current_hosts: Vec<HostInfo> = self
             .host_devices
             .values()
-            .map(|host| {
-                let mut info = host.info();
+            .map(|entry| {
+                let mut info = entry.device.info();
                 // Fill in HostInfo::active
                 if let Some(active_id) = active_id {
-                    info.active = active_id == host.id();
+                    info.active = active_id == entry.device.id();
                 }
                 info
             })
@@ -755,7 +778,7 @@ impl HostDispatcherState {
         if !self.config_settings.bredr.connectable {
             return None;
         }
-        let host = self.host_devices.get(&host_id)?;
+        let host = &self.host_devices.get(&host_id)?.device;
         let fut = host.set_connectable(true);
         Some(async move {
             if let Err(e) = fut.await {
@@ -808,6 +831,7 @@ impl HostDispatcher {
             watch_hosts_broker,
             host_requests: Slab::new(),
             inspect: HostDispatcherInspect::new(inspect),
+            scope: fasync::Scope::new_with_name("host_dispatcher"),
         };
         HostDispatcher { state: Arc::new(RwLock::new(hd)) }
     }
@@ -911,13 +935,13 @@ impl HostDispatcher {
             let apply_futs: Vec<_> = state
                 .host_devices
                 .iter()
-                .map(|(host_id, device)| {
+                .map(|(host_id, entry)| {
                     let settings = if suppressed_host_id == Some(*host_id) {
                         &suppressed_settings
                     } else {
                         &new_settings
                     };
-                    (*host_id, device.clone(), device.apply_sys_settings(settings))
+                    (*host_id, entry.device.clone(), entry.device.apply_sys_settings(settings))
                 })
                 .collect();
             (apply_futs, state.config_settings.clone())
@@ -1326,13 +1350,13 @@ impl HostDispatcher {
 
     pub async fn get_all_adapters(&self) -> Vec<HostDevice> {
         let _ = self.when_hosts_found().await;
-        self.state.read().host_devices.values().cloned().collect()
+        self.state.read().host_devices.values().map(|entry| entry.device.clone()).collect()
     }
 
     #[cfg(test)]
     pub fn get_adapters(&self) -> Vec<HostInfo> {
         let hosts = self.state.read();
-        hosts.host_devices.values().map(|host| host.info()).collect()
+        hosts.host_devices.values().map(|entry| entry.device.info()).collect()
     }
 
     pub async fn request_host_service(self, chan: zx::Channel, service: HostService) {
@@ -1406,17 +1430,12 @@ impl HostDispatcher {
         self.state.write().watch_hosts_broker.new_subscriber()
     }
 
-    async fn spawn_gas_proxy(&self, gatt_server_proxy: Server_Proxy) -> Result<(), Error> {
+    async fn create_gas_proxy(
+        &self,
+        gatt_server_proxy: Server_Proxy,
+    ) -> Result<generic_access_service::GasProxy, Error> {
         let gas_channel = self.state.read().gas_channel_sender.clone();
-        let gas_proxy =
-            generic_access_service::GasProxy::new(gatt_server_proxy, gas_channel).await?;
-        fasync::Task::spawn(gas_proxy.run().map(|r| {
-            r.unwrap_or_else(|err| {
-                warn!("Error passing message through Generic Access proxy: {:?}", err);
-            })
-        }))
-        .detach();
-        Ok(())
+        generic_access_service::GasProxy::new(gatt_server_proxy, gas_channel).await
     }
 
     /// Commit all bootstrapped bonding identities to the system. This will update both the
@@ -1432,7 +1451,8 @@ impl HostDispatcher {
         }
 
         // Notify all current hosts of any changes to their bonding data
-        let host_devices: Vec<_> = self.state.read().host_devices.values().cloned().collect();
+        let host_devices: Vec<_> =
+            self.state.read().host_devices.values().map(|entry| entry.device.clone()).collect();
 
         for host in host_devices {
             // If we fail to restore bonds to a given host, that is not a failure on a part of
@@ -1452,7 +1472,10 @@ impl HostDispatcher {
         Ok(())
     }
 
-    async fn initialize_host_device(&self, host_device: &HostDevice) -> Result<(), Error> {
+    async fn initialize_host_device(
+        &self,
+        host_device: &HostDevice,
+    ) -> Result<generic_access_service::GasProxy, Error> {
         let dbg_ids = host_device.debug_identifiers();
         let address = host_device.public_address();
 
@@ -1482,11 +1505,9 @@ impl HostDispatcher {
             .proxy()
             .request_protocol(ProtocolRequest::Gatt2Server(remote_gatt_server))
             .context(format!("{:?}: failed to open gatt server for bt-host", dbg_ids))?;
-        self.spawn_gas_proxy(gatt_server_proxy)
+        self.create_gas_proxy(gatt_server_proxy)
             .await
-            .context(format!("{:?}: failed to spawn generic access service", dbg_ids))?;
-
-        Ok(())
+            .context(format!("{:?}: failed to initialize generic access service", dbg_ids))
     }
 
     /// Finishes initializing a host device by setting host configs and services.
@@ -1510,28 +1531,32 @@ impl HostDispatcher {
         }
         let mut reservation_guard = ReservationGuard(&self.state, Some(id));
 
-        if let Err(e) = self.initialize_host_device(host_device).await {
-            if let Err(shutdown_err) = host_device.shutdown() {
-                warn!(
-                    "{:?}: failed to shut down bt-host after initialization failure: {:?}",
-                    dbg_ids, shutdown_err
-                );
+        let gas_proxy = match self.initialize_host_device(host_device).await {
+            Ok(gas_proxy) => gas_proxy,
+            Err(e) => {
+                if let Err(shutdown_err) = host_device.shutdown() {
+                    warn!(
+                        "{:?}: failed to shut down bt-host after initialization failure: {:?}",
+                        dbg_ids, shutdown_err
+                    );
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
 
         // Ensure the current active pairing delegate (if it exists) handles this host
         self.handle_pairing_requests(host_device.clone());
 
-        let became_active = {
+        let (became_active, replaced_entry) = {
             let mut state = self.state.write();
             let was_active = state.active_id.is_some();
-            state.add_host(id, host_device.clone());
+            let replaced = state.add_host(id, host_device.clone(), gas_proxy);
             // `state.add_host` already removed `id` from `initializing_hosts`; disarm the guard
             // before dropping the lock so it cannot remove a later reservation during async work.
             reservation_guard.1 = None;
-            !was_active && state.active_id.is_some()
+            (!was_active && state.active_id.is_some(), replaced)
         };
+        drop(replaced_entry);
 
         if became_active {
             self.configure_newly_active_adapter().await;
@@ -1548,6 +1573,7 @@ impl HostDispatcher {
 
     pub async fn rm_device(&self, host_path: &str) {
         let mut new_adapter_activated = false;
+        let removed_entries: Vec<HostEntry>;
         // Scope our HostDispatcherState lock
         {
             let mut hd = self.state.write();
@@ -1557,16 +1583,14 @@ impl HostDispatcher {
             let ids: Vec<HostId> = hd
                 .host_devices
                 .iter()
-                .filter(|(_, host)| host.path() == host_path)
+                .filter(|(_, entry)| entry.device.path() == host_path)
                 .map(|(k, _)| k.clone())
                 .collect();
 
             let id_strs: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
             info!("Host removed: {} (path: {:?})", id_strs.join(","), host_path);
 
-            for id in &ids {
-                drop(hd.host_devices.remove(id));
-            }
+            removed_entries = ids.iter().filter_map(|id| hd.host_devices.remove(id)).collect();
 
             // Reset the active ID if it got removed.
             if let Some(active_id) = active_id {
@@ -1579,7 +1603,8 @@ impl HostDispatcher {
             if hd.active_id.is_none() && hd.get_active_id().is_some() {
                 new_adapter_activated = true;
             }
-        } // Now the lock is dropped, we can run the async notify
+        } // Now the lock is dropped, drop removed entries and run the async notify
+        drop(removed_entries);
 
         if new_adapter_activated {
             self.configure_newly_active_adapter().await;
@@ -2054,8 +2079,8 @@ pub(crate) mod test {
 
     #[derive(Default)]
     pub(crate) struct GasEndpoints {
-        gatt_server: Option<GattServerRequestStream>,
-        service: Option<LocalServiceProxy>,
+        pub(crate) gatt_server: Option<GattServerRequestStream>,
+        pub(crate) service: Option<LocalServiceProxy>,
     }
 
     async fn handle_host_server_init(

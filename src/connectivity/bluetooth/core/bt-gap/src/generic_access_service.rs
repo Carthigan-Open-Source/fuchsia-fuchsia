@@ -173,8 +173,9 @@ mod tests {
     const TEST_DEVICE_APPEARANCE: Appearance = Appearance::Computer;
 
     // Starts tasks that run the GasProxy and GenericAccessService and returns the associated
-    // LocalServiceProxy and HostDispatcher.
-    fn setup_generic_access_service() -> (gatt::LocalServiceProxy, HostDispatcher) {
+    // LocalServiceProxy, HostDispatcher, and Scope owning the background tasks.
+    fn setup_generic_access_service() -> (gatt::LocalServiceProxy, HostDispatcher, fasync::Scope) {
+        let scope = fasync::Scope::new();
         let (service_client, service_request_stream) =
             create_proxy_and_stream::<gatt::LocalServiceMarker>();
         let (gas_task_channel, generic_access_req_stream) =
@@ -185,12 +186,11 @@ mod tests {
             gas_task_channel: gas_task_channel.clone(),
             _gatt_server: gatt_server,
         };
-        fasync::Task::spawn(gas_proxy.run().map(|r| {
+        let _ = scope.spawn(gas_proxy.run().map(|r| {
             r.unwrap_or_else(|err| {
                 warn!("Error running Generic Access proxy in task: {:?}", err);
             })
-        }))
-        .detach();
+        }));
         let store = Store::in_memory_mock();
         let inspector = inspect::Inspector::default();
         let system_inspect = inspector.root().create_child("system");
@@ -202,13 +202,13 @@ mod tests {
             gas_task_channel,
         );
         let service = GenericAccessService { hd: dispatcher.clone(), generic_access_req_stream };
-        fasync::Task::spawn(service.run()).detach();
-        (service_client, dispatcher)
+        let _ = scope.spawn(service.run());
+        (service_client, dispatcher, scope)
     }
 
     #[fuchsia::test]
     async fn test_change_name() {
-        let (delegate_client, host_dispatcher) = setup_generic_access_service();
+        let (delegate_client, host_dispatcher, _scope) = setup_generic_access_service();
         let expected_device_name = delegate_client
             .read_value(
                 &PeerId { value: 1 },
@@ -238,7 +238,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_get_appearance() {
-        let (service_client, _host_dispatcher) = setup_generic_access_service();
+        let (service_client, _host_dispatcher, _scope) = setup_generic_access_service();
         let read_device_appearance = service_client
             .read_value(
                 &PeerId { value: 1 },
@@ -256,7 +256,7 @@ mod tests {
 
     #[fuchsia::test]
     async fn test_invalid_request() {
-        let (service_client, _host_dispatcher) = setup_generic_access_service();
+        let (service_client, _host_dispatcher, _scope) = setup_generic_access_service();
         let result = service_client
             .write_value(&gatt::LocalServiceWriteValueRequest {
                 peer_id: Some(PeerId { value: 1 }),
@@ -280,12 +280,11 @@ mod tests {
         let (gatt_server, _gatt_server_remote) = create_proxy_and_stream::<gatt::Server_Marker>();
         let gas_proxy =
             GasProxy { service_request_stream, gas_task_channel, _gatt_server: gatt_server };
-        fasync::Task::spawn(gas_proxy.run().map(|r| {
+        let _gas_proxy_task = fasync::Task::spawn(gas_proxy.run().map(|r| {
             r.unwrap_or_else(|err| {
                 warn!("Error running Generic Access proxy in task: {:?}", err);
             })
-        }))
-        .detach();
+        }));
         let _ignored_fut = service_client.read_value(
             &PeerId { value: 1 },
             &gatt::Handle { value: GENERIC_ACCESS_APPEARANCE_ID },
