@@ -256,26 +256,19 @@ void UmsFunction::QueueCsw(uint8_t status, bool also_cbw) {
     return;
   }
 
-  ums_csw_t* csw;
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(csw_req_->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("QueueCsw: GetMappedAddr failed");
-    return;
-  }
-  csw = reinterpret_cast<ums_csw_t*>(*vaddr);
-
-  csw->dCSWSignature = htole32(CSW_SIGNATURE);
-  csw->dCSWTag = current_cbw_.dCBWTag;
+  ums_csw_t csw = {};
+  csw.dCSWSignature = htole32(CSW_SIGNATURE);
+  csw.dCSWTag = current_cbw_.dCBWTag;
   uint32_t cbw_len = le32toh(current_cbw_.dCBWDataTransferLength);
   uint32_t residue = 0;
   if (cbw_len > data_length_) {
     residue = static_cast<uint32_t>(cbw_len - data_length_);
   }
-  csw->dCSWDataResidue = htole32(residue);
-  csw->bmCSWStatus = status;
+  csw.dCSWDataResidue = htole32(residue);
+  csw.bmCSWStatus = status;
 
   zx::result<std::vector<size_t>> actual =
-      csw_req_->CachedCopyTo(0, csw, sizeof(ums_csw_t), in_ep_.GetMapped());
+      csw_req_->CachedCopyTo(0, &csw, sizeof(ums_csw_t), in_ep_.GetMapped());
   if (actual.is_error() || actual->size() != 1 || (*actual)[0] != sizeof(ums_csw_t)) {
     fdf::error("QueueCsw: failed to copy CSW data");
     return;
@@ -347,13 +340,13 @@ void UmsFunction::HandleInquiry(ums_cbw_t* cbw) {
 
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<void*>(*vaddr);
+  auto* data = reinterpret_cast<void*>(mapped->addr);
 
   uint32_t length = std::min(static_cast<uint32_t>(UMS_INQUIRY_TRANSFER_LENGTH),
                              le32toh(cbw->dCBWDataTransferLength));
@@ -407,13 +400,13 @@ void UmsFunction::HandleTestUnitReady(ums_cbw_t* cbw) {
 void UmsFunction::HandleRequestSense(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::SenseDataHeader*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::SenseDataHeader*>(mapped->addr);
 
   uint32_t length = std::min(static_cast<uint32_t>(UMS_REQUEST_SENSE_TRANSFER_LENGTH),
                              le32toh(cbw->dCBWDataTransferLength));
@@ -432,13 +425,13 @@ void UmsFunction::HandleRequestSense(ums_cbw_t* cbw) {
 void UmsFunction::HandleReadCapacity10(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::ReadCapacity10ParameterData*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::ReadCapacity10ParameterData*>(mapped->addr);
 
   uint64_t lba = kBlockCount - 1;
   if (lba > UINT32_MAX) {
@@ -458,13 +451,13 @@ void UmsFunction::HandleReadCapacity10(ums_cbw_t* cbw) {
 void UmsFunction::HandleReadCapacity16(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::ReadCapacity16ParameterData*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::ReadCapacity16ParameterData*>(mapped->addr);
 
   memset(data, 0, sizeof(*data));
   data->returned_logical_block_address = htobe64(kBlockCount - 1);
@@ -481,13 +474,13 @@ void UmsFunction::HandleReadCapacity16(ums_cbw_t* cbw) {
 void UmsFunction::HandleModeSense6(ums_cbw_t* cbw) {
   usb::FidlRequest* req = &data_in_req_.value();
 
-  std::optional<zx_vaddr_t> vaddr = in_ep_.GetMappedAddr(req->request(), 0);
-  if (!vaddr.has_value()) {
-    fdf::error("{} GetMappedAddr failed", __func__);
+  std::optional<usb::MappedVmo> mapped = in_ep_.GetMappedRegion(req->request(), 0);
+  if (!mapped.has_value()) {
+    fdf::error("{} GetMappedRegion failed", __func__);
     QueueCsw(CSW_FAILED);
     return;
   }
-  auto* data = reinterpret_cast<scsi::Mode6ParameterHeader*>(*vaddr);
+  auto* data = reinterpret_cast<scsi::Mode6ParameterHeader*>(mapped->addr);
 
   if (le32toh(cbw->dCBWDataTransferLength) < sizeof(scsi::Mode6ParameterHeader)) {
     fdf::error("HandleModeSense6: buffer too small");
@@ -730,13 +723,13 @@ void UmsFunction::DataComplete(fendpoint::Completion completion) {
     // Overwrite the unmapped blocks with zeros.
     req->CacheFlushInvalidate(out_ep_.GetMapped());
 
-    std::optional<zx_vaddr_t> vaddr = out_ep_.GetMappedAddr(req->request(), 0);
-    if (!vaddr.has_value()) {
-      fdf::error("DataComplete: GetMappedAddr");
+    std::optional<usb::MappedVmo> mapped = out_ep_.GetMappedRegion(req->request(), 0);
+    if (!mapped.has_value()) {
+      fdf::error("DataComplete: GetMappedRegion failed");
       QueueCsw(CSW_FAILED);
       return;
     }
-    auto* data = reinterpret_cast<uint8_t*>(*vaddr);
+    auto* data = reinterpret_cast<uint8_t*>(mapped->addr);
 
     scsi::UnmapBlockDescriptor* block_descriptor = reinterpret_cast<scsi::UnmapBlockDescriptor*>(
         data + sizeof(scsi::UnmapParameterListHeader));

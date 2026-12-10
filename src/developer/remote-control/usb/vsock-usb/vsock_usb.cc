@@ -584,9 +584,9 @@ void VsockUsb::HandleSocketReadable(async_dispatcher_t*, async::WaitBase*, zx_st
   // request.
   ZX_ASSERT((*request)->data()->size() == 1);
 
-  std::optional<zx_vaddr_t> addr = bulk_in_ep_.GetMappedAddr(request->request(), 0);
+  std::optional<usb::MappedVmo> mapped = bulk_in_ep_.GetMappedRegion(request->request(), 0);
 
-  if (!addr.has_value()) {
+  if (!mapped.has_value()) {
     FDF_LOG(ERROR, "Failed to map request");
     ZX_ASSERT(!bulk_in_ep_.RequestsFull());
     bulk_in_ep_.PutRequest(std::move(*request));
@@ -595,12 +595,12 @@ void VsockUsb::HandleSocketReadable(async_dispatcher_t*, async::WaitBase*, zx_st
   }
 
   size_t actual;
+  uint8_t* data = reinterpret_cast<uint8_t*>(mapped->addr);
 
   const size_t old_index = state_.index();
   std::visit(
-      [this, &addr, &actual, &status](auto&& state) {
-        state_ = std::forward<decltype(state)>(state).SendData(reinterpret_cast<uint8_t*>(*addr),
-                                                               kMtu, &actual, &status);
+      [this, data, &actual, &status](auto&& state) {
+        state_ = std::forward<decltype(state)>(state).SendData(data, kMtu, &actual, &status);
       },
       std::move(state_));
   if (state_.index() != old_index) {
@@ -850,21 +850,30 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
     return;
   }
 
+  // Set when the RX buffer of |request| cannot be resolved, so the request is returned to the pool
+  // below instead of being re-queued with an unmapped buffer.
+  bool buffer_unavailable = false;
   if (status == ZX_OK) {
     if (zx_status_t flush_status = request.CacheFlushInvalidate(bulk_out_ep_.GetMapped());
         flush_status != ZX_OK) {
       FDF_SLOG(ERROR, "Cache flush invalidate failed",
                KV("status", zx_status_get_string(flush_status)));
+      buffer_unavailable = true;
     } else {
       // This should always be true because when we registered VMOs, we only registered one per
       // request.
       ZX_ASSERT(request->data()->size() == 1);
-      auto addr = bulk_out_ep_.GetMappedAddr(request.request(), 0);
-      if (!addr.has_value()) {
+      std::optional<usb::MappedVmo> mapped = bulk_out_ep_.GetMappedRegion(request.request(), 0);
+      const size_t data_length = completion.transfer_size().value_or(0);
+      if (!mapped.has_value()) {
         FDF_SLOG(ERROR, "Failed to map RX data");
+        buffer_unavailable = true;
+      } else if (data_length > mapped->size) {
+        FDF_SLOG(ERROR, "RX transfer size exceeds request buffer", KV("transfer_size", data_length),
+                 KV("buffer_size", mapped->size));
+        bulk_out_inspect_.AddFailedRxBytes(data_length);
       } else {
-        uint8_t* data = reinterpret_cast<uint8_t*>(*addr);
-        size_t data_length = *completion.transfer_size();
+        uint8_t* data = reinterpret_cast<uint8_t*>(mapped->addr);
         bulk_out_inspect_.AddRxBytes(data_length);
 
         const size_t old_index = state_.index();
@@ -884,7 +893,7 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
     bulk_out_inspect_.AddFailedRxBytes(request.length());
   }
 
-  if (Online() && status != ZX_ERR_CANCELED && status != ZX_ERR_BAD_STATE) {
+  if (!buffer_unavailable && Online() && status != ZX_ERR_CANCELED && status != ZX_ERR_BAD_STATE) {
     request.reset_buffers(bulk_out_ep_.GetMapped());
     FDF_LOG(TRACE, "Re-queuing read request");
     fidl::OneWayStatus result = bulk_out_ep_.QueueRequest(std::move(request));
@@ -903,7 +912,9 @@ void VsockUsb::ReadComplete(fendpoint::Completion completion) {
       }
       return;
     }
-    FDF_LOG(DEBUG, "ReadComplete while unconnected");
+    if (!Online()) {
+      FDF_LOG(DEBUG, "ReadComplete while unconnected");
+    }
   }
   bulk_out_inspect_.UpdateRxQueue(bulk_out_ep_.GetInFlightCount());
 }

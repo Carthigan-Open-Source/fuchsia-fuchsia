@@ -101,7 +101,7 @@ class EndpointClientBase {
   // Helper function that deletes a request from the pool. If this function is not called when
   // deleting a request from the pool, it will stay mapped (and registered) until the endpoint is
   // destructed. Mappings of the request's VMOs that are still held through a usb::MappedVmo from
-  // GetMapped() are unmapped once the last such usb::MappedVmo is released.
+  // GetMapped() or GetMappedRegion() are unmapped once the last such usb::MappedVmo is released.
   zx_status_t DeleteRequest(usb::FidlRequest&& request) __TA_REQUIRES(mutex_);
 
   std::mutex& mutex() __TA_RETURN_CAPABILITY(mutex_) { return mutex_; }
@@ -118,24 +118,37 @@ class EndpointClientBase {
     };
   }
 
-  constexpr auto GetMappedLocked() {
-    return [this](fuchsia_hardware_usb_request::VmoId vmo_id)
-               __TA_REQUIRES(mutex_) { return get_mapped(vmo_id); };
-  }
-
-  std::optional<zx_vaddr_t> GetMappedAddr(const fuchsia_hardware_usb_request::Request& request,
-                                          size_t idx) {
-    std::lock_guard<std::mutex> _(mutex_);
-    return GetMappedAddrLocked(request, idx);
-  }
-  std::optional<zx_vaddr_t> GetMappedAddrLocked(
-      const fuchsia_hardware_usb_request::Request& request, size_t idx) __TA_REQUIRES(mutex_) {
-    if (!request.data().has_value() || idx >= request.data()->size() ||
-        !request.data()->at(idx).vmo_id().has_value()) {
+  // Returns this client's mapping of buffer region |idx| of |request|. `addr` is the address of the
+  // region's `offset` within its VMO mapping, and `size` is the number of mapped bytes from `addr`
+  // to the end of the VMO (the region's `size` field is not applied). Returns std::nullopt if the
+  // region has no vmo_id, its VMO is not mapped by this client, or its offset is at or beyond the
+  // end of the VMO. The returned usb::MappedVmo::owner keeps the VMO mapped, so hold the returned
+  // value for as long as `addr` is accessed.
+  [[nodiscard]] std::optional<usb::MappedVmo> GetMappedRegion(
+      const fuchsia_hardware_usb_request::Request& request, size_t idx) __TA_EXCLUDES(mutex_) {
+    if (!request.data().has_value() || idx >= request.data()->size()) {
       return std::nullopt;
     }
-    auto mapped = get_mapped(*request.data()->at(idx).vmo_id());
-    return mapped.is_ok() ? std::make_optional<zx_vaddr_t>(mapped->addr) : std::nullopt;
+    const fuchsia_hardware_usb_request::BufferRegion& region = request.data()->at(idx);
+    if (!region.vmo_id().has_value()) {
+      return std::nullopt;
+    }
+    zx::result<usb::MappedVmo> mapped = zx::error(ZX_ERR_NOT_FOUND);
+    {
+      std::lock_guard<std::mutex> _(mutex_);
+      mapped = get_mapped(*region.vmo_id());
+    }
+    if (mapped.is_error()) {
+      return std::nullopt;
+    }
+    const size_t offset = region.offset().value_or(0);
+    zx_vaddr_t addr;
+    if (offset >= mapped->size || __builtin_add_overflow(mapped->addr, offset, &addr)) {
+      return std::nullopt;
+    }
+    mapped->addr = addr;
+    mapped->size -= offset;
+    return std::move(mapped.value());
   }
 
  protected:
@@ -209,9 +222,9 @@ class EndpointClientBase {
 // Thread safety and lifetime:
 //   `~EndpointClient()` and `Close()` stop future callbacks and wait for any in-flight
 //   `OnCompletion` or `on_unbind` callback on another thread to finish before unmapping VMOs.
-//   A VMO mapping obtained through `GetMapped()` additionally stays mapped until the returned
-//   `usb::MappedVmo` is released, even if `DeleteRequest()`, `Close()`, `Init()` rebinding, or
-//   `~EndpointClient()` runs concurrently.
+//   A VMO mapping obtained through `GetMapped()` or `GetMappedRegion()` additionally stays mapped
+//   until the returned `usb::MappedVmo` is released, even if `DeleteRequest()`, `Close()`,
+//   `Init()` rebinding, or `~EndpointClient()` runs concurrently.
 //   However, when `EndpointClient` is a member of `DeviceType`, `~DeviceType()` and any members
 //   declared after `EndpointClient` are destroyed before `~EndpointClient()` runs. Callers that
 //   bind `EndpointClient` to a separate dispatcher must therefore stop/drain that dispatcher (or

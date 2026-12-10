@@ -107,7 +107,7 @@ void FakeFtdiFunction::OutComplete(
     req.CopyFrom(0, data.data(), size, bulk_out_ep_.GetMapped());
 
     zx::result<> in_result = bulk_in_ep_.QueueFreeRequest([&](usb::FidlRequest& in_req) {
-      in_req.CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMappedLocked());
+      in_req.CopyTo(FTDI_STATUS_SIZE, data.data(), size, bulk_in_ep_.GetMapped());
       (*in_req->data())[0].size(size + FTDI_STATUS_SIZE);
       return zx::ok();
     });

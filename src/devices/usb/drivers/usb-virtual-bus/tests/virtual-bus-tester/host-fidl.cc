@@ -97,18 +97,20 @@ void FidlDevice::InComplete(std::vector<fendpoint::Completion> completions) {
       continue;
     }
 
-    auto addr = bulk_in_ep_.GetMappedAddr(req.request(), 0);
-    if (!addr.has_value()) {
+    std::optional<usb::MappedVmo> mapped = bulk_in_ep_.GetMappedRegion(req.request(), 0);
+    if (!mapped.has_value()) {
       zxlogf(ERROR, "Failed to get mapped");
+      bulk_in_ep_.PutRequest(std::move(req));
       in_completer_->Reply(zx::error(ZX_ERR_INTERNAL));
       in_completer_.reset();
       continue;
     }
 
+    // Copy the payload out before the request can be reused.
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(mapped->addr);
+    std::vector<uint8_t> payload(data, data + *completion.transfer_size());
     bulk_in_ep_.PutRequest(std::move(req));
-    in_completer_->Reply(zx::ok(
-        std::vector<uint8_t>(reinterpret_cast<uint8_t*>(*addr),
-                             reinterpret_cast<uint8_t*>(*addr) + *completion.transfer_size())));
+    in_completer_->Reply(zx::ok(std::move(payload)));
     in_completer_.reset();
   }
 }

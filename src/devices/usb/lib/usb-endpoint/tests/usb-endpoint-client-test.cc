@@ -381,6 +381,77 @@ TEST_F(UsbEndpointClientTest, MappedVmoOwnerOutlivesDeleteRequest) {
   EXPECT_EQ(NumMappings(reg->vmo), 0u);
 }
 
+// GetMappedRegion() returns an owning mapping of a request region, shifted by the region's offset,
+// or std::nullopt for regions it cannot resolve. The returned mapping outlives Close() until it is
+// released, while lookups after Close() fail.
+TEST_F(UsbEndpointClientTest, GetMappedRegion) {
+  constexpr size_t kVmoSize = 32;
+  server_->fake_endpoint(kEpAddr).ExpectRegisterVmos(1);
+  ASSERT_EQ(client_->AddRequests(1, kVmoSize), 1u);
+
+  std::optional<usb::FidlRequest> req = client_->GetRequest();
+  ASSERT_TRUE(req.has_value());
+  const uint64_t vmo_id = (*req)->data()->at(0).vmo_id().value();
+  zx::result<zx::vmo> vmo = server_->fake_endpoint(kEpAddr).GetVmo(vmo_id);
+  ASSERT_OK(vmo.status_value());
+
+  // Builds a single-region request for |vmo_id| at |offset|.
+  auto region_at = [vmo_id](uint64_t offset) {
+    fuchsia_hardware_usb_request::Request request;
+    request.data().emplace().emplace_back().vmo_id(vmo_id).offset(offset);
+    return request;
+  };
+
+  // Out-of-range indices, missing data or vmo_id, and unknown VMO IDs are not resolved.
+  EXPECT_FALSE(client_->GetMappedRegion(req->request(), 1).has_value());
+  EXPECT_FALSE(client_->GetMappedRegion(fuchsia_hardware_usb_request::Request{}, 0).has_value());
+  fuchsia_hardware_usb_request::Request no_vmo_id;
+  no_vmo_id.data().emplace().emplace_back();
+  EXPECT_FALSE(client_->GetMappedRegion(no_vmo_id, 0).has_value());
+  fuchsia_hardware_usb_request::Request unknown_vmo;
+  unknown_vmo.data().emplace().emplace_back().vmo_id(vmo_id + 1000);
+  EXPECT_FALSE(client_->GetMappedRegion(unknown_vmo, 0).has_value());
+
+  // Offsets at or beyond the end of the VMO are not resolved.
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(kVmoSize), 0).has_value());
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(UINT64_MAX), 0).has_value());
+
+  std::optional<usb::MappedVmo> mapped = client_->GetMappedRegion(req->request(), 0);
+  ASSERT_TRUE(mapped.has_value());
+  EXPECT_EQ(mapped->size, kVmoSize);
+  ASSERT_TRUE(mapped->owner != nullptr);
+
+  // A non-zero offset shifts the address and shrinks the size by the offset.
+  {
+    constexpr size_t kOffset = 8;
+    std::optional<usb::MappedVmo> region = client_->GetMappedRegion(region_at(kOffset), 0);
+    ASSERT_TRUE(region.has_value());
+    EXPECT_EQ(region->addr, mapped->addr + kOffset);
+    EXPECT_EQ(region->size, kVmoSize - kOffset);
+    EXPECT_TRUE(region->owner != nullptr);
+
+    const std::vector<uint8_t> payload = {0x02, 0x46, 0x8a, 0xce};
+    memcpy(reinterpret_cast<void*>(region->addr), payload.data(), payload.size());
+    std::vector<uint8_t> readback(payload.size());
+    ASSERT_OK(vmo->read(readback.data(), kOffset, readback.size()));
+    EXPECT_BYTES_EQ(readback.data(), payload.data(), payload.size());
+
+    std::optional<usb::MappedVmo> last_byte = client_->GetMappedRegion(region_at(kVmoSize - 1), 0);
+    ASSERT_TRUE(last_byte.has_value());
+    EXPECT_EQ(last_byte->addr, mapped->addr + kVmoSize - 1);
+    EXPECT_EQ(last_byte->size, 1u);
+  }
+
+  client_->PutRequest(std::move(*req));
+  EXPECT_OK(client_->Close());
+  EXPECT_FALSE(client_->GetMappedRegion(region_at(0), 0).has_value());
+  EXPECT_EQ(NumMappings(*vmo), 1u);
+  ASSERT_NO_FATAL_FAILURE(ExpectWritableThroughMapping(*mapped, *vmo, {0x13, 0x57, 0x9b, 0xdf}));
+
+  mapped.reset();
+  EXPECT_EQ(NumMappings(*vmo), 0u);
+}
+
 // Races FidlRequest copies against Close() unmapping the same VMO. A wrapper around a copy of a
 // pooled request keeps copying through GetMapped() while Close() drops the pooled request's
 // mapping. Each copy must either complete against a still-mapped VMO or fail cleanly once the
