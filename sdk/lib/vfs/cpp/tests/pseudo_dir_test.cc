@@ -82,6 +82,22 @@ TEST_F(PseudoDirTest, Lookup) {
   ASSERT_EQ(unique_file, unique_file_b);
 }
 
+TEST_F(PseudoDirTest, AddEntryRejectsEmbeddedNul) {
+  auto dir = std::make_unique<vfs::PseudoDir>();
+  auto shared_dir = std::make_shared<vfs::PseudoDir>();
+
+  EXPECT_EQ(dir->AddEntry(std::string("\0", 1), std::make_unique<vfs::PseudoDir>()),
+            ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(dir->AddEntry(std::string("a\0b", 3), std::make_unique<vfs::PseudoDir>()),
+            ZX_ERR_INVALID_ARGS);
+  EXPECT_EQ(dir->AddSharedEntry(std::string("a\0", 2), shared_dir), ZX_ERR_INVALID_ARGS);
+
+  // Verify the prefix before the NUL was not truncated and inserted into the underlying directory.
+  vfs::Node* node = nullptr;
+  EXPECT_EQ(dir->Lookup("a", &node), ZX_ERR_NOT_FOUND);
+  EXPECT_EQ(dir->AddEntry("a", std::make_unique<vfs::PseudoDir>()), ZX_OK);
+}
+
 TEST_F(PseudoDirTest, RemoveEntry) {
   ASSERT_EQ(root()->RemoveEntry("does_not_exist"), ZX_ERR_NOT_FOUND);
   ASSERT_EQ(root()->RemoveEntry("subdir_a"), ZX_OK);

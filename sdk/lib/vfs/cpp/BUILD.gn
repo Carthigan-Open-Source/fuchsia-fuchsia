@@ -25,6 +25,7 @@ sdk_cpp_test("vfs_cpp_unittests") {
     "//sdk/lib/fdio",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/loop_fixture",
+    "//src/sys/test_runners/gtest:death_test",
     "//src/testing/fidl:placeholders_cpp",
   ]
 }

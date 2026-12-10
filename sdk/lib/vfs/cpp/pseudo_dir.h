@@ -49,8 +49,13 @@ class PseudoDir final : public Node {
 
   // Adds a directory entry associating the given `name` with `vn`. The same node may be added
   // multiple times with different names. Returns `ZX_ERR_ALREADY_EXISTS` if there is already a node
-  // associated with `name`.
+  // associated with `name`, or `ZX_ERR_INVALID_ARGS` if `name` is invalid.
   zx_status_t AddSharedEntry(std::string name, std::shared_ptr<Node> vn) {
+    // Use `std::string::contains` once the SDK requires C++23 (currently supports C++17/C++20).
+    // NOLINTNEXTLINE(readability-container-contains)
+    if (name.find('\0') != std::string::npos) {
+      return ZX_ERR_INVALID_ARGS;
+    }
     std::lock_guard guard(mutex_);
     if (node_map_.find(name) != node_map_.cend()) {
       return ZX_ERR_ALREADY_EXISTS;
@@ -64,7 +69,8 @@ class PseudoDir final : public Node {
   }
 
   // Adds a directory entry associating the given `name` with `vn`. Returns `ZX_ERR_ALREADY_EXISTS`
-  // if there is already a node associated with `name`.
+  // if there is already a node associated with `name`, or `ZX_ERR_INVALID_ARGS` if `name` is
+  // invalid.
   zx_status_t AddEntry(std::string name, std::unique_ptr<Node> vn) {
     return AddSharedEntry(std::move(name), std::move(vn));
   }

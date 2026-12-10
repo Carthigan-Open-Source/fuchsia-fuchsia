@@ -49,8 +49,11 @@ class ComposedServiceDir final : public Node {
   // Adds a service to this directory. Services added will be preferred over those in the fallback
   // directory, and can be enumerated.
   void AddService(const std::string& service_name, std::unique_ptr<vfs::Service> service) {
-    ZX_ASSERT(vfs_internal_composed_svc_dir_add(handle(), service->handle(), service_name.data()) ==
-              ZX_OK);
+    // Use `std::string::contains` once the SDK requires C++23 (currently supports C++17/C++20).
+    // NOLINTNEXTLINE(readability-container-contains)
+    ZX_ASSERT(service_name.find('\0') == std::string::npos);
+    ZX_ASSERT(vfs_internal_composed_svc_dir_add(handle(), service->handle(),
+                                                service_name.c_str()) == ZX_OK);
   }
 
 #if FUCHSIA_API_LEVEL_LESS_THAN(31)
