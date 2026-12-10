@@ -4,8 +4,7 @@
 
 use crate::element_control::{DependencyFilter, FakeElementControl, RecordedLevelDependency};
 use fidl::endpoints::{
-    ClientEnd, DiscoverableProtocolMarker, ServerEnd, create_proxy_and_stream,
-    create_request_stream,
+    ClientEnd, DiscoverableProtocolMarker, ServerEnd, create_endpoints, create_proxy_and_stream,
 };
 use fidl_fuchsia_power_broker as fpb;
 use fuchsia_async as fasync;
@@ -475,6 +474,37 @@ impl FakeElement {
         Ok(())
     }
 
+    /// Spawns a background task on [`fuchsia_async::Scope::current`] that sequentially drives
+    /// `ElementRunner::SetLevel` for each level in `levels` and then calls [`Self::close_runner`].
+    ///
+    /// Returns the spawned task handle so callers can simply `.await.unwrap()` it after driving
+    /// the unit under test instead of manually managing a `Scope`.
+    ///
+    /// Dropping the returned task before it completes cancels any remaining transitions and skips
+    /// [`Self::close_runner`]; keep it alive or `.await` it for the drive to finish.
+    ///
+    /// # Errors
+    ///
+    /// The returned task resolves to the first `fidl::Error` encountered if an
+    /// `ElementRunner::SetLevel` call fails, halting any remaining transitions while still calling
+    /// [`Self::close_runner`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn spawn_drive_levels_and_close(
+        &self,
+        levels: impl IntoIterator<Item = fpb::PowerLevel>,
+    ) -> fasync::Task<Result<(), fidl::Error>> {
+        let levels: Vec<fpb::PowerLevel> = levels.into_iter().collect();
+        let element = self.clone();
+        fasync::Scope::current().compute(async move {
+            let result = element.drive_levels(levels).await;
+            element.close_runner();
+            result
+        })
+    }
+
     /// Drops this element's `ElementRunnerProxy`, closing the `ElementRunner` channel so client
     /// loops (such as `PowerElementContext::run`) terminate cleanly.
     pub fn close_runner(&self) {
@@ -486,7 +516,11 @@ impl FakeElement {
     /// polled (returning immediately if `current_level() == Some(expected)`, or once a subsequent
     /// transition reaches `expected`, even across back-to-back transitions).
     pub async fn wait_for_level(&self, expected: fpb::PowerLevel) {
-        let mut start_index = None;
+        self.wait_for_level_from(expected, None).await;
+    }
+
+    async fn wait_for_level_from(&self, expected: fpb::PowerLevel, start_override: Option<usize>) {
+        let mut start_index = start_override;
         self.inner
             .state
             .when(|state| {
@@ -514,9 +548,101 @@ impl Drop for RunnerTeardownGuard {
     }
 }
 
+/// Controls whether [`FakeTopology`] automatically asserts `fpb::LEASE_SIGNAL_SATISFIED` on
+/// leases or leaves them pending for explicit test control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeaseSatisfaction {
+    /// Immediately assert `LEASE_SIGNAL_SATISFIED` on `Topology::Lease`, and assert it on
+    /// `initial_lease_token` once [`FakeElement::set_level`] reaches or exceeds
+    /// `initial_current_level` in `valid_levels` order (or on the first `set_level` when
+    /// `initial_current_level` is unset, or during registration when no `element_runner` is
+    /// attached).
+    #[default]
+    Auto,
+    /// Leave `Topology::Lease` pending until [`DirectLeaseRecord::satisfy`] is called (or the
+    /// client drops its `LeaseToken`), unless `LeaseSchema.should_return_pending_lease` is `true`,
+    /// and leave `initial_lease_token` unsatisfied until [`FakeElement::satisfy_initial_lease`].
+    Manual,
+}
+
+/// Builder for configuring a [`FakeTopology`] before any elements or channels are created.
+#[must_use = "FakeTopologyBuilder does nothing until build(), spawn(), or spawn_sync() is called"]
+#[derive(Clone, Debug, Default)]
+pub struct FakeTopologyBuilder {
+    lease_satisfaction: LeaseSatisfaction,
+    allow_unregistered_tokens: bool,
+}
+
+impl FakeTopologyBuilder {
+    /// Creates a new `FakeTopologyBuilder` with strict real-broker token validation and automatic
+    /// lease satisfaction (`LeaseSatisfaction::Auto`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures automatic vs. manual `LEASE_SIGNAL_SATISFIED` behavior. Defaults to
+    /// [`LeaseSatisfaction::Auto`].
+    pub fn lease_satisfaction(mut self, mode: LeaseSatisfaction) -> Self {
+        self.lease_satisfaction = mode;
+        self
+    }
+
+    /// Configures the topology to accept external unregistered `DependencyToken`s on
+    /// `Topology::Lease`, ideal for unit tests that only mock `Topology::Lease` without
+    /// registering elements first.
+    ///
+    /// Dependencies on unregistered tokens skip level validation (any `requires_level` is
+    /// accepted) and are deduplicated only by token KOID, while [`FakeTopology::leases`] and
+    /// [`FakeTopology::next_lease`] still record them. An empty `requires_level_by_preference` or
+    /// omitted level still fails with `LeaseError::InvalidLevel`, and dependencies on registered
+    /// element tokens keep strict validation.
+    pub fn permissive(mut self) -> Self {
+        self.allow_unregistered_tokens = true;
+        self
+    }
+
+    /// Builds a [`FakeTopology`] on the current `fuchsia_async` executor scope.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn build(self) -> FakeTopology {
+        FakeTopology::from_config(self.lease_satisfaction, self.allow_unregistered_tokens)
+    }
+
+    /// Builds a [`FakeTopology`] and spawns an async `TopologyProxy` connected to it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn spawn(self) -> (FakeTopology, fpb::TopologyProxy) {
+        let topology = self.build();
+        let proxy = topology.create_proxy();
+        (topology, proxy)
+    }
+
+    /// Builds a [`FakeTopology`] and spawns a synchronous `TopologySynchronousProxy` connected to
+    /// it.
+    ///
+    /// `FakeTopology` runs its server task on the `fuchsia_async` executor, so blocking calls on
+    /// the returned `TopologySynchronousProxy` must run on a separate thread (for example via
+    /// `fuchsia_async::unblock` or `std::thread::spawn`); calling from a single-threaded executor
+    /// thread deadlocks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn spawn_sync(self) -> (FakeTopology, fpb::TopologySynchronousProxy) {
+        let topology = self.build();
+        let proxy = topology.create_sync_proxy();
+        (topology, proxy)
+    }
+}
+
 struct TopologyState {
     scope: fasync::Scope,
     auto_satisfy_leases: bool,
+    allow_unregistered_tokens: bool,
     add_element_error: Option<fpb::AddElementError>,
     lease_error: Option<fpb::LeaseError>,
     next_lease_id: u64,
@@ -563,6 +689,9 @@ impl Drop for TopologyStreamGuard {
 
 /// Fake server for `fuchsia.power.broker/Topology`.
 ///
+/// Use [`FakeTopology::builder`] to customize lease satisfaction or permissive token validation
+/// before creating channels.
+///
 /// Dropping all clones of a `FakeTopology` or cancelling its enclosing `Scope` aborts its server
 /// tasks and closes its `Topology`, attached `FakeElementControl` (and opened `Status`), and
 /// `ElementRunner` channels. Dropping all clones of a `FakeTopology` also closes unretained
@@ -597,20 +726,17 @@ impl fmt::Debug for FakeTopology {
 }
 
 impl FakeTopology {
-    /// Creates a new `FakeTopology` with default configuration.
-    ///
-    /// Server tasks run on a child of [`fuchsia_async::Scope::current`] captured at construction
-    /// time; dropping all clones of this `FakeTopology` or cancelling that enclosing scope aborts
-    /// its server tasks and closes its `Topology` and element channels.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside the context of an active `fuchsia_async` executor.
-    pub fn new() -> Self {
+    /// Returns a [`FakeTopologyBuilder`] for configuring a new `FakeTopology`.
+    pub fn builder() -> FakeTopologyBuilder {
+        FakeTopologyBuilder::new()
+    }
+
+    fn from_config(lease_satisfaction: LeaseSatisfaction, allow_unregistered_tokens: bool) -> Self {
         Self {
             state: Arc::new(fasync::condition::Condition::new(TopologyState {
                 scope: fasync::Scope::new(),
-                auto_satisfy_leases: true,
+                auto_satisfy_leases: matches!(lease_satisfaction, LeaseSatisfaction::Auto),
+                allow_unregistered_tokens,
                 add_element_error: None,
                 lease_error: None,
                 next_lease_id: 1,
@@ -621,18 +747,17 @@ impl FakeTopology {
         }
     }
 
-    /// Configures whether `Topology::Lease` and `initial_lease_token` automatically assert
-    /// `fpb::LEASE_SIGNAL_SATISFIED` on the client peer. Defaults to `true`.
+    /// Creates a new `FakeTopology` with default configuration.
     ///
-    /// When `true`, `Topology::Lease` asserts `LEASE_SIGNAL_SATISFIED` immediately, and
-    /// `ElementSchema.initial_lease_token` asserts it once [`FakeElement::set_level`] reaches
-    /// `initial_current_level` if an `element_runner` is attached (or during `AddElement` if not).
-    /// When `false`, `Topology::Lease` stays pending until [`DirectLeaseRecord::satisfy`] is
-    /// called (or the client drops its `LeaseToken` peer), unless
-    /// `LeaseSchema.should_return_pending_lease` is `true`.
-    pub fn with_auto_satisfy_leases(self, auto_satisfy: bool) -> Self {
-        self.state.lock().auto_satisfy_leases = auto_satisfy;
-        self
+    /// Server tasks run on a child of [`fuchsia_async::Scope::current`] captured at construction
+    /// time; dropping all clones of this `FakeTopology` or cancelling that enclosing scope aborts
+    /// its server tasks and closes its `Topology` and element channels.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn new() -> Self {
+        Self::builder().build()
     }
 
     /// Spawns a default `FakeTopology` and returns `(Self, TopologyProxy)`.
@@ -644,22 +769,46 @@ impl FakeTopology {
     ///
     /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn spawn() -> (Self, fpb::TopologyProxy) {
-        let topology = Self::new();
-        let proxy = topology.create_proxy();
-        (topology, proxy)
+        Self::builder().spawn()
     }
 
     /// Creates a new `TopologyProxy` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn create_proxy(&self) -> fpb::TopologyProxy {
         let (proxy, stream) = create_proxy_and_stream::<fpb::TopologyMarker>();
         self.serve_stream(stream);
         proxy
     }
 
+    /// Creates a new `TopologySynchronousProxy` connected to this server.
+    ///
+    /// `FakeTopology` runs its server task on its capturing `fuchsia_async` executor, so blocking
+    /// calls on the returned `TopologySynchronousProxy` must run on a separate thread (for example
+    /// via `fuchsia_async::unblock` or `std::thread::spawn`); calling from a single-threaded
+    /// executor thread deadlocks. May be called from non-executor threads.
+    pub fn create_sync_proxy(&self) -> fpb::TopologySynchronousProxy {
+        let client_end = self.create_client_end();
+        fpb::TopologySynchronousProxy::new(client_end.into_channel())
+    }
+
     /// Creates a new `ClientEnd<TopologyMarker>` connected to this server.
+    ///
+    /// May be called from non-executor threads; binding the server end is deferred onto this
+    /// topology's internal `Scope`. If that scope is already closed (or all clones of this
+    /// `FakeTopology` are dropped before binding), the returned `ClientEnd` observes
+    /// `PEER_CLOSED`.
     pub fn create_client_end(&self) -> ClientEnd<fpb::TopologyMarker> {
-        let (client_end, stream) = create_request_stream::<fpb::TopologyMarker>();
-        self.serve_stream(stream);
+        let (client_end, server_end) = create_endpoints::<fpb::TopologyMarker>();
+        let scope = self.state.lock().scope.to_handle();
+        let weak = Arc::downgrade(&self.state);
+        scope.spawn(async move {
+            if let Some(state) = weak.upgrade() {
+                Self { state }.serve_stream(server_end.into_stream());
+            }
+        });
         client_end
     }
 
@@ -758,6 +907,23 @@ impl FakeTopology {
         payload: fpb::ElementSchema,
     ) -> Result<FakeElement, fpb::AddElementError> {
         self.register_element(payload, false)
+    }
+
+    /// Synchronously registers a simple element with `name`, `valid_levels`, and
+    /// `initial_current_level`, returning its [`FakeElement`] handle.
+    pub fn add_simple_element(
+        &self,
+        name: &str,
+        valid_levels: &[fpb::PowerLevel],
+        initial_level: fpb::PowerLevel,
+    ) -> FakeElement {
+        self.add_element(fpb::ElementSchema {
+            element_name: Some(name.to_string()),
+            initial_current_level: Some(initial_level),
+            valid_levels: Some(valid_levels.to_vec()),
+            ..Default::default()
+        })
+        .expect("simple element schema cannot fail")
     }
 
     fn register_element(
@@ -890,13 +1056,26 @@ impl FakeTopology {
         // Lock order: `TopologyState` -> `ElementControlState` and `TopologyState` -> `ElementState`
         // (never acquire in reverse inside `FakeElementControl` or `FakeElement`).
         let mut seen_elements: Vec<&FakeElement> = Vec::with_capacity(recorded_deps.len());
+        let mut seen_tokens: Vec<zx::Koid> = Vec::with_capacity(recorded_deps.len());
         for dep in &recorded_deps {
-            let Some(element) = state
+            if seen_tokens.contains(&dep.requires_token_koid) {
+                return Err(fpb::LeaseError::InvalidArgument);
+            }
+            seen_tokens.push(dep.requires_token_koid);
+            let matching_element = state
                 .elements
                 .iter()
-                .rfind(|element| element.has_registered_token(dep.requires_token_koid))
-            else {
-                return Err(fpb::LeaseError::NotAuthorized);
+                .rfind(|element| element.has_registered_token(dep.requires_token_koid));
+            let Some(element) = matching_element else {
+                if !state.allow_unregistered_tokens {
+                    return Err(fpb::LeaseError::NotAuthorized);
+                }
+                if let Some(preferences) = &dep.requires_level_by_preference
+                    && preferences.is_empty()
+                {
+                    return Err(fpb::LeaseError::InvalidLevel);
+                }
+                continue;
             };
             if seen_elements.iter().any(|existing| Arc::ptr_eq(&existing.inner, &element.inner)) {
                 return Err(fpb::LeaseError::InvalidArgument);
@@ -998,17 +1177,37 @@ impl FakeTopology {
         self.state.lock().elements.clone()
     }
 
-    /// Waits until an element with the given name is registered via `Topology::AddElement`,
-    /// returning the most recently registered match.
-    pub async fn wait_for_element(&self, name: &str) -> FakeElement {
+    async fn wait_for_element_with_registration(&self, name: &str) -> (FakeElement, bool) {
+        let mut waited = false;
         self.state
             .when(|state| {
                 match state.elements.iter().rfind(|element| element.name() == name).cloned() {
-                    Some(element) => Poll::Ready(element),
-                    None => Poll::Pending,
+                    Some(element) => Poll::Ready((element, waited)),
+                    None => {
+                        waited = true;
+                        Poll::Pending
+                    }
                 }
             })
             .await
+    }
+
+    /// Waits until an element with the given name is registered via `Topology::AddElement`,
+    /// returning the most recently registered match.
+    pub async fn wait_for_element(&self, name: &str) -> FakeElement {
+        self.wait_for_element_with_registration(name).await.0
+    }
+
+    /// Waits until element `name` is registered and reaches `expected` power level.
+    ///
+    /// If `name` is already registered when first polled, this follows [`FakeElement::wait_for_level`]
+    /// semantics (matching `current_level` or any subsequent transition). If `name` is registered
+    /// after first poll, any level recorded from registration onward (including
+    /// `initial_current_level` and back-to-back transitions before re-poll) satisfies the wait.
+    pub async fn wait_for_element_level(&self, name: &str, expected: fpb::PowerLevel) {
+        let (element, waited_for_registration) =
+            self.wait_for_element_with_registration(name).await;
+        element.wait_for_level_from(expected, waited_for_registration.then_some(0)).await;
     }
 
     /// Returns all [`DirectLeaseRecord`]s created via `Topology::Lease`.
@@ -1045,7 +1244,7 @@ impl FakeTopology {
 mod tests {
     use super::*;
     use crate::runner::BasicElementRunner;
-    use fidl::endpoints::{Proxy, create_endpoints};
+    use fidl::endpoints::{Proxy, create_request_stream};
     use fuchsia_component::client::connect_to_protocol_at_dir_root;
     use fuchsia_component::server::ServiceFs;
     use std::pin::pin;
@@ -2069,7 +2268,7 @@ mod tests {
         );
     }
 
-    // Verify default auto_satisfy_leases asserts LEASE_SIGNAL_SATISFIED during AddElement for a
+    // Verify default LeaseSatisfaction::Auto asserts LEASE_SIGNAL_SATISFIED during AddElement for a
     // runnerless element with initial_lease_token.
     #[fuchsia::test]
     async fn topology_initial_lease_auto_satisfies_without_runner() {
@@ -2080,7 +2279,7 @@ mod tests {
         assert_lease_satisfied(&auto_client_lease, true);
     }
 
-    // Verify when an ElementRunner is attached, default auto_satisfy_leases defers
+    // Verify when an ElementRunner is attached, default LeaseSatisfaction::Auto defers
     // LEASE_SIGNAL_SATISFIED on initial_lease_token until set_level reaches or exceeds
     // initial_current_level in valid_levels (or on the first set_level when unset).
     #[test_case(Some(1), vec![0, 1, 2], Some(0), 1 ; "exact_initial_level")]
@@ -2113,12 +2312,12 @@ mod tests {
         assert_lease_satisfied(&client_lease, true);
     }
 
-    // Verify with_auto_satisfy_leases(false) defers LEASE_SIGNAL_SATISFIED on initial_lease_token
+    // Verify LeaseSatisfaction::Manual defers LEASE_SIGNAL_SATISFIED on initial_lease_token
     // until satisfy_initial_lease is called and returns PEER_CLOSED after client drop.
     #[fuchsia::test]
     async fn topology_initial_lease_manual_satisfy() {
-        let topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let init_client_lease = add_element_with_initial_lease(&proxy, "manual_elem").await;
 
         let manual_elem = topology.wait_for_element("manual_elem").await;
@@ -2134,8 +2333,8 @@ mod tests {
     // LEASE_SIGNAL_SATISFIED, and returns PEER_CLOSED after client drop.
     #[fuchsia::test(allow_stalls = false)]
     async fn topology_direct_lease_manual_satisfy() {
-        let topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let dep_token = add_element_with_registered_dep_token(&proxy, "manual_elem").await;
 
         let (client_lease, server_lease) = fpb::LeaseToken::create();
@@ -2185,8 +2384,8 @@ mod tests {
     // the client LeaseToken resolves the pending call cleanly without satisfy().
     #[fuchsia::test(allow_stalls = false)]
     async fn topology_direct_lease_client_drop_unblocks_parked_call() {
-        let topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let dep_token = add_element_with_registered_dep_token(&proxy, "manual_elem").await;
 
         let (early_client_lease, early_server_lease) = fpb::LeaseToken::create();
@@ -2208,12 +2407,12 @@ mod tests {
     }
 
     // Verify should_return_pending_lease: Some(true) returns immediately from Topology::Lease
-    // without asserting LEASE_SIGNAL_SATISFIED when auto_satisfy_leases is false, and
+    // without asserting LEASE_SIGNAL_SATISFIED under LeaseSatisfaction::Manual, and
     // DirectLeaseRecord::satisfy signals it afterward.
     #[fuchsia::test]
     async fn topology_direct_lease_return_pending_lease() {
-        let topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let dep_token = add_element_with_registered_dep_token(&proxy, "pending_elem").await;
 
         let (client_lease, server_lease) = fpb::LeaseToken::create();
@@ -2376,8 +2575,8 @@ mod tests {
     // post-satisfaction signals once unblocked, and returns PEER_CLOSED after client drop.
     #[fuchsia::test(allow_stalls = false)]
     async fn topology_direct_lease_unsatisfy_manual_and_parked() {
-        let manual_topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let manual_proxy = manual_topology.create_proxy();
+        let (manual_topology, manual_proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let manual_dep_token =
             add_element_with_registered_dep_token(&manual_proxy, "manual_direct_elem").await;
         let (manual_direct_client, manual_direct_server) = fpb::LeaseToken::create();
@@ -2500,8 +2699,8 @@ mod tests {
     // server LeaseToken peer open.
     #[fuchsia::test(allow_stalls = false)]
     async fn topology_parked_lease_teardown_with_retained_record() {
-        let topology = FakeTopology::new().with_auto_satisfy_leases(false);
-        let proxy = topology.create_proxy();
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
         let dep_token = add_element_with_registered_dep_token(&proxy, "teardown_elem").await;
 
         let (client_lease, server_lease) = fpb::LeaseToken::create();
@@ -2532,7 +2731,9 @@ mod tests {
     async fn topology_parked_lease_teardown_on_scope_cancel() {
         let parent_scope = fasync::Scope::new();
         let scoped_topology = parent_scope
-            .compute(async { FakeTopology::new().with_auto_satisfy_leases(false) })
+            .compute(async {
+                FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).build()
+            })
             .await;
         let scoped_proxy = scoped_topology.create_proxy();
         let scoped_dep_token =
@@ -3001,5 +3202,525 @@ mod tests {
         assert_eq!(first.key(), LEASE_KEY);
         assert_eq!(second.key(), REPLY_KEY);
         assert_lease_satisfied(&client_lease, true);
+    }
+
+    // Verify FakeTopologyBuilder::permissive accepts unregistered external DependencyTokens,
+    // records their metadata, and tracks leases on mixed registered/unregistered leases.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_builder_permissive_accepts_unregistered_tokens() {
+        let (topology, proxy) = FakeTopology::builder().permissive().spawn();
+
+        let external_token = fpb::DependencyToken::create();
+        let external_koid = external_token.koid().unwrap();
+        let (client_lease, server_lease) = fpb::LeaseToken::create();
+        proxy
+            .lease(fpb::LeaseSchema {
+                lease_token: Some(server_lease),
+                lease_name: Some("external".to_string()),
+                dependencies: Some(vec![fpb::LeaseDependency {
+                    requires_token: Some(
+                        external_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                    ),
+                    requires_level: Some(1),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let record = topology.next_lease().await;
+        assert!(record.is_active());
+        assert_eq!(record.lease_name(), "external");
+        assert_eq!(
+            record.dependencies(),
+            &[RecordedLeaseDependency {
+                requires_token_koid: external_koid,
+                requires_level: Some(1),
+                requires_level_by_preference: None,
+            }]
+        );
+        assert_lease_satisfied(&client_lease, true);
+        assert_eq!(topology.active_leases().len(), 1);
+        assert_eq!(topology.leases().len(), 1);
+
+        // Distinct unregistered tokens in one lease are accepted (dedup is by KOID only).
+        let (external_token_a, external_token_b) =
+            (fpb::DependencyToken::create(), fpb::DependencyToken::create());
+        let (koid_a, koid_b) = (external_token_a.koid().unwrap(), external_token_b.koid().unwrap());
+        let (_two_client, two_server) = fpb::LeaseToken::create();
+        proxy
+            .lease(fpb::LeaseSchema {
+                lease_token: Some(two_server),
+                lease_name: Some("two_external".to_string()),
+                dependencies: Some(vec![
+                    fpb::LeaseDependency {
+                        requires_token: Some(external_token_a),
+                        requires_level: Some(1),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(external_token_b),
+                        requires_level: Some(1),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let two_record = topology.next_lease().await;
+        assert_eq!(
+            two_record
+                .dependencies()
+                .iter()
+                .map(|dependency| dependency.requires_token_koid)
+                .collect::<Vec<_>>(),
+            vec![koid_a, koid_b]
+        );
+        assert!(two_record.is_active());
+        assert_eq!(topology.active_leases().len(), 2);
+
+        // Registered elements inside a permissive topology still validate levels and record leases,
+        // even when paired after an unregistered dependency in the same lease.
+        let registered_element = topology.add_simple_element("reg_elem", &[0, 2], 0);
+        let registered_token = registered_element.create_dependency_token();
+        let registered_koid = registered_token.koid().unwrap();
+        let mixed_external_token = fpb::DependencyToken::create();
+        let mixed_external_koid = mixed_external_token.koid().unwrap();
+        let (mixed_client, mixed_server) = fpb::LeaseToken::create();
+        proxy
+            .lease(fpb::LeaseSchema {
+                lease_token: Some(mixed_server),
+                lease_name: Some("mixed_permissive".to_string()),
+                dependencies: Some(vec![
+                    fpb::LeaseDependency {
+                        requires_token: Some(mixed_external_token),
+                        requires_level_by_preference: Some(vec![3, 1]),
+                        ..Default::default()
+                    },
+                    fpb::LeaseDependency {
+                        requires_token: Some(registered_token),
+                        requires_level: Some(2),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mixed_record = topology.next_lease().await;
+        assert_eq!(mixed_record.lease_name(), "mixed_permissive");
+        assert_eq!(
+            mixed_record.dependencies(),
+            &[
+                RecordedLeaseDependency {
+                    requires_token_koid: mixed_external_koid,
+                    requires_level: None,
+                    requires_level_by_preference: Some(vec![3, 1]),
+                },
+                RecordedLeaseDependency {
+                    requires_token_koid: registered_koid,
+                    requires_level: Some(2),
+                    requires_level_by_preference: None,
+                },
+            ]
+        );
+        assert!(mixed_record.is_active());
+        assert_eq!(topology.active_leases().len(), 3);
+        drop(mixed_client);
+        mixed_record.wait_until_dropped().await;
+        assert!(!mixed_record.is_active());
+        assert_eq!(topology.active_leases().len(), 2);
+    }
+
+    // Verify permissive mode still rejects duplicate tokens, empty preference lists, missing levels,
+    // missing tokens, and invalid levels on registered elements without recording lease state.
+    #[derive(Clone, Copy)]
+    enum PermissiveRejectCase {
+        DuplicateExternalToken,
+        EmptyPreferenceList,
+        MissingLevels,
+        MissingToken,
+        InvalidRegisteredLevel,
+        MixedInvalidRegisteredLevel,
+    }
+
+    #[test_case(PermissiveRejectCase::DuplicateExternalToken => fpb::LeaseError::InvalidArgument; "duplicate_external_token")]
+    #[test_case(PermissiveRejectCase::EmptyPreferenceList => fpb::LeaseError::InvalidLevel; "empty_preference_list")]
+    #[test_case(PermissiveRejectCase::MissingLevels => fpb::LeaseError::InvalidLevel; "missing_levels")]
+    #[test_case(PermissiveRejectCase::MissingToken => fpb::LeaseError::NotAuthorized; "missing_token")]
+    #[test_case(PermissiveRejectCase::InvalidRegisteredLevel => fpb::LeaseError::InvalidLevel; "invalid_registered_level")]
+    #[test_case(PermissiveRejectCase::MixedInvalidRegisteredLevel => fpb::LeaseError::InvalidLevel; "mixed_invalid_registered_level")]
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_builder_permissive_rejects_invalid_leases(
+        case: PermissiveRejectCase,
+    ) -> fpb::LeaseError {
+        let (topology, proxy) = FakeTopology::builder().permissive().spawn();
+        let registered_element = topology.add_simple_element("reg_elem", &[0, 2], 0);
+        let registered_token = registered_element.create_dependency_token();
+        let external_token = fpb::DependencyToken::create();
+
+        let dependencies = match case {
+            PermissiveRejectCase::DuplicateExternalToken => vec![
+                fpb::LeaseDependency {
+                    requires_token: Some(
+                        external_token.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+                    ),
+                    requires_level: Some(1),
+                    ..Default::default()
+                },
+                fpb::LeaseDependency {
+                    requires_token: Some(external_token),
+                    requires_level: Some(2),
+                    ..Default::default()
+                },
+            ],
+            PermissiveRejectCase::EmptyPreferenceList => vec![fpb::LeaseDependency {
+                requires_token: Some(external_token),
+                requires_level: Some(1),
+                requires_level_by_preference: Some(vec![]),
+                ..Default::default()
+            }],
+            PermissiveRejectCase::MissingLevels => {
+                vec![fpb::LeaseDependency {
+                    requires_token: Some(external_token),
+                    ..Default::default()
+                }]
+            }
+            PermissiveRejectCase::MissingToken => {
+                vec![fpb::LeaseDependency { requires_level: Some(1), ..Default::default() }]
+            }
+            PermissiveRejectCase::InvalidRegisteredLevel => vec![fpb::LeaseDependency {
+                requires_token: Some(registered_token),
+                requires_level: Some(99),
+                ..Default::default()
+            }],
+            PermissiveRejectCase::MixedInvalidRegisteredLevel => vec![
+                fpb::LeaseDependency {
+                    requires_token: Some(external_token),
+                    requires_level: Some(1),
+                    ..Default::default()
+                },
+                fpb::LeaseDependency {
+                    requires_token: Some(registered_token),
+                    requires_level: Some(99),
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (_client, server) = fpb::LeaseToken::create();
+        let err = proxy
+            .lease(fpb::LeaseSchema {
+                lease_token: Some(server),
+                lease_name: Some("rejected".to_string()),
+                dependencies: Some(dependencies),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(topology.leases().is_empty());
+        assert!(topology.active_leases().is_empty());
+        err
+    }
+
+    // Verify FakeTopology::create_client_end closes its channel immediately when FakeTopology
+    // drops before the deferred binding task polls or when its enclosing Scope is already cancelled.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_create_client_end_teardown_closes_channel() {
+        let topology = FakeTopology::new();
+        let dropped_before_poll = topology.create_client_end().into_proxy();
+        drop(topology);
+        assert!(
+            dropped_before_poll
+                .add_element(fpb::ElementSchema::default())
+                .await
+                .unwrap_err()
+                .is_closed()
+        );
+
+        let scope = fasync::Scope::new();
+        let scoped_topology = scope.compute(async { FakeTopology::new() }).await;
+        scope.cancel().await;
+        let cancelled_client_end = scoped_topology.create_client_end();
+        assert_eq!(cancelled_client_end.channel().is_closed(), Ok(true));
+        let cancelled_proxy = cancelled_client_end.into_proxy();
+        assert!(
+            cancelled_proxy
+                .add_element(fpb::ElementSchema::default())
+                .await
+                .unwrap_err()
+                .is_closed()
+        );
+    }
+
+    // Verify FakeTopologyBuilder::spawn_sync and FakeTopology::create_sync_proxy serve synchronous
+    // TopologySynchronousProxy callers, including create_sync_proxy invoked off the executor thread.
+    #[fuchsia::test]
+    async fn topology_sync_proxy_serves_requests() {
+        let (topology, sync_proxy) = FakeTopology::builder().permissive().spawn_sync();
+        let dep_token = fpb::DependencyToken::create();
+        let (client_lease, server_lease) = fpb::LeaseToken::create();
+
+        fasync::unblock(move || {
+            sync_proxy
+                .lease(
+                    fpb::LeaseSchema {
+                        lease_token: Some(server_lease),
+                        lease_name: Some("sync_lease".to_string()),
+                        dependencies: Some(vec![fpb::LeaseDependency {
+                            requires_token: Some(dep_token),
+                            requires_level: Some(1),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+
+        let record = topology.next_lease().await;
+        assert_eq!(record.lease_name(), "sync_lease");
+        assert_lease_satisfied(&client_lease, true);
+
+        let topology_for_thread = topology.clone();
+        let (thread_client, thread_server) = fpb::LeaseToken::create();
+        let external_token = fpb::DependencyToken::create();
+        fasync::unblock(move || {
+            let sync_from_worker = topology_for_thread.create_sync_proxy();
+            sync_from_worker
+                .lease(
+                    fpb::LeaseSchema {
+                        lease_token: Some(thread_server),
+                        lease_name: Some("thread_sync_lease".to_string()),
+                        dependencies: Some(vec![fpb::LeaseDependency {
+                            requires_token: Some(external_token),
+                            requires_level: Some(1),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    },
+                    zx::MonotonicInstant::INFINITE,
+                )
+                .unwrap()
+                .unwrap();
+        })
+        .await;
+        let thread_record = topology.next_lease().await;
+        assert_eq!(thread_record.lease_name(), "thread_sync_lease");
+        assert_lease_satisfied(&thread_client, true);
+    }
+
+    // Verify synchronous proxies fail promptly with channel closure when FakeTopology drops before
+    // binding or when its enclosing Scope is already cancelled.
+    #[fuchsia::test]
+    async fn topology_sync_proxy_closed_teardown_returns_err() {
+        let (topology, sync_proxy) = FakeTopology::builder().spawn_sync();
+        drop(topology);
+        fasync::unblock(move || {
+            let err = sync_proxy
+                .add_element(fpb::ElementSchema::default(), zx::MonotonicInstant::INFINITE)
+                .unwrap_err();
+            assert!(err.is_closed(), "expected closed channel error, got {err:?}");
+        })
+        .await;
+
+        let scope = fasync::Scope::new();
+        let scoped_topology = scope.compute(async { FakeTopology::new() }).await;
+        scope.cancel().await;
+        fasync::unblock(move || {
+            let sync_proxy = scoped_topology.create_sync_proxy();
+            let err = sync_proxy
+                .add_element(fpb::ElementSchema::default(), zx::MonotonicInstant::INFINITE)
+                .unwrap_err();
+            assert!(err.is_closed(), "expected closed channel error, got {err:?}");
+        })
+        .await;
+    }
+
+    // Verify add_simple_element registers valid_levels/initial_current_level synchronously.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_add_simple_element_sets_initial_state() {
+        let topology = FakeTopology::new();
+        let plain = topology.add_simple_element("plain", &[0, 1, 2], 1);
+        assert_eq!(plain.name(), "plain");
+        assert_eq!(plain.valid_levels(), &[0, 1, 2]);
+        assert_eq!(plain.initial_level(), Some(1));
+        assert_eq!(topology.wait_for_element("plain").await.current_level(), Some(1));
+    }
+
+    // Verify spawn_drive_levels_and_close drives levels, closes the runner on completion, and
+    // pairs with wait_for_element_level.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_spawn_drive_levels_and_close_completes_and_closes_runner() {
+        let (topology, _proxy) = FakeTopology::spawn();
+        let (runner, runner_client) = BasicElementRunner::spawn();
+        let element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("simple_with_runner".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 1, 2]),
+                element_runner: Some(runner_client),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let driver = element.spawn_drive_levels_and_close([1, 2]);
+        topology.wait_for_element_level("simple_with_runner", 2).await;
+        driver.await.unwrap();
+        assert_eq!(runner.level_history(), vec![1, 2]);
+
+        let (manual_client, mut manual_stream) =
+            create_request_stream::<fpb::ElementRunnerMarker>();
+        let manual_element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("manual_runner_close".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 3]),
+                element_runner: Some(manual_client),
+                ..Default::default()
+            })
+            .unwrap();
+        let manual_driver = manual_element.spawn_drive_levels_and_close([3]);
+        match manual_stream.next().await.unwrap().unwrap() {
+            fpb::ElementRunnerRequest::SetLevel { level, responder } => {
+                assert_eq!(level, 3);
+                responder.send().unwrap();
+            }
+            other => panic!("unexpected ElementRunner request: {other:?}"),
+        }
+        manual_driver.await.unwrap();
+        assert!(manual_stream.next().await.is_none());
+    }
+
+    // Verify spawn_drive_levels_and_close with no levels closes the runner without any SetLevel.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_spawn_drive_levels_and_close_empty_levels_only_closes_runner() {
+        let topology = FakeTopology::new();
+        let (client, mut stream) = create_request_stream::<fpb::ElementRunnerMarker>();
+        let element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("empty_drive".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 1]),
+                element_runner: Some(client),
+                ..Default::default()
+            })
+            .unwrap();
+        element.spawn_drive_levels_and_close([]).await.unwrap();
+        assert!(stream.next().await.is_none());
+        assert_eq!(element.level_history(), vec![0]);
+    }
+
+    // Verify dropping the Task returned by spawn_drive_levels_and_close cancels remaining
+    // transitions and skips close_runner().
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_spawn_drive_levels_and_close_drop_cancels_and_leaves_runner_open() {
+        let topology = FakeTopology::new();
+        let (client, mut stream) = create_request_stream::<fpb::ElementRunnerMarker>();
+        let element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("cancel_driver".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 1, 2]),
+                element_runner: Some(client),
+                ..Default::default()
+            })
+            .unwrap();
+        let driver = element.spawn_drive_levels_and_close([1, 2]);
+        let responder = match stream.next().await.unwrap().unwrap() {
+            fpb::ElementRunnerRequest::SetLevel { level, responder } => {
+                assert_eq!(level, 1);
+                responder
+            }
+            other => panic!("unexpected ElementRunner request: {other:?}"),
+        };
+        drop(driver);
+        responder.send().unwrap();
+        let mut next_req = stream.next();
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut next_req).await.is_pending());
+        assert_eq!(element.level_history(), vec![0]);
+    }
+
+    // Verify spawn_drive_levels_and_close still calls close_runner() if drive_levels errors.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_spawn_drive_levels_and_close_closes_runner_on_error() {
+        let topology = FakeTopology::new();
+        let (error_client, error_stream) = create_request_stream::<fpb::ElementRunnerMarker>();
+        let error_element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("err_runner_close".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 1]),
+                element_runner: Some(error_client),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(error_stream);
+        let error_driver = error_element.spawn_drive_levels_and_close([1]);
+        assert!(error_driver.await.unwrap_err().is_closed());
+        // set_level only succeeds without a runner, proving close_runner() ran on the error path.
+        error_element.set_level(1).await.unwrap();
+        assert_eq!(error_element.level_history(), vec![0, 1]);
+    }
+
+    // Verify wait_for_element_level excludes already-overwritten historical levels when the
+    // element is already registered on first poll.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_wait_for_element_level_ignores_stale_history_when_already_registered() {
+        let topology = FakeTopology::new();
+        let element = topology.add_simple_element("already_registered", &[0, 1, 2], 0);
+        element.drive_levels([2, 1]).await.unwrap();
+
+        topology.wait_for_element_level("already_registered", 1).await;
+
+        let mut wait_stale = pin!(topology.wait_for_element_level("already_registered", 2));
+        assert!(futures::poll!(&mut wait_stale).is_pending());
+        element.set_level(2).await.unwrap();
+        wait_stale.await;
+    }
+
+    // Verify wait_for_element_level still resolves when an unregistered element is registered and
+    // transitions through the expected level (including initial_current_level) before re-poll,
+    // and stays pending across registration until the expected level arrives.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_wait_for_element_level_observes_transitions_before_repoll() {
+        let (topology, _proxy) = FakeTopology::spawn();
+        let mut wait_transition = pin!(topology.wait_for_element_level("late_trans", 1));
+        assert!(futures::poll!(&mut wait_transition).is_pending());
+
+        let (runner, runner_client) = BasicElementRunner::spawn();
+        let element = topology
+            .add_element(fpb::ElementSchema {
+                element_name: Some("late_trans".to_string()),
+                initial_current_level: Some(0),
+                valid_levels: Some(vec![0, 1, 2]),
+                element_runner: Some(runner_client),
+                ..Default::default()
+            })
+            .unwrap();
+        element.drive_levels([1, 2]).await.unwrap();
+        wait_transition.await;
+        assert_eq!(runner.level_history(), vec![1, 2]);
+
+        let mut wait_initial = pin!(topology.wait_for_element_level("late_init", 1));
+        assert!(futures::poll!(&mut wait_initial).is_pending());
+        let initial_element = topology.add_simple_element("late_init", &[0, 1], 1);
+        initial_element.set_level(0).await.unwrap();
+        wait_initial.await;
+
+        let mut wait_pending = pin!(topology.wait_for_element_level("late_pending", 2));
+        assert!(futures::poll!(&mut wait_pending).is_pending());
+        let pending_element = topology.add_simple_element("late_pending", &[0, 1, 2], 0);
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_pending).await.is_pending());
+        pending_element.set_level(2).await.unwrap();
+        wait_pending.await;
     }
 }

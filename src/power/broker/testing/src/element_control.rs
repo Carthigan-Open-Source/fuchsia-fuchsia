@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use crate::status::FakeStatus;
-use fidl::endpoints::create_proxy_and_stream;
+use fidl::endpoints::{ClientEnd, create_proxy_and_stream, create_request_stream};
 use fidl_fuchsia_power_broker as fpb;
 use fuchsia_async as fasync;
 use futures::StreamExt;
@@ -321,10 +321,25 @@ impl FakeElementControl {
     }
 
     /// Creates a new `ElementControlProxy` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
     pub fn create_proxy(&self) -> fpb::ElementControlProxy {
         let (proxy, stream) = create_proxy_and_stream::<fpb::ElementControlMarker>();
         self.serve_stream(stream);
         proxy
+    }
+
+    /// Creates a new `ClientEnd<ElementControlMarker>` connected to this server.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called outside the context of an active `fuchsia_async` executor.
+    pub fn create_client_end(&self) -> ClientEnd<fpb::ElementControlMarker> {
+        let (client_end, stream) = create_request_stream::<fpb::ElementControlMarker>();
+        self.serve_stream(stream);
+        client_end
     }
 
     /// Serves an `ElementControlRequestStream` on this fake's internal `Scope`.
@@ -535,6 +550,17 @@ mod tests {
                 .unwrap(),
             Err(fpb::UnregisterDependencyTokenError::NotFound)
         );
+    }
+
+    // Verify FakeElementControl::create_client_end connects to the same FakeElementControl instance.
+    #[fuchsia::test]
+    async fn element_control_create_client_end() {
+        let ctrl = FakeElementControl::new();
+        let proxy = ctrl.create_client_end().into_proxy();
+        let token = fpb::DependencyToken::create();
+        let koid = token.koid().unwrap();
+        proxy.register_dependency_token(token).await.unwrap().unwrap();
+        assert_eq!(ctrl.registered_token_koids(), vec![koid]);
     }
 
     // Verify FakeElementControl dependency tracking, first-level matching, removal recording, and
