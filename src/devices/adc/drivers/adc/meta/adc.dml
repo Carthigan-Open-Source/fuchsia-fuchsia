@@ -32,6 +32,7 @@
             },
             required: [ "channels" ],
         },
+        { devfs_class: "adc" },
     ],
     use: [
         { service: "fuchsia.hardware.adcimpl.Service" },
