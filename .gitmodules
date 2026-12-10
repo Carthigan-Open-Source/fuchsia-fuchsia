@@ -728,3 +728,8 @@
 	url = https://fuchsia.googlesource.com/third_party/glfw
 	name = third_party/glfw
 	ignore = all
+[submodule "third_party/bluetooth/src"]
+	path = third_party/bluetooth/src
+	url = https://bluetooth.googlesource.com/bluetooth
+	name = bluetooth
+	ignore = all
