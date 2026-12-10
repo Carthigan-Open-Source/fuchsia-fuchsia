@@ -1471,13 +1471,13 @@ impl NetstackSeed {
                 .expect("failed to connect to WakeAlarms")
         });
         let mut wake_timer_handler_ctx = netstack.ctx.clone();
-        let _: fasync::JoinHandle<()> = netstack.ctx.bindings_ctx().wake_timers.spawn_wake(
-            level1_workers.as_handle(),
-            wake_alarms,
-            move |dispatch, timer| {
+        let (_wake_timer_handle, wake_timer_suspend_handle): (fasync::JoinHandle<()>, _) = netstack
+            .ctx
+            .bindings_ctx()
+            .wake_timers
+            .spawn_wake(level1_workers.as_handle(), wake_alarms, move |dispatch, timer| {
                 wake_timer_handler_ctx.api().handle_timer(dispatch, timer);
-            },
-        );
+            });
 
         let (dispatchers_v4, dispatchers_v6) = routes_change_runner.update_dispatchers();
 
@@ -1505,10 +1505,11 @@ impl NetstackSeed {
         let suspend_blocker_stream = suspend_blocker_source.into_stream(suspend_enabled);
         // We don't need to join the power worker task, it should be resilient
         // to being dropped alongside the other level2 workers.
-        let _: fasync::JoinHandle<()> = level2_workers.spawn(
-            power_worker
-                .run(suspend_blocker_stream, netstack.ctx.bindings_ctx().wake_groups.clone()),
-        );
+        let _: fasync::JoinHandle<()> = level2_workers.spawn(power_worker.run(
+            suspend_blocker_stream,
+            netstack.ctx.bindings_ctx().wake_groups.clone(),
+            wake_timer_suspend_handle,
+        ));
 
         netstack.add_default_rule::<Ipv4>().await;
         netstack.add_default_rule::<Ipv6>().await;
