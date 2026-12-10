@@ -493,6 +493,33 @@ impl InflightVmsplicedPayloads {
         result
     }
 
+    fn snapshot_segment(segment: &mut VmsplicePayloadSegment) -> Result<(), Errno> {
+        // Snapshot the middle region. Non-snapshotted segments (such as file-backed mappings,
+        // which keep referencing the shared VMO so subsequent writes remain visible) were already
+        // skipped by the caller.
+        //
+        // NB: we can't use `zx_vmo_transfer_data` because
+        // there may be multiple vmsplice payloads mapped
+        // to the same VMO region.
+        let page_offset = segment.memory_offset % *PAGE_SIZE;
+        let snapshot_offset = segment.memory_offset - page_offset;
+        let snapshot_size =
+            page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
+        let memory = segment
+            .memory
+            .create_child(
+                zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
+                snapshot_offset,
+                snapshot_size,
+            )
+            .map_err(|_| errno!(EFAULT))?;
+
+        segment.memory = Arc::new(memory);
+        segment.memory_offset = page_offset;
+        segment.should_snapshot_on_unmap = false;
+        Ok(())
+    }
+
     pub fn handle_unmapping(
         &self,
         unmapped_memory: &Arc<MemoryObject>,
@@ -507,33 +534,35 @@ impl InflightVmsplicedPayloads {
             &mut deferred_drops,
             unmapped_memory,
             unmapped_range,
-            |segment| {
-                // Snapshot the middle, actually unmapped, region. Non-snapshotted segments (such
-                // as file-backed mappings, which keep referencing the shared VMO so subsequent
-                // writes remain visible) were already skipped above.
-                //
-                // NB: we can't use `zx_vmo_transfer_data` because
-                // there may be multiple vmsplice payloads mapped
-                // to the same VMO region.
-                let page_offset = segment.memory_offset % *PAGE_SIZE;
-                let snapshot_offset = segment.memory_offset - page_offset;
-                let snapshot_size =
-                    page_offset.checked_add(segment.length as u64).ok_or_else(|| errno!(EFAULT))?;
-                let memory = segment
-                    .memory
-                    .create_child(
-                        zx::VmoChildOptions::SNAPSHOT_MODIFIED | zx::VmoChildOptions::NO_WRITE,
-                        snapshot_offset,
-                        snapshot_size,
-                    )
-                    .map_err(|_| errno!(EFAULT))?;
-
-                segment.memory = Arc::new(memory);
-                segment.memory_offset = page_offset;
-                segment.should_snapshot_on_unmap = false;
-                Ok(())
-            },
+            Self::snapshot_segment,
         )
+    }
+
+    /// Snapshots any in-flight `vmsplice` segments overlapping `range` in `memory` and then
+    /// invokes `zero_fn` while holding `InflightVmsplicedPayloadsLock`.
+    ///
+    /// Holding the lock across snapshotting and zeroing prevents a concurrent `vmsplice(2)` under
+    /// the shared `MemoryManager` read lock from registering a payload between the snapshot and
+    /// zeroing, and prevents pipe readers from observing zeroed pages mid-operation.
+    pub(super) fn handle_zeroing(
+        &self,
+        memory: &Arc<MemoryObject>,
+        range: &Range<UserAddress>,
+        zero_fn: impl FnOnce() -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        // Declared before `payloads` so any upgraded `Arc<VmsplicePayload>` drops only after
+        // `InflightVmsplicedPayloadsLock` is released, preventing self-deadlock in `Drop`.
+        let mut deferred_drops = Vec::new();
+        let mut payloads = self.payloads.lock();
+        Self::update_segments_in_range(
+            &mut payloads,
+            &mut deferred_drops,
+            memory,
+            range,
+            Self::snapshot_segment,
+        )
+        .map_err(|_| errno!(ENOMEM))?;
+        zero_fn()
     }
 
     /// Moves `source_range` to `dest_addr` in `private_anonymous` and retargets any in-flight
@@ -966,6 +995,44 @@ mod tests {
                 handle.join().unwrap();
                 assert!(mm.inflight_vmspliced_payloads.payloads.lock().is_empty());
             }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn handle_zeroing_skips_zero_fn_on_snapshot_failure() {
+        spawn_kernel_and_run(async |current_task| {
+            let page_size = *PAGE_SIZE;
+            let mm = current_task.mm().unwrap();
+            // Create a VMO without `ZX_RIGHT_DUPLICATE` so `create_child` fails during snapshot.
+            let vmo = zx::Vmo::create(page_size)
+                .unwrap()
+                .replace_handle(zx::Rights::READ | zx::Rights::WRITE)
+                .unwrap();
+            let memory = Arc::new(MemoryObject::from(vmo));
+            memory.write(b"keep-me!", 0).unwrap();
+
+            let _payload = VmsplicePayload::new(
+                &mm.inflight_vmspliced_payloads,
+                VmsplicePayloadSegment {
+                    addr_offset: UserAddress::NULL,
+                    length: 8,
+                    memory: Arc::clone(&memory),
+                    memory_offset: 0,
+                    should_snapshot_on_unmap: true,
+                },
+            );
+
+            let mut zero_called = false;
+            let err = mm
+                .inflight_vmspliced_payloads
+                .handle_zeroing(&memory, &(UserAddress::NULL..UserAddress::from(page_size)), || {
+                    zero_called = true;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err, errno!(ENOMEM));
+            assert!(!zero_called);
         })
         .await;
     }

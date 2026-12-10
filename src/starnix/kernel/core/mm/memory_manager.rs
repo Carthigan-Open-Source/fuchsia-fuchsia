@@ -2682,11 +2682,12 @@ impl MemoryManagerState {
     fn madvise_read_only(
         &self,
         current_task: &CurrentTask,
-        context: &MappingContext,
+        mm: &MemoryManager,
         addr: UserAddress,
         length: usize,
         advice: MadviseReadOnlyAdvice,
     ) -> Result<(), Errno> {
+        let context = &mm.mapping_context;
         if !addr.is_aligned(*PAGE_SIZE) {
             return error!(EINVAL);
         }
@@ -2837,13 +2838,20 @@ impl MemoryManagerState {
                 MappingBacking::Memory(backing) => backing.memory(),
                 MappingBacking::PrivateAnonymous => &context.private_anonymous.backing,
             };
-            memory.op_range(op, start_offset, end_offset - start_offset).map_err(|s| match s {
-                zx::Status::OUT_OF_RANGE => errno!(EINVAL),
-                zx::Status::NO_MEMORY => errno!(ENOMEM),
-                zx::Status::INVALID_ARGS => errno!(EINVAL),
-                zx::Status::ACCESS_DENIED => errno!(EACCES),
-                _ => impossible_error(s),
-            })?;
+            let do_op = || {
+                memory.op_range(op, start_offset, end_offset - start_offset).map_err(|s| match s {
+                    zx::Status::OUT_OF_RANGE => errno!(EINVAL),
+                    zx::Status::NO_MEMORY => errno!(ENOMEM),
+                    zx::Status::INVALID_ARGS => errno!(EINVAL),
+                    zx::Status::ACCESS_DENIED => errno!(EACCES),
+                    _ => impossible_error(s),
+                })
+            };
+            if op == zx::VmoOp::ZERO {
+                mm.inflight_vmspliced_payloads.handle_zeroing(memory, &range_to_zero, do_op)?;
+            } else {
+                do_op()?;
+            }
         }
         Ok(())
     }
@@ -6526,7 +6534,7 @@ impl MemoryManager {
             }
             MadviseAdvice::ReadOnly(advice) => {
                 let state = self.state.read();
-                state.madvise_read_only(current_task, &self.mapping_context, addr, length, advice)
+                state.madvise_read_only(current_task, self, addr, length, advice)
             }
         }
     }
