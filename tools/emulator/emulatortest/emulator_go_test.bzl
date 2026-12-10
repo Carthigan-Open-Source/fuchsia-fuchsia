@@ -130,8 +130,7 @@ def emulator_go_test(
     Attaches `"fuchsia:needs_assembly"` so `regenerator.py` routes the test
     through `//build/bazel/assembly_host_tests`, which supplies IDK, board BIBs, and
     assembly inputs alongside `--config=host`. That action only exists in
-    builds with a board that aren't bringup builds, and including the test in
-    other builds is an error.
+    builds with a board, and including the test in other builds is an error.
 
     Args:
       name: Name of the host_test target.

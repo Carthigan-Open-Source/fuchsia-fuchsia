@@ -647,8 +647,8 @@ def generate_tests_json(
             tests_list = "\n".join(f"  - {t}" for t in assembly_host_tests)
             raise RuntimeError(
                 "These Bazel tests need Fuchsia assembly inputs, which are only "
-                "available in builds with a board that aren't bringup builds "
-                "(where //build/bazel/assembly_host_tests is defined):\n"
+                "available in builds with a board (where "
+                "//build/bazel/assembly_host_tests is defined):\n"
                 f"{tests_list}"
             )
     host_tests_by_label, host_inputs = _generate_host_tests_json(
