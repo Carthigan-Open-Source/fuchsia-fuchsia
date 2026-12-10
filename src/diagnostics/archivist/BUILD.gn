@@ -286,8 +286,11 @@ fuchsia_component("archivist-for-embedding-component") {
   cm_label = ":archivist-for-embedding-manifest"
   visibility = [
     ":*",
-    "//src/diagnostics/archivist/tests/stress-test:*",
-    "//src/lib/diagnostics/reader/rust/tests:*",
+    "//src/diagnostics/*",
+    "//src/lib/diagnostics/*",
+    "//src/sys/component_manager/tests/*",
+    "//src/sys/test_manager:*",
+    "//src/sys/time/httpsdate_time_source/tests:*",
   ]
   deps = [ ":bin" ]
 }
