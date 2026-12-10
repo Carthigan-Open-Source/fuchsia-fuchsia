@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <array>
@@ -863,6 +864,12 @@ struct ScopedUinputDevice {
   static std::optional<ScopedUinputDevice> Create(const char *name, uint16_t product = 2,
                                                   std::optional<int> evbit = std::nullopt);
 };
+
+// Polls `CLOCK_REALTIME_COARSE` until it strictly advances past `prev` (so subsequent metadata
+// updates produce a strictly greater `st_ctim`), or fails if `timeout` elapses first. A zero or
+// negative `timeout` performs a single check without sleeping.
+testing::AssertionResult WaitForCtimeTick(
+    const struct timespec &prev, std::chrono::milliseconds timeout = std::chrono::seconds(1));
 
 }  // namespace test_helper
 

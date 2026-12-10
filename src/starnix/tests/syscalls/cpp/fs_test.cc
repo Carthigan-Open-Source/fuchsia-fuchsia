@@ -1802,28 +1802,11 @@ TEST_P(FsMountTest, NoOpChownAndChmodUpdateCtime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
-  auto wait_for_ctime_tick = [](const struct timespec &prev) {
-    struct timespec now{};
-    for (int i = 0; i < 1000; ++i) {
-      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
-      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
-        return;
-      }
-      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
-      struct timespec rem{};
-      while (nanosleep(&req, &rem) == -1) {
-        ASSERT_EQ(errno, EINTR);
-        req = rem;
-      }
-    }
-    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
-  };
-
   struct stat prev{};
   ASSERT_THAT(fstat(fd.get(), &prev), SyscallSucceeds());
 
   auto expect_ctime_advances = [&](auto op) {
-    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(op(), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
@@ -1855,23 +1838,6 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
   fbl::unique_fd fd(open(path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644));
   ASSERT_TRUE(fd.is_valid()) << "open: " << std::strerror(errno);
 
-  auto wait_for_ctime_tick = [](const struct timespec &prev) {
-    struct timespec now{};
-    for (int i = 0; i < 1000; ++i) {
-      ASSERT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &now), SyscallSucceeds());
-      if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
-        return;
-      }
-      struct timespec req = {.tv_sec = 0, .tv_nsec = 1'000'000};
-      struct timespec rem{};
-      while (nanosleep(&req, &rem) == -1) {
-        ASSERT_EQ(errno, EINTR);
-        req = rem;
-      }
-    }
-    FAIL() << "CLOCK_REALTIME_COARSE did not advance past previous ctime";
-  };
-
   const struct timespec explicit_both[2] = {
       {.tv_sec = 2000, .tv_nsec = 0},
       {.tv_sec = 3000, .tv_nsec = 0},
@@ -1887,7 +1853,7 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
       {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, {.tv_sec = 3000, .tv_nsec = 0}},
   };
   for (const auto &times : repeated_cases) {
-    ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+    ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
     ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), times, 0), SyscallSucceeds());
     struct stat after{};
     ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());
@@ -1901,7 +1867,7 @@ TEST_P(FsMountTest, UtimensatRepeatedTimestampsUpdateCtime) {
       {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
       {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
   };
-  ASSERT_NO_FATAL_FAILURE(wait_for_ctime_tick(prev.st_ctim));
+  ASSERT_TRUE(test_helper::WaitForCtimeTick(prev.st_ctim));
   ASSERT_THAT(utimensat(AT_FDCWD, path.c_str(), omit_both, 0), SyscallSucceeds());
   struct stat after{};
   ASSERT_THAT(fstat(fd.get(), &after), SyscallSucceeds());

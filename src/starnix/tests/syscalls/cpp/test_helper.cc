@@ -36,6 +36,7 @@
 #include <limits>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 #include <gtest/gtest.h>
 #include <linux/capability.h>
@@ -1376,6 +1377,40 @@ std::optional<ScopedUinputDevice> ScopedUinputDevice::Create(const char *name, u
   }
 
   return device;
+}
+
+testing::AssertionResult WaitForCtimeTick(const struct timespec &prev,
+                                          std::chrono::milliseconds timeout) {
+  const auto clamped_timeout = std::chrono::milliseconds(
+      std::clamp<int64_t>(timeout.count(), 0, std::numeric_limits<int>::max()));
+  const auto deadline = std::chrono::steady_clock::now() + clamped_timeout;
+  struct timespec now = {};
+  while (true) {
+    if (clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0) {
+      const int err = errno;
+      return testing::AssertionFailure()
+             << "clock_gettime(CLOCK_REALTIME_COARSE) failed: " << strerror(err) << " (" << err
+             << ")";
+    }
+    if (std::tie(now.tv_sec, now.tv_nsec) > std::tie(prev.tv_sec, prev.tv_nsec)) {
+      return testing::AssertionSuccess();
+    }
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+      return testing::AssertionFailure()
+             << "CLOCK_REALTIME_COARSE (" << now.tv_sec << "." << now.tv_nsec
+             << ") did not advance past " << prev.tv_sec << "." << prev.tv_nsec << " within "
+             << clamped_timeout.count() << "ms";
+    }
+    const auto sleep_ns = std::min<int64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count(), 1'000'000);
+    struct timespec req = {.tv_sec = 0, .tv_nsec = std::max<int64_t>(sleep_ns, 1)};
+    if (nanosleep(&req, nullptr) == -1 && errno != EINTR) {
+      const int err = errno;
+      return testing::AssertionFailure()
+             << "nanosleep() failed: " << strerror(err) << " (" << err << ")";
+    }
+  }
 }
 
 }  // namespace test_helper
