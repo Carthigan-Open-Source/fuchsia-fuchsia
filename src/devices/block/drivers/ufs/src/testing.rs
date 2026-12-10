@@ -11,8 +11,9 @@ use crate::DriverMmio;
 /// The admin command slot.
 pub use crate::constants::ADMIN_SLOT;
 use crate::constants::{
-    PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES, PA_CONNECTEDTXDATALANES,
-    PA_MAXRXHSGEAR, PA_PWRMODE, START_STOP_POWER_CONDITION_SHIFT, UFS_DEVICE_WLUN,
+    INLINE_DATA_OFFSET, PA_AVAILRXDATALANES, PA_AVAILTXDATALANES, PA_CONNECTEDRXDATALANES,
+    PA_CONNECTEDTXDATALANES, PA_MAXRXHSGEAR, PA_PWRMODE, START_STOP_POWER_CONDITION_SHIFT,
+    UFS_DEVICE_WLUN,
 };
 use crate::controller::UfsController;
 use crate::device_manager::DeviceManager;
@@ -23,7 +24,7 @@ use crate::registers::{
     HostControllerStatusReg, InterruptStatusReg, UicCommandArgument1Reg, UicCommandArgument3Reg,
 };
 use crate::request_list::{OverallCommandStatus, SlotState};
-use crate::scsi::{ScsiOpcode, ScsiStatus, StartStopPowerCondition};
+use crate::scsi::{InquiryData, ScsiOpcode, ScsiStatus, StartStopPowerCondition};
 use crate::transfer_request_processor::{IoCompletion, ScsiOutcome, TransferRequestProcessor};
 use crate::uic::UicCommandOpcode;
 use crate::upiu::{
@@ -443,6 +444,23 @@ pub fn answer_tur(utp: &mut FakeUtp, expected_lun: u8) {
     let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
     assert_eq!(cmd.header.lun, expected_lun);
     assert_eq!(cmd.cdb[0], ScsiOpcode::TestUnitReady as u8);
+    utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
+}
+
+/// Answers the `INQUIRY` rung on the admin slot of `utp` for `expected_lun` with
+/// `peripheral_device_type` in byte 0 of standard `INQUIRY` data (including qualifier bits 7:5).
+pub fn answer_inquiry(utp: &mut FakeUtp, expected_lun: u8, peripheral_device_type: u8) {
+    assert!(
+        utp.wait_for_doorbell(ADMIN_SLOT),
+        "INQUIRY (lun {expected_lun:#x}) not issued on ADMIN_SLOT"
+    );
+    let cmd: CommandUpiu = utp.request(ADMIN_SLOT);
+    assert_eq!(cmd.header.lun, expected_lun);
+    assert_eq!(cmd.cdb[0], ScsiOpcode::Inquiry as u8);
+    assert_eq!(cmd.header.flags, CommandUpiu::FLAG_READ);
+    assert_eq!(cmd.expected_data_transfer_length.get(), size_of::<InquiryData>() as u32);
+    let inquiry = InquiryData { peripheral_device_type, ..Default::default() };
+    utp.write_ucd(ADMIN_SLOT, INLINE_DATA_OFFSET, inquiry.as_bytes());
     utp.complete(ADMIN_SLOT, scsi_response(ADMIN_SLOT, 0).as_bytes(), OCS_SUCCESS);
 }
 

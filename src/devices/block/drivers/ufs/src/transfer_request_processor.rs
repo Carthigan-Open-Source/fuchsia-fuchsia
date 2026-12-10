@@ -55,10 +55,10 @@ use crate::registers::{
     UtrListBaseAddressReg, UtrListBaseAddressUpperReg, UtrListDoorBellReg, UtrListRunStopReg,
 };
 use crate::request_list::{
-    self, DataDirection, OverallCommandStatus, RequestList, SlotCacheOp, SlotCompletion, SlotState,
-    TransferRequestDescriptor,
+    self, DataDirection, OverallCommandStatus, RequestList, RequestSlot, SlotCacheOp,
+    SlotCompletion, SlotState, TransferRequestDescriptor,
 };
-use crate::scsi::{self, ScsiOpcode, ScsiStatus, SenseKey};
+use crate::scsi::{self, InquiryData, ScsiOpcode, ScsiStatus, SenseKey};
 use crate::transfer::{self, CommandDescriptorLayout, PrdtEntry};
 use crate::upiu::{
     CommandUpiu, NopInUpiu, NopOutUpiu, ResponseUpiu, UpiuHeader, UpiuTransactionCode,
@@ -139,6 +139,9 @@ impl TransferDirection {
 enum TransferBuffer<'a> {
     Vmo(Arc<zx::Vmo>),
     Inline(&'a [u8]),
+    /// Reads up to [`INLINE_DATA_SIZE`] bytes into the slot's uncached UCD tail at
+    /// [`INLINE_DATA_OFFSET`]. Callers must hold `admin_lock` while reading the payload back.
+    InlineRead(usize),
 }
 
 /// Non-empty data phase of a UTP command (`Arc<zx::Vmo>` DMA or inline UCD parameter bytes).
@@ -152,6 +155,16 @@ pub struct DataTransfer<'a> {
 }
 
 impl DataTransfer<'static> {
+    fn inline_read(len: usize) -> Self {
+        Self {
+            buffer: TransferBuffer::InlineRead(len),
+            offset: 0,
+            length: u32::try_from(len).expect("inline read length exceeds u32::MAX"),
+            logical_bytes: len as u64,
+            direction: TransferDirection::Read,
+        }
+    }
+
     pub fn read(vmo: Arc<zx::Vmo>, offset: u64, length: u32) -> Self {
         Self {
             buffer: TransferBuffer::Vmo(vmo),
@@ -593,11 +606,16 @@ impl<M: Mmio> Requests<'_, M> {
     }
 }
 
+enum InlineTransfer<'a> {
+    Write(&'a [u8]),
+    Read(usize),
+}
+
 struct PreparedTransfer<'p, 'a> {
     pmt: Option<zx::Pmt>,
     read_back: Option<ReadBack>,
     prdt: &'p [PrdtEntry],
-    inline_data: Option<&'a [u8]>,
+    inline_data: Option<InlineTransfer<'a>>,
     direction: DataDirection,
 }
 
@@ -1219,6 +1237,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 }
                 Ok(None)
             }
+            TransferBuffer::InlineRead(len) => {
+                if *len == 0 || *len > INLINE_DATA_SIZE || !len.is_multiple_of(4) {
+                    return Err(UfsError::InvalidParameter);
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1232,7 +1256,12 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         let page_size = self.page_size;
         let pin_range = transfer.as_ref().map(|t| self.validate_transfer(t)).transpose()?.flatten();
         let inline_data = match &transfer {
-            Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => Some(*bytes),
+            Some(DataTransfer { buffer: TransferBuffer::Inline(bytes), .. }) => {
+                Some(InlineTransfer::Write(*bytes))
+            }
+            Some(DataTransfer { buffer: TransferBuffer::InlineRead(len), .. }) => {
+                Some(InlineTransfer::Read(*len))
+            }
             _ => None,
         };
         let page_count = pin_range.map_or(0, |(_, length)| (length / page_size) as usize);
@@ -1303,8 +1332,11 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                 read_back = Some(ReadBack { vmo, offset: data.offset, length: data.length });
             }
             pmt = Some(pinned);
-        } else if inline_data.is_some() {
-            direction = DataDirection::HostToDevice;
+        } else if let Some(ref inline) = inline_data {
+            direction = match inline {
+                InlineTransfer::Write(_) => DataDirection::HostToDevice,
+                InlineTransfer::Read(_) => DataDirection::DeviceToHost,
+            };
         }
 
         let mut prepared = PreparedTransfer {
@@ -1357,13 +1389,21 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         // Every layout's response length is a multiple of 8, so `zero` uses 64-bit stores.
         ucd.zero(layout.response_offset(), layout.response_length()).map_err(io_error)?;
         let ucd_address = ucd.phys_address();
-        let prdt_len = if let Some(inline_bytes) = prepared.inline_data {
-            ucd.write(INLINE_DATA_OFFSET, inline_bytes).map_err(io_error)?;
+        let prdt_len = if let Some(ref inline) = prepared.inline_data {
+            let inline_len = match inline {
+                InlineTransfer::Write(bytes) => {
+                    ucd.write(INLINE_DATA_OFFSET, bytes).map_err(io_error)?;
+                    bytes.len()
+                }
+                InlineTransfer::Read(len) => {
+                    // Zero the inline tail so a short DMA transfer cannot expose stale bytes.
+                    ucd.zero(INLINE_DATA_OFFSET, *len).map_err(io_error)?;
+                    *len
+                }
+            };
             let mut inline_prdt = PrdtEntry::default();
-            inline_prdt.set_dma_address(
-                ucd_address + INLINE_DATA_OFFSET as u64,
-                inline_bytes.len() as u32,
-            )?;
+            inline_prdt
+                .set_dma_address(ucd_address + INLINE_DATA_OFFSET as u64, inline_len as u32)?;
             ucd.write_struct(layout.prdt_offset(), &inline_prdt).map_err(io_error)?;
             1u16
         } else {
@@ -2115,22 +2155,19 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         Ok(())
     }
 
-    /// Sends a SCSI command on the admin slot, bypassing client IO admission.
-    ///
-    /// Power transitions use the admin slot rather than data slots `0..30` so they never compete
-    /// with client IO, and so a hung device command times out after `COMMAND_TIMEOUT`. In this case
-    /// the admin slot is quarantined until the slot completes on its own, or the host controller is
-    /// disabled. Retries up to [`SCSI_RETRIES`] times on transient SCSI statuses (e.g.
-    /// `UNIT ATTENTION`, `NOT READY`, `BUSY`, `TASK SET FULL`).
-    ///
-    /// Unlike the IO path, this will return early on a timeout so we don't wedge the power worker.
-    pub async fn send_admin_scsi_command(&self, lun: u8, cdb: [u8; 16]) -> Result<(), UfsError> {
+    async fn send_admin_scsi_command_with<T>(
+        &self,
+        lun: u8,
+        cdb: [u8; 16],
+        data: Option<DataTransfer<'_>>,
+        mut on_good: impl FnMut(&RequestSlot) -> Result<T, UfsError>,
+    ) -> Result<T, UfsError> {
         let mut retries = 0;
         loop {
             let AdminSlotGuard { slot: reserved, _lock: admin_lock } =
                 self.reserve_admin_slot().await?;
             let slot = reserved.slot();
-            let command = self.build_command_upiu(lun, slot, cdb, None);
+            let command = self.build_command_upiu(lun, slot, cdb, data.as_ref());
             let submit_outcome = self
                 .submit(
                     reserved,
@@ -2138,24 +2175,36 @@ impl<M: Mmio> TransferRequestProcessor<M> {
                     cdb[0],
                     CommandDescriptorLayout::SCSI_COMMAND,
                     command.as_bytes(),
-                    None,
+                    data.clone(),
                     self.command_timeout(),
                     CacheIntent::None,
                 )
                 .await;
+            let mut payload = None;
             let outcome = match submit_outcome {
                 ScsiOutcome::Good => {
                     let list = self.request_list.lock();
                     if list.is_stopped() {
                         return Err(UfsError::IoError);
                     }
-                    Self::decode_io_response(&list, slot, lun, cdb[0])
+                    let decoded = Self::decode_io_response(&list, slot, lun, cdb[0]);
+                    if matches!(decoded, ScsiOutcome::Good) {
+                        match list.slot(slot).and_then(&mut on_good) {
+                            Ok(value) => {
+                                payload = Some(value);
+                                ScsiOutcome::Good
+                            }
+                            Err(err) => ScsiOutcome::Fail(err),
+                        }
+                    } else {
+                        decoded
+                    }
                 }
                 other => other,
             };
             drop(admin_lock);
             match outcome {
-                ScsiOutcome::Good => return Ok(()),
+                ScsiOutcome::Good => return payload.ok_or(UfsError::IoError),
                 ScsiOutcome::Retry { error: _, delay } if retries < SCSI_RETRIES => {
                     retries += 1;
                     if delay {
@@ -2168,10 +2217,58 @@ impl<M: Mmio> TransferRequestProcessor<M> {
         }
     }
 
+    /// Sends a SCSI command on the admin slot, bypassing client IO admission.
+    ///
+    /// Power transitions use the admin slot rather than data slots `0..30` so they never compete
+    /// with client IO, and so a hung device command times out after `COMMAND_TIMEOUT`. In this case
+    /// the admin slot is quarantined until the slot completes on its own, or the host controller is
+    /// disabled. Retries up to [`SCSI_RETRIES`] times on transient SCSI statuses (e.g.
+    /// `UNIT ATTENTION`, `NOT READY`, `BUSY`, `TASK SET FULL`).
+    ///
+    /// Unlike the IO path, this will return early on a timeout so we don't wedge the power worker.
+    pub async fn send_admin_scsi_command(&self, lun: u8, cdb: [u8; 16]) -> Result<(), UfsError> {
+        self.send_admin_scsi_command_with(lun, cdb, None, |_| Ok(())).await
+    }
+
     /// Sends `TEST UNIT READY` on the admin slot; `send_admin_scsi_command` already retries
     /// transient `UNIT ATTENTION` and `NOT READY` statuses.
     pub async fn send_admin_test_unit_ready(&self, lun: u8) -> Result<(), UfsError> {
         self.send_admin_scsi_command(lun, ScsiOpcode::build_test_unit_ready_cdb()).await
+    }
+
+    /// Sends standard SCSI `INQUIRY` (36 bytes) on the admin slot using `ADMIN_SLOT`'s uncached
+    /// inline UCD buffer, retrying transient SCSI statuses identically to
+    /// [`Self::send_admin_scsi_command`].
+    ///
+    /// Returns [`UfsError::IoError`] if the response underflows the entire allocation length so an
+    /// empty transfer cannot be mistaken for a direct-access block device (`0x00`).
+    pub async fn send_admin_inquiry(&self, lun: u8) -> Result<InquiryData, UfsError> {
+        const LEN: usize = size_of::<InquiryData>();
+        const {
+            assert!(LEN <= INLINE_DATA_SIZE && LEN.is_multiple_of(4));
+        }
+        let cdb = ScsiOpcode::build_inquiry_cdb(LEN as u16);
+        self.send_admin_scsi_command_with(
+            lun,
+            cdb,
+            Some(DataTransfer::inline_read(LEN)),
+            |request_slot| {
+                let (response, _) = read_scsi_response(
+                    &request_slot.command_descriptor_io,
+                    CommandDescriptorLayout::SCSI_COMMAND.response_offset(),
+                )?;
+                let residual = response.residual_transfer_count.get();
+                if residual >= LEN as u32 {
+                    warn!(lun, residual; "INQUIRY returned no data");
+                    return Err(UfsError::IoError);
+                }
+                request_slot
+                    .command_descriptor_io
+                    .read_struct::<InquiryData>(INLINE_DATA_OFFSET)
+                    .map_err(|_| UfsError::IoError)
+            },
+        )
+        .await
     }
 
     /// Sends a SCSI command to `lun` and awaits its completion, transferring `data` (if any) to or
@@ -2998,6 +3095,90 @@ mod tests {
             assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
         }
         hardware.join().unwrap();
+    }
+
+    #[fuchsia::test]
+    async fn test_send_admin_inquiry_reads_inline_data_and_retries_transient_status() {
+        let (mmio_vmo, processor) = create_test_processor();
+        let mut utp = fake_utp(&mmio_vmo, &processor);
+        let expected = InquiryData {
+            peripheral_device_type: 0x14,
+            vendor_id: *b"FUCHSIA ",
+            product_id: *b"UFS MOCK DEVICE ",
+            ..Default::default()
+        };
+        // Seed stale bytes in ADMIN_SLOT's inline tail to confirm schedule_slot_locked clears them.
+        utp.write_ucd(ADMIN_SLOT, INLINE_DATA_OFFSET, &[0xFF; size_of::<InquiryData>()]);
+
+        let hardware = thread::spawn(move || {
+            // 1. First attempt checks descriptor setup and returns retryable UNIT ATTENTION.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let utrd = utp.utrd(slot);
+            assert_eq!(utrd.data_direction(), DataDirection::DeviceToHost as u32);
+            assert_eq!((utrd.prdt_offset(), utrd.prdt_length()), (22, 1));
+            let ucd_phys = u64::from(utrd.command_descriptor_base_addr)
+                | (u64::from(utrd.command_descriptor_base_addr_upper) << 32);
+            let prdt_offset = CommandDescriptorLayout::SCSI_COMMAND.prdt_offset();
+            let prdt = PrdtEntry::read_from_bytes(&utp.read_ucd(
+                slot,
+                prdt_offset,
+                size_of::<PrdtEntry>(),
+            ))
+            .unwrap();
+            assert_eq!(prdt.dma_address(), ucd_phys + INLINE_DATA_OFFSET as u64);
+            assert_eq!(prdt.byte_count(), size_of::<InquiryData>() as u32);
+            assert_eq!(
+                utp.read_ucd(slot, INLINE_DATA_OFFSET, size_of::<InquiryData>()),
+                vec![0u8; size_of::<InquiryData>()]
+            );
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.header.lun, 2);
+            assert_eq!(cmd.header.flags, CommandUpiu::FLAG_READ);
+            assert_eq!(cmd.expected_data_transfer_length.get(), size_of::<InquiryData>() as u32);
+            assert_eq!(cmd.cdb, ScsiOpcode::build_inquiry_cdb(size_of::<InquiryData>() as u16));
+            utp.complete(
+                slot,
+                check_condition(slot, SenseKey::UnitAttention.as_u8()).as_bytes(),
+                OCS_SUCCESS,
+            );
+
+            // 2. Retry succeeds with InquiryData placed in ADMIN_SLOT's inline tail.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            utp.write_ucd(slot, INLINE_DATA_OFFSET, expected.as_bytes());
+            utp.complete(slot, scsi_response(slot, 0).as_bytes(), OCS_SUCCESS);
+
+            // 3. Full residual underflow (0 bytes transferred) is rejected as IoError.
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let mut empty_resp = scsi_response(slot, 0);
+            empty_resp.header.flags = ResponseUpiu::FLAG_UNDERFLOW;
+            empty_resp.residual_transfer_count =
+                zerocopy::byteorder::big_endian::U32::new(size_of::<InquiryData>() as u32);
+            utp.complete(slot, empty_resp.as_bytes(), OCS_SUCCESS);
+        });
+
+        let inquiry = processor.send_admin_inquiry(2).await.unwrap();
+        assert_eq!(inquiry, expected);
+        assert_eq!(inquiry.peripheral_device_type, scsi::PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED);
+        assert!(!inquiry.is_direct_access());
+        assert!(!slot_pinned(&processor, ADMIN_SLOT));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+
+        assert_eq!(processor.send_admin_inquiry(2).await, Err(UfsError::IoError));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Free);
+        hardware.join().unwrap();
+
+        // 4. Timeout quarantines ADMIN_SLOT without holding a client PMT.
+        processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+        let mut fut = pin!(processor.send_admin_inquiry(2));
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        expire_deadline(&processor, ADMIN_SLOT);
+        processor.handle_expired_slots().await;
+        assert_eq!(fut.await, Err(UfsError::Timeout));
+        assert!(!slot_pinned(&processor, ADMIN_SLOT));
+        assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
     }
 
     #[fuchsia::test]

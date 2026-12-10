@@ -646,8 +646,9 @@ impl UfsDriver {
         }
     }
 
-    /// Registers DFv2 `scsi-block-device-0-<lun>` and `block` child nodes for all enabled LUNs
-    /// with a supported logical block size.
+    /// Registers DFv2 `scsi-block-device-0-<lun>` and `block` child nodes for all enabled
+    /// direct-access block LUNs with a supported logical block size. Non-direct-access logical
+    /// units (such as host-managed zoned block devices) are skipped.
     async fn register_logical_units<'a>(
         device_manager: &DeviceManager,
         units: &[DiscoveredUnit],
@@ -660,6 +661,26 @@ impl UfsDriver {
         for &DiscoveredUnit { lun, descriptor: ref unit } in units {
             if unit.lu_enable != LU_ENABLED {
                 continue;
+            }
+            match processor.send_admin_inquiry(lun).await {
+                Ok(inquiry) if !inquiry.is_direct_access() => {
+                    info!(
+                        lun,
+                        peripheral_device_type = inquiry.peripheral_device_type;
+                        "Skipping unsupported non-direct-access logical unit"
+                    );
+                    continue;
+                }
+                Ok(_) => {}
+                Err(UfsError::Timeout) => {
+                    // A timeout quarantines the admin slot, blocking future queries and suspend.
+                    error!(lun; "INQUIRY timed out during bring-up");
+                    return Err(DriverError::from(zx::Status::TIMED_OUT));
+                }
+                Err(e) => {
+                    error!(lun, err:% = e; "INQUIRY failed, skipping LUN");
+                    continue;
+                }
             }
             let Some(block_size) = device_manager.logical_block_size(unit) else {
                 error!(
@@ -1671,15 +1692,19 @@ mod tests {
         InterruptEnableReg, InterruptStatusReg, PowerModeStatus,
     };
     use crate::request_list::SlotState;
-    use crate::scsi::{ScsiOpcode, ScsiStatus, StartStopPowerCondition};
+    use crate::scsi::{
+        PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS, PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED,
+        ScsiOpcode, ScsiStatus, StartStopPowerCondition,
+    };
     use crate::testing::fake_ufs::{
         FakeMmio, FakeUtp, HCS_ACTIVE_LINK, HCS_DEVICE_PRESENT, complete_uic_command,
         hcs_power_mode_status, map_vmo, uic_hardware, uic_opcode, wait_until,
     };
     use crate::testing::{
-        ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_system_suspend,
-        create_test_processor, create_unstarted_test_processor, expire_deadline, fake_utp,
-        io_callback, scsi_response, slot_pinned, slot_state, wait_async, wait_for_any_doorbell,
+        ADMIN_SLOT, MMIO_SIZE, OCS_SUCCESS, PAGE_SIZE, answer_inquiry, answer_system_suspend,
+        answer_tur, create_test_processor, create_unstarted_test_processor, expire_deadline,
+        fake_utp, io_callback, scsi_response, slot_pinned, slot_state, wait_async,
+        wait_for_any_doorbell,
     };
     use crate::transfer_request_processor::DataTransfer;
     use crate::uic::UicCommandOpcode;
@@ -1821,45 +1846,56 @@ mod tests {
         (Node::from(client), task)
     }
 
-    #[fuchsia::test]
-    async fn test_register_logical_units_uses_admin_slot_and_fails_on_timeout() {
-        fn make_device_manager_and_unit() -> (DeviceManager, Vec<DiscoveredUnit>) {
-            let mut mgr = DeviceManager::new(HostQuirks::default());
-            mgr.set_descriptors(
-                DeviceDescriptor::default(),
-                GeometryDescriptor {
-                    min_addr_block_size: 8,
-                    max_in_buffer_size: 64,
-                    max_out_buffer_size: 64,
+    fn make_device_manager_and_units(specs: &[(u8, u8)]) -> (DeviceManager, Vec<DiscoveredUnit>) {
+        let mut mgr = DeviceManager::new(HostQuirks::default());
+        mgr.set_descriptors(
+            DeviceDescriptor::default(),
+            GeometryDescriptor {
+                min_addr_block_size: 8,
+                max_in_buffer_size: 64,
+                max_out_buffer_size: 64,
+                ..Default::default()
+            },
+        );
+        let units = specs
+            .iter()
+            .map(|&(lun, logical_block_size)| DiscoveredUnit {
+                lun,
+                descriptor: UnitDescriptor {
+                    length: size_of::<UnitDescriptor>() as u8,
+                    descriptor_idn: DescriptorType::Unit as u8,
+                    lu_enable: LU_ENABLED,
+                    logical_block_size,
+                    logical_block_count: U64::new(1024),
                     ..Default::default()
                 },
-            );
-            let unit = UnitDescriptor {
-                length: size_of::<UnitDescriptor>() as u8,
-                descriptor_idn: DescriptorType::Unit as u8,
-                lu_enable: LU_ENABLED,
-                logical_block_size: 12,
-                logical_block_count: U64::new(1024),
-                ..Default::default()
-            };
-            (mgr, vec![DiscoveredUnit { lun: 0, descriptor: unit }])
-        }
+            })
+            .collect();
+        (mgr, units)
+    }
 
+    #[fuchsia::test]
+    async fn test_register_logical_units_uses_admin_slot_and_fails_on_timeout() {
         // A non-timeout `TEST UNIT READY` error runs once on `ADMIN_SLOT`, warns, and still
-        // registers the LUN.
+        // registers the direct-access LUN.
         {
             let (mmio_vmo, processor) = make_driver_processor();
             let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
             let hardware = thread::spawn(move || {
+                answer_inquiry(&mut utp, 0, PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS);
                 let slot = wait_for_any_doorbell(&utp);
                 assert_eq!(slot, ADMIN_SLOT);
+                assert_eq!(
+                    utp.request::<CommandUpiu>(slot).cdb[0],
+                    ScsiOpcode::TestUnitReady as u8
+                );
                 let mut resp = scsi_response(slot, 0);
                 resp.header.response = 1;
                 utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
                 utp
             });
             let (parent_node, node_task) = spawn_fake_node(None);
-            let (mgr, units) = make_device_manager_and_unit();
+            let (mgr, units) = make_device_manager_and_units(&[(0, 12)]);
             let mut service_fs = ServiceFs::new();
             let registered = UfsDriver::register_logical_units(
                 &mgr,
@@ -1879,14 +1915,14 @@ mod tests {
             node_task.await;
         }
 
-        // A `TEST UNIT READY` timeout quarantines `ADMIN_SLOT` and fails registration with
-        // `TIMED_OUT`.
+        // An `INQUIRY` timeout quarantines `ADMIN_SLOT` and fails registration with `TIMED_OUT`.
         {
-            let (_mmio_vmo, processor) = make_driver_processor();
+            let (mmio_vmo, processor) = make_driver_processor();
             processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+            let utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
             let (node_client, _node_server) = create_channel::<FidlNextNode>();
             let parent_node = Node::from(node_client);
-            let (mgr, units) = make_device_manager_and_unit();
+            let (mgr, units) = make_device_manager_and_units(&[(0, 12)]);
             let mut service_fs = ServiceFs::new();
             let mut reg_fut = Box::pin(UfsDriver::register_logical_units(
                 &mgr,
@@ -1896,12 +1932,155 @@ mod tests {
                 &mut service_fs,
             ));
             assert!(poll!(reg_fut.as_mut()).is_pending());
+            assert_eq!(utp.request::<CommandUpiu>(ADMIN_SLOT).cdb[0], ScsiOpcode::Inquiry as u8);
             expire_deadline(&processor, ADMIN_SLOT);
             processor.handle_expired_slots().await;
-            let err = reg_fut.await.err().expect("timeout must fail register_logical_units");
+            let err =
+                reg_fut.await.err().expect("INQUIRY timeout must fail register_logical_units");
             assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
             assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
         }
+
+        // A `TEST UNIT READY` timeout (after `INQUIRY` succeeds) quarantines `ADMIN_SLOT` and
+        // fails registration with `TIMED_OUT`.
+        {
+            let (mmio_vmo, processor) = make_driver_processor();
+            processor.set_timeout(zx::MonotonicDuration::from_millis(5));
+            let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
+            let (node_client, _node_server) = create_channel::<FidlNextNode>();
+            let parent_node = Node::from(node_client);
+            let (mgr, units) = make_device_manager_and_units(&[(0, 12)]);
+            let mut service_fs = ServiceFs::new();
+            let mut reg_fut = Box::pin(UfsDriver::register_logical_units(
+                &mgr,
+                &units,
+                &processor,
+                &parent_node,
+                &mut service_fs,
+            ));
+            assert!(poll!(reg_fut.as_mut()).is_pending());
+            answer_inquiry(&mut utp, 0, PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS);
+            assert!(poll!(reg_fut.as_mut()).is_pending());
+            assert_eq!(
+                utp.request::<CommandUpiu>(ADMIN_SLOT).cdb[0],
+                ScsiOpcode::TestUnitReady as u8
+            );
+            expire_deadline(&processor, ADMIN_SLOT);
+            processor.handle_expired_slots().await;
+            let err = reg_fut.await.err().expect("TUR timeout must fail register_logical_units");
+            assert!(matches!(err, DriverError::Status(zx::Status::TIMED_OUT)));
+            assert_eq!(slot_state(&processor, ADMIN_SLOT), SlotState::Timeout);
+        }
+    }
+
+    #[fuchsia::test]
+    async fn test_register_logical_units_skips_unsupported_device_types() {
+        let (mmio_vmo, processor) = make_driver_processor();
+        let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
+        let hardware = thread::spawn(move || {
+            // LUN 0: direct-access block device (0x00).
+            answer_inquiry(&mut utp, 0, PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS);
+            answer_tur(&mut utp, 0);
+            // LUN 1: host-managed zoned block device (0x14); skipped without TEST UNIT READY.
+            answer_inquiry(&mut utp, 1, PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED);
+            // LUN 2: qualifier 001b (not connected, 0x20); skipped per UFS 4.0 section 11.3.2.4.
+            answer_inquiry(&mut utp, 2, 0x20 | PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS);
+            // LUN 3: non-direct-access type (0x05) with non-zero peripheral qualifier; skipped.
+            answer_inquiry(&mut utp, 3, 0x25);
+            utp
+        });
+        let add_child_calls = Arc::new(AtomicUsize::new(0));
+        let (parent_node, node_task) = spawn_fake_node(Some(Arc::clone(&add_child_calls)));
+        // Give LUN 1 an invalid bLogicalBlockSize (0) to verify INQUIRY runs before geometry checks.
+        let (mgr, units) = make_device_manager_and_units(&[(0, 12), (1, 0), (2, 12), (3, 12)]);
+        let mut service_fs = ServiceFs::new();
+        let registered = UfsDriver::register_logical_units(
+            &mgr,
+            &units,
+            &processor,
+            &parent_node,
+            &mut service_fs,
+        )
+        .await
+        .expect("direct-access LUNs should register while unsupported types are skipped");
+        let luns: Vec<u8> = registered.iter().map(|entry| entry.lun).collect();
+        assert_eq!(luns, vec![0]);
+        assert_eq!(add_child_calls.load(Ordering::Acquire), 1);
+        let utp = hardware.join().unwrap();
+        assert_eq!(utp.doorbell(), 0);
+        drop(registered);
+        drop(parent_node);
+        node_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_logical_units_fails_when_all_luns_unsupported() {
+        let (mmio_vmo, processor) = make_driver_processor();
+        let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
+        let hardware = thread::spawn(move || {
+            answer_inquiry(&mut utp, 0, PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED);
+            answer_inquiry(&mut utp, 1, 0x1e);
+            utp
+        });
+        let add_child_calls = Arc::new(AtomicUsize::new(0));
+        let (parent_node, node_task) = spawn_fake_node(Some(Arc::clone(&add_child_calls)));
+        let (mgr, units) = make_device_manager_and_units(&[(0, 12), (1, 12)]);
+        let mut service_fs = ServiceFs::new();
+        let err = UfsDriver::register_logical_units(
+            &mgr,
+            &units,
+            &processor,
+            &parent_node,
+            &mut service_fs,
+        )
+        .await
+        .err()
+        .expect("zero usable LUNs must fail registration");
+        assert!(matches!(err, DriverError::Status(zx::Status::BAD_STATE)));
+        assert_eq!(add_child_calls.load(Ordering::Acquire), 0);
+        let utp = hardware.join().unwrap();
+        assert_eq!(utp.doorbell(), 0);
+        drop(parent_node);
+        node_task.await;
+    }
+
+    #[fuchsia::test]
+    async fn test_register_logical_units_skips_lun_on_non_timeout_inquiry_error() {
+        let (mmio_vmo, processor) = make_driver_processor();
+        let mut utp = FakeUtp::new(&mmio_vmo, MMIO_SIZE, &processor);
+        let hardware = thread::spawn(move || {
+            let slot = wait_for_any_doorbell(&utp);
+            assert_eq!(slot, ADMIN_SLOT);
+            let cmd: CommandUpiu = utp.request(slot);
+            assert_eq!(cmd.header.lun, 0);
+            assert_eq!(cmd.cdb[0], ScsiOpcode::Inquiry as u8);
+            let mut resp = scsi_response(slot, 0);
+            resp.header.response = 1;
+            utp.complete(slot, resp.as_bytes(), OCS_SUCCESS);
+
+            answer_inquiry(&mut utp, 1, PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS);
+            answer_tur(&mut utp, 1);
+            utp
+        });
+        let (parent_node, node_task) = spawn_fake_node(None);
+        let (mgr, units) = make_device_manager_and_units(&[(0, 12), (1, 12)]);
+        let mut service_fs = ServiceFs::new();
+        let registered = UfsDriver::register_logical_units(
+            &mgr,
+            &units,
+            &processor,
+            &parent_node,
+            &mut service_fs,
+        )
+        .await
+        .expect("healthy sibling LUN should still register");
+        let luns: Vec<u8> = registered.iter().map(|entry| entry.lun).collect();
+        assert_eq!(luns, vec![1]);
+        let utp = hardware.join().unwrap();
+        assert_eq!(utp.doorbell(), 0);
+        drop(registered);
+        drop(parent_node);
+        node_task.await;
     }
 
     #[fuchsia::test]

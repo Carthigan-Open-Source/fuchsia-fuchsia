@@ -7,7 +7,8 @@
 //!
 //! Multi-byte parameter data fields are big-endian and use zerocopy `big_endian` types.
 //!
-//! Note: `INQUIRY` and `READ CAPACITY (10)/(16)` CDB builders and response parameter structs (plus
+//! Note: `INQUIRY` is issued during bring-up to filter out non-direct-access logical units.
+//! `READ CAPACITY (10)/(16)` CDB builders and response parameter structs (plus
 //! [`ScsiOpcode::ReportLuns`]) are provided for UFS SCSI command-set completeness and unit tests
 //! (`FakeUfs`); production LUN geometry discovery reads UFS Query Descriptors (`UnitDescriptor`,
 //! `DeviceDescriptor`, `GeometryDescriptor`).
@@ -226,6 +227,11 @@ impl ScsiOpcode {
     }
 }
 
+/// SCSI Peripheral Device Type for a direct-access block device (SPC-4 Table 154).
+pub const PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS: u8 = 0x00;
+/// SCSI Peripheral Device Type for a host-managed zoned block device (ZBC / SPC-4 Table 154).
+pub const PERIPHERAL_DEVICE_TYPE_HOST_MANAGED_ZONED: u8 = 0x14;
+
 /// Standard SCSI Inquiry Data response (36 bytes minimum).
 #[derive(
     Debug,
@@ -253,6 +259,14 @@ pub struct InquiryData {
     pub vendor_id: [u8; 8],
     pub product_id: [u8; 16],
     pub product_revision: [u8; 4],
+}
+
+impl InquiryData {
+    /// Returns true if byte 0 reports Peripheral Qualifier `000b` (connected) and Peripheral
+    /// Device Type `0x00` (direct-access block device) per UFS 4.0 section 11.3.2.4.
+    pub const fn is_direct_access(&self) -> bool {
+        self.peripheral_device_type == PERIPHERAL_DEVICE_TYPE_DIRECT_ACCESS
+    }
 }
 
 /// Standard SCSI Read Capacity 10 parameter data (8 bytes).
@@ -637,6 +651,20 @@ mod tests {
         let cdb = ScsiOpcode::build_inquiry_cdb(36);
         assert_eq!(cdb[0], ScsiOpcode::Inquiry as u8);
         assert_eq!(&cdb[3..5], &[0, 36]);
+
+        assert!(
+            InquiryData { peripheral_device_type: 0x00, ..Default::default() }.is_direct_access()
+        );
+        // Qualifier 001b (not connected, byte 0 = 0x20) must not be treated as a usable LU.
+        assert!(
+            !InquiryData { peripheral_device_type: 0x20, ..Default::default() }.is_direct_access()
+        );
+        assert!(
+            !InquiryData { peripheral_device_type: 0x14, ..Default::default() }.is_direct_access()
+        );
+        assert!(
+            !InquiryData { peripheral_device_type: 0x34, ..Default::default() }.is_direct_access()
+        );
     }
 
     #[fuchsia::test]

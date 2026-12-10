@@ -142,8 +142,8 @@ pub const UTRD_OCS_MASK: u32 = 0xFF;
 /// Size of one UTP Command Descriptor: command UPIU, response UPIU, and PRDT (UFSHCI 3.0/4.0
 /// section 6.1.2). 8 KiB leaves room for [`MAX_PRDT_ENTRIES`] plus the inline data tail.
 pub const UTP_COMMAND_DESCRIPTOR_SIZE: usize = 8192;
-/// Size of the inline data tail at the end of each UCD, used to DMA small `HostToDevice`
-/// payloads (such as `UNMAP` parameter lists) without pinning a client VMO.
+/// Size of the inline data tail at the end of each UCD, used to DMA small payloads (such as
+/// `UNMAP` parameter lists and admin `INQUIRY` responses) without pinning a client VMO.
 pub const INLINE_DATA_SIZE: usize = 64;
 /// Offset of the inline data tail inside a UCD.
 pub const INLINE_DATA_OFFSET: usize = UTP_COMMAND_DESCRIPTOR_SIZE - INLINE_DATA_SIZE;
