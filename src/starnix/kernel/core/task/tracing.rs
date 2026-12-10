@@ -49,8 +49,8 @@ impl TraceEventSink for ProductionTraceEventSink {
             fuchsia_trace::Scope::Process,
             "tid" => tid,
             "pid" => pid,
-            "koid" => identity.thread.raw_koid().to_string().as_str(),
-            "process_koid" => identity.process.raw_koid().to_string().as_str()
+            "koid" => identity.thread,
+            "process_koid" => identity.process
         );
     }
 
