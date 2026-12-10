@@ -242,6 +242,8 @@ TEST(KtraceProviderIntegrationTest, Retain) {
 
   bool found_syscall_record = false;
   bool found_non_syscall_record = false;
+  bool found_kernel_object_record = false;
+  size_t kernel_objects_missing_timestamp = 0;
   size_t parse_failures = 0;
   trace::TraceReader reader(
       [&](trace::Record record) {
@@ -260,8 +262,15 @@ TEST(KtraceProviderIntegrationTest, Retain) {
           case trace::RecordType::kInitialization:
           case trace::RecordType::kString:
           case trace::RecordType::kThread:
-          case trace::RecordType::kKernelObject:
             break;
+          case trace::RecordType::kKernelObject: {
+            found_kernel_object_record = true;
+            const trace::Record::KernelObject& kobj = record.GetKernelObject();
+            if (!kobj.timestamp.has_value() || *kobj.timestamp == 0) {
+              kernel_objects_missing_timestamp += 1;
+            }
+            break;
+          }
           default: {
             FX_LOGS(ERROR) << "Got record of type: " << static_cast<uint64_t>(record.type());
             found_non_syscall_record = true;
@@ -279,6 +288,8 @@ TEST(KtraceProviderIntegrationTest, Retain) {
   }
 
   EXPECT_TRUE(found_syscall_record);
+  EXPECT_TRUE(found_kernel_object_record);
+  EXPECT_EQ(kernel_objects_missing_timestamp, size_t{0});
   EXPECT_FALSE(found_non_syscall_record);
   EXPECT_EQ(parse_failures, size_t{0});
 }
