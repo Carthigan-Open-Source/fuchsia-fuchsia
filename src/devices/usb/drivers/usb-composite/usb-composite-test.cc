@@ -208,160 +208,145 @@ constexpr struct interface_config_t {
   usb_endpoint_descriptor_t ep2_alt1_1;
   usb_interface_descriptor_t interface3;
 } kTestInterface = {
-    .config =
-        {
-            .b_length = sizeof(usb_configuration_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
-            .w_total_length = sizeof(interface_config_t),
-            .b_num_interfaces = 3,
-            .b_configuration_value = 0,
-            .i_configuration = 0,
-            .bm_attributes =
-                fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
-            .b_max_power = 4,
-        },
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x81,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion1 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .ep1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 2,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion2 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .alt1_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x85,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ep1_alt1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 3,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt1_interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 2,
-            .b_num_endpoints = 0,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x82,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt2_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x1,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .interface3 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 2,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 12,
-            .b_interface_sub_class = 3,
-            .b_interface_protocol = 6,
-            .i_interface = 0,
-        },
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(interface_config_t),
+        .b_num_interfaces = 3,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x81,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion1 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .ep1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 2,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion2 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .alt1_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x85,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ep1_alt1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 3,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt1_interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 2,
+        .b_num_endpoints = 0,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x82,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt2_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x1,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .interface3 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 2,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 12,
+        .b_interface_sub_class = 3,
+        .b_interface_protocol = 6,
+        .i_interface = 0,
+    },
 };
 
 // NoAssociationCompositeTest tests UsbComposite's ability to process interface descriptors
@@ -505,12 +490,11 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
       zx_status_t expected_status;
     } ctx{.expected_status = expected_status};
     usb_request_complete_callback_t cb = {
-        .callback =
-            [](void* raw_ctx, usb_request_t* request) {
-              auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
-              EXPECT_EQ(request->response.status, cb_ctx->expected_status);
-              cb_ctx->callback_called = true;
-            },
+        .callback = [](void* raw_ctx, usb_request_t* request) {
+          auto* cb_ctx = static_cast<CallbackCtx*>(raw_ctx);
+          EXPECT_EQ(request->response.status, cb_ctx->expected_status);
+          cb_ctx->callback_called = true;
+        },
         .ctx = &ctx,
     };
     intf->UsbRequestQueue(&req, &cb);
@@ -532,12 +516,25 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     EXPECT_EQ(intf0->UsbResetEndpoint(0x82), ZX_ERR_INVALID_ARGS);
     EXPECT_EQ(intf0->UsbGetMaxTransferSize(0x82), 0u);
     EXPECT_EQ(intf0->UsbSetInterface(1, 1), ZX_ERR_INVALID_ARGS);
+    EXPECT_EQ(intf0->UsbControlOut(kStandardEndpointOut, 0, 0, 0x82, ZX_TIME_INFINITE, nullptr, 0),
+              ZX_ERR_INVALID_ARGS);
+    size_t actual = 0;
+    EXPECT_EQ(
+        intf0->UsbControlIn(kStandardInterfaceIn, 0, 0, 1, ZX_TIME_INFINITE, nullptr, 0, &actual),
+        ZX_ERR_INVALID_ARGS);
   });
 
   // Legitimately claiming interface 1 transfers ownership from ifc-001 to ifc-000 and immediately
   // revokes ifc-001's access.
   constexpr uint32_t kInterface2Len = static_cast<uint32_t>(
       offsetof(interface_config_t, interface3) - offsetof(interface_config_t, interface2));
+  WithUsb([](MockUsb& usb) {
+    usb.ExpectControlOut(ZX_OK, kClassInterfaceOut, 1, 0, 1, ZX_TIME_INFINITE,
+                         std::vector<uint8_t>{});
+    usb.ExpectControlIn(ZX_OK, kStandardEndpointIn,
+                        fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0, 0x82,
+                        ZX_TIME_INFINITE, std::vector<uint8_t>{});
+  });
   driver_test_.RunInDriverContext([&](UsbComposite& driver) {
     UsbInterface* intf0 = GetInterface(driver, 0);
     UsbInterface* intf1 = GetInterface(driver, 1);
@@ -548,6 +545,13 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     EXPECT_TRUE(intf0->ContainsInterface(1));
     EXPECT_TRUE(intf0->ContainsEndpoint(0x82));
     EXPECT_TRUE(intf0->ContainsEndpoint(0x01));
+
+    // Ownership transfer allows control transfers targeting claimed interface 1 and endpoint 0x82.
+    EXPECT_OK(intf0->UsbControlOut(kClassInterfaceOut, 1, 0, 1, ZX_TIME_INFINITE, nullptr, 0));
+    size_t claimed_actual = 0;
+    EXPECT_OK(intf0->UsbControlIn(kStandardEndpointIn,
+                                  fidl::ToUnderlying(fdescriptor::StandardRequest::kGetStatus), 0,
+                                  0x82, ZX_TIME_INFINITE, nullptr, 0, &claimed_actual));
 
     // ifc-001 has been marked for removal and immediately loses access to interface 1 and EP0.
     EXPECT_FALSE(intf1->ContainsInterface(1));
@@ -564,6 +568,21 @@ TEST_F(NoAssociationCompositeTest, AccessControlTest) {
     EXPECT_EQ(intf1->UsbResetEndpoint(0x00), ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(intf1->UsbGetMaxTransferSize(0x82), 0u);
     EXPECT_EQ(intf1->UsbGetMaxTransferSize(0x00), 0u);
+    EXPECT_EQ(intf1->UsbControlOut(kClassInterfaceOut, 1, 0, 1, ZX_TIME_INFINITE, nullptr, 0),
+              ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(
+        intf1->UsbControlOut(kStandardDeviceOut,
+                             fidl::ToUnderlying(fdescriptor::StandardRequest::kSetConfiguration), 1,
+                             0, ZX_TIME_INFINITE, nullptr, 0),
+        ZX_ERR_IO_NOT_PRESENT);
+    size_t actual = 0;
+    EXPECT_EQ(
+        intf1->UsbControlIn(kStandardInterfaceIn, 0, 0, 1, ZX_TIME_INFINITE, nullptr, 0, &actual),
+        ZX_ERR_IO_NOT_PRESENT);
+    EXPECT_EQ(intf1->UsbControlIn(kStandardDeviceIn,
+                                  fidl::ToUnderlying(fdescriptor::StandardRequest::kGetDescriptor),
+                                  0x0100, 0, ZX_TIME_INFINITE, nullptr, 0, &actual),
+              ZX_ERR_IO_NOT_PRESENT);
     EXPECT_EQ(driver.SetInterface(1, 1, intf1), ZX_ERR_IO_NOT_PRESENT);
   });
   WaitForInterfaceRemoved("ifc-001");
@@ -587,172 +606,155 @@ constexpr struct assoc_config_t {
   usb_endpoint_descriptor_t ep2_alt1_1;
   usb_interface_descriptor_t interface3;
 } kTestAssociation = {
-    .config =
-        {
-            .b_length = sizeof(usb_configuration_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
-            .w_total_length = sizeof(assoc_config_t),
-            .b_num_interfaces = 3,
-            .b_configuration_value = 0,
-            .i_configuration = 0,
-            .bm_attributes =
-                fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
-            .b_max_power = 4,
-        },
-    .association =
-        {
-            .b_length = sizeof(usb_interface_assoc_descriptor_t),
-            .b_descriptor_type =
-                fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-            .b_first_interface = 0,
-            .b_interface_count = 2,
-            .b_function_class = 5,
-            .b_function_sub_class = 3,
-            .b_function_protocol = 2,
-            .i_function = 1,
-        },
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x81,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion1 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .ep1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 2,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion2 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .alt1_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x85,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ep1_alt1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 3,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt1_interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 2,
-            .b_num_endpoints = 0,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x82,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt2_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x1,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .interface3 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 2,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 12,
-            .b_interface_sub_class = 3,
-            .b_interface_protocol = 6,
-            .i_interface = 0,
-        },
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(assoc_config_t),
+        .b_num_interfaces = 3,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .association = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 0,
+        .b_interface_count = 2,
+        .b_function_class = 5,
+        .b_function_sub_class = 3,
+        .b_function_protocol = 2,
+        .i_function = 1,
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x81,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion1 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .ep1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 2,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion2 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .alt1_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x85,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ep1_alt1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 3,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt1_interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 2,
+        .b_num_endpoints = 0,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x82,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt2_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x1,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .interface3 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 2,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 12,
+        .b_interface_sub_class = 3,
+        .b_interface_protocol = 6,
+        .i_interface = 0,
+    },
 };
 
 // AssociationCompositeTest tests UsbComposite's ability to process interface descriptors
@@ -801,184 +803,165 @@ constexpr struct two_assoc_config_t {
   usb_interface_assoc_descriptor_t association2;
   usb_interface_descriptor_t interface3;
 } kTestTwoAssociation = {
-    .config =
-        {
-            .b_length = sizeof(usb_configuration_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
-            .w_total_length = sizeof(two_assoc_config_t),
-            .b_num_interfaces = 3,
-            .b_configuration_value = 0,
-            .i_configuration = 0,
-            .bm_attributes =
-                fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
-            .b_max_power = 4,
-        },
-    .association1 =
-        {
-            .b_length = sizeof(usb_interface_assoc_descriptor_t),
-            .b_descriptor_type =
-                fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-            .b_first_interface = 0,
-            .b_interface_count = 2,
-            .b_function_class = 5,
-            .b_function_sub_class = 3,
-            .b_function_protocol = 2,
-            .i_function = 1,
-        },
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x81,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion1 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .ep1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 2,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ss_companion2 =
-        {
-            .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
-            .b_max_burst = 3,
-            .bm_attributes = 0,
-            .w_bytes_per_interval = 0,
-        },
-    .alt1_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 2,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .ep1_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x85,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .ep1_alt1_2 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 3,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt1_interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 2,
-            .b_num_endpoints = 0,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x82,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .alt2_interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 1,
-            .b_num_endpoints = 1,
-            .b_interface_class = 5,
-            .b_interface_sub_class = 7,
-            .b_interface_protocol = 8,
-            .i_interface = 0,
-        },
-    .ep2_alt1_1 =
-        {
-            .b_length = sizeof(usb_endpoint_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
-            .b_endpoint_address = 0x1,
-            .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
-            .w_max_packet_size = 1024,
-            .b_interval = 0,
-        },
-    .association2 =
-        {
-            .b_length = sizeof(usb_interface_assoc_descriptor_t),
-            .b_descriptor_type =
-                fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-            .b_first_interface = 2,
-            .b_interface_count = 1,
-            .b_function_class = 5,
-            .b_function_sub_class = 3,
-            .b_function_protocol = 2,
-            .i_function = 1,
-        },
-    .interface3 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 2,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 12,
-            .b_interface_sub_class = 3,
-            .b_interface_protocol = 6,
-            .i_interface = 0,
-        },
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(two_assoc_config_t),
+        .b_num_interfaces = 3,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .association1 = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 0,
+        .b_interface_count = 2,
+        .b_function_class = 5,
+        .b_function_sub_class = 3,
+        .b_function_protocol = 2,
+        .i_function = 1,
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x81,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion1 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .ep1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 2,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ss_companion2 = {
+        .b_length = sizeof(usb_ss_ep_comp_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kSsEpCompanion),
+        .b_max_burst = 3,
+        .bm_attributes = 0,
+        .w_bytes_per_interval = 0,
+    },
+    .alt1_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 2,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .ep1_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x85,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .ep1_alt1_2 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 3,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt1_interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 2,
+        .b_num_endpoints = 0,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x82,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .alt2_interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 1,
+        .b_num_endpoints = 1,
+        .b_interface_class = 5,
+        .b_interface_sub_class = 7,
+        .b_interface_protocol = 8,
+        .i_interface = 0,
+    },
+    .ep2_alt1_1 = {
+        .b_length = sizeof(usb_endpoint_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kEndpoint),
+        .b_endpoint_address = 0x1,
+        .bm_attributes = fidl::ToUnderlying(fdescriptor::EndpointType::kBulk),
+        .w_max_packet_size = 1024,
+        .b_interval = 0,
+    },
+    .association2 = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 2,
+        .b_interface_count = 1,
+        .b_function_class = 5,
+        .b_function_sub_class = 3,
+        .b_function_protocol = 2,
+        .i_function = 1,
+    },
+    .interface3 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 2,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 12,
+        .b_interface_sub_class = 3,
+        .b_interface_protocol = 6,
+        .i_interface = 0,
+    },
 };
 
 // TwoAssociationCompositeTest tests UsbComposite's ability to process interface descriptors
@@ -1016,35 +999,32 @@ constexpr struct __PACKED truncated_assoc_config_t {
   uint8_t truncated_association[2];
   usb_interface_descriptor_t interface1;
 } kTestTruncatedAssociation = {
-    .config =
-        {
-            .b_length = sizeof(usb_configuration_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
-            .w_total_length = sizeof(truncated_assoc_config_t),
-            .b_num_interfaces = 1,
-            .b_configuration_value = 0,
-            .i_configuration = 0,
-            .bm_attributes =
-                fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
-            .b_max_power = 4,
-        },
-    .truncated_association =
-        {
-            2,
-            fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-        },
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(truncated_assoc_config_t),
+        .b_num_interfaces = 1,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .truncated_association = {
+        2,
+        fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+    },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
 };
 
 using TruncatedAssociationCompositeTest = UsbCompositeTest<&kTestTruncatedAssociation>;
@@ -1066,55 +1046,50 @@ constexpr struct __PACKED extended_assoc_config_t {
   usb_interface_descriptor_t interface1;
   usb_interface_descriptor_t interface2;
 } kTestExtendedAssociation = {
-    .config =
-        {
-            .b_length = sizeof(usb_configuration_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
-            .w_total_length = sizeof(extended_assoc_config_t),
-            .b_num_interfaces = 2,
-            .b_configuration_value = 0,
-            .i_configuration = 0,
-            .bm_attributes =
-                fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
-            .b_max_power = 4,
-        },
-    .association =
-        {
-            .b_length = sizeof(usb_interface_assoc_descriptor_t) + 2,
-            .b_descriptor_type =
-                fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
-            .b_first_interface = 0,
-            .b_interface_count = 1,
-            .b_function_class = 5,
-            .b_function_sub_class = 3,
-            .b_function_protocol = 2,
-            .i_function = 1,
-        },
+    .config = {
+        .b_length = sizeof(usb_configuration_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kConfiguration),
+        .w_total_length = sizeof(extended_assoc_config_t),
+        .b_num_interfaces = 2,
+        .b_configuration_value = 0,
+        .i_configuration = 0,
+        .bm_attributes =
+            fdescriptor::kConfigurationReserved7 | fdescriptor::kConfigurationSelfPowered,
+        .b_max_power = 4,
+    },
+    .association = {
+        .b_length = sizeof(usb_interface_assoc_descriptor_t) + 2,
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterfaceAssociation),
+        .b_first_interface = 0,
+        .b_interface_count = 1,
+        .b_function_class = 5,
+        .b_function_sub_class = 3,
+        .b_function_protocol = 2,
+        .i_function = 1,
+    },
     .association_extra = {0xaa, 0xbb},
-    .interface1 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 0,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 8,
-            .b_interface_sub_class = 6,
-            .b_interface_protocol = 80,
-            .i_interface = 0,
-        },
-    .interface2 =
-        {
-            .b_length = sizeof(usb_interface_descriptor_t),
-            .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
-            .b_interface_number = 1,
-            .b_alternate_setting = 0,
-            .b_num_endpoints = 0,
-            .b_interface_class = 12,
-            .b_interface_sub_class = 3,
-            .b_interface_protocol = 6,
-            .i_interface = 0,
-        },
+    .interface1 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 0,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 8,
+        .b_interface_sub_class = 6,
+        .b_interface_protocol = 80,
+        .i_interface = 0,
+    },
+    .interface2 = {
+        .b_length = sizeof(usb_interface_descriptor_t),
+        .b_descriptor_type = fidl::ToUnderlying(fdescriptor::DescriptorType::kInterface),
+        .b_interface_number = 1,
+        .b_alternate_setting = 0,
+        .b_num_endpoints = 0,
+        .b_interface_class = 12,
+        .b_interface_sub_class = 3,
+        .b_interface_protocol = 6,
+        .i_interface = 0,
+    },
 };
 
 using ExtendedAssociationCompositeTest = UsbCompositeTest<&kTestExtendedAssociation>;

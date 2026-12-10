@@ -403,15 +403,114 @@ zx_status_t UsbInterface::ConfigureEndpoints(uint8_t interface_id, uint8_t alt_s
   return status;
 }
 
+zx_status_t UsbInterface::ValidateControlRequest(uint8_t request_type, uint8_t request,
+                                                 uint16_t value, uint16_t index) const {
+  if (removed_.load(std::memory_order_acquire)) {
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
+  const uint8_t req_type = request_type & fdescriptor::kRequestTypeMask;
+  if (req_type == fdescriptor::kRequestTypeMask) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  const uint8_t recipient = request_type & fdescriptor::kRequestRecipientMask;
+  switch (recipient) {
+    case fidl::ToUnderlying(fdescriptor::RequestRecipient::kDevice):
+      if (request_type == kStandardDeviceOut) {
+        return ZX_ERR_NOT_SUPPORTED;
+      }
+      if (request_type == kStandardDeviceIn) {
+        const bool is_read_only_request =
+            request == fdescriptor::StandardRequest::kGetStatus ||
+            request == fdescriptor::StandardRequest::kGetDescriptor ||
+            request == fdescriptor::StandardRequest::kGetConfiguration;
+        if (!is_read_only_request) {
+          return ZX_ERR_INVALID_ARGS;
+        }
+      }
+      return ZX_OK;
+
+    case fidl::ToUnderlying(fdescriptor::RequestRecipient::kInterface):
+      if (usb_request_type(request_type) == fdescriptor::RequestType::kStandard &&
+          index > UINT8_MAX) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      if (!IsOwnedInterface(static_cast<uint8_t>(index))) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      // Block standard SET_INTERFACE regardless of direction bit (D7 is ignored when wLength == 0).
+      if (usb_request_type(request_type) == fdescriptor::RequestType::kStandard &&
+          request == fdescriptor::StandardRequest::kSetInterface) {
+        return request_type == kStandardInterfaceOut ? ZX_ERR_NOT_SUPPORTED : ZX_ERR_INVALID_ARGS;
+      }
+      return ZX_OK;
+
+    case fidl::ToUnderlying(fdescriptor::RequestRecipient::kEndpoint): {
+      const uint8_t ep_address = static_cast<uint8_t>(index);
+      if (ep_address == 0) {
+        if (index > UINT8_MAX) {
+          return ZX_ERR_INVALID_ARGS;
+        }
+      } else if (!IsOwnedEndpoint(ep_address)) {
+        return ZX_ERR_INVALID_ARGS;
+      }
+      if (usb_request_type(request_type) == fdescriptor::RequestType::kStandard) {
+        if (index > UINT8_MAX) {
+          return ZX_ERR_INVALID_ARGS;
+        }
+        if (request_type == kStandardEndpointIn) {
+          if (request == fdescriptor::StandardRequest::kGetStatus) {
+            return ZX_OK;
+          }
+          if (request == fdescriptor::StandardRequest::kSynchFrame && ep_address != 0) {
+            return ZX_OK;
+          }
+          return ZX_ERR_INVALID_ARGS;
+        }
+        if (request_type == kStandardEndpointOut && ep_address != 0 &&
+            (request == fdescriptor::StandardRequest::kClearFeature ||
+             request == fdescriptor::StandardRequest::kSetFeature) &&
+            value == fidl::ToUnderlying(fdescriptor::FeatureSelector::kEndpointHalt)) {
+          return ZX_OK;
+        }
+        return ZX_ERR_INVALID_ARGS;
+      }
+      return ZX_OK;
+    }
+
+    default:
+      return ZX_ERR_INVALID_ARGS;
+  }
+}
+
 zx_status_t UsbInterface::UsbControlOut(uint8_t request_type, uint8_t request, uint16_t value,
                                         uint16_t index, zx_time_t timeout,
                                         const uint8_t* write_buffer, size_t write_size) {
+  if (removed_.load(std::memory_order_acquire)) {
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
+  if (!usb_request_is_out(request_type)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (zx_status_t status = ValidateControlRequest(request_type, request, value, index);
+      status != ZX_OK) {
+    return status;
+  }
   return usb_.ControlOut(request_type, request, value, index, timeout, write_buffer, write_size);
 }
 
 zx_status_t UsbInterface::UsbControlIn(uint8_t request_type, uint8_t request, uint16_t value,
                                        uint16_t index, zx_time_t timeout, uint8_t* out_read_buffer,
                                        size_t read_size, size_t* out_read_actual) {
+  if (removed_.load(std::memory_order_acquire)) {
+    return ZX_ERR_IO_NOT_PRESENT;
+  }
+  if (!usb_request_is_in(request_type)) {
+    return ZX_ERR_INVALID_ARGS;
+  }
+  if (zx_status_t status = ValidateControlRequest(request_type, request, value, index);
+      status != ZX_OK) {
+    return status;
+  }
   return usb_.ControlIn(request_type, request, value, index, timeout, out_read_buffer, read_size,
                         out_read_actual);
 }
@@ -421,9 +520,25 @@ void UsbInterface::UsbRequestQueue(usb_request_t* usb_request,
   if (usb_request == nullptr) {
     return;
   }
-  const uint8_t ep_address =
-      usb_request->reset ? usb_request->reset_address : usb_request->header.ep_address;
-  if (zx_status_t status = CheckEndpointOrEp0Access(ep_address); status != ZX_OK) {
+  if (usb_request->reset) {
+    if (zx_status_t status = CheckEndpointOrEp0Access(usb_request->reset_address);
+        status != ZX_OK) {
+      usb_request_complete(usb_request, status, 0, complete_cb);
+      return;
+    }
+  } else if (usb_request->header.ep_address == 0) {
+    zx_status_t status =
+        ValidateControlRequest(usb_request->setup.bm_request_type, usb_request->setup.b_request,
+                               usb_request->setup.w_value, usb_request->setup.w_index);
+    if (status == ZX_OK && usb_request->header.length != usb_request->setup.w_length) {
+      status = ZX_ERR_INVALID_ARGS;
+    }
+    if (status != ZX_OK) {
+      usb_request_complete(usb_request, status, 0, complete_cb);
+      return;
+    }
+  } else if (zx_status_t status = CheckEndpointAccess(usb_request->header.ep_address);
+             status != ZX_OK) {
     usb_request_complete(usb_request, status, 0, complete_cb);
     return;
   }
@@ -624,9 +739,9 @@ zx_status_t UsbInterface::SetAltSetting(uint8_t interface_id, uint8_t alt_settin
     return status;
   }
 
-  return UsbControlOut(kStandardInterfaceOut,
-                       fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface), alt_setting,
-                       interface_id, ZX_TIME_INFINITE, nullptr, 0);
+  return usb_.ControlOut(kStandardInterfaceOut,
+                         fidl::ToUnderlying(fdescriptor::StandardRequest::kSetInterface),
+                         alt_setting, interface_id, ZX_TIME_INFINITE, nullptr, 0);
 }
 
 }  // namespace usb_composite

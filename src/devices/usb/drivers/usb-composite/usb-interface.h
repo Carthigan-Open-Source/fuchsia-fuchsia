@@ -157,10 +157,17 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
         completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
         return;
       }
+      if (zx_status_t status = ValidateControlRequest(setup.bm_request_type(), setup.b_request(),
+                                                      setup.w_value(), setup.w_index());
+          status != ZX_OK) {
+        completer.Reply(fit::as_error(status));
+        return;
+      }
       std::vector<uint8_t> buf(setup.w_length());
       size_t actual = 0;
-      zx_status_t status = UsbControlIn(setup.bm_request_type(), setup.b_request(), setup.w_value(),
-                                        setup.w_index(), timeout, buf.data(), buf.size(), &actual);
+      zx_status_t status =
+          usb_.ControlIn(setup.bm_request_type(), setup.b_request(), setup.w_value(),
+                         setup.w_index(), timeout, buf.data(), buf.size(), &actual);
       if (status != ZX_OK) {
         completer.Reply(fit::as_error(status));
         return;
@@ -173,14 +180,6 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
 
     if (request.write_data().size() != setup.w_length()) {
       completer.Reply(fit::as_error(ZX_ERR_INVALID_ARGS));
-      return;
-    }
-
-    if (setup.bm_request_type() == kStandardDeviceOut &&
-        setup.b_request() ==
-            fidl::ToUnderlying(
-                fuchsia_hardware_usb_descriptor::StandardRequest::kSetConfiguration)) {
-      completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
       return;
     }
 
@@ -291,6 +290,8 @@ class UsbInterface : public ddk::UsbProtocol<UsbInterface>,
   zx_status_t CheckEndpointOrEp0Access(uint8_t ep_address) const;
   // Serialized by the composite's lock after publication (called single-threaded during Init()).
   void RecordOwnedEndpoints();
+  zx_status_t ValidateControlRequest(uint8_t request_type, uint8_t request, uint16_t value,
+                                     uint16_t index) const;
 
   // Called when |controller_| is closed by the driver framework.
   void OnControllerClosed(async_dispatcher_t* dispatcher, async::WaitBase* wait, zx_status_t status,
