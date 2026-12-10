@@ -1195,11 +1195,14 @@ class MainTest(unittest.TestCase):
         # 4. Agent sandbox block -> exit code 1, no metrics emitted
         status_file = self.fuchsia_dir / "proc_status_block"
         status_file.write_text("Name:\tfx\nSeccomp:\t2\n", encoding="utf-8")
+        sandbox_marker = self.fuchsia_dir / "mock_sandbox"
+        sandbox_marker.mkdir(exist_ok=True)
         with mock.patch.dict(
             os.environ,
             {
                 "ANTIGRAVITY_AGENT": "1",
                 "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(sandbox_marker),
                 "FUCHSIA_METRICS_CALL_STACK": "",
             },
             clear=False,
@@ -1315,6 +1318,8 @@ class MainTest(unittest.TestCase):
     def test_agent_sandbox_check_blocks_sandboxed_execution(self) -> None:
         status_file = self.fuchsia_dir / "proc_status"
         status_file.write_text("Name:\tfx\nSeccomp:\t2\n", encoding="utf-8")
+        sandbox_marker = self.fuchsia_dir / "mock_sandbox"
+        sandbox_marker.mkdir(exist_ok=True)
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
@@ -1324,6 +1329,7 @@ class MainTest(unittest.TestCase):
             {
                 "ANTIGRAVITY_AGENT": "1",
                 "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(sandbox_marker),
             },
             clear=False,
         ):
@@ -1355,6 +1361,27 @@ class MainTest(unittest.TestCase):
                 "usage: fx [--dir BUILD_DIR]", stdout_buf_help.getvalue()
             )
             self.assertNotIn("BypassSandbox: true", stderr_buf_help.getvalue())
+
+        # Inherited Seccomp=2 without /.sandbox marker is not blocked
+        stdout_buf_no_marker = io.StringIO()
+        stderr_buf_no_marker = io.StringIO()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ANTIGRAVITY_AGENT": "1",
+                "_FX_PROC_STATUS": str(status_file),
+                "_FX_SANDBOX_MARKER": str(self.fuchsia_dir / "no_sandbox"),
+            },
+            clear=False,
+        ):
+            rc_no_marker = fx_main.main(
+                ["get-src-dir"],
+                fuchsia_dir=self.fuchsia_dir,
+                stdout=stdout_buf_no_marker,
+                stderr=stderr_buf_no_marker,
+            )
+        self.assertEqual(rc_no_marker, 0)
+        self.assertNotIn("BypassSandbox: true", stderr_buf_no_marker.getvalue())
 
     def _setup_scripts_fx_sandbox(
         self,

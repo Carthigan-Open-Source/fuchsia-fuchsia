@@ -205,7 +205,12 @@ function check_running_on_supported_platform {
 }
 
 function check_running_in_agent_sandbox {
+  # Antigravity's Linux sandbox creates /.sandbox on its private root tmpfs
+  # and attaches seccomp filters. Requiring the /.sandbox marker avoids false
+  # positives when an unsandboxed agent inherits a benign seccomp filter from
+  # a parent process (such as process-wide W^X memory hardening).
   if [[ "${ANTIGRAVITY_AGENT:-}" == "1" ]] && \
+     [[ -d "${_FX_SANDBOX_MARKER:-/.sandbox}" ]] && \
      grep -q -E '^Seccomp:[[:space:]]*[1-9]' \
        "${_FX_PROC_STATUS:-/proc/self/status}" 2>/dev/null; then
     fx-error "Running fx in a sandboxed environment is not supported."
