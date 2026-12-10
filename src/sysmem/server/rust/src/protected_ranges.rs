@@ -17,10 +17,10 @@
 //!     avoid churning loaned pages too fast for Zircon to keep up (in terms of borrowing
 //!     newly-loaned pages to make up for pages reclaimed / un-loaned / committed).
 
-use crate::utils::{check_round_down_u64, check_round_up_u64};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use sysmem_protected_ranges_core as pr_core;
 
 /// Represents a half-open byte range `[begin, begin + length)`.
 ///
@@ -85,30 +85,14 @@ impl Range {
         self.length == 0
     }
 
-    /// Returns `true` iff `a` and `b` share at least one offset.
-    pub const fn is_overlap(a: Range, b: Range) -> bool {
-        if a.end() <= b.begin() {
-            return false;
-        }
-        if b.end() <= a.begin() {
-            return false;
-        }
-        true
+    /// Converts to the Lean-verified core [`pr_core::Range`].
+    const fn to_core(self) -> pr_core::Range {
+        pr_core::Range::begin_length(self.begin, self.length)
     }
 
-    /// Returns the non-empty intersection of overlapping ranges `a` and `b`.
-    ///
-    /// Callers must check [`Range::is_overlap`] before calling this method.
-    pub fn intersect(a: Range, b: Range) -> Range {
-        // Caller should check if we need to intersect before calling intersect, just to avoid
-        // building stuff we won't use.
-        debug_assert!(Range::is_overlap(a, b));
-        // Wrapping arithmetic handles ranges that may include the last block before `u64` wraps.
-        let new_begin = a.begin().max(b.begin());
-        let new_last = a.end().wrapping_sub(1).min(b.end().wrapping_sub(1));
-        let new_end = new_last.wrapping_add(1);
-        let new_length = new_end.wrapping_sub(new_begin);
-        Range::begin_length(new_begin, new_length)
+    /// Converts from the Lean-verified core [`pr_core::Range`].
+    const fn from_core(r: pr_core::Range) -> Self {
+        Self::begin_length(r.begin, r.length)
     }
 }
 
@@ -678,62 +662,14 @@ impl ProtectedRanges {
             // If `!is_dynamic`, there are no logically unprotected ranges.
             return;
         }
-        if self.ranges.is_empty() {
-            if Range::is_overlap(entire_range, range) {
-                callback(Range::intersect(entire_range, range));
-            }
+        let Some(query) =
+            pr_core::Range::checked_intersect(entire_range.to_core(), range.to_core())
+        else {
             return;
-        }
-
-        let (first_overlap, end_after) = potential_overlaps_bounds_map(range, &self.ranges);
-
-        // Back up by one range in case there's a gap before that overlaps `range`.
-        let iter_begin = match first_overlap {
-            Some(first) => self.ranges.range(..first).next_back().map(|(&r, _)| r).unwrap_or(first),
-            None => *self.ranges.last_key_value().unwrap().0,
         };
-
-        // Advance by one range in case there's a gap after that overlaps `range`.
-        let (upper_bound, reaches_end) = match end_after {
-            Some(e) => {
-                let is_last = self.ranges.last_key_value().is_some_and(|(&last, _)| last == e);
-                (Bound::Included(e), is_last)
-            }
-            None => (Bound::Unbounded, true),
-        };
-
-        let first_in_ranges = *self.ranges.first_key_value().unwrap().0;
-        let last_in_ranges = *self.ranges.last_key_value().unwrap().0;
-
-        // We need both interior and exterior gaps.
-        //
-        // Check for overlapping exterior gap at the beginning.
-        if iter_begin == first_in_ranges {
-            let first_gap = Range::begin_end(entire_range.begin(), iter_begin.begin());
-            if !first_gap.is_empty() && Range::is_overlap(first_gap, range) {
-                callback(Range::intersect(first_gap, range));
-            }
-        }
-
-        // Handle all the interior gaps.
-        let mut prev_end: Option<u64> = None;
-        for (&r, _) in self.ranges.range((Bound::Included(iter_begin), upper_bound)) {
-            if let Some(pe) = prev_end {
-                let gap = Range::begin_end(pe, r.begin());
-                if Range::is_overlap(gap, range) {
-                    callback(Range::intersect(gap, range));
-                }
-            }
-            prev_end = Some(r.end());
-        }
-        debug_assert!(prev_end.is_some());
-
-        // Check for overlapping exterior gap at the end.
-        if reaches_end {
-            let last_gap = Range::begin_end(last_in_ranges.end(), entire_range.end());
-            if !last_gap.is_empty() && Range::is_overlap(last_gap, range) {
-                callback(Range::intersect(last_gap, range));
-            }
+        let active: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
+        for gap in pr_core::compute_unprotected_ranges(&active, query) {
+            callback(Range::from_core(gap));
         }
     }
 
@@ -762,7 +698,8 @@ impl ProtectedRanges {
 
     /// Returns the number of currently un-covered (loanable) bytes.
     pub fn get_loanable_bytes(&self) -> u64 {
-        self.size - self.ranges_bytes
+        pr_core::compute_loanable_bytes(self.size, self.ranges_bytes)
+            .expect("ranges_bytes exceeded pool size")
     }
 
     fn fixup_ranges_during_add(
@@ -892,15 +829,12 @@ impl ProtectedRanges {
         //     in `ranges` overlaps `coalesced_required_ranges` by at least one granularity block.
         // (2) Immediately returns those pages to Zircon (even if a later optimization step reuses
         //     them when merging toward `goal_ranges`).
-        let ranges_without_required_overlap: Vec<Range> = self
-            .ranges
-            .keys()
-            .copied()
-            .filter(|&r| {
-                !potential_overlaps_set(r, &self.coalesced_required_ranges)
-                    .any(|req| Range::is_overlap(r, req))
-            })
-            .collect();
+        let active_vec: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
+        let req_vec: Vec<pr_core::Range> =
+            self.coalesced_required_ranges.iter().map(|r| r.to_core()).collect();
+        let keep = pr_core::filter_overlapping_ranges(&active_vec, &req_vec);
+        let ranges_without_required_overlap: Vec<Range> =
+            active_vec.into_iter().filter(|r| !keep.contains(r)).map(Range::from_core).collect();
         for r in ranges_without_required_overlap {
             self.do_op_del_range(control, r);
         }
@@ -911,72 +845,62 @@ impl ProtectedRanges {
         control: &mut impl ProtectedRangesControl,
         allow_use_range: bool,
     ) -> bool {
-        // It's fine that checking equality here results in one extra call after the previous call
-        // made the last needed change.
-        if self.ranges.len() == self.goal_ranges.len()
-            && self.ranges.keys().eq(self.goal_ranges.iter())
-        {
-            return true;
-        }
-
-        // Priority:
-        // * clean delete
-        // * clean shorten
-        // * if `ranges.len() < max_logical_range_count`: split (pick max size gap)
-        // * else: merge (pick min size gap) then split (pick max size gap)
-        if let Some(range_to_delete) = find_range_to_delete(&self.ranges, &self.goal_ranges) {
-            self.do_op_del_range(control, range_to_delete);
-            return false;
-        }
-
-        if let Some((range_to_shorten, shorter_range)) =
-            find_range_to_shorten(&self.ranges, &self.goal_ranges)
-        {
-            self.do_op_shorten_range(control, range_to_shorten, shorter_range);
-            return false;
-        }
-
-        debug_assert!((self.ranges.len() as u64) <= self.max_logical_range_count);
-
-        // Once we're done with splits, we're also done with merges (the count of implied splits is
-        // always >= the count of implied merges).
-        if let Some((mut range_to_split, mut new_gap_to_stop_using)) =
-            find_best_split(&self.ranges, &self.goal_ranges)
-        {
-            // Merge first if we need to reclaim a range slot, since merge can fail (`use_range`)
-            // and is easier to unwind before splitting.
-            if (self.ranges.len() as u64) == self.max_logical_range_count {
+        let active_vec: Vec<pr_core::Range> = self.ranges.keys().map(|r| r.to_core()).collect();
+        let goal_vec: Vec<pr_core::Range> = self.goal_ranges.iter().map(|r| r.to_core()).collect();
+        let action = if allow_use_range {
+            pr_core::plan_next_step(&active_vec, &goal_vec, self.max_logical_range_count as usize)
+        } else {
+            pr_core::plan_next_step_no_use(
+                &active_vec,
+                &goal_vec,
+                self.max_logical_range_count as usize,
+            )
+        };
+        match action {
+            Some(pr_core::StepAction::Done) => true,
+            Some(pr_core::StepAction::Delete(r)) => {
+                self.do_op_del_range(control, Range::from_core(r));
+                false
+            }
+            Some(pr_core::StepAction::Shorten(old_r, new_r)) => {
+                self.do_op_shorten_range(control, Range::from_core(old_r), Range::from_core(new_r));
+                false
+            }
+            Some(pr_core::StepAction::Split(range_to_split, gap)) => {
+                self.do_op_split_range(
+                    control,
+                    Range::from_core(range_to_split),
+                    Range::from_core(gap),
+                );
+                false
+            }
+            Some(pr_core::StepAction::MergeThenSplit(
+                first,
+                second,
+                updated_split,
+                updated_gap,
+            )) => {
                 if !allow_use_range {
                     // Can't do any more immediately during `delete_range` without `use_range`.
                     return true;
                 }
-                if let Some((first_to_merge, second_to_merge)) =
-                    find_best_merge(&self.ranges, &self.goal_ranges)
-                {
-                    if !self.do_op_merge_ranges(control, first_to_merge, second_to_merge) {
-                        // We want to be called again fairly soon to retry this merge. `use_range`
-                        // failed, but should succeed once memory pressure eases; the sooner it
-                        // succeeds, the sooner we can split to loan other pages back to Zircon and
-                        // reach `goal_ranges` (loaning as many pages as possible overall).
-                        // Unfortunately, under tight memory it is still possible to get temporarily
-                        // stuck with too few available pages to play "slider puzzle" toward
-                        // `goal_ranges`.
-                        return false;
-                    }
-                    // Re-find the best split because the merge may have merged `range_to_split`
-                    // with an adjacent range. Since we only merged, at least that gap still exists.
-                    let (updated_split, updated_gap) =
-                        find_best_split(&self.ranges, &self.goal_ranges)
-                            .expect("split must still exist after merge");
-                    range_to_split = updated_split;
-                    new_gap_to_stop_using = updated_gap;
+                if !self.do_op_merge_ranges(
+                    control,
+                    Range::from_core(first),
+                    Range::from_core(second),
+                ) {
+                    // Retry this merge on a later step once memory pressure eases.
+                    return false;
                 }
+                self.do_op_split_range(
+                    control,
+                    Range::from_core(updated_split),
+                    Range::from_core(updated_gap),
+                );
+                false
             }
-            self.do_op_split_range(control, range_to_split, new_gap_to_stop_using);
-            return false;
+            None => panic!("Failed to match any update cases; no progress made."),
         }
-
-        panic!("Failed to match any update cases; no progress made.");
     }
 
     fn propagate_required_ranges_to_goal_ranges(&mut self, diff_range: Range) {
@@ -999,67 +923,16 @@ impl ProtectedRanges {
         debug_assert!((self.goal_ranges.len() as u64) <= self.max_logical_range_count);
     }
 
-    /// Incrementally updates `coalesced_required_ranges` from overlaps-allowed `required_ranges`.
-    ///
-    /// Precondition: the protected/unprotected status of aligned blocks in `required_ranges`
-    /// outside `diff_range` has not changed since the last update.
+    /// Rebuilds `coalesced_required_ranges` from `required_ranges` using the Lean-verified
+    /// [`pr_core::coalesce_sorted_ranges`].
     fn update_coalesced_required_ranges(&mut self, diff_range: Range) {
         debug_assert!(!diff_range.is_empty());
-
-        // Properties of `required_ranges` exploited here:
-        // * ordered lexicographically by `(begin, length)`
-        // * only up to one range can cover both of any two adjacent granularity blocks
-        //
-        // 1. Subtract `diff_range` from `coalesced_required_ranges` (CSG subtraction: no negative
-        //    ranges in the result).
-        let to_subtract: Vec<Range> =
-            potential_overlaps_set(diff_range, &self.coalesced_required_ranges)
-                .filter(|&r| Range::is_overlap(r, diff_range))
-                .collect();
-        for existing_range in to_subtract {
-            let (leftover_left, leftover_right) = subtract_ranges(existing_range, diff_range);
-            self.coalesced_required_ranges.remove(&existing_range);
-            if !leftover_left.is_empty() {
-                self.coalesced_required_ranges.insert(leftover_left);
-            }
-            if !leftover_right.is_empty() {
-                self.coalesced_required_ranges.insert(leftover_right);
-            }
+        let req_vec: Vec<pr_core::Range> =
+            self.required_ranges.keys().map(|r| r.to_core()).collect();
+        self.coalesced_required_ranges.clear();
+        for r in pr_core::coalesce_sorted_ranges(&req_vec) {
+            self.coalesced_required_ranges.insert(Range::from_core(r));
         }
-
-        // 2. Scan all ranges in `required_ranges` overlapping `diff_range` and rebuild coalesced
-        //    coverage inside `diff_range`.
-        let mut in_progress = Range::begin_length(diff_range.begin(), 0);
-        let mut to_insert = Vec::new();
-        for r in potential_overlaps_map(diff_range, &self.required_ranges) {
-            if r.begin() > in_progress.end() {
-                if !in_progress.is_empty() {
-                    to_insert.push(in_progress);
-                }
-                in_progress = Range::begin_length(r.begin(), 0);
-            }
-            debug_assert!(r.begin() < diff_range.end());
-            debug_assert!(r.begin() <= in_progress.end());
-            if r.end() <= in_progress.end() {
-                continue;
-            }
-            let new_end = diff_range.end().min(r.end());
-            in_progress = Range::begin_end(in_progress.begin(), new_end);
-        }
-        if !in_progress.is_empty() {
-            to_insert.push(in_progress);
-        }
-        for r in to_insert {
-            self.coalesced_required_ranges.insert(r);
-        }
-
-        // 3. Coalesce any newly-built ranges barely touching pre-existing ranges at `diff_range`
-        //    boundaries.
-        try_coalesce_adjacent_ranges_in_set(
-            &mut self.coalesced_required_ranges,
-            diff_range.begin(),
-        );
-        try_coalesce_adjacent_ranges_in_set(&mut self.coalesced_required_ranges, diff_range.end());
     }
 
     /// Incrementally updates `interior_unused_ranges` and `interior_unused_ranges_by_length` from
@@ -1159,37 +1032,11 @@ impl ProtectedRanges {
 
     fn build_goal_ranges(&mut self) {
         self.goal_ranges.clear();
-        if self.coalesced_required_ranges.is_empty() {
-            return;
+        let req_vec: Vec<pr_core::Range> =
+            self.coalesced_required_ranges.iter().map(|r| r.to_core()).collect();
+        for g in pr_core::build_goal_ranges(&req_vec, self.max_logical_range_count as usize) {
+            self.goal_ranges.insert(Range::from_core(g));
         }
-        if self.coalesced_required_ranges.len() == 1 {
-            self.goal_ranges.insert(*self.coalesced_required_ranges.first().unwrap());
-            return;
-        }
-
-        debug_assert!(self.coalesced_required_ranges.len() >= 2);
-        debug_assert!(!self.largest_interior_unused_ranges.is_empty());
-
-        let mut prev_end: Option<u64> = None;
-        for &unused_gap in &self.largest_interior_unused_ranges {
-            if let Some(pe) = prev_end {
-                // Covers used blocks (and possibly smaller unused gaps that must be covered to
-                // stay within HW range limits).
-                self.goal_ranges.insert(Range::begin_end(pe, unused_gap.begin()));
-            }
-            prev_end = Some(unused_gap.end());
-        }
-
-        let left_range = Range::begin_end(
-            self.coalesced_required_ranges.first().unwrap().begin(),
-            self.largest_interior_unused_ranges.first().unwrap().begin(),
-        );
-        let right_range = Range::begin_end(
-            self.largest_interior_unused_ranges.last().unwrap().end(),
-            self.coalesced_required_ranges.last().unwrap().end(),
-        );
-        self.goal_ranges.insert(left_range);
-        self.goal_ranges.insert(right_range);
     }
 
     // Each `do_op_*` method starts with `ranges` non-overlapping and coalesced, and restores that
@@ -1476,58 +1323,14 @@ fn is_any_internal_overlap(ranges: &BTreeSet<Range>) -> bool {
 
 /// Returns `true` if `a` is completely covered by `b`.
 fn is_covered_by(a: Range, b: Range) -> bool {
-    b.begin() <= a.begin() && b.end() >= a.end()
-}
-
-/// Returns `a - b` in the CSG sense (no negative ranges): `(leftover_left, leftover_right)`.
-/// Either or both may be empty depending on which parts of `a` are covered by `b`.
-fn subtract_ranges(a: Range, b: Range) -> (Range, Range) {
-    debug_assert!(Range::is_overlap(a, b));
-    let leftover_left = if b.begin() > a.begin() {
-        Range::begin_end(a.begin(), b.begin())
-    } else {
-        Range::begin_length(a.begin(), 0)
-    };
-    let leftover_right = if b.end() < a.end() {
-        Range::begin_end(b.end(), a.end())
-    } else {
-        Range::begin_length(a.end(), 0)
-    };
-    (leftover_left, leftover_right)
+    pr_core::is_covered_by(a.to_core(), b.to_core())
 }
 
 fn align_requested_range(range: Range, alignment: u64) -> Range {
-    let aligned_start =
-        check_round_down_u64(range.begin(), alignment).expect("invalid range_granularity");
-    let aligned_end =
-        check_round_up_u64(range.end(), alignment).expect("aligned_end overflowed u64");
-    Range::begin_end(aligned_start, aligned_end)
-}
-
-/// Welds two barely-touching ranges in `ranges` at `location` (for pure logical sets like
-/// `coalesced_required_ranges`).
-fn try_coalesce_adjacent_ranges_in_set(ranges: &mut BTreeSet<Range>, location: u64) {
-    if ranges.len() < 2 {
-        return;
-    }
-    let Some(&second_block) = ranges.range(Range::begin_length(location, 0)..).next() else {
-        return;
-    };
-    if second_block.begin() != location {
-        debug_assert!(second_block.begin() > location);
-        return;
-    }
-    let Some(&first_block) = ranges.range(..second_block).next_back() else {
-        return;
-    };
-    if first_block.end() != location {
-        debug_assert!(first_block.end() < location);
-        return;
-    }
-    let new_range = Range::begin_end(first_block.begin(), second_block.end());
-    ranges.remove(&first_block);
-    ranges.remove(&second_block);
-    ranges.insert(new_range);
+    Range::from_core(
+        pr_core::align_requested_range(range.to_core(), alignment)
+            .expect("invalid range_granularity or aligned_end overflowed u64"),
+    )
 }
 
 /// Returns `(first_ge_overlap, first_begin_ge_end)` bounding all ranges in `ranges` that may
@@ -1586,151 +1389,14 @@ fn potential_overlaps_set<'a>(
     ranges.range((lower, upper)).copied()
 }
 
-fn potential_overlaps_bounds_map<V>(
-    range: Range,
-    ranges: &BTreeMap<Range, V>,
-) -> (Option<Range>, Option<Range>) {
-    let probe_begin = Range::begin_length(range.begin(), 0);
-    let start_before = find_earliest_overlapping_predecessor(
-        ranges.range(..probe_begin).rev().map(|(&r, _)| r),
-        range.begin(),
-    );
-    let first_overlap =
-        start_before.or_else(|| ranges.range(probe_begin..).next().map(|(&r, _)| r));
-    let first_begin_ge_end =
-        ranges.range(Range::begin_length(range.end(), 0)..).next().map(|(&r, _)| r);
-    (first_overlap, first_begin_ge_end)
-}
-
-fn potential_overlaps_map<'a, V>(
-    range: Range,
-    ranges: &'a BTreeMap<Range, V>,
-) -> impl DoubleEndedIterator<Item = Range> + 'a {
-    let probe_begin = Range::begin_length(range.begin(), 0);
-    let start_before = find_earliest_overlapping_predecessor(
-        ranges.range(..probe_begin).rev().map(|(&r, _)| r),
-        range.begin(),
-    );
-    let lower = match start_before {
-        Some(r) => Bound::Included(r),
-        None => Bound::Included(probe_begin),
-    };
-    let upper = Bound::Excluded(Range::begin_length(range.end(), 0));
-    ranges.range((lower, upper)).map(|(&r, _)| r)
-}
-
-fn find_range_to_delete<V>(
-    old_ranges: &BTreeMap<Range, V>,
-    new_ranges: &BTreeSet<Range>,
-) -> Option<Range> {
-    // Find an old range which has no overlap with any new range.
-    for &old_range in old_ranges.keys() {
-        let found_overlap =
-            potential_overlaps_set(old_range, new_ranges).any(|r| Range::is_overlap(old_range, r));
-        if !found_overlap {
-            return Some(old_range);
-        }
-    }
-    None
-}
-
-fn find_range_to_shorten<V>(
-    old_ranges: &BTreeMap<Range, V>,
-    new_ranges: &BTreeSet<Range>,
-) -> Option<(Range, Range)> {
-    // Find an old range with a leading or trailing portion not overlapping any new range. If both
-    // ends can be shortened, we emit one end at a time so `do_op_shorten_range` only shortens one
-    // end per call.
-    for &old_range in old_ranges.keys() {
-        let mut min_overlapping_begin: Option<u64> = None;
-        let mut max_overlapping_end: Option<u64> = None;
-        for new_range in potential_overlaps_set(old_range, new_ranges) {
-            if !Range::is_overlap(old_range, new_range) {
-                continue;
-            }
-            min_overlapping_begin = Some(match min_overlapping_begin {
-                Some(cur) => cur.min(new_range.begin()),
-                None => new_range.begin(),
-            });
-            max_overlapping_end = Some(match max_overlapping_end {
-                Some(cur) => cur.max(new_range.end()),
-                None => new_range.end(),
-            });
-        }
-        debug_assert_eq!(min_overlapping_begin.is_some(), max_overlapping_end.is_some());
-        if let Some(min_begin) = min_overlapping_begin
-            && min_begin > old_range.begin()
-        {
-            return Some((old_range, Range::begin_end(min_begin, old_range.end())));
-        }
-        if let Some(max_end) = max_overlapping_end
-            && max_end < old_range.end()
-        {
-            return Some((old_range, Range::begin_end(old_range.begin(), max_end)));
-        }
-    }
-    None
-}
-
-fn find_best_split<V>(
-    old_ranges: &BTreeMap<Range, V>,
-    new_ranges: &BTreeSet<Range>,
-) -> Option<(Range, Range)> {
-    // Find the largest gap in `new_ranges` completely covered by an interior portion (not touching
-    // either extreme) of a range in `old_ranges`.
-    let mut best_gap: Option<Range> = None;
-    let mut best_gap_old_range: Option<Range> = None;
-    for &old_range in old_ranges.keys() {
-        if old_range.length() <= 2 {
-            continue;
-        }
-        let old_interior = Range::begin_end(old_range.begin() + 1, old_range.end() - 1);
-        let mut prev_end: Option<u64> = None;
-        for new_range in potential_overlaps_set(old_range, new_ranges) {
-            if let Some(pe) = prev_end {
-                let new_gap = Range::begin_end(pe, new_range.begin());
-                if best_gap.is_none_or(|bg| new_gap.length() > bg.length())
-                    && is_covered_by(new_gap, old_interior)
-                {
-                    best_gap = Some(new_gap);
-                    best_gap_old_range = Some(old_range);
-                }
-            }
-            prev_end = Some(new_range.end());
-        }
-    }
-    match (best_gap_old_range, best_gap) {
-        (Some(old_r), Some(gap)) => Some((old_r, gap)),
-        _ => None,
-    }
-}
-
 fn find_best_merge<V>(
     old_ranges: &BTreeMap<Range, V>,
     new_ranges: &BTreeSet<Range>,
 ) -> Option<(Range, Range)> {
-    // Find the smallest gap in `old_ranges` that is covered by `new_ranges` (since `new_ranges` is
-    // coalesced, a single range in `new_ranges` does the covering).
-    let mut best_gap_size: Option<u64> = None;
-    let mut best_pair: Option<(Range, Range)> = None;
-
-    let mut prev_range: Option<Range> = None;
-    for &old_range in old_ranges.keys() {
-        if let Some(prev) = prev_range {
-            let old_gap = Range::begin_end(prev.end(), old_range.begin());
-            if best_gap_size.is_none_or(|best| old_gap.length() < best) {
-                for new_range in potential_overlaps_set(old_gap, new_ranges) {
-                    if is_covered_by(old_gap, new_range) {
-                        debug_assert!(best_gap_size.is_none_or(|best| old_gap.length() < best));
-                        best_gap_size = Some(old_gap.length());
-                        best_pair = Some((prev, old_range));
-                    }
-                }
-            }
-        }
-        prev_range = Some(old_range);
-    }
-    best_pair
+    let old_vec: Vec<pr_core::Range> = old_ranges.keys().map(|r| r.to_core()).collect();
+    let new_vec: Vec<pr_core::Range> = new_ranges.iter().map(|r| r.to_core()).collect();
+    pr_core::find_best_merge(&old_vec, &new_vec)
+        .map(|(prev, next)| (Range::from_core(prev), Range::from_core(next)))
 }
 
 #[cfg(test)]

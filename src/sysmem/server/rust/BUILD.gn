@@ -65,6 +65,8 @@ rustc_library("sysmem_server") {
     "//src/sysmem/metrics:metrics_rustlib",
     "//src/sysmem/server:config_rust_lib",
     "//src/sysmem/server:fuchsia.sysmem2.internal_rust",
+    "//src/sysmem/server/rust/protected_ranges:sysmem-protected-ranges-core",
+    "//src/sysmem/server/rust/region_bookkeeper:sysmem-region-bookkeeper-core",
     "//third_party/rust_crates:futures",
     "//third_party/rust_crates:log",
     "//zircon/system/ulib/image-format/rust/fidl",

@@ -2,59 +2,32 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Single-threaded `BTreeMap`/`BTreeSet`-backed contiguous region allocator for
-//! `ContiguousPooledMemoryAllocator`.
+//! Contiguous region allocator wrapper for `ContiguousPooledMemoryAllocator`.
 //!
-//! Standalone userspace implementation avoiding kernel allocator/locking dependencies (`kalloc`,
-//! `ksync`) in `/bootstrap/sysmem`.
-//!
-//! Allocation policy: `O(log F)` best-fit with power-of-2 alignment, tie-breaking equal-sized free
-//! regions by lowest base address (matching Zircon `RegionAllocator`).
+//! Delegates all bookkeeping logic to the Lean 4 formally verified core crate
+//! [`sysmem_region_bookkeeper_core`], adapting [`BookkeeperError`] to [`zx::Status`].
 
-use crate::utils::check_round_up_u64;
-use std::collections::{BTreeMap, BTreeSet};
+use sysmem_region_bookkeeper_core::{BookkeeperError, RegionBookkeeper as CoreRegionBookkeeper};
 
-/// Half-open byte region `[base, base + size)`.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct Region {
-    pub base: u64,
-    pub size: u64,
-}
+pub use sysmem_region_bookkeeper_core::Region;
 
-impl Region {
-    /// Returns the exclusive end offset `base + size`.
-    pub const fn end(&self) -> u64 {
-        self.base + self.size
-    }
-
-    /// Returns the intersection of `a` and `b` if they share at least one byte, or `None`.
-    pub fn intersect(a: Region, b: Region) -> Option<Region> {
-        let base = a.base.max(b.base);
-        let end = a.end().min(b.end());
-        if end <= base { None } else { Some(Region { base, size: end - base }) }
+fn map_err(err: BookkeeperError) -> zx::Status {
+    match err {
+        BookkeeperError::InvalidArgs => zx::Status::INVALID_ARGS,
+        BookkeeperError::NotFound => zx::Status::NOT_FOUND,
     }
 }
 
 /// Manages disjoint available and allocated byte regions within a contiguous address space.
-///
-/// Invariants:
-/// * `available` holds non-empty, disjoint, maximally coalesced regions (`base -> size`): no two
-///   entries overlap or touch (`prev.base + prev.size < next.base`).
-/// * `by_size` indexes the exact same set of available regions ordered by `(size, base)`.
-/// * `allocated` holds non-empty, disjoint regions (`base -> size`) disjoint from `available`,
-///   with `allocated_bytes` tracking all bytes carved out via `subtract_region` or `get_region`.
 #[derive(Debug, Default)]
 pub struct RegionBookkeeper {
-    available: BTreeMap<u64, u64>,
-    by_size: BTreeSet<(u64, u64)>,
-    allocated: BTreeMap<u64, u64>,
-    allocated_bytes: u64,
+    inner: CoreRegionBookkeeper,
 }
 
 impl RegionBookkeeper {
     /// Creates an empty bookkeeper with no available or allocated regions.
     pub fn new() -> Self {
-        Self::default()
+        Self { inner: CoreRegionBookkeeper::new() }
     }
 
     /// Adds `region` to the available pool, coalescing with immediately adjacent available regions.
@@ -62,17 +35,7 @@ impl RegionBookkeeper {
     /// Returns `Err(zx::Status::INVALID_ARGS)` if `region.size == 0`, overflows `u64`, or overlaps
     /// any existing available or allocated region.
     pub fn add_region(&mut self, region: Region) -> Result<(), zx::Status> {
-        if region.size == 0 {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-        let end = region.base.checked_add(region.size).ok_or(zx::Status::INVALID_ARGS)?;
-        if has_overlap(&self.available, region.base, end)
-            || has_overlap(&self.allocated, region.base, end)
-        {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-        self.insert_and_coalesce_available(region.base, end);
-        Ok(())
+        self.inner.add_region(region).map_err(map_err)
     }
 
     /// Carves `region` out of the available pool (used for external guard regions).
@@ -80,90 +43,28 @@ impl RegionBookkeeper {
     /// Returns `Err(zx::Status::INVALID_ARGS)` if `region` is empty, overflows, or is not
     /// completely contained in an available region.
     pub fn subtract_region(&mut self, region: Region) -> Result<(), zx::Status> {
-        if region.size == 0 {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-        let end = region.base.checked_add(region.size).ok_or(zx::Status::INVALID_ARGS)?;
-        let Some((&avail_base, &avail_size)) = self.available.range(..=region.base).next_back()
-        else {
-            return Err(zx::Status::INVALID_ARGS);
-        };
-        let avail_end = avail_base + avail_size;
-        if avail_end < end {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-
-        self.remove_available(avail_base);
-        if region.base > avail_base {
-            self.insert_available(avail_base, region.base - avail_base);
-        }
-        if end < avail_end {
-            self.insert_available(end, avail_end - end);
-        }
-        self.allocated_bytes += region.size;
-        Ok(())
+        self.inner.subtract_region(region).map_err(map_err)
     }
 
     /// Allocates a region of `size` bytes aligned to `alignment` (must be a power of 2).
     ///
-    /// Uses `O(log F)` best-fit across `by_size`, tie-breaking equal-sized free regions by lowest
-    /// base address.
+    /// Uses best-fit across available regions, tie-breaking equal-sized free regions by lowest
+    /// base address (matching Zircon `RegionAllocator`).
     pub fn get_region(&mut self, size: u64, alignment: u64) -> Result<Region, zx::Status> {
-        if size == 0 || !alignment.is_power_of_two() {
-            return Err(zx::Status::INVALID_ARGS);
-        }
-
-        let mut chosen: Option<(u64, u64, u64)> = None;
-        for &(avail_size, avail_base) in self.by_size.range((size, 0)..) {
-            let avail_end = avail_base + avail_size;
-            let Some(aligned_base) = check_round_up_u64(avail_base, alignment) else {
-                continue;
-            };
-            let Some(alloc_end) = aligned_base.checked_add(size) else {
-                continue;
-            };
-            if alloc_end <= avail_end {
-                chosen = Some((avail_base, avail_size, aligned_base));
-                break;
-            }
-        }
-
-        let Some((avail_base, avail_size, aligned_base)) = chosen else {
-            return Err(zx::Status::NOT_FOUND);
-        };
-        let avail_end = avail_base + avail_size;
-        let alloc_end = aligned_base + size;
-
-        self.remove_available(avail_base);
-        if aligned_base > avail_base {
-            self.insert_available(avail_base, aligned_base - avail_base);
-        }
-        if alloc_end < avail_end {
-            self.insert_available(alloc_end, avail_end - alloc_end);
-        }
-
-        let prev = self.allocated.insert(aligned_base, size);
-        debug_assert!(prev.is_none());
-        self.allocated_bytes += size;
-        Ok(Region { base: aligned_base, size })
+        self.inner.get_region(size, alignment).map_err(map_err)
     }
 
     /// Returns a previously allocated `region` back to `available`, coalescing adjacent regions.
     pub fn return_region(&mut self, region: Region) {
-        let removed = self.allocated.remove(&region.base);
-        assert_eq!(
-            removed,
-            Some(region.size),
-            "return_region called with unallocated region {region:?}"
-        );
-        self.allocated_bytes -= region.size;
-        self.insert_and_coalesce_available(region.base, region.end());
+        self.inner
+            .return_region(region)
+            .unwrap_or_else(|_| panic!("return_region called with unallocated region {region:?}"));
     }
 
     /// Visits every available region in ascending base order until `callback` returns `false`.
     pub fn walk_available_regions(&self, mut callback: impl FnMut(Region) -> bool) {
-        for (&base, &size) in &self.available {
-            if !callback(Region { base, size }) {
+        for &region in self.inner.available_regions() {
+            if !callback(region) {
                 break;
             }
         }
@@ -171,65 +72,18 @@ impl RegionBookkeeper {
 
     /// Number of disjoint available regions.
     pub fn available_region_count(&self) -> usize {
-        self.available.len()
+        self.inner.available_region_count()
     }
 
     /// Number of currently allocated regions.
     pub fn allocated_region_count(&self) -> usize {
-        self.allocated.len()
+        self.inner.allocated_region_count()
     }
 
     /// Total bytes currently carved out via [`Self::get_region`] or [`Self::subtract_region`].
     pub fn allocated_bytes(&self) -> u64 {
-        self.allocated_bytes
+        self.inner.allocated_bytes()
     }
-
-    fn insert_available(&mut self, base: u64, size: u64) {
-        debug_assert!(size > 0);
-        let prev = self.available.insert(base, size);
-        debug_assert!(prev.is_none());
-        let inserted = self.by_size.insert((size, base));
-        debug_assert!(inserted);
-        debug_assert_eq!(self.available.len(), self.by_size.len());
-    }
-
-    fn remove_available(&mut self, base: u64) -> u64 {
-        let size = self.available.remove(&base).expect("available region must exist");
-        let removed = self.by_size.remove(&(size, base));
-        debug_assert!(removed);
-        debug_assert_eq!(self.available.len(), self.by_size.len());
-        size
-    }
-
-    fn insert_and_coalesce_available(&mut self, mut base: u64, mut end: u64) {
-        if let Some((&prev_base, &prev_size)) = self.available.range(..base).next_back()
-            && prev_base + prev_size == base
-        {
-            self.remove_available(prev_base);
-            base = prev_base;
-        }
-        if let Some((&next_base, &next_size)) = self.available.range(end..).next()
-            && next_base == end
-        {
-            self.remove_available(next_base);
-            end = next_base + next_size;
-        }
-        self.insert_available(base, end - base);
-    }
-}
-
-fn has_overlap(map: &BTreeMap<u64, u64>, base: u64, end: u64) -> bool {
-    if let Some((&prev_base, &prev_size)) = map.range(..base).next_back()
-        && prev_base + prev_size > base
-    {
-        return true;
-    }
-    if let Some((&next_base, _)) = map.range(base..).next()
-        && next_base < end
-    {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
