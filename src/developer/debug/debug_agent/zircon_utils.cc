@@ -5,14 +5,16 @@
 #include "src/developer/debug/debug_agent/zircon_utils.h"
 
 #include <lib/syslog/cpp/macros.h>
+#include <string.h>
 
-namespace debug_agent {
-namespace zircon {
+#include <cstdint>
+
+namespace debug_agent::zircon {
 
 namespace {
 
-// From USER_ASPACE_BASE in zircon/kernel/arch/<target_arch>/include/arch/kernel_aspace.h
-// Currently this is the same for all target architectures, so we don't need any special casing.
+// From USER_ASPACE_BASE in zircon/kernel/arch/<target_arch>/include/arch/kernel_aspace.h.
+// Currently identical across all supported target architectures.
 constexpr uintptr_t kUserAspaceBase = 0x0000000000200000UL;
 
 template <typename ResultObject>
@@ -32,38 +34,30 @@ std::vector<ResultObject> GetChildObjects(const zx::object_base& parent, uint32_
 
 }  // namespace
 
+zx::result<zx_koid_t> GetObjectKoid(const zx::object_base& object) {
+  zx_info_handle_basic_t info = {};
+  if (zx_status_t status =
+          object.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr);
+      status != ZX_OK) {
+    return zx::error(status);
+  }
+  return zx::ok(info.koid);
+}
+
 zx_koid_t KoidForObject(const zx::object_base& object) {
-  zx_info_handle_basic_t info;
-  if (object.get_info(ZX_INFO_HANDLE_BASIC, &info, sizeof(info), nullptr, nullptr) != ZX_OK)
-    return ZX_KOID_INVALID;
-  return info.koid;
+  return GetObjectKoid(object).value_or(ZX_KOID_INVALID);
 }
 
 std::string NameForObject(const zx::object_base& object) {
-  char name[ZX_MAX_NAME_LEN];
-  if (object.get_property(ZX_PROP_NAME, name, sizeof(name)) == ZX_OK)
-    return std::string(name);
-  return std::string();
+  char name[ZX_MAX_NAME_LEN] = {};
+  if (object.get_property(ZX_PROP_NAME, name, sizeof(name)) != ZX_OK) {
+    return {};
+  }
+  return std::string(name, strnlen(name, sizeof(name)));
 }
 
 std::vector<zx_koid_t> GetChildKoids(const zx::object_base& parent, uint32_t child_kind) {
-  constexpr size_t kNumExtraKoids = 10u;
-
-  size_t actual = 0;
-  size_t available = 0;
-  std::vector<zx_koid_t> result;
-
-  // This is inherently racy, but we retry once with a bit of slop to try to get a complete list.
-  for (int pass = 0; pass < 2; pass++) {
-    if (actual < available)
-      result.resize(available + kNumExtraKoids);
-    zx_status_t status = parent.get_info(child_kind, result.data(),
-                                         result.size() * sizeof(zx_koid_t), &actual, &available);
-    if (status != ZX_OK || actual == available)
-      break;
-  }
-  result.resize(actual);
-  return result;
+  return GetInfoVector<zx_koid_t>(parent, child_kind).value_or(std::vector<zx_koid_t>{});
 }
 
 std::vector<zx::thread> GetChildThreads(const zx::process& process) {
@@ -102,5 +96,4 @@ SharedAspaceInfo FindSharedAspace(std::span<const zx_info_maps_t> maps) {
   return {};
 }
 
-}  // namespace zircon
-}  // namespace debug_agent
+}  // namespace debug_agent::zircon

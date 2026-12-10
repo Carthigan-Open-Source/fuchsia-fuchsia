@@ -35,6 +35,18 @@ exports_files(
 )
 
 fx_cc_library(
+    name = "zircon_utils",
+    srcs = ["zircon_utils.cc"],
+    hdrs = ["zircon_utils.h"],
+    implementation_deps = ["//sdk/lib/syslog/cpp"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = [
+        "//src/developer/debug/zxdump_collector:__subpackages__",
+    ],
+    deps = ["//zircon/system/ulib/zx"],
+)
+
+fx_cc_library(
     name = "lib",
     srcs = [
         "align.cc",
@@ -88,7 +100,6 @@ fx_cc_library(
             "zircon_suspend_handle.cc",
             "zircon_system_interface.cc",
             "zircon_thread_handle.cc",
-            "zircon_utils.cc",
             "zxdump_collector.cc",
             "zxdump_suspender.cc",
         ],
@@ -172,7 +183,6 @@ fx_cc_library(
             "zircon_suspend_handle.h",
             "zircon_system_interface.h",
             "zircon_thread_handle.h",
-            "zircon_utils.h",
             "zxdump_collector.h",
             "zxdump_suspender.h",
         ],
@@ -231,6 +241,7 @@ fx_cc_library(
         "@com_google_googletest//:gtest_prod",
     ] + select({
         "@platforms//os:fuchsia": [
+            ":zircon_utils",
             "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
             "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
             "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
@@ -487,6 +498,7 @@ fx_cc_test_binary(
             "zircon_process_handle_unittest.cc",
             "zircon_system_interface_unittest.cc",
             "zircon_thread_handle_unittest.cc",
+            "zircon_utils_unittest.cc",
             "zxdump_collector_unittest.cc",
         ],
         "@platforms//os:linux": [
@@ -518,6 +530,7 @@ fx_cc_test_binary(
         "@com_google_googletest//:gtest",
     ] + select({
         "@platforms//os:fuchsia": [
+            ":zircon_utils",
             "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
             "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
             "//sdk/fidl/fuchsia.exception:fuchsia.exception_cpp",

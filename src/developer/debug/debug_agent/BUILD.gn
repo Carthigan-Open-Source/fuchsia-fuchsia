@@ -88,6 +88,19 @@ group("tests") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
+if (is_fuchsia) {
+  static_library("zircon_utils") {
+    sources = [ "zircon_utils.cc" ]
+    public = [ "zircon_utils.h" ]
+    deps = [ "//sdk/lib/syslog/cpp" ]
+    visibility = [
+      ":*",
+      "//src/developer/debug/zxdump_collector/*",
+    ]
+    public_deps = [ "//zircon/system/ulib/zx" ]
+  }
+}
+
 static_library("lib") {
   sources = []
   sources += [
@@ -142,7 +155,6 @@ static_library("lib") {
       "zircon_suspend_handle.cc",
       "zircon_system_interface.cc",
       "zircon_thread_handle.cc",
-      "zircon_utils.cc",
       "zxdump_collector.cc",
       "zxdump_suspender.cc",
     ]
@@ -228,7 +240,6 @@ static_library("lib") {
       "zircon_suspend_handle.h",
       "zircon_system_interface.h",
       "zircon_thread_handle.h",
-      "zircon_utils.h",
       "zxdump_collector.h",
       "zxdump_suspender.h",
     ]
@@ -284,6 +295,7 @@ static_library("lib") {
   ]
   if (is_fuchsia) {
     public_deps += [
+      ":zircon_utils",
       "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
       "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
       "//sdk/fidl/fuchsia.debugger:fuchsia.debugger_cpp",
@@ -483,6 +495,7 @@ cc_test_executable("unit_tests") {
       "zircon_process_handle_unittest.cc",
       "zircon_system_interface_unittest.cc",
       "zircon_thread_handle_unittest.cc",
+      "zircon_utils_unittest.cc",
       "zxdump_collector_unittest.cc",
     ]
   } else if (is_linux) {
@@ -516,6 +529,7 @@ cc_test_executable("unit_tests") {
   ]
   if (is_fuchsia) {
     deps += [
+      ":zircon_utils",
       "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
       "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
       "//sdk/fidl/fuchsia.exception:fuchsia.exception_cpp",
