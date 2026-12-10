@@ -25,7 +25,7 @@ use std::ops::RangeFrom;
 
 use crate::fidl_service::Service;
 use crate::profile::*;
-use crate::rfcomm::{OutboundChannelFn, RfcommServer};
+use crate::rfcomm::{Error as RfcommError, OutboundChannelFn, RfcommServer};
 use crate::types::{
     ClientReceiverEvent, ConnectionReceiverClient, ServiceGroup, ServiceGroupHandle, Services,
 };
@@ -314,13 +314,15 @@ impl ProfileRegistrar {
                 }
                 // Open the specific RFCOMM channel.
                 let outbound_channel_fn: OutboundChannelFn<Channel> = Box::new(move |channel| {
-                    let channel = channel.and_then(|c| {
-                        bredr::Channel::try_from(c).map_err(|e| {
+                    let channel = match channel {
+                        Ok(c) => bredr::Channel::try_from(c).map_err(|e| {
                             warn!("Failed to convert RFCOMM channel to FIDL: {e:?}");
                             ErrorCode::Failed
-                        })
-                    });
-                    responder.send(channel).map_err(|e| format_err!("{e:?}"))
+                        }),
+                        Err(RfcommError::Canceled) => Err(ErrorCode::Canceled),
+                        Err(_) => Err(ErrorCode::Failed),
+                    };
+                    responder.send(channel).map_err(|e| RfcommError::from(format_err!("{e:?}")))
                 });
                 self.rfcomm_server
                     .open_rfcomm_channel(peer_id, server_channel, outbound_channel_fn)
@@ -2230,5 +2232,49 @@ mod tests {
         let disc_frame = expect_peer_frame(&mut exec, &mut remote_l2cap);
         assert_eq!(disc_frame.dlci, expected_dlci);
         assert_eq!(disc_frame.data, FrameData::Disconnect);
+    }
+
+    #[fuchsia::test]
+    fn outbound_rfcomm_connection_maps_rfcomm_errors_to_fidl_error_code() {
+        let (mut exec, server, mut upstream_requests) = setup_server();
+        let (service_sender, handler_fut) = setup_handler_fut(server);
+        let mut handler_fut = pin!(handler_fut);
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let client = new_client(&mut exec, service_sender, &mut handler_fut);
+        let peer_id = PeerId(42);
+        let rfcomm_params = bredr::ConnectParameters::Rfcomm(bredr::RfcommParameters {
+            channel: Some(1),
+            ..Default::default()
+        });
+
+        // 1. First outbound RFCOMM connection request triggers L2CAP connect and mux SABM.
+        let mut connect_fut1 = pin!(client.connect(&peer_id.into(), &rfcomm_params));
+        exec.run_until_stalled(&mut connect_fut1).expect_pending("waiting for connect 1");
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+
+        let (local_l2cap, mut remote_l2cap) = Channel::create_socket_pair();
+        match expect_stream_item(&mut exec, &mut upstream_requests) {
+            Ok(bredr::ProfileRequest::Connect { responder, .. }) => {
+                let _ = responder.send(Ok(bredr::Channel::try_from(local_l2cap).unwrap()));
+            }
+            x => panic!("Expected upstream L2CAP connect request, got: {x:?}"),
+        }
+        exec.run_until_stalled(&mut handler_fut).expect_pending("server active");
+        let mux_sabm = expect_peer_frame(&mut exec, &mut remote_l2cap);
+        assert_eq!(mux_sabm.dlci, DLCI::MUX_CONTROL_DLCI);
+        assert_eq!(mux_sabm.data, FrameData::SetAsynchronousBalancedMode);
+
+        // 2. A duplicate request for the same channel while the first is in progress fails with
+        // RfcommError::Failed, which ProfileRegistrar maps to ErrorCode::Failed.
+        let mut connect_fut2 = pin!(client.connect(&peer_id.into(), &rfcomm_params));
+        let (res2, mut handler_fut) = run_while(&mut exec, &mut handler_fut, &mut connect_fut2);
+        assert_matches!(res2, Ok(Err(ErrorCode::Failed)));
+
+        // 3. Peer disconnects L2CAP, cancelling the first pending request with
+        // RfcommError::Canceled, which ProfileRegistrar maps to ErrorCode::Canceled.
+        drop(remote_l2cap);
+        let (res1, _handler_fut) = run_while(&mut exec, &mut handler_fut, &mut connect_fut1);
+        assert_matches!(res1, Ok(Err(ErrorCode::Canceled)));
     }
 }

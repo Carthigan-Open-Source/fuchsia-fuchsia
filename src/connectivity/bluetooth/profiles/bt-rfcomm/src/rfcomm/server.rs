@@ -5,7 +5,6 @@
 use anyhow::{Error, format_err};
 use bt_rfcomm::ServerChannel;
 use detachable_map::{DetachableMap, DetachableWeak};
-use fidl_fuchsia_bluetooth::ErrorCode;
 use fidl_fuchsia_bluetooth_rfcomm_test::RfcommTestRequest;
 use fuchsia_bluetooth::profile::{SecurityRequirements, security_requirements_satisfied};
 use fuchsia_bluetooth::types::PeerId;
@@ -23,14 +22,14 @@ use crate::rfcomm::diagnostics::Diagnostics;
 use crate::rfcomm::inspect::{ChannelRegistrationInspect, ClientsInspect, RfcommServerInspect};
 use crate::rfcomm::session::{OutboundChannelFn, Session, SessionRunner};
 use crate::rfcomm::transport::BrEdrChannel;
-use crate::rfcomm::types::status_to_rls_error;
+use crate::rfcomm::types::{Error as RfcommError, status_to_rls_error};
 
 /// Callback invoked to deliver an inbound RFCOMM channel opened by a remote peer.
 ///
 /// Returning `Err` rejects the incoming DLC. The callback runs synchronously while holding
 /// `Clients`' lock, so implementations must not block or re-enter `RfcommServer`.
 pub type InboundChannelFn<C> =
-    Box<dyn Fn(PeerId, ServerChannel, C) -> Result<(), Error> + Send + Sync>;
+    Box<dyn Fn(PeerId, ServerChannel, C) -> Result<(), RfcommError> + Send + Sync>;
 
 /// An RFCOMM client that is registered with the RFCOMM server.
 struct RegisteredClient<C, D: Diagnostics> {
@@ -128,20 +127,21 @@ impl<C, D: Diagnostics> Clients<C, D> {
         server_channel: ServerChannel,
         channel: C,
         session_security: Option<&SecurityRequirements>,
-    ) -> Result<(), Error> {
+    ) -> Result<(), RfcommError> {
         trace!(peer_id:%, server_channel:%; "Delivering RFCOMM channel to client");
         let inner = self.inner.lock().await;
         let client = inner
             .channel_receivers
             .get(&server_channel)
-            .ok_or_else(|| format_err!("{server_channel:?} not registered"))?;
+            .ok_or_else(|| RfcommError::from(format_err!("{server_channel:?} not registered")))?;
         if !security_requirements_satisfied(session_security, client.security_requirements.as_ref())
         {
             return Err(format_err!(
                 "Session security {:?} does not satisfy requirements {:?} for {server_channel:?}",
                 session_security,
                 client.security_requirements
-            ));
+            )
+            .into());
         }
         (client.inbound_channel_fn)(peer_id, server_channel, channel)
     }
@@ -282,7 +282,7 @@ impl<C: BrEdrChannel, D: Diagnostics> RfcommServer<C, D> {
         match self.sessions.get(&peer_id).and_then(|s| s.upgrade()) {
             None => {
                 // Peer either disconnected or doesn't exist.
-                let _ = channel_request_fn(Err(ErrorCode::Failed));
+                let _ = channel_request_fn(Err(RfcommError::Failed));
                 Err(format_err!("Invalid peer ID {peer_id}"))
             }
             Some(session) => {
@@ -392,7 +392,8 @@ mod tests {
     -> (InboundChannelFn<Channel>, mpsc::UnboundedReceiver<(PeerId, ServerChannel, Channel)>) {
         let (tx, rx) = mpsc::unbounded();
         let f = Box::new(move |peer_id, server_channel, channel| {
-            tx.unbounded_send((peer_id, server_channel, channel)).map_err(|e| format_err!("{e:?}"))
+            tx.unbounded_send((peer_id, server_channel, channel))
+                .map_err(|e| RfcommError::from(format_err!("{e:?}")))
         });
         (f, rx)
     }
@@ -630,9 +631,10 @@ mod tests {
     /// Returns a `OutboundChannelFn` and a `oneshot::Receiver` that resolves with the requested
     /// channel or error.
     fn make_channel_request()
-    -> (OutboundChannelFn<Channel>, oneshot::Receiver<Result<Channel, ErrorCode>>) {
+    -> (OutboundChannelFn<Channel>, oneshot::Receiver<Result<Channel, RfcommError>>) {
         let (tx, rx) = oneshot::channel();
-        let f = Box::new(move |res| tx.send(res).map_err(|e| format_err!("{e:?}")));
+        let f =
+            Box::new(move |res| tx.send(res).map_err(|e| RfcommError::from(format_err!("{e:?}"))));
         (f, rx)
     }
 

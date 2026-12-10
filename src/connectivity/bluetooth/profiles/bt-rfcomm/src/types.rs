@@ -16,7 +16,7 @@ use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::profile::{psms_from_service_definitions, server_channels_from_service_definitions};
-use crate::rfcomm::InboundChannelFn;
+use crate::rfcomm::{Error as RfcommError, InboundChannelFn};
 
 /// Every group of registered services will be assigned a ServiceGroupHandle to track
 /// relevant information about the advertisement. There can be multiple `ServiceGroupHandle`s
@@ -193,13 +193,15 @@ impl ConnectionReceiverClient {
         let receiver = self.clone();
         Box::new(move |peer_id, server_channel, channel| {
             if receiver.is_closed() {
-                return Err(format_err!("connection receiver peer closed"));
+                return Err(format_err!("connection receiver peer closed").into());
             }
             let protocol: Vec<bredr::ProtocolDescriptor> =
                 build_rfcomm_protocol(server_channel).iter().map(Into::into).collect();
             let fidl_channel = bredr::Channel::try_from(channel)
                 .map_err(|e| format_err!("Failed to convert RFCOMM channel to FIDL: {e:?}"))?;
-            receiver.connected(peer_id, fidl_channel, protocol).map_err(Into::into)
+            receiver
+                .connected(peer_id, fidl_channel, protocol)
+                .map_err(|e| RfcommError::from(Error::from(e)))
         })
     }
 

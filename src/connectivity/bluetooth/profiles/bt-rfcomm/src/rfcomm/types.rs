@@ -20,6 +20,10 @@ pub enum Error {
     MultiplexerAlreadyStarted,
     #[error("Multiplexer has not started")]
     MultiplexerNotStarted,
+    #[error("RFCOMM channel request canceled")]
+    Canceled,
+    #[error("RFCOMM channel request failed")]
+    Failed,
     #[error("Rfcomm library error: {:?}", .0)]
     Rfcomm(RfcommError),
     #[error(transparent)]
