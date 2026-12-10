@@ -12,12 +12,14 @@
 #include <fidl/fuchsia.process/cpp/fidl.h>
 #include <lib/async/cpp/task.h>
 #include <lib/async/dispatcher.h>
+#include <lib/component/incoming/cpp/clone.h>
 #include <lib/component/incoming/cpp/protocol.h>
 #include <lib/fdio/directory.h>
 #include <lib/fdio/fd.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
 #include <lib/syslog/cpp/macros.h>
+#include <lib/zx/time.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -35,6 +37,84 @@
 #include <fbl/unique_fd.h>
 
 namespace sshd_host {
+
+PackageProvider::PackageProvider()
+    : connect_realm_([] { return component::Connect<fuchsia_component::Realm>(); }) {}
+
+PackageProvider::PackageProvider(ConnectRealmFn connect_realm)
+    : connect_realm_(std::move(connect_realm)) {}
+
+bool PackageProvider::PopulateCache() {
+  auto realm_client_end = connect_realm_();
+  if (realm_client_end.is_error()) {
+    FX_PLOGS(ERROR, realm_client_end.status_value()) << "Failed to connect to realm service";
+    return false;
+  }
+  fidl::Result resolve_info_result = fidl::Call(*realm_client_end)->GetResolvedInfo();
+  if (resolve_info_result.is_error()) {
+    FX_LOGS(ERROR) << "Failed to retrieve realm info "
+                   << resolve_info_result.error_value().FormatDescription();
+    return false;
+  }
+  std::optional maybe_package = std::move(resolve_info_result.value().resolved_info().package());
+  if (!maybe_package.has_value()) {
+    FX_LOGS(ERROR) << "Resolve info doesn't provide package value";
+    return false;
+  }
+  auto& pkg = maybe_package.value();
+  if (!pkg.directory().has_value() || !pkg.directory()->is_valid()) {
+    FX_LOGS(ERROR) << "Resolve info package is missing directory";
+    return false;
+  }
+  cached_package_url_ = std::move(pkg.url());
+  cached_package_dir_ = std::move(*pkg.directory());
+  return true;
+}
+
+zx::result<fidl::ClientEnd<fuchsia_io::Directory>> PackageProvider::CloneCachedDir() {
+  // FIDL one-way channel writes suppress ZX_ERR_PEER_CLOSED, so check peer
+  // closure explicitly before cloning to avoid returning a dead handle.
+  // Note: if the peer closes in the benign window between wait_one() and
+  // Clone(), the next GetPackage() call detects it and refreshes the cache.
+  zx_signals_t observed = ZX_SIGNAL_NONE;
+  zx_status_t wait_status = cached_package_dir_.channel().wait_one(
+      ZX_CHANNEL_PEER_CLOSED, zx::time::infinite_past(), &observed);
+  if (wait_status == ZX_OK && (observed & ZX_CHANNEL_PEER_CLOSED)) {
+    return zx::error(ZX_ERR_PEER_CLOSED);
+  }
+  if (wait_status != ZX_ERR_TIMED_OUT) {
+    return zx::error(wait_status);
+  }
+  return component::Clone(cached_package_dir_);
+}
+
+std::optional<fuchsia_component_resolution::Package> PackageProvider::GetPackage() {
+  if (!cached_package_dir_.is_valid() && !PopulateCache()) {
+    return std::nullopt;
+  }
+
+  zx::result cloned_dir = CloneCachedDir();
+  if (cloned_dir.is_error()) {
+    // Clear the cache and retry once if the cached handle closed.
+    FX_PLOGS(WARNING, cloned_dir.status_value())
+        << "Failed to clone cached package directory; re-fetching from Realm";
+    cached_package_url_.reset();
+    cached_package_dir_.reset();
+    if (!PopulateCache()) {
+      return std::nullopt;
+    }
+    cloned_dir = CloneCachedDir();
+    if (cloned_dir.is_error()) {
+      FX_PLOGS(ERROR, cloned_dir.status_value()) << "Failed to clone refreshed package directory";
+      return std::nullopt;
+    }
+  }
+
+  return fuchsia_component_resolution::Package{{
+      .url = cached_package_url_,
+      .directory = std::move(*cloned_dir),
+  }};
+}
 
 Service::Service(async_dispatcher_t* dispatcher, uint16_t port)
     : dispatcher_(dispatcher),
@@ -206,20 +286,8 @@ void Service::LaunchConsole(fbl::unique_fd conn) {
   uint64_t child_num = next_child_num_++;
   std::string child_name = std::format("sshd-{}", child_num);
 
-  auto realm_client_end = component::Connect<fuchsia_component::Realm>();
-  if (realm_client_end.is_error()) {
-    FX_PLOGS(ERROR, realm_client_end.status_value()) << "Failed to connect to realm service";
-    return;
-  }
-  fidl::Result resolve_info_result = fidl::Call(*realm_client_end)->GetResolvedInfo();
-  if (resolve_info_result.is_error()) {
-    FX_LOGS(ERROR) << "Failed to retrieve realm info "
-                   << resolve_info_result.error_value().FormatDescription();
-    return;
-  }
-  std::optional maybe_package = std::move(resolve_info_result.value().resolved_info().package());
+  std::optional maybe_package = package_provider_.GetPackage();
   if (!maybe_package.has_value()) {
-    FX_LOGS(ERROR) << "Resolve info doesn't provide package value";
     return;
   }
   auto package = std::move(maybe_package.value());
