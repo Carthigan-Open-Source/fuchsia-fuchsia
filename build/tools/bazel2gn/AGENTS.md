@@ -57,6 +57,11 @@ motivation, and comment annotations.
     `generated_file` under `$target_gen_dir`; same-file `resource` sources
     that refer to it are rewritten by `resolveResourceTargets` in
     [`resource.go`](./resource.go).
+-   [`gzip.go`](./gzip.go): Converts `gzip` (from
+    `//build/tools/gzip:gzip.bzl`) into GN `gzip` under `$target_gen_dir`, and
+    rejects a `src` that is a label or that names a same-file target or
+    generated file; same-file `resource` sources that refer to it are
+    rewritten by `resolveResourceTargets` in [`resource.go`](./resource.go).
 -   [`fx_cc_shared_library.go`](./fx_cc_shared_library.go): Converts the
     `fx_cc_shared_library` output file name (`shared_lib_name`, or the
     default derived from `name`) into GN `shared_library` `output_name`,
@@ -94,8 +99,8 @@ motivation, and comment annotations.
     `fuchsia_package_resource_group`, `resource_tree`, and
     `fuchsia_package_resource_collection` into GN `resource`, `resource_group`,
     `resource_tree`, and `group` targets, and rewrites same-file
-    `compiled_action`, `write_file`, `dtb`, and `devicetree` output references
-    into `$target_gen_dir/...` or `$target_out_dir/...` with `deps`.
+    `compiled_action`, `write_file`, `gzip`, `dtb`, and `devicetree` output
+    references into `$target_gen_dir/...` or `$target_out_dir/...` with `deps`.
 -   [`rust_check_cfg.go`](./rust_check_cfg.go): Converts
     `rustc_check_cfg_build_flags` macro calls into GN `config` targets with
     `--check-cfg=cfg(...)` in `rustflags`.

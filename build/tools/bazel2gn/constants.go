@@ -246,6 +246,11 @@ var bazelRuleToGNTemplate = map[string]string{
 	// `generated_file()`, see `writeFileToGN()`.
 	"write_file": "generated_file",
 
+	// `gzip()` from //build/tools/gzip:gzip.bzl compresses a file at build
+	// time, like the GN `gzip()` from //build/tools/gzip/gzip.gni, see
+	// `gzipToGN()`.
+	"gzip": "gzip",
+
 	// Tests of a library run in both build systems while the library has
 	// users in both, so these test rules get a GN copy. See
 	// https://fuchsia.dev/fuchsia-src/development/build/bazel_concepts/tests#tests-in-both-build-systems

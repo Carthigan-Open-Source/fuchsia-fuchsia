@@ -263,6 +263,51 @@ concatenation of those. `newline` may only be `"auto"` or `"unix"`, `testonly`,
 generated target in an `if` block when `target_compatible_with` is set), and
 `tags` is ignored. Any other attribute (such as `is_executable`) is an error.
 
+#### `gzip()`
+
+`gzip()` (from `//build/tools/gzip:gzip.bzl`) maps to GN's `gzip()` (from
+`//build/tools/gzip/gzip.gni`), which writes the same bytes to
+`$target_gen_dir/<output>`:
+
+```bzl
+gzip(
+    name = "gzip_config",
+    src = "data/config",
+    output = "config.gz",
+)
+
+resource(
+    name = "config",
+    src = ":gzip_config",
+    dest = "data/config.gz",
+)
+```
+
+is synced to:
+
+```gn
+gzip("gzip_config") {
+  input = "data/config"
+  output = "$target_gen_dir/config.gz"
+}
+
+resource("config") {
+  sources = [ "$target_gen_dir/config.gz" ]
+  outputs = [ "data/config.gz" ]
+  deps = [ ":gzip_config" ]
+}
+```
+
+`src` must be a source file in the package. A label is an error, and so is a
+name that Bazel resolves to a target or to a generated file of the same
+`BUILD.bazel`, because the GN target would also need the target that generates
+the file in its `deps`; use `# @bazel2gn:skip` and write the GN copy by hand
+instead. `testonly`,
+`visibility`, and `target_compatible_with` are passed through (wrapping the
+generated target in an `if` block when `target_compatible_with` is set), and
+`tags` is ignored. Any other attribute is an error. A `# @bazel2gn:skip` on an
+attribute is an error too: skip the whole target instead.
+
 #### `copy_file()`
 
 Skylib's `copy_file()` (from `@bazel_skylib//rules:copy_file.bzl`) maps to GN's
@@ -523,9 +568,9 @@ counterparts in `//build/devicetree/devicetree.gni` and
     `sources` and `outputs` lists in GN) and `sources` +
     `outputs = [".../{{source_file_part}}"]`. If a `src` or `sources` entry
     refers to an output of a `compiled_action()`, `copy_file()`, `write_file()`,
-    `dtb()`, or `devicetree()` in the same `BUILD.bazel`, `bazel2gn` rewrites
-    it to the corresponding `$target_gen_dir/...` or `$target_out_dir/...` path
-    and adds the generating target to `deps`.
+    `gzip()`, `dtb()`, or `devicetree()` in the same `BUILD.bazel`, `bazel2gn`
+    rewrites it to the corresponding `$target_gen_dir/...` or
+    `$target_out_dir/...` path and adds the generating target to `deps`.
 *   `resource_group()` with `files = [{"source": ..., "dest": ...}]` converts
     directly to GN `resource_group()`. `fuchsia_package_resource_group()` (or
     `resource_group()` with `srcs` and `dest`) converts to GN `resource()` with

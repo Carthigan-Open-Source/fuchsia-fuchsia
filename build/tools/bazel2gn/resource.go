@@ -98,7 +98,7 @@ type compiledActionOutputRecord struct {
 }
 
 // resolveResourceTargets rewrites references to outputs of same-file
-// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, and
+// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, `gzip()`, and
 // `write_file()` targets in `resource()`, `fuchsia_package_resource()`,
 // `resource_group()`, `fuchsia_package_resource_group()`, `resource_tree()`,
 // and `copy_file()` targets into `$target_gen_dir/...` or `$target_out_dir/...`
@@ -201,7 +201,7 @@ func (d *generatedDeps) add(actionName string) {
 }
 
 // sameFileGeneratedOutputs returns the GN paths of outputs of same-file
-// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, and
+// `compiled_action()`, `copy_file()`, `devicetree()`, `dtb()`, `gzip()`, and
 // `write_file()` targets, keyed by the Bazel labels and file names that
 // reference them.
 func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRecord, error) {
@@ -276,9 +276,14 @@ func sameFileGeneratedOutputs(f *syntax.File) (map[string]compiledActionOutputRe
 				actionName: actionName,
 				gnPath:     "$target_gen_dir/board-config.fidl",
 			}
-		case writeFileRule:
-			// An invalid `out` is reported when converting the `write_file()`.
-			if gnPath, err := writeFileOutGNPath(call); err == nil {
+		case writeFileRule, gzipRule:
+			// An invalid `out` or `output` is reported when converting the
+			// `write_file()` or the `gzip()`.
+			outGNPath := writeFileOutGNPath
+			if fn.Name == gzipRule {
+				outGNPath = gzipOutputGNPath
+			}
+			if gnPath, err := outGNPath(call); err == nil {
 				rec := compiledActionOutputRecord{
 					actionName: actionName,
 					gnPath:     gnPath,
