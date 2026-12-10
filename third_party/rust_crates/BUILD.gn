@@ -1992,11 +1992,11 @@ if (!(current_os == "fuchsia")) {
 }
 
 group("rutabaga_gfx") {
-  public_deps = [ ":rutabaga_gfx-v0_1_85" ]
+  public_deps = [ ":rutabaga_gfx-v0_1_90" ]
 }
 
-group("rutabaga_gfx-0.1.85") {
-  public_deps = [ ":rutabaga_gfx-v0_1_85" ]
+group("rutabaga_gfx-0.1.90") {
+  public_deps = [ ":rutabaga_gfx-v0_1_90" ]
 }
 
 group("sapphire-async") {
@@ -13158,6 +13158,30 @@ rustc_library("lru-cache-v0_1_2") {
   applicable_licenses = [ ":lru-cache-v0_1_2.license" ]
 }
 
+rustc_library("mach2-v0_7_0") {
+  crate_name = "mach2"
+  source_root = "//third_party/rust_crates/empty/mach2/src/lib.rs"
+  output_name = "mach2-4ae2c19acbb293bd"
+  edition = "2024"
+  disable_clippy = true
+  enforce_source_listing = false
+  configs -= [ "//build/config/rust:2018_idioms" ]
+
+  deps = []
+
+  rustenv = []
+
+  rustflags = [
+    "--cap-lints=allow",
+    "-Cmetadata=4ae2c19acbb293bd",
+    "-Cextra-filename=-4ae2c19acbb293bd",
+  ]
+
+  visibility = [ ":*" ]
+
+  applicable_licenses = [ "//build/licenses:fuchsia_license" ]
+}
+
 license("macro_rules_attribute-v0_2_3.license") {
   public_package_name = "macro_rules_attribute"
   license_files = [
@@ -13228,16 +13252,16 @@ rustc_macro("macro_rules_attribute-proc_macro-v0_2_3") {
   applicable_licenses = [ ":macro_rules_attribute-proc_macro-v0_2_3.license" ]
 }
 
-license("magma-gpu-v0_1_85.license") {
+license("magma-gpu-v0_1_90.license") {
   public_package_name = "magma_gpu"
   license_files =
-      [ "//third_party/rust_crates/vendor/magma-gpu-0.1.85/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/magma-gpu-0.1.90/LICENSE" ]
 }
 
-rustc_library("magma-gpu-v0_1_85") {
+rustc_library("magma-gpu-v0_1_90") {
   crate_name = "magma_gpu"
-  source_root = "//third_party/rust_crates/vendor/magma-gpu-0.1.85/lib.rs"
-  output_name = "magma_gpu-682246a5ea24fe6e"
+  source_root = "//third_party/rust_crates/vendor/magma-gpu-0.1.90/lib.rs"
+  output_name = "magma_gpu-ab1f938358450af8"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -13254,18 +13278,22 @@ rustc_library("magma-gpu-v0_1_85") {
   if (false || current_os == "linux") {
     deps += [ ":rustix-v1_1_6" ]
   }
+  if (false) {
+    deps += [ ":mach2-v0_7_0" ]
+    deps += [ ":rustix-v1_1_6" ]
+  }
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=682246a5ea24fe6e",
-    "-Cextra-filename=-682246a5ea24fe6e",
+    "-Cmetadata=ab1f938358450af8",
+    "-Cextra-filename=-ab1f938358450af8",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":magma-gpu-v0_1_85.license" ]
+  applicable_licenses = [ ":magma-gpu-v0_1_90.license" ]
 }
 
 license("maplit-v1_0_2.license") {
@@ -19165,6 +19193,7 @@ rustc_library("rustix-v1_1_6") {
     "--cfg=feature=\"net\"",
     "--cfg=feature=\"param\"",
     "--cfg=feature=\"pipe\"",
+    "--cfg=feature=\"shm\"",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"thread\"",
   ]
@@ -19472,17 +19501,17 @@ rustc_library("rustyline-v19_0_0") {
   applicable_licenses = [ ":rustyline-v19_0_0.license" ]
 }
 
-license("rutabaga_gfx-v0_1_85.license") {
+license("rutabaga_gfx-v0_1_90.license") {
   public_package_name = "rutabaga_gfx"
   license_files =
-      [ "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.85/LICENSE" ]
+      [ "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90/LICENSE" ]
 }
 
-rustc_library("rutabaga_gfx-v0_1_85") {
+rustc_library("rutabaga_gfx-v0_1_90") {
   crate_name = "rutabaga_gfx"
   source_root =
-      "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.85/src/lib.rs"
-  output_name = "rutabaga_gfx-9c2ae7af7ed21cb7"
+      "//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90/src/lib.rs"
+  output_name = "rutabaga_gfx-cffa3c9e87b8e6c6"
   edition = "2021"
   disable_clippy = true
   enforce_source_listing = false
@@ -19492,7 +19521,7 @@ rustc_library("rutabaga_gfx-v0_1_85") {
   deps += [ ":libc-v0_2_191" ]
   deps += [ ":cfg-if-v1_0_5" ]
   deps += [ ":log-v0_4_35" ]
-  deps += [ ":magma-gpu-v0_1_85" ]
+  deps += [ ":magma-gpu-v0_1_90" ]
   deps += [ ":remain-v0_2_16($host_toolchain)" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":serde_json-v1_0_154" ]
@@ -19503,14 +19532,14 @@ rustc_library("rutabaga_gfx-v0_1_85") {
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=9c2ae7af7ed21cb7",
-    "-Cextra-filename=-9c2ae7af7ed21cb7",
+    "-Cmetadata=cffa3c9e87b8e6c6",
+    "-Cextra-filename=-cffa3c9e87b8e6c6",
     "--cfg=feature=\"gfxstream\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":rutabaga_gfx-v0_1_85.license" ]
+  applicable_licenses = [ ":rutabaga_gfx-v0_1_90.license" ]
 }
 
 license("ryu-v1_0_23.license") {

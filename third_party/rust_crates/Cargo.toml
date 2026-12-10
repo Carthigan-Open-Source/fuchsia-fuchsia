@@ -217,7 +217,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-pemfile = "2"
 rustls-webpki = { version = "0.103.17", features = ["ring", "std"] }
 rustversion = "1.0.23"
-rutabaga_gfx = { version = "0.1.85", features = ["gfxstream"] }
+rutabaga_gfx = { version = "0.1.90", features = ["gfxstream"] }
 sapphire-async = { version = "0.1.0", features = ["std", "testing"] }
 sapphire-buffer = { version = "0.1.0", features = ["std"] }
 sapphire-collections = { version = "0.1.0", features = ["std"] }
@@ -447,6 +447,7 @@ iana-time-zone-haiku = { path = "empty/iana-time-zone-haiku" }
 jni = { path = "empty/jni" }
 js-sys-102 = { package = "js-sys", path = "empty/js-sys-102" }
 kqueue = { path = "empty/kqueue" }
+mach2 = { path = "empty/mach2" }
 pkg-config = { path = "empty/pkg-config" }
 portable-atomic = { path = "empty/portable-atomic" }
 portable-atomic-util = { path = "empty/portable-atomic-util" }
@@ -1175,7 +1176,7 @@ rustflags = []
 # Update _vendor_dir in compat/rustversion/BUILD.gn when bumping version.
 existing_gn_target = "//third_party/rust_crates/compat/rustversion"
 
-[gn.package.rutabaga_gfx."0.1.85"]
+[gn.package.rutabaga_gfx."0.1.90"]
 # Has build script but no config needed.
 
 

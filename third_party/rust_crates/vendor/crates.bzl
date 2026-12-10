@@ -477,7 +477,7 @@ _NORMAL_DEPENDENCIES = {
             "rustls": Label("//third_party/rust_crates/vendor/rustls-0.23.46:rustls"),
             "rustls-pemfile": Label("//third_party/rust_crates/vendor/rustls-pemfile-2.2.0:rustls_pemfile"),
             "rustls-webpki": Label("//third_party/rust_crates/vendor/rustls-webpki-0.103.17:webpki"),
-            "rutabaga_gfx": Label("//third_party/rust_crates/vendor/rutabaga_gfx-0.1.85:rutabaga_gfx"),
+            "rutabaga_gfx": Label("//third_party/rust_crates/vendor/rutabaga_gfx-0.1.90:rutabaga_gfx"),
             "sapphire-async": Label("//third_party/rust_crates/vendor/sapphire-async-0.1.0:sapphire_async"),
             "sapphire-buffer": Label("//third_party/rust_crates/vendor/sapphire-buffer-0.1.0:sapphire_buffer"),
             "sapphire-collections": Label("//third_party/rust_crates/vendor/sapphire-collections-0.1.0:sapphire_collections"),
