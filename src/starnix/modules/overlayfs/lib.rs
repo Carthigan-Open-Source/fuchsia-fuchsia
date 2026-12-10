@@ -32,7 +32,7 @@ use starnix_sync::{
 use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
 use starnix_uapi::device_id::DeviceId;
-use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTSUP, Errno};
+use starnix_uapi::errors::{EEXIST, ENODATA, ENOENT, ENOSYS, ENOTEMPTY, ENOTSUP, Errno};
 use starnix_uapi::file_mode::{FileMode, mode};
 use starnix_uapi::open_flags::OpenFlags;
 use starnix_uapi::{XATTR_NAME_CAPS, errno, error, ino_t, off_t, statfs};
@@ -1686,6 +1686,20 @@ impl OverlayStack {
         name: &FsStr,
         dir: ActiveEntry,
     ) -> Result<(), Errno> {
+        // Attempt `rmdir` directly first so an already-empty directory can be removed without
+        // opening or reading it.
+        match parent.entry().unlink(
+            current_task,
+            parent.mount(),
+            name,
+            UnlinkKind::Directory,
+            DirectoryMode::AllowAny,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.code, ENOTEMPTY | EEXIST) => {}
+            Err(err) => return Err(err),
+        }
+
         // Walk the subtree before modifying anything so any nested submount aborts cleanly with
         // `EBUSY` before partial unlinking, recording directories in pre-order (unlinked bottom-up
         // via `.rev()`).

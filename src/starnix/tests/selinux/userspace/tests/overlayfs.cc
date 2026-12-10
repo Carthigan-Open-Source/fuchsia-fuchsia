@@ -101,6 +101,22 @@ TEST_F(OverlayFsTest, RootLabelMatchesUpper) {
   EXPECT_EQ(GetLabel(overlay_), GetLabel(upper_));
 }
 
+// Verify that mounting an overlay when an empty `workdir/work` directory already exists only
+// requires `dir { rmdir }` (not `read` or `open`) on that directory, and recreates it with the
+// parent `workdir` label.
+// Regression test for https://fxbug.dev/593173200.
+TEST_F(OverlayFsTest, MountRemovesEmptyWorkSubdirWithoutReadPermission) {
+  std::string stale_work = work_ + "/work";
+  ASSERT_THAT(mkdir(stale_work.c_str(), 0000), SyscallSucceeds());
+  ASSERT_THAT(SetLabel(stale_work, "test_u:object_r:test_overlayfs_rmdir_only_dir_t:s0"),
+              SyscallResultIsOk());
+
+  auto enforce = ScopedEnforcement::SetEnforcing();
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  EXPECT_THAT(GetLabel(stale_work), SyscallResultIsOk("test_u:object_r:test_overlayfs_file_t:s0"));
+}
+
 // Verify that a file can be read from the lower FS if both caller and mounter can read it.
 TEST_F(OverlayFsTest, ReadSucceedsWithPermissions) {
   auto enforce = ScopedEnforcement::SetEnforcing();
