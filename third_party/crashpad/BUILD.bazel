@@ -5,6 +5,7 @@
 # Description:
 #   Crashpad is a crash-reporting system.
 load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
 load("//third_party/crashpad:copts.bzl", "CRASHPAD_COMMON_COPTS")
 
 package(default_applicable_licenses = [":license"])
@@ -231,11 +232,6 @@ CRASHPAD_UTIL_SOURCES = [
     "src/util/misc/time.cc",
     "src/util/misc/uuid.cc",
     "src/util/misc/zlib.cc",
-    "src/util/net/http_body.cc",
-    "src/util/net/http_body_gzip.cc",
-    "src/util/net/http_multipart_builder.cc",
-    "src/util/net/http_transport.cc",
-    "src/util/net/url.cc",
     "src/util/numeric/checked_address_range.cc",
     "src/util/process/process_memory.cc",
     "src/util/process/process_memory_range.cc",
@@ -293,12 +289,6 @@ CRASHPAD_UTIL_HEADERS = [
     "src/util/misc/tri_state.h",
     "src/util/misc/uuid.h",
     "src/util/misc/zlib.h",
-    "src/util/net/http_body.h",
-    "src/util/net/http_body_gzip.h",
-    "src/util/net/http_headers.h",
-    "src/util/net/http_multipart_builder.h",
-    "src/util/net/http_transport.h",
-    "src/util/net/url.h",
     "src/util/numeric/checked_address_range.h",
     "src/util/numeric/checked_range.h",
     "src/util/numeric/checked_vm_address_range.h",
@@ -351,7 +341,6 @@ CRASHPAD_UTIL_LINUX_SOURCES = [
     "src/util/misc/capture_context_linux.S",
     "src/util/misc/paths_linux.cc",
     "src/util/misc/time_linux.cc",
-    "src/util/net/http_transport_socket.cc",
     "src/util/posix/process_info_linux.cc",
     "src/util/process/process_memory_linux.cc",
     "src/util/process/process_memory_sanitized.cc",
@@ -503,6 +492,49 @@ cc_library(
             "@fuchsia_sdk//pkg/zx",
         ],
         "@platforms//os:linux": [":third_party_lss"],
+        "//conditions:default": [],
+    }),
+)
+
+CRASHPAD_NET_SOURCES = [
+    "src/util/net/http_body.cc",
+    "src/util/net/http_body_gzip.cc",
+    "src/util/net/http_multipart_builder.cc",
+    "src/util/net/http_transport.cc",
+    "src/util/net/url.cc",
+]
+
+CRASHPAD_NET_HEADERS = [
+    "src/util/net/http_body.h",
+    "src/util/net/http_body_gzip.h",
+    "src/util/net/http_headers.h",
+    "src/util/net/http_multipart_builder.h",
+    "src/util/net/http_transport.h",
+    "src/util/net/url.h",
+]
+
+fx_cc_library(
+    name = "net",
+    srcs = CRASHPAD_NET_SOURCES + select({
+        "@platforms//os:fuchsia": ["src/util/net/http_transport_socket.cc"],
+        "@platforms//os:linux": ["src/util/net/http_transport_socket.cc"],
+        "//conditions:default": [],
+    }),
+    hdrs = CRASHPAD_NET_HEADERS,
+    copts = CRASHPAD_COMMON_COPTS,
+    features = ["-use_header_modules"],
+    includes = ["src"],
+    local_defines = select({
+        "//build/bazel/platforms:is_fuchsia_platform": ["CRASHPAD_USE_BORINGSSL"],
+        "//conditions:default": [],
+    }),
+    visibility = ["//src/developer/forensics:__subpackages__"],
+    deps = [
+        ":third_party_zlib",
+        ":util",
+        "//third_party/mini_chromium:base",
+    ] + select({
+        "//build/bazel/platforms:is_fuchsia_platform": ["//third_party/boringssl"],
         "//conditions:default": [],
     }),
 )
