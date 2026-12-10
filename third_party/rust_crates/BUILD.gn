@@ -3176,18 +3176,18 @@ rustc_library("aes-gcm-siv-v0_12_1") {
   applicable_licenses = [ ":aes-gcm-siv-v0_12_1.license" ]
 }
 
-license("ahash-v0_8_12.license") {
+license("ahash-v0_8_13.license") {
   public_package_name = "ahash"
   license_files = [
-    "//third_party/rust_crates/vendor/ahash-0.8.12/LICENSE-APACHE",
-    "//third_party/rust_crates/vendor/ahash-0.8.12/LICENSE-MIT",
+    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-APACHE",
+    "//third_party/rust_crates/vendor/ahash-0.8.13/LICENSE-MIT",
   ]
 }
 
-rustc_library("ahash-v0_8_12") {
+rustc_library("ahash-v0_8_13") {
   crate_name = "ahash"
-  source_root = "//third_party/rust_crates/vendor/ahash-0.8.12/src/lib.rs"
-  output_name = "ahash-5f97f0318e2b5f96"
+  source_root = "//third_party/rust_crates/vendor/ahash-0.8.13/src/lib.rs"
+  output_name = "ahash-67afeb8edb8f1c0"
   edition = "2018"
   disable_clippy = true
   enforce_source_listing = false
@@ -3195,18 +3195,22 @@ rustc_library("ahash-v0_8_12") {
 
   deps = []
   deps += [ ":cfg-if-v1_0_5" ]
-  deps += [ ":getrandom-v0_3_4" ]
+  deps += [ ":getrandom-v0_4_3" ]
+  deps += [ ":serde-v1_0_229" ]
   deps += [ ":zerocopy-v0_8_64" ]
   if (!(false && false)) {
     deps += [ ":once_cell-v1_21_4" ]
+  }
+  if (current_cpu == "wasm32") {
+    deps += [ ":getrandom-v0_4_3" ]
   }
 
   rustenv = []
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=5f97f0318e2b5f96",
-    "-Cextra-filename=-5f97f0318e2b5f96",
+    "-Cmetadata=67afeb8edb8f1c0",
+    "-Cextra-filename=-67afeb8edb8f1c0",
     "--cfg=feature=\"default\"",
     "--cfg=feature=\"getrandom\"",
     "--cfg=feature=\"runtime-rng\"",
@@ -3219,7 +3223,7 @@ rustc_library("ahash-v0_8_12") {
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":ahash-v0_8_12.license" ]
+  applicable_licenses = [ ":ahash-v0_8_13.license" ]
 }
 
 license("aho-corasick-v1_1_5.license") {
@@ -9436,7 +9440,7 @@ rustc_library("flyweights-v0_1_5") {
 
   deps = []
   deps += [ ":byteorder-v1_5_0" ]
-  deps += [ ":ahash-v0_8_12" ]
+  deps += [ ":ahash-v0_8_13" ]
   deps += [ ":bstr-v1_14_0" ]
   deps += [ ":serde-v1_0_229" ]
   deps += [ ":static_assertions-v1_1_0" ]
@@ -10455,13 +10459,10 @@ rustc_library("getrandom-v0_4_3") {
       !((current_os == "linux" && false) || false || false || false || false)) {
     deps += [ ":libc-v0_2_191" ]
   }
-  if (!(current_os == "fuchsia") &&
-      (current_cpu == "wasm32" && (current_os == "unknown" || false))) {
+  if (current_cpu == "wasm32" && (current_os == "unknown" || false)) {
     deps += [ ":wasm-bindgen-v0_2_125" ]
   }
-  if (!(current_os == "fuchsia") &&
-      (current_cpu == "wasm32" && (current_os == "unknown" || false) &&
-       false)) {
+  if (current_cpu == "wasm32" && (current_os == "unknown" || false) && false) {
     deps += [ ":js-sys-v0_3_102" ]
   }
   if (false && false) {
@@ -10501,10 +10502,8 @@ rustc_library("getrandom-v0_4_3") {
     "-Cextra-filename=-ff0545eacb93ce03",
     "--cfg=feature=\"std\"",
     "--cfg=feature=\"sys_rng\"",
+    "--cfg=feature=\"wasm_js\"",
   ]
-  if (!(current_os == "fuchsia")) {
-    rustflags += [ "--cfg=feature=\"wasm_js\"" ]
-  }
 
   visibility = [ ":*" ]
 
@@ -22376,7 +22375,7 @@ rustc_library("tempfile-v3_27_0") {
     deps += [ ":rustix-v1_1_6" ]
   }
   if (true || false || false) {
-    deps += [ ":getrandom-v0_3_4" ]
+    deps += [ ":getrandom-v0_4_3" ]
   }
   if (false) {
     deps += [ ":windows-sys-v0_61_2" ]

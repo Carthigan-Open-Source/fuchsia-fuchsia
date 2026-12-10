@@ -22,7 +22,7 @@ package_info(
     name = "package_info",
     package_name = "ahash",
     package_url = "https://github.com/tkaitchuck/ahash",
-    package_version = "0.8.12",
+    package_version = "0.8.13",
 )
 
 license(
@@ -79,10 +79,10 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "0.8.12",
+    version = "0.8.13",
     deps = [
         "//third_party/rust_crates/vendor/cfg-if-1.0.5:cfg_if",
-        "//third_party/rust_crates/vendor/getrandom-0.3.4:getrandom",
+        "//third_party/rust_crates/vendor/getrandom-0.4.3:getrandom",
         "//third_party/rust_crates/vendor/zerocopy-0.8.64:zerocopy",
     ] + select({
         "@rules_rust//rust/platform:aarch64-unknown-fuchsia": [
