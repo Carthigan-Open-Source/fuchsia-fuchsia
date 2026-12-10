@@ -1,0 +1,84 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:bind_library.bzl", "bind_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+bind_library(
+    name = "fuchsia_driver_metadata_test_bind_library",
+    testonly = True,
+    src = "fuchsia.driver.metadata.test.bind",
+    visibility = [
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_forwarder_test_driver:__pkg__",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_retriever_test_driver:__pkg__",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_sender_test_driver:__pkg__",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/test_root:__pkg__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "metadata_integration_test_bin",
+    srcs = ["metadata_integration_test.cc"],
+    gn_output_name = "metadata_integration_test",
+    deps = [
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver/metadata/cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/fuchsia.hardware.test:fuchsia.hardware.test_cpp",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_forwarder_test_driver:headers",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_retriever_test_driver:headers",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_sender_test_driver:headers",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/test_root:headers",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//src/lib/testing/predicates",
+    ],
+)
+
+fx_unittest_component(
+    name = "metadata_integration_test_component",
+    binary = ":metadata_integration_test_bin",
+    component_name = "metadata_integration_test",
+)
+
+fx_package(
+    name = "metadata_integration_test_package",
+    package_name = "metadata_integration_test",
+    testonly = True,
+    components = [
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_forwarder_test_driver:component",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_retriever_test_driver:no_use_component",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_retriever_test_driver:use_component",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_sender_test_driver:expose_component",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/metadata_sender_test_driver:no_expose_component",
+        "//sdk/lib/driver/metadata/cpp/tests/metadata_integration_test/test_root:component",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":metadata_integration_test_component"],
+)
+
+fx_test(
+    name = "metadata_integration_test",
+    max_log_severity = "ERROR",
+    package = ":metadata_integration_test_package",
+)
