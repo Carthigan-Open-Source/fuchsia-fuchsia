@@ -11,16 +11,23 @@ use bt_hfp::codec_id::CodecId;
 use log::warn;
 use std::mem;
 
+/// Whether the Codec Connection Setup procedure was initiated by the AG or the HF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Initiator {
+    Ag,
+    Hf,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CodecConnectionSetupProcedure {
     /// Initial State of the Codec Setup Procedure
     Start,
     /// Request has been made to the HF to set the codec id.
-    RequestCodec { codec: CodecId },
+    RequestCodec { codec: CodecId, initiator: Initiator },
     /// If the codec has been changed, we need to send an extra OK to acknowledge this.
-    SynchronousConnectionRequestReply { codec_changed: bool },
+    SynchronousConnectionRequestReply { codec_changed: bool, initiator: Initiator },
     /// We are waiting for the result from the SCO setup.
-    SynchronousConnectionSetup,
+    SynchronousConnectionSetup { initiator: Initiator },
     /// Completed. The codec connection (over SCO) should be setup now if result is Ok(())
     Terminated(Result<(), ()>),
 }
@@ -31,9 +38,9 @@ impl CodecConnectionSetupProcedure {
     }
 }
 
-fn setup_request() -> ProcedureRequest {
+fn setup_request(initiator: Initiator) -> ProcedureRequest {
     let response = Box::new(Into::into);
-    SlcRequest::SynchronousConnectionSetup { response }.into()
+    SlcRequest::SynchronousConnectionSetup { initiator, response }.into()
 }
 
 fn select_codec(supported: Vec<CodecId>) -> CodecId {
@@ -59,19 +66,23 @@ impl Procedure for CodecConnectionSetupProcedure {
 
         match (state, update) {
             (Self::Start, at::Command::Bcc {}) if Some(codec) != slc_state.selected_codec => {
-                *self = Self::RequestCodec { codec };
+                *self = Self::RequestCodec { codec, initiator: Initiator::Hf };
                 vec![at::Response::Ok, at::success(at::Success::Bcs { codec: codec.into() })].into()
             }
             (Self::Start, at::Command::Bcc {}) if Some(codec) == slc_state.selected_codec => {
-                *self = Self::SynchronousConnectionRequestReply { codec_changed: false };
-                setup_request()
+                *self = Self::SynchronousConnectionRequestReply {
+                    codec_changed: false,
+                    initiator: Initiator::Hf,
+                };
+                setup_request(Initiator::Hf)
             }
-            (Self::RequestCodec { codec: requested }, at::Command::Bcs { codec: confirmed })
-                if requested == confirmed =>
-            {
-                *self = Self::SynchronousConnectionRequestReply { codec_changed: true };
+            (
+                Self::RequestCodec { codec: requested, initiator },
+                at::Command::Bcs { codec: confirmed },
+            ) if requested == confirmed => {
+                *self = Self::SynchronousConnectionRequestReply { codec_changed: true, initiator };
                 slc_state.selected_codec = Some(requested);
-                setup_request()
+                setup_request(initiator)
             }
             (state, update) => {
                 warn!(state:?, update:?; "CodecConnectionSetup: unexpected HF");
@@ -94,23 +105,33 @@ impl Procedure for CodecConnectionSetupProcedure {
         match (state, update) {
             // Allow this procedure to be restarted at any point.
             // We shouldn't have a codec selected on startup of this.
-            (_, AgUpdate::CodecSetup(Some(requested))) => {
+            (prev_state, AgUpdate::CodecSetup(Some(requested))) => {
+                let initiator = match prev_state {
+                    Self::RequestCodec { initiator, .. }
+                    | Self::SynchronousConnectionRequestReply { initiator, .. }
+                    | Self::SynchronousConnectionSetup { initiator } => initiator,
+                    Self::Start | Self::Terminated(_) => Initiator::Ag,
+                };
                 if slc_state.codec_negotiation() && Some(requested) != slc_state.selected_codec {
                     slc_state.codec_connection_setup_in_progress = true;
-                    *self = Self::RequestCodec { codec: requested };
+                    *self = Self::RequestCodec { codec: requested, initiator };
                     AgUpdate::CodecSetup(Some(requested)).into()
                 } else {
                     // The HF doesn't support Codec Negotiation or we don't need to change the selected codec
                     // Just try to setup the connection
-                    *self = Self::SynchronousConnectionRequestReply { codec_changed: false };
-                    setup_request()
+                    *self =
+                        Self::SynchronousConnectionRequestReply { codec_changed: false, initiator };
+                    setup_request(initiator)
                 }
             }
-            (Self::SynchronousConnectionRequestReply { codec_changed }, AgUpdate::Ok) => {
-                *self = Self::SynchronousConnectionSetup;
+            (
+                Self::SynchronousConnectionRequestReply { codec_changed, initiator },
+                AgUpdate::Ok,
+            ) => {
+                *self = Self::SynchronousConnectionSetup { initiator };
                 if codec_changed { AgUpdate::Ok.into() } else { ProcedureRequest::None }
             }
-            (Self::SynchronousConnectionSetup, AgUpdate::Ok) => {
+            (Self::SynchronousConnectionSetup { .. }, AgUpdate::Ok) => {
                 *self = Self::Terminated(Ok(()));
                 slc_state.codec_connection_setup_in_progress = false;
                 ProcedureRequest::None
@@ -148,13 +169,19 @@ mod tests {
         let request = procedure.ag_update(AgUpdate::CodecSetup(None), &mut slc_state);
         assert_matches!(
             request,
-            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup { .. })
+            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup {
+                initiator: Initiator::Ag,
+                ..
+            })
         );
 
         let request = procedure.ag_update(AgUpdate::Ok, &mut slc_state);
         assert_matches!(request, ProcedureRequest::None);
 
-        assert_matches!(procedure, CodecConnectionSetupProcedure::SynchronousConnectionSetup);
+        assert_matches!(
+            procedure,
+            CodecConnectionSetupProcedure::SynchronousConnectionSetup { initiator: Initiator::Ag }
+        );
     }
 
     fn expect_codec_negotiation_codec(supported: Vec<CodecId>, expected: CodecId) {
@@ -239,7 +266,10 @@ mod tests {
             procedure.hf_update(at::Command::Bcs { codec: CodecId::MSBC.into() }, &mut slc_state);
         assert_matches!(
             request,
-            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup { .. })
+            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup {
+                initiator: Initiator::Hf,
+                ..
+            })
         );
         // After confirmation, we set the selected codec.
         assert_eq!(slc_state.selected_codec, Some(CodecId::MSBC));
@@ -250,5 +280,94 @@ mod tests {
         assert_matches!(request, ProcedureRequest::SendMessages(m) if m == expected_messages);
         let request = procedure.ag_update(AgUpdate::Ok, &mut slc_state);
         assert_matches!(request, ProcedureRequest::None);
+    }
+
+    #[fuchsia::test]
+    fn ag_initiated_codec_negotiation_reports_ag_initiator() {
+        let mut slc_state = SlcState {
+            ag_features: AgFeatures::CODEC_NEGOTIATION,
+            hf_features: HfFeatures::CODEC_NEGOTIATION,
+            hf_supported_codecs: Some(vec![CodecId::MSBC, CodecId::CVSD]),
+            ..SlcState::default()
+        };
+        let mut procedure = CodecConnectionSetupProcedure::new();
+
+        let request = procedure.ag_update(AgUpdate::CodecSetup(None), &mut slc_state);
+        let expected_messages = vec![at::success(at::Success::Bcs { codec: CodecId::MSBC.into() })];
+        assert_matches!(request, ProcedureRequest::SendMessages(m) if m == expected_messages);
+
+        let request =
+            procedure.hf_update(at::Command::Bcs { codec: CodecId::MSBC.into() }, &mut slc_state);
+        assert_matches!(
+            request,
+            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup {
+                initiator: Initiator::Ag,
+                ..
+            })
+        );
+    }
+
+    #[fuchsia::test]
+    fn cvsd_fallback_preserves_initiator() {
+        let new_slc_state = || SlcState {
+            ag_features: AgFeatures::CODEC_NEGOTIATION,
+            hf_features: HfFeatures::CODEC_NEGOTIATION,
+            hf_supported_codecs: Some(vec![CodecId::MSBC, CodecId::CVSD]),
+            ..SlcState::default()
+        };
+
+        // HF-initiated AT+BCC -> mSBC setup fails -> CVSD fallback keeps Initiator::Hf.
+        let mut slc_state = new_slc_state();
+        let mut procedure = CodecConnectionSetupProcedure::new();
+        let _ = procedure.hf_update(at::Command::Bcc {}, &mut slc_state);
+        let _ =
+            procedure.hf_update(at::Command::Bcs { codec: CodecId::MSBC.into() }, &mut slc_state);
+        let _ = procedure.ag_update(AgUpdate::Ok, &mut slc_state);
+        assert_matches!(
+            procedure,
+            CodecConnectionSetupProcedure::SynchronousConnectionSetup { initiator: Initiator::Hf }
+        );
+
+        let request =
+            procedure.ag_update(AgUpdate::CodecSetup(Some(CodecId::CVSD)), &mut slc_state);
+        let expected_messages = vec![at::success(at::Success::Bcs { codec: CodecId::CVSD.into() })];
+        assert_matches!(request, ProcedureRequest::SendMessages(m) if m == expected_messages);
+
+        let request =
+            procedure.hf_update(at::Command::Bcs { codec: CodecId::CVSD.into() }, &mut slc_state);
+        assert_matches!(
+            request,
+            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup {
+                initiator: Initiator::Hf,
+                ..
+            })
+        );
+
+        // AG-initiated setup -> mSBC setup fails -> CVSD fallback keeps Initiator::Ag.
+        let mut slc_state = new_slc_state();
+        let mut procedure = CodecConnectionSetupProcedure::new();
+        let _ = procedure.ag_update(AgUpdate::CodecSetup(None), &mut slc_state);
+        let _ =
+            procedure.hf_update(at::Command::Bcs { codec: CodecId::MSBC.into() }, &mut slc_state);
+        let _ = procedure.ag_update(AgUpdate::Ok, &mut slc_state);
+        assert_matches!(
+            procedure,
+            CodecConnectionSetupProcedure::SynchronousConnectionSetup { initiator: Initiator::Ag }
+        );
+
+        let request =
+            procedure.ag_update(AgUpdate::CodecSetup(Some(CodecId::CVSD)), &mut slc_state);
+        let expected_messages = vec![at::success(at::Success::Bcs { codec: CodecId::CVSD.into() })];
+        assert_matches!(request, ProcedureRequest::SendMessages(m) if m == expected_messages);
+
+        let request =
+            procedure.hf_update(at::Command::Bcs { codec: CodecId::CVSD.into() }, &mut slc_state);
+        assert_matches!(
+            request,
+            ProcedureRequest::Request(SlcRequest::SynchronousConnectionSetup {
+                initiator: Initiator::Ag,
+                ..
+            })
+        );
     }
 }
