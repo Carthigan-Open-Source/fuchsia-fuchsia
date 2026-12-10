@@ -21,8 +21,9 @@ namespace elfldltl {
 
 // Apply simple fixups as directed by Elf::RelocationInfo, given the load bias:
 // the difference between runtime addresses and addresses that appear in the
-// relocation records.  This calls memory.Store(reloc_address, runtime_address)
-// or memory.StoreAdd(reloc_address, bias) to store the adjusted values.
+// relocation records.  This calls
+// memory.StoreAddress(reloc_address, runtime_address) or
+// memory.StoreAddAddress(reloc_address, bias) to store the adjusted values.
 // Dynamic relocation records must target addresses naturally aligned for Addr
 // (sizeof(Addr)); any that don't are diagnosed as errors without touching
 // memory.
@@ -55,7 +56,7 @@ constexpr bool RelocateRelative(
         return Misaligned(offset);
       }
       auto addr = bias_ + reloc.addend();
-      return CheckStore(memory_.template Store<Addr>(offset, addr), offset);
+      return CheckStore(memory_.template StoreAddress<Addr>(offset, addr), offset);
     }
 
     // REL or RELR entry with addend in place.
@@ -63,7 +64,7 @@ constexpr bool RelocateRelative(
       if (addr % sizeof(Addr) != 0) [[unlikely]] {
         return Misaligned(addr);
       }
-      return CheckStore(memory_.template StoreAdd<Addr>(addr, bias_), addr);
+      return CheckStore(memory_.template StoreAddAddress<Addr>(addr, bias_), addr);
     }
 
     decltype(memory) memory_;
@@ -213,18 +214,37 @@ constexpr bool RelocateSymbolic(
   using Tls = TlsTraits<Elf, Machine>;
   using Type = Traits::Type;
 
-  // Apply either a REL or RELA reloc resolved to a value, ignoring the addend.
-  auto apply_no_addend = [&](const auto& reloc, size_type value) -> bool {
-    return memory.template Store<Addr>(reloc.offset, value);
+  // Apply either a REL or RELA reloc resolved to a runtime address, ignoring
+  // the addend.
+  auto apply_address_no_addend = [&](const auto& reloc, size_type value) -> bool {
+    return memory.template StoreAddress<Addr>(reloc.offset, value);
   };
 
-  // Apply either a REL or RELA reloc resolved to a value, using the addend.
-  auto apply_with_addend = [&](const auto& reloc, size_type value) -> bool {
+  // Apply either a REL or RELA reloc resolved to a runtime address, using the
+  // addend.
+  auto apply_address_with_addend = [&](const auto& reloc, size_type value) -> bool {
     if constexpr (std::same_as<decltype(reloc), const Rel&>) {
-      return memory.template StoreAdd<Addr>(reloc.offset, value);
+      return memory.template StoreAddAddress<Addr>(reloc.offset, value);
     } else {
       static_assert(std::same_as<decltype(reloc), const Rela&>);
-      return memory.template Store<Addr>(reloc.offset, value + reloc.addend());
+      return memory.template StoreAddress<Addr>(reloc.offset, value + reloc.addend());
+    }
+  };
+
+  // Apply either a REL or RELA reloc resolved to a non-address value, ignoring
+  // the addend.
+  auto apply_value_no_addend = [&](const auto& reloc, size_type value) -> bool {
+    return memory.template StoreValue<Addr>(reloc.offset, value);
+  };
+
+  // Apply either a REL or RELA reloc resolved to a non-address value, using
+  // the addend.
+  auto apply_value_with_addend = [&](const auto& reloc, size_type value) -> bool {
+    if constexpr (std::same_as<decltype(reloc), const Rel&>) {
+      return memory.template StoreAddValue<Addr>(reloc.offset, value);
+    } else {
+      static_assert(std::same_as<decltype(reloc), const Rela&>);
+      return memory.template StoreValue<Addr>(reloc.offset, value + reloc.addend());
     }
   };
 
@@ -256,13 +276,13 @@ constexpr bool RelocateSymbolic(
   };
 
   // The Definition for a non-TLS reloc is applied by passing the biased symbol
-  // value to the low-level apply_{no,with}_addend function.
-  constexpr auto nontls = [](auto&& apply) {
-    return [apply](const auto& reloc, const auto& defn) {
+  // value to the low-level apply_{address,value}_{no,with}_addend function.
+  constexpr auto nontls = [](auto&& apply_address, auto&& apply_value) {
+    return [apply_address, apply_value](const auto& reloc, const auto& defn) {
       if (defn.undefined_weak()) {
-        return apply(reloc, 0);
+        return apply_value(reloc, 0);
       }
-      return apply(reloc, defn.symbol().value() + defn.bias());
+      return apply_address(reloc, defn.symbol().value() + defn.bias());
     };
   };
 
@@ -272,9 +292,9 @@ constexpr bool RelocateSymbolic(
   // undefined weak symbol results in not applying the relocation at all, which
   // results in an offset from the thread pointer that's either zero or is the
   // reloc's nonzero addend in the DT_REL (vs DT_RELA) case.
-  auto tls_absolute = [apply_with_addend](const auto& reloc, const auto& defn) {
+  auto tls_absolute = [apply_value_with_addend](const auto& reloc, const auto& defn) {
     return defn.undefined_weak() ||
-           apply_with_addend(reloc, defn.symbol().value() + defn.static_tls_bias());
+           apply_value_with_addend(reloc, defn.symbol().value() + defn.static_tls_bias());
   };
 
   // TLSMOD relocs resolve to a module ID (index), not an address value.  This
@@ -284,16 +304,16 @@ constexpr bool RelocateSymbolic(
   // __tls_get_addr will not handle that well--it's really not expected to be
   // called at all when the symbol is an undefined weak, so nothing should
   // really care what's in the GOT slots.
-  auto tls_module = [apply_no_addend](const auto& reloc, const auto& defn) {
-    return defn.undefined_weak() || apply_no_addend(reloc, defn.tls_module_id());
+  auto tls_module = [apply_value_no_addend](const auto& reloc, const auto& defn) {
+    return defn.undefined_weak() || apply_value_no_addend(reloc, defn.tls_module_id());
   };
 
   // Dynamic TLS relocs resolve to an offset into the defining module's TLS
   // segment, stored in a GOT slot to be passed to __tls_get_addr.  The
   // undefined weak case is as for tls_module (above), see comments there.
-  auto tls_relative = [apply_with_addend](const auto& reloc, const auto& defn) {
+  auto tls_relative = [apply_value_with_addend](const auto& reloc, const auto& defn) {
     return defn.undefined_weak() ||
-           apply_with_addend(reloc, defn.symbol().value() - Tls::kTlsRelativeBias);
+           apply_value_with_addend(reloc, defn.symbol().value() - Tls::kTlsRelativeBias);
   };
 
   // Each TLSDESC reloc acts like two relocs to consecutive GOT slots: first
@@ -330,19 +350,19 @@ constexpr bool RelocateSymbolic(
       return defn.tls_desc(diagnostics, std::forward<decltype(args)>(args)...);
     };
 
-    auto apply = [reloc, value_reloc, apply_no_addend, apply_with_addend,
-                  &memory](auto&& get_desc) -> bool {
+    auto apply = [reloc, value_reloc, apply_address_no_addend, apply_value_no_addend,
+                  apply_value_with_addend, &memory](auto&& get_desc) -> bool {
       using Reloc = std::decay_t<decltype(value_reloc)>;
       constexpr bool kAddend = std::invocable<decltype(get_desc), Addend>;
 
       const auto& apply_value = [&]() -> auto& {
         if constexpr (kAddend) {
           // The callback gets the addend and includes it in the value.
-          return apply_no_addend;
+          return apply_value_no_addend;
         } else {
           // The callback doesn't see the addend, so it's implicitly applied
           // to the value slot.
-          return apply_with_addend;
+          return apply_value_with_addend;
         }
       }();
 
@@ -378,7 +398,7 @@ constexpr bool RelocateSymbolic(
       fit::result<bool, TlsDescGot> desc = resolve_desc();
 
       return desc.is_error() ? desc.error_value()
-                             : (apply_no_addend(reloc, desc->function) &&
+                             : (apply_address_no_addend(reloc, desc->function) &&
                                 apply_value(value_reloc, desc->value));
     };
 
@@ -405,13 +425,13 @@ constexpr bool RelocateSymbolic(
 
       case Type::kRelative:
         return diagnostics.FormatWarning("R_*_RELATIVE relocation record not sorted properly"sv) &&
-               apply_with_addend(reloc, bias);
+               apply_address_with_addend(reloc, bias);
 
       case Type::kAbsolute:
-        return relocate_symbolic(reloc, nontls(apply_with_addend));
+        return relocate_symbolic(reloc, nontls(apply_address_with_addend, apply_value_with_addend));
 
       case Type::kPlt:
-        return relocate_symbolic(reloc, nontls(apply_no_addend));
+        return relocate_symbolic(reloc, nontls(apply_address_no_addend, apply_value_no_addend));
 
       case Type::kTlsModule:
         return relocate_symbolic(reloc, tls_module, RelocateTls::kDynamic);
@@ -428,7 +448,7 @@ constexpr bool RelocateSymbolic(
     // which will make these tautological comparisons that get eliminated.
 
     if (type == Traits::kGot) {
-      return relocate_symbolic(reloc, nontls(apply_no_addend));
+      return relocate_symbolic(reloc, nontls(apply_address_no_addend, apply_value_no_addend));
     }
 
     if (type == Traits::kTlsDesc) {

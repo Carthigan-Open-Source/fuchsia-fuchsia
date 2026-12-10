@@ -7,6 +7,7 @@
 #include <lib/elfldltl/testing/diagnostics.h>
 #include <lib/elfldltl/testing/typed-test.h>
 
+#include <concepts>
 #include <cstdint>
 
 #include <gmock/gmock.h>
@@ -33,8 +34,10 @@ NATIVE_FORMAT_TYPED_TEST_SUITE(ElfldltlLoadInfoMutableMemoryTests);
 // object is a copyable proxy object that calls the mocked methods.
 class MockMemory {
  public:
-  MOCK_METHOD(bool, Store, (size_t size, uintptr_t ptr, uintmax_t value));
-  MOCK_METHOD(bool, StoreAdd, (size_t size, uintptr_t ptr, uintmax_t value));
+  MOCK_METHOD(bool, StoreAddress, (size_t size, uintptr_t ptr, uintmax_t value));
+  MOCK_METHOD(bool, StoreAddAddress, (size_t size, uintptr_t ptr, uintmax_t value));
+  MOCK_METHOD(bool, StoreValue, (size_t size, uintptr_t ptr, uintmax_t value));
+  MOCK_METHOD(bool, StoreAddValue, (size_t size, uintptr_t ptr, uintmax_t value));
   MOCK_METHOD(std::optional<std::span<const std::byte>>, ReadArray,
               (size_t size, uintptr_t ptr, std::optional<size_t> count));
 
@@ -44,13 +47,23 @@ class MockMemory {
 using StrictMockMemory = StrictMock<MockMemory>;
 
 template <typename T, bool Ok>
-void ExpectStore(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
-  EXPECT_CALL(mock, Store(sizeof(T), ptr, value)).WillOnce(Return(Ok));
+void ExpectStoreAddress(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
+  EXPECT_CALL(mock, StoreAddress(sizeof(T), ptr, value)).WillOnce(Return(Ok));
 }
 
 template <typename T, bool Ok>
-void ExpectStoreAdd(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
-  EXPECT_CALL(mock, StoreAdd(sizeof(T), ptr, value)).WillOnce(Return(Ok));
+void ExpectStoreAddAddress(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
+  EXPECT_CALL(mock, StoreAddAddress(sizeof(T), ptr, value)).WillOnce(Return(Ok));
+}
+
+template <typename T, bool Ok>
+void ExpectStoreValue(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
+  EXPECT_CALL(mock, StoreValue(sizeof(T), ptr, value)).WillOnce(Return(Ok));
+}
+
+template <typename T, bool Ok>
+void ExpectStoreAddValue(StrictMockMemory& mock, uintptr_t ptr, uintmax_t value) {
+  EXPECT_CALL(mock, StoreAddValue(sizeof(T), ptr, value)).WillOnce(Return(Ok));
 }
 
 template <typename T>
@@ -64,14 +77,24 @@ class MockMemory::Memory {
  public:
   explicit Memory(StrictMockMemory& mock) : mock_(mock) {}
 
-  template <typename T, typename U>
-  bool Store(uintptr_t ptr, U value) {
-    return mock_.Store(sizeof(T), ptr, value);
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddress(uintptr_t ptr, U value) {
+    return mock_.StoreAddress(sizeof(T), ptr, value);
   }
 
-  template <typename T, typename U>
-  bool StoreAdd(uintptr_t ptr, U value) {
-    return mock_.StoreAdd(sizeof(T), ptr, value);
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddAddress(uintptr_t ptr, U value) {
+    return mock_.StoreAddAddress(sizeof(T), ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreValue(uintptr_t ptr, U value) {
+    return mock_.StoreValue(sizeof(T), ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddValue(uintptr_t ptr, U value) {
+    return mock_.StoreAddValue(sizeof(T), ptr, value);
   }
 
   template <typename T>
@@ -171,13 +194,13 @@ TYPED_TEST(ElfldltlLoadInfoMutableMemoryTests, NoGet) {
     auto bad_addr = bad_addr_diag(kRodataAddr);
     elfldltl::LoadInfoMutableMemory memory{bad_addr, load_info, get_mutable_memory};
     ASSERT_TRUE(memory.Init());
-    EXPECT_TRUE(memory.template Store<size_type>(kRodataAddr, 0x1234));
+    EXPECT_TRUE(memory.template StoreValue<size_type>(kRodataAddr, 0x1234));
   }
   {
     auto bad_addr = bad_addr_diag(kCodeAddr);
     elfldltl::LoadInfoMutableMemory memory{bad_addr, load_info, get_mutable_memory};
     ASSERT_TRUE(memory.Init());
-    EXPECT_TRUE(memory.template Store<size_type>(kCodeAddr, 0x5678));
+    EXPECT_TRUE(memory.template StoreAddress<size_type>(kCodeAddr, 0x5678));
   }
 
   // Same for an address straddling the writable segment boundaries.
@@ -187,14 +210,14 @@ TYPED_TEST(ElfldltlLoadInfoMutableMemoryTests, NoGet) {
     auto bad_addr = bad_addr_diag(kBoundary);
     elfldltl::LoadInfoMutableMemory memory{bad_addr, load_info, get_mutable_memory};
     ASSERT_TRUE(memory.Init());
-    EXPECT_TRUE(memory.template Store<size_type>(kBoundary, 0x1234));
+    EXPECT_TRUE(memory.template StoreValue<size_type>(kBoundary, 0x1234));
   }
   {
     constexpr uintptr_t kBoundary = kDataStart - (sizeof(size_type) / 2);
     auto bad_addr = bad_addr_diag(kBoundary);
     elfldltl::LoadInfoMutableMemory memory{bad_addr, load_info, get_mutable_memory};
     ASSERT_TRUE(memory.Init());
-    EXPECT_TRUE(memory.template Store<size_type>(kBoundary, 0x1234));
+    EXPECT_TRUE(memory.template StoreAddress<size_type>(kBoundary, 0x1234));
   }
 }
 
@@ -222,15 +245,19 @@ TYPED_TEST(ElfldltlLoadInfoMutableMemoryTests, GetFail) {
   ASSERT_TRUE(memory.Init());
 
   // The Boolean error value from a failing get_mutable_memory callback should
-  // propagate back to the caller of Store / StoreAdd.
+  // propagate back to the caller of Store* / StoreAdd*.
 
-  ExpectGet(mock_get, kRelroStart, elfldltl::testing::kPageSize, true, 2);
-  EXPECT_TRUE(memory.template Store<size_type>(kRelroMiddle, 0x1234));
-  EXPECT_TRUE(memory.template StoreAdd<size_type>(kRelroMiddle, 0x5678));
+  ExpectGet(mock_get, kRelroStart, elfldltl::testing::kPageSize, true, 4);
+  EXPECT_TRUE(memory.template StoreAddress<size_type>(kRelroMiddle, 0x1234));
+  EXPECT_TRUE(memory.template StoreAddAddress<size_type>(kRelroMiddle, 0x5678));
+  EXPECT_TRUE(memory.template StoreValue<size_type>(kRelroMiddle, 0x1234));
+  EXPECT_TRUE(memory.template StoreAddValue<size_type>(kRelroMiddle, 0x5678));
 
-  ExpectGet(mock_get, kDataStart, elfldltl::testing::kPageSize, false, 2);
-  EXPECT_FALSE(memory.template Store<size_type>(kDataStart, 0xabcd));
-  EXPECT_FALSE(memory.template StoreAdd<size_type>(kDataStart, 0xedf0));
+  ExpectGet(mock_get, kDataStart, elfldltl::testing::kPageSize, false, 4);
+  EXPECT_FALSE(memory.template StoreAddress<size_type>(kDataStart, 0xabcd));
+  EXPECT_FALSE(memory.template StoreAddAddress<size_type>(kDataStart, 0xedf0));
+  EXPECT_FALSE(memory.template StoreValue<size_type>(kDataStart, 0xabcd));
+  EXPECT_FALSE(memory.template StoreAddValue<size_type>(kDataStart, 0xedf0));
 
   // The ReadArray methods have to return std::nullopt for any failure
   // regardless of the Diagnostics object's Boolean return value.
@@ -259,19 +286,27 @@ TYPED_TEST(ElfldltlLoadInfoMutableMemoryTests, Store) {
   StrictMockMemory mock_memory;
 
   // The Boolean value from the underlying Memory method call should propagate
-  // back to the caller of Store / StoreAdd.
+  // back to the caller of Store* / StoreAdd*.
 
   ExpectGet(mock_get, kRelroStart, elfldltl::testing::kPageSize, mock_memory);
-  ExpectStore<size_type, true>(mock_memory, kRelroStart, 0x1234);
-  ExpectStoreAdd<size_type, true>(mock_memory, kRelroMiddle, 0x5678);
-  EXPECT_TRUE(memory.template Store<size_type>(kRelroStart, 0x1234));
-  EXPECT_TRUE(memory.template StoreAdd<size_type>(kRelroMiddle, 0x5678));
+  ExpectStoreAddress<size_type, true>(mock_memory, kRelroStart, 0x1234);
+  ExpectStoreAddAddress<size_type, true>(mock_memory, kRelroMiddle, 0x5678);
+  ExpectStoreValue<size_type, true>(mock_memory, kRelroStart, 0x2345);
+  ExpectStoreAddValue<size_type, true>(mock_memory, kRelroMiddle, 0x6789);
+  EXPECT_TRUE(memory.template StoreAddress<size_type>(kRelroStart, 0x1234));
+  EXPECT_TRUE(memory.template StoreAddAddress<size_type>(kRelroMiddle, 0x5678));
+  EXPECT_TRUE(memory.template StoreValue<size_type>(kRelroStart, 0x2345));
+  EXPECT_TRUE(memory.template StoreAddValue<size_type>(kRelroMiddle, 0x6789));
 
   ExpectGet(mock_get, kDataStart, elfldltl::testing::kPageSize, mock_memory);
-  ExpectStore<size_type, false>(mock_memory, kDataStart, 0xabcd);
-  ExpectStoreAdd<size_type, false>(mock_memory, kDataMiddle, 0xedf0);
-  EXPECT_FALSE(memory.template Store<size_type>(kDataStart, 0xabcd));
-  EXPECT_FALSE(memory.template StoreAdd<size_type>(kDataMiddle, 0xedf0));
+  ExpectStoreAddress<size_type, false>(mock_memory, kDataStart, 0xabcd);
+  ExpectStoreAddAddress<size_type, false>(mock_memory, kDataMiddle, 0xedf0);
+  ExpectStoreValue<size_type, false>(mock_memory, kDataStart, 0x1357);
+  ExpectStoreAddValue<size_type, false>(mock_memory, kDataMiddle, 0x2468);
+  EXPECT_FALSE(memory.template StoreAddress<size_type>(kDataStart, 0xabcd));
+  EXPECT_FALSE(memory.template StoreAddAddress<size_type>(kDataMiddle, 0xedf0));
+  EXPECT_FALSE(memory.template StoreValue<size_type>(kDataStart, 0x1357));
+  EXPECT_FALSE(memory.template StoreAddValue<size_type>(kDataMiddle, 0x2468));
 }
 
 // Test the ReadArray methods.
@@ -336,10 +371,10 @@ TYPED_TEST(ElfldltlLoadInfoMutableMemoryTests, StoreAtSegmentEnd) {
       kDataStart + elfldltl::testing::kPageSize - sizeof(size_type);
 
   ExpectGet(mock_get, kDataStart, elfldltl::testing::kPageSize, mock_memory);
-  ExpectStore<size_type, true>(mock_memory, kDataSegmentLastWord, 0x1234);
+  ExpectStoreValue<size_type, true>(mock_memory, kDataSegmentLastWord, 0x1234);
 
   // Storing at the exact end of the segment must succeed without out-of-bounds errors.
-  EXPECT_TRUE(memory.template Store<size_type>(kDataSegmentLastWord, 0x1234));
+  EXPECT_TRUE(memory.template StoreValue<size_type>(kDataSegmentLastWord, 0x1234));
 }
 
 }  // namespace

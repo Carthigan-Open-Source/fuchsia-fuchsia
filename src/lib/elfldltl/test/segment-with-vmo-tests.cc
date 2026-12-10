@@ -245,14 +245,14 @@ TEST(ElfldltlSegmentWithVmoTests, MutableMemoryStore) {
   // Do some stores in the first mutable segment.
   constexpr size_type kMutable1StoreAt = kMutable1Addr + 0x100;
   constexpr size_type kMutable1StoreAddAt = kMutable1Addr + 0x200;
-  ASSERT_TRUE(mutable_memory.Store<size_type>(kMutable1StoreAt, ~kMutable1StoreAt));
-  ASSERT_TRUE(mutable_memory.StoreAdd<size_type>(kMutable1StoreAddAt, 0x1234));
+  ASSERT_TRUE(mutable_memory.StoreValue<size_type>(kMutable1StoreAt, ~kMutable1StoreAt));
+  ASSERT_TRUE(mutable_memory.StoreAddValue<size_type>(kMutable1StoreAddAt, 0x1234));
 
   // Do some stores in the third mutable segment.
   constexpr size_type kMutable3StoreAt = kMutable3Addr + 0x100;
   constexpr size_type kMutable3StoreAddAt = kMutable3Addr + 0x200;
-  ASSERT_TRUE(mutable_memory.Store<size_type>(kMutable3StoreAt, ~kMutable3StoreAt));
-  ASSERT_TRUE(mutable_memory.StoreAdd<size_type>(kMutable3StoreAddAt, 0x5678));
+  ASSERT_TRUE(mutable_memory.StoreAddress<size_type>(kMutable3StoreAt, ~kMutable3StoreAt));
+  ASSERT_TRUE(mutable_memory.StoreAddAddress<size_type>(kMutable3StoreAddAt, 0x5678));
 
   // Verify the file VMO was never changed.
   for (size_type offset = 0; offset < kFileSize; offset += sizeof(size_type)) {
@@ -373,7 +373,7 @@ TEST(ElfldltlSegmentWithVmoTests, VmarLoaderMoveAssignment) {
   elfldltl::LocalVmarLoader loader;
   ASSERT_TRUE(loader.Load(diag, info, file_vmo.borrow()));
   constexpr uint64_t kMarker = 0xfeedface00000001ull;
-  ASSERT_TRUE(loader.memory().Store<uint64_t>(0, kMarker));
+  ASSERT_TRUE(loader.memory().StoreValue<uint64_t>(0, kMarker));
   auto* old_ptr = loader.memory().GetPointer<uint64_t>(0);
   ASSERT_NE(old_ptr, nullptr);
   EXPECT_EQ(*old_ptr, kMarker);

@@ -91,24 +91,29 @@ concept MemoryWriterForType =
       // kind of failure (whether an invalid address range in the call, or an
       // underlying error in the backing memory), and the Memory object should
       // do its own error reporting by other means as a side effect.
-      {
-        // This stores a T at the given address, which is in some writable
-        // segment of the file previously arranged with this Memory object.  It
-        // returns false if processing should fail early.  Note the explicit
-        // template argument is always used to indicate the type whose
-        // operator= will be called on the actual memory, so it is of the
-        // explicitly intended width and can be a byte-swapping type.  The
-        // value argument might be of the same type or of any type convertible
-        // to it.
-        memory.template Store<T>(address, value)
-      } -> std::convertible_to<bool>;
-
-      {
-        // This is like Store but it adds the argument to the word already in
-        // place, i.e. the in-place addend.  Note T::operator= is always
-        // called, not T::operator+=.
-        memory.template StoreAdd<T>(address, value)
-      } -> std::convertible_to<bool>;
+      //
+      // Each method stores a T at the given address, which is in some writable
+      // segment of the file previously arranged with this Memory object.  Note
+      // the explicit template argument is always used to indicate the type
+      // whose operator= will be called on the actual memory, so it is of the
+      // explicitly intended width and can be a byte-swapping type.  The value
+      // argument might be of the same type or of any type convertible to it.
+      //
+      // The StoreAdd* methods are like Store* but add the argument to the word
+      // already in place, i.e. the in-place addend.  Note T::operator= is
+      // always called, not T::operator+=.
+      //
+      // The *Address methods write runtime addresses computed from a module
+      // load bias (relative relocations, defined non-TLS symbolic relocations,
+      // and TLSDESC hook function pointers).  The *Value methods write
+      // non-address data (TLS module IDs, TLS offsets, TLSDESC value slots,
+      // and undefined-weak zeros).  Simple writers like DirectMemory treat
+      // them identically, while tracking writers used for relocatable
+      // prelinking can record only the address locations.
+      { memory.template StoreAddress<T>(address, value) } -> std::convertible_to<bool>;
+      { memory.template StoreAddAddress<T>(address, value) } -> std::convertible_to<bool>;
+      { memory.template StoreValue<T>(address, value) } -> std::convertible_to<bool>;
+      { memory.template StoreAddValue<T>(address, value) } -> std::convertible_to<bool>;
     };
 
 // A general-purpose MemoryWriter should work for all T, but templates taking a
@@ -389,11 +394,11 @@ class DirectMemory {
   }
 
   // Note the argument is not of type T so that T can never be deduced from the
-  // argument: the caller must use Store<T> explicitly to avoid accidentally
+  // argument: the caller must specify <T> explicitly to avoid accidentally
   // using the wrong type since lots of integer types are silently coercible to
   // other ones.  (The caller doesn't need to supply the U template parameter.)
   template <typename T, std::convertible_to<T> U>
-  bool Store(uintptr_t ptr, U value) {
+  bool StoreValue(uintptr_t ptr, U value) {
     if (auto word = GetPointer<T>(ptr)) [[likely]] {
       *word = value;
       return true;
@@ -401,17 +406,23 @@ class DirectMemory {
     return false;
   }
 
-  // Note the argument is not of type T so that T can never be deduced from the
-  // argument: the caller must use Store<T> explicitly to avoid accidentally
-  // using the wrong type since lots of integer types are silently coercible to
-  // other ones.  (The caller doesn't need to supply the U template parameter.)
   template <typename T, std::convertible_to<T> U>
-  bool StoreAdd(uintptr_t ptr, U value) {
+  bool StoreAddValue(uintptr_t ptr, U value) {
     if (auto word = GetPointer<T>(ptr)) [[likely]] {
       *word = *word + value;  // Don't assume T::operator+= works.
       return true;
     }
     return false;
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddress(uintptr_t ptr, U value) {
+    return StoreValue<T>(ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddAddress(uintptr_t ptr, U value) {
+    return StoreAddValue<T>(ptr, value);
   }
 
  private:

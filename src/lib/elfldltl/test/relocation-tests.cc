@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <limits>
 #include <span>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -599,6 +601,340 @@ TYPED_TEST(ElfldltlRelocationTests, RelocateSymbolicMisaligned) {
   }
 
   EXPECT_TRUE(AllZero(image));
+}
+
+template <class Elf>
+class RecordingMemory : public elfldltl::DirectMemory {
+ public:
+  using size_type = Elf::size_type;
+
+  enum class Op : uint8_t {
+    kStoreAddress,
+    kStoreAddAddress,
+    kStoreValue,
+    kStoreAddValue,
+  };
+
+  struct Record {
+    size_type offset;
+    Op op;
+
+    constexpr bool operator==(const Record&) const = default;
+  };
+
+  using DirectMemory::DirectMemory;
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddress(uintptr_t ptr, U value) {
+    records_.push_back({static_cast<size_type>(ptr), Op::kStoreAddress});
+    return DirectMemory::StoreAddress<T>(ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddAddress(uintptr_t ptr, U value) {
+    records_.push_back({static_cast<size_type>(ptr), Op::kStoreAddAddress});
+    return DirectMemory::StoreAddAddress<T>(ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreValue(uintptr_t ptr, U value) {
+    records_.push_back({static_cast<size_type>(ptr), Op::kStoreValue});
+    return DirectMemory::StoreValue<T>(ptr, value);
+  }
+
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddValue(uintptr_t ptr, U value) {
+    records_.push_back({static_cast<size_type>(ptr), Op::kStoreAddValue});
+    return DirectMemory::StoreAddValue<T>(ptr, value);
+  }
+
+  const std::vector<Record>& records() const { return records_; }
+  void clear_records() { records_.clear(); }
+
+ private:
+  std::vector<Record> records_;
+};
+
+TYPED_TEST(ElfldltlRelocationTests, RelocateRelativeStoreMethods) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Addr = RelocInfo::Addr;
+  using Rel = RelocInfo::Rel;
+  using Rela = RelocInfo::Rela;
+  using size_type = RelocInfo::size_type;
+  using Op = RecordingMemory<Elf>::Op;
+  using Record = RecordingMemory<Elf>::Record;
+
+  constexpr size_type kBias = 0x10000;
+  std::array<Addr, 4> image = {0, 0x20, 0x30, 0};
+  RecordingMemory<Elf> memory{std::as_writable_bytes(std::span(image)), 0};
+  auto diag = elfldltl::testing::ExpectOkDiagnostics();
+
+  const Rela rela[] = {{0, Rela::MakeInfo(0, kRelativeType), 0x10}};
+  const Rel rel[] = {{sizeof(Addr), Rel::MakeInfo(0, kRelativeType)}};
+  constexpr Addr relr[] = {2 * sizeof(Addr)};
+
+  RelocInfo info;
+  info.set_rela(rela, 1);
+  info.set_rel(rel, 1);
+  info.set_relr(relr);
+  ASSERT_TRUE(elfldltl::RelocateRelative(diag, memory, info, kBias));
+
+  EXPECT_EQ(image[0](), kBias + 0x10);
+  EXPECT_EQ(image[1](), kBias + 0x20);
+  EXPECT_EQ(image[2](), kBias + 0x30);
+
+  const std::vector<Record> expected = {
+      // VisitRelative visits REL, then RELA, then RELR.
+      {sizeof(Addr), Op::kStoreAddAddress},
+      {0, Op::kStoreAddress},
+      {2 * sizeof(Addr), Op::kStoreAddAddress},
+  };
+  EXPECT_EQ(memory.records(), expected);
+}
+
+template <class Elf, elfldltl::ElfMachine Machine>
+struct StoreMethodDefinition {
+  constexpr bool undefined_weak() const { return weak_; }
+  constexpr const Elf::Sym& symbol() const { return *symbol_; }
+  constexpr Elf::size_type bias() const { return bias_; }
+  constexpr Elf::size_type tls_module_id() const { return 3; }
+  constexpr Elf::size_type static_tls_bias() const { return 0x40; }
+
+  template <class Diagnostics>
+  constexpr fit::result<bool, typename Elf::template TlsDescGot<Machine>> tls_desc(
+      Diagnostics&) const {
+    return fit::ok(typename Elf::template TlsDescGot<Machine>{
+        .function = 0x20000,
+        .value = 0x80,
+    });
+  }
+
+  constexpr Elf::template TlsDescGot<Machine> tls_desc_undefined_weak() const {
+    return {.function = 0x20010, .value = 0};
+  }
+
+  const Elf::Sym* symbol_ = nullptr;
+  Elf::size_type bias_ = 0;
+  bool weak_ = false;
+};
+
+template <class Elf, elfldltl::ElfMachine Machine>
+struct AddendStoreMethodDefinition : public StoreMethodDefinition<Elf, Machine> {
+  template <class Diagnostics>
+  constexpr fit::result<bool, typename Elf::template TlsDescGot<Machine>> tls_desc(
+      Diagnostics&, Elf::Addend addend) const {
+    return fit::ok(typename Elf::template TlsDescGot<Machine>{
+        .function = 0x20020,
+        .value = 0x80 + static_cast<Elf::size_type>(addend()),
+    });
+  }
+
+  constexpr Elf::template TlsDescGot<Machine> tls_desc_undefined_weak(Elf::Addend addend) const {
+    return {.function = 0x20030, .value = static_cast<Elf::size_type>(addend())};
+  }
+};
+
+TYPED_TEST(ElfldltlRelocationTests, RelocateSymbolicStoreMethods) {
+  using Elf = TestFixture::Elf;
+  using RelocInfo = elfldltl::RelocationInfo<Elf>;
+  using Addr = RelocInfo::Addr;
+  using Rel = RelocInfo::Rel;
+  using Rela = RelocInfo::Rela;
+  using size_type = RelocInfo::size_type;
+  using Sym = Elf::Sym;
+  using Op = RecordingMemory<Elf>::Op;
+  using Record = RecordingMemory<Elf>::Record;
+  constexpr auto kMachine = Elf::kClass == elfldltl::ElfClass::k64 ? elfldltl::ElfMachine::kX86_64
+                                                                   : elfldltl::ElfMachine::k386;
+  using Traits = elfldltl::RelocationTraits<kMachine>;
+  using Type = Traits::Type;
+  using Definition = StoreMethodDefinition<Elf, kMachine>;
+  static_assert(Traits::kGot.has_value());
+  static_assert(Traits::kTlsDesc.has_value());
+  constexpr uint32_t kGotType = Traits::kGot.value_or(0);
+  constexpr uint32_t kTlsDescType = Traits::kTlsDesc.value_or(0);
+
+  // Symbol indices:
+  //  0: null
+  //  1: defined non-TLS symbol
+  //  2: undefined weak non-TLS symbol
+  //  3: defined TLS symbol
+  //  4: undefined weak TLS symbol
+  Sym syms[5]{};
+  syms[1].info = Sym::MakeInfo(elfldltl::ElfSymBind::kGlobal, elfldltl::ElfSymType::kObject);
+  syms[1].value = 0x100;
+  syms[2].info = Sym::MakeInfo(elfldltl::ElfSymBind::kWeak, elfldltl::ElfSymType::kObject);
+  syms[3].info = Sym::MakeInfo(elfldltl::ElfSymBind::kGlobal, elfldltl::ElfSymType::kTls);
+  syms[3].value = 0x30;
+  syms[4].info = Sym::MakeInfo(elfldltl::ElfSymBind::kWeak, elfldltl::ElfSymType::kTls);
+
+  elfldltl::SymbolInfo<Elf> symbol_info;
+  symbol_info.set_symtab(syms);
+
+  auto resolve = [&](const Sym& sym, elfldltl::RelocateTls) -> fit::result<bool, Definition> {
+    const size_t idx = static_cast<size_t>(&sym - syms);
+    switch (idx) {
+      case 1:
+        return fit::ok(Definition{.symbol_ = &sym, .bias_ = 0x10000});
+      case 2:
+      case 4:
+        return fit::ok(Definition{.weak_ = true});
+      case 3:
+        return fit::ok(Definition{.symbol_ = &sym, .bias_ = 0x10000});
+      default:
+        return fit::error{false};
+    }
+  };
+
+  constexpr size_type kW = sizeof(Addr);
+  std::array<Addr, 20> image{};
+  image[12] = 0x5;  // In-place addend for REL kAbsolute (defined).
+  image[13] = 0x9;  // In-place addend for REL kAbsolute (undefined weak).
+  image[14] = 0x2;  // In-place addend for REL kTlsAbsolute.
+  image[15] = 0x3;  // In-place addend for REL kTlsRelative.
+  image[17] = 0x7;  // In-place addend for REL kTlsDesc value slot.
+  RecordingMemory<Elf> memory{std::as_writable_bytes(std::span(image)), 0};
+  auto diag = elfldltl::testing::ExpectOkDiagnostics();
+
+  const Rela rela[] = {
+      {0 * kW, Rela::MakeInfo(1, static_cast<uint32_t>(Type::kAbsolute)), 4},
+      {1 * kW, Rela::MakeInfo(1, static_cast<uint32_t>(Type::kPlt)), 0},
+      {2 * kW, Rela::MakeInfo(1, kGotType), 0},
+      {3 * kW, Rela::MakeInfo(2, static_cast<uint32_t>(Type::kAbsolute)), 12},
+      {4 * kW, Rela::MakeInfo(2, kGotType), 0},
+      {5 * kW, Rela::MakeInfo(3, static_cast<uint32_t>(Type::kTlsModule)), 0},
+      {6 * kW, Rela::MakeInfo(3, static_cast<uint32_t>(Type::kTlsAbsolute)), 4},
+      {7 * kW, Rela::MakeInfo(3, static_cast<uint32_t>(Type::kTlsRelative)), 4},
+      {8 * kW, Rela::MakeInfo(3, kTlsDescType), 6},
+      {10 * kW, Rela::MakeInfo(4, kTlsDescType), 9},
+  };
+  const Rel rel[] = {
+      {12 * kW, Rel::MakeInfo(1, static_cast<uint32_t>(Type::kAbsolute))},
+      {13 * kW, Rel::MakeInfo(2, static_cast<uint32_t>(Type::kAbsolute))},
+      {14 * kW, Rel::MakeInfo(3, static_cast<uint32_t>(Type::kTlsAbsolute))},
+      {15 * kW, Rel::MakeInfo(3, static_cast<uint32_t>(Type::kTlsRelative))},
+      {16 * kW, Rel::MakeInfo(3, kTlsDescType)},
+  };
+
+  RelocInfo info;
+  info.set_rela(rela, 0);
+  info.set_rel(rel, 0);
+
+  ASSERT_TRUE(
+      elfldltl::RelocateSymbolic<kMachine>(memory, diag, info, symbol_info, 0x1000, resolve));
+
+  const std::vector<Record> expected = {
+      // REL entries are visited before RELA entries.
+      {12 * kW, Op::kStoreAddAddress},
+      {13 * kW, Op::kStoreAddValue},
+      {14 * kW, Op::kStoreAddValue},
+      {15 * kW, Op::kStoreAddValue},
+      {16 * kW, Op::kStoreAddress},
+      {17 * kW, Op::kStoreAddValue},
+      // RELA entries.
+      {0 * kW, Op::kStoreAddress},
+      {1 * kW, Op::kStoreAddress},
+      {2 * kW, Op::kStoreAddress},
+      {3 * kW, Op::kStoreValue},
+      {4 * kW, Op::kStoreValue},
+      {5 * kW, Op::kStoreValue},
+      {6 * kW, Op::kStoreValue},
+      {7 * kW, Op::kStoreValue},
+      {8 * kW, Op::kStoreAddress},
+      {9 * kW, Op::kStoreValue},
+      {10 * kW, Op::kStoreAddress},
+      {11 * kW, Op::kStoreValue},
+  };
+  EXPECT_EQ(memory.records(), expected);
+  EXPECT_EQ(image[10](), 0x20010u);
+  EXPECT_EQ(image[11](), 9u);
+  EXPECT_EQ(image[12](), 0x10105u);
+  EXPECT_EQ(image[13](), 9u);
+  EXPECT_EQ(image[14](), 0x72u);
+  EXPECT_EQ(image[15](), 0x33u);
+  EXPECT_EQ(image[16](), 0x20000u);
+  EXPECT_EQ(image[17](), 0x87u);
+
+  // Unsorted kRelative in symbolic relocation table emits a warning and StoreAddress.
+  {
+    memory.clear_records();
+    const Rela unsorted_rel[] = {
+        {18 * kW, Rela::MakeInfo(0, static_cast<uint32_t>(Type::kRelative)), 0x90},
+    };
+    RelocInfo unsorted_info;
+    unsorted_info.set_rela(unsorted_rel, 0);
+    elfldltl::testing::ExpectedSingleError warn_diag{
+        "R_*_RELATIVE relocation record not sorted properly"};
+    ASSERT_TRUE(elfldltl::RelocateSymbolic<kMachine>(memory, warn_diag, unsorted_info, symbol_info,
+                                                     0x1000, resolve));
+    const std::vector<Record> expected_rel = {
+        {18 * kW, Op::kStoreAddress},
+    };
+    EXPECT_EQ(memory.records(), expected_rel);
+    EXPECT_EQ(image[18](), 0x1090u);
+  }
+
+  // Addend-taking tls_desc / tls_desc_undefined_weak callbacks fold the addend
+  // themselves, so even REL kTlsDesc stores slot 1 via StoreValue (not
+  // StoreAddValue).
+  {
+    using AddendDefn = AddendStoreMethodDefinition<Elf, kMachine>;
+    auto resolve_addend = [&](const Sym& sym,
+                              elfldltl::RelocateTls) -> fit::result<bool, AddendDefn> {
+      const size_t idx = static_cast<size_t>(&sym - syms);
+      switch (idx) {
+        case 3:
+          return fit::ok(AddendDefn{{.symbol_ = &sym, .bias_ = 0x10000}});
+        case 4:
+          return fit::ok(AddendDefn{{.weak_ = true}});
+        default:
+          return fit::error{false};
+      }
+    };
+
+    std::array<Addr, 8> addend_image{};
+    addend_image[1] = 0x5;  // In-place addend for REL defined kTlsDesc.
+    addend_image[3] = 0xb;  // In-place addend for REL undefined-weak kTlsDesc.
+    RecordingMemory<Elf> addend_memory{std::as_writable_bytes(std::span(addend_image)), 0};
+
+    const Rel addend_rel[] = {
+        {0 * kW, Rel::MakeInfo(3, kTlsDescType)},
+        {2 * kW, Rel::MakeInfo(4, kTlsDescType)},
+    };
+    const Rela addend_rela[] = {
+        {4 * kW, Rela::MakeInfo(3, kTlsDescType), 0x6},
+        {6 * kW, Rela::MakeInfo(4, kTlsDescType), 0xc},
+    };
+    RelocInfo addend_info;
+    addend_info.set_rel(addend_rel, 0);
+    addend_info.set_rela(addend_rela, 0);
+
+    ASSERT_TRUE(elfldltl::RelocateSymbolic<kMachine>(addend_memory, diag, addend_info, symbol_info,
+                                                     0x1000, resolve_addend));
+
+    const std::vector<Record> expected_addend = {
+        // REL entries.
+        {0 * kW, Op::kStoreAddress},
+        {1 * kW, Op::kStoreValue},
+        {2 * kW, Op::kStoreAddress},
+        {3 * kW, Op::kStoreValue},
+        // RELA entries.
+        {4 * kW, Op::kStoreAddress},
+        {5 * kW, Op::kStoreValue},
+        {6 * kW, Op::kStoreAddress},
+        {7 * kW, Op::kStoreValue},
+    };
+    EXPECT_EQ(addend_memory.records(), expected_addend);
+    EXPECT_EQ(addend_image[0](), 0x20020u);
+    EXPECT_EQ(addend_image[1](), 0x85u);
+    EXPECT_EQ(addend_image[2](), 0x20030u);
+    EXPECT_EQ(addend_image[3](), 0xbu);
+    EXPECT_EQ(addend_image[4](), 0x20020u);
+    EXPECT_EQ(addend_image[5](), 0x86u);
+    EXPECT_EQ(addend_image[6](), 0x20030u);
+    EXPECT_EQ(addend_image[7](), 0xcu);
+  }
 }
 
 template <elfldltl::ElfMachine Machine>

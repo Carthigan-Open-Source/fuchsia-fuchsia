@@ -56,6 +56,32 @@ TEST(ElfldltlDirectMemoryTests, FileApi) {
   EXPECT_FALSE(bad_array.has_value());
 }
 
+struct MissingAddressWriter {
+  template <typename T, std::convertible_to<T> U>
+  bool StoreValue(uintptr_t, U) {
+    return true;
+  }
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddValue(uintptr_t, U) {
+    return true;
+  }
+};
+
+struct MissingAddValueWriter {
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddress(uintptr_t, U) {
+    return true;
+  }
+  template <typename T, std::convertible_to<T> U>
+  bool StoreAddAddress(uintptr_t, U) {
+    return true;
+  }
+  template <typename T, std::convertible_to<T> U>
+  bool StoreValue(uintptr_t, U) {
+    return true;
+  }
+};
+
 TEST(ElfldltlDirectMemoryTests, MemoryApi) {
   char file_image[] = "HeaderOf16Bytes\0Dataaabb";
   auto image_bytes = std::as_writable_bytes(std::span(file_image));
@@ -98,17 +124,34 @@ TEST(ElfldltlDirectMemoryTests, MemoryApi) {
   EXPECT_EQ(9u, unbounded->size());
   EXPECT_EQ(array->data(), unbounded->data());
 
-  EXPECT_TRUE(file.Store<uint32_t>(kBaseAddress + 16, 0xaabbccdd));
+  static_assert(elfldltl::MemoryWriter<elfldltl::DirectMemory, uintptr_t, uint32_t, uint64_t>);
+  static_assert(elfldltl::MemoryApi<elfldltl::DirectMemory, uintptr_t, uint32_t, uint64_t>);
+  static_assert(!elfldltl::MemoryWriter<MissingAddressWriter, uintptr_t, uint32_t>);
+  static_assert(!elfldltl::MemoryWriter<MissingAddValueWriter, uintptr_t, uint32_t>);
+
+  EXPECT_TRUE(file.StoreValue<uint32_t>(kBaseAddress + 16, 0xaabbccdd));
   EXPECT_EQ(0xaabbccdd, *reinterpret_cast<uint32_t*>(file_image + 16));
 
-  EXPECT_TRUE(file.StoreAdd<uint32_t>(kBaseAddress + 16, 0x11111111));
+  EXPECT_TRUE(file.StoreAddValue<uint32_t>(kBaseAddress + 16, 0x11111111));
   EXPECT_EQ(0xbbccddee, *reinterpret_cast<uint32_t*>(file_image + 16));
 
-  EXPECT_FALSE(file.Store<uint32_t>(kBaseAddress - 4, 0x12345678));
-  EXPECT_FALSE(file.Store<uint32_t>(kBaseAddress + 40, 0x12345678));
+  EXPECT_TRUE(file.StoreAddress<uint32_t>(kBaseAddress + 16, 0x12345678));
+  EXPECT_EQ(0x12345678u, *reinterpret_cast<uint32_t*>(file_image + 16));
 
-  EXPECT_FALSE(file.StoreAdd<uint32_t>(kBaseAddress - 4, 0x12345678));
-  EXPECT_FALSE(file.StoreAdd<uint32_t>(kBaseAddress + 40, 0x12345678));
+  EXPECT_TRUE(file.StoreAddAddress<uint32_t>(kBaseAddress + 16, 0x00001000));
+  EXPECT_EQ(0x12346678u, *reinterpret_cast<uint32_t*>(file_image + 16));
+
+  EXPECT_FALSE(file.StoreValue<uint32_t>(kBaseAddress - 4, 0x12345678));
+  EXPECT_FALSE(file.StoreValue<uint32_t>(kBaseAddress + 40, 0x12345678));
+
+  EXPECT_FALSE(file.StoreAddValue<uint32_t>(kBaseAddress - 4, 0x12345678));
+  EXPECT_FALSE(file.StoreAddValue<uint32_t>(kBaseAddress + 40, 0x12345678));
+
+  EXPECT_FALSE(file.StoreAddress<uint32_t>(kBaseAddress - 4, 0x12345678));
+  EXPECT_FALSE(file.StoreAddress<uint32_t>(kBaseAddress + 40, 0x12345678));
+
+  EXPECT_FALSE(file.StoreAddAddress<uint32_t>(kBaseAddress - 4, 0x12345678));
+  EXPECT_FALSE(file.StoreAddAddress<uint32_t>(kBaseAddress + 40, 0x12345678));
 }
 
 TEST(ElfldltlMemoryTests, NoArrayFromFile) {
