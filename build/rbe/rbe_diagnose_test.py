@@ -7,16 +7,19 @@
 
 import contextlib
 import io
+import pathlib
 import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest import mock
 
 from build.auth import auth_env
-from build.rbe import rbe_diagnose
+from build.rbe import rbe_diagnose, rbe_profile
+from build.resultstore import rs_profile
 
 
 class MeasureLatencyTests(unittest.TestCase):
@@ -117,14 +120,48 @@ class DiagnoseTcpTests(unittest.TestCase):
 
 
 class DiagnoseTlsTests(unittest.TestCase):
-    @mock.patch.object(ssl, "create_default_context")
-    def test_tls_success(self, mock_ssl: mock.Mock) -> None:
-        mock_s = mock.Mock()
+    @mock.patch.object(rbe_diagnose, "ssl", autospec=True, spec_set=True)
+    def test_tls_success_with_ca_cert(self, mock_ssl: mock.Mock) -> None:
+        mock_ssl.SSLError = ssl.SSLError
+        mock_s = mock.create_autospec(
+            socket.socket, instance=True, spec_set=True
+        )
+        ca_cert = pathlib.Path("/etc/ssl/certs/custom-ca.pem")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            success = rbe_diagnose._diagnose_tls(mock_s, "example.com")
+            success = rbe_diagnose._diagnose_tls(
+                mock_s, "example.com", ca_cert=ca_cert
+            )
         self.assertTrue(success)
-        self.assertIn("TLS handshake successful", output.getvalue())
+        mock_ssl.create_default_context.assert_called_once_with(
+            cafile="/etc/ssl/certs/custom-ca.pem"
+        )
+
+    @mock.patch.object(rbe_diagnose, "_diagnose_tls", autospec=True)
+    @mock.patch.object(rbe_diagnose, "_diagnose_tcp", autospec=True)
+    @mock.patch.object(rbe_diagnose, "_diagnose_dns", autospec=True)
+    def test_plaintext_endpoint_skips_tls(
+        self,
+        mock_dns: mock.Mock,
+        mock_tcp: mock.Mock,
+        mock_tls: mock.Mock,
+    ) -> None:
+        mock_dns.return_value = rbe_diagnose.DnsResult(
+            ip="127.0.0.1", family=socket.AF_INET
+        )
+        mock_sock = mock.create_autospec(
+            socket.socket, instance=True, spec_set=True
+        )
+        mock_tcp.return_value = mock_sock
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ok = rbe_diagnose._diagnose_endpoint(
+                "localhost", 50051, use_tls=False
+            )
+        self.assertTrue(ok)
+        mock_sock.close.assert_called_once()
+        mock_tls.assert_not_called()
+        self.assertIn("Plaintext gRPC configured", output.getvalue())
 
     @mock.patch.object(ssl, "create_default_context")
     def test_tls_failed(self, mock_ssl: mock.Mock) -> None:
@@ -300,10 +337,14 @@ class MainTests(unittest.TestCase):
         output = io.StringIO()
         env = {"FOO": "bar"}
         with contextlib.redirect_stdout(output):
-            rc = rbe_diagnose.main([], env=env)
+            rc = rbe_diagnose.main((), env=env)
         self.assertEqual(rc, 0)
-        mock_endpoints.assert_called_once_with()
-        mock_creds.assert_called_once_with(env=env)
+        mock_endpoints.assert_called_once_with(
+            fuchsia_dir=rbe_diagnose._FUCHSIA_DIR, env=env
+        )
+        mock_creds.assert_called_once_with(
+            env=env, fuchsia_dir=rbe_diagnose._FUCHSIA_DIR
+        )
         self.assertIn("PASSED", output.getvalue())
 
     @mock.patch.object(rbe_diagnose, "_diagnose_credentials", autospec=True)
@@ -315,11 +356,106 @@ class MainTests(unittest.TestCase):
     ) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            rc = rbe_diagnose.main([], env={})
+            rc = rbe_diagnose.main((), env={})
         self.assertEqual(rc, 0)
-        mock_endpoints.assert_called_once_with()
-        mock_creds.assert_called_once_with(env={})
+        mock_endpoints.assert_called_once_with(
+            fuchsia_dir=rbe_diagnose._FUCHSIA_DIR, env={}
+        )
+        mock_creds.assert_called_once_with(
+            env={}, fuchsia_dir=rbe_diagnose._FUCHSIA_DIR
+        )
         self.assertIn("FAILED", output.getvalue())
+
+    @mock.patch.object(rbe_diagnose, "_check_loas_cert", autospec=True)
+    def test_resolve_endpoints_and_skip_creds_for_custom_profile(
+        self, mock_loas: mock.Mock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = pathlib.Path(td)
+            custom_prof = rbe_profile.fake(
+                profile_name="buildgrid",
+                rbe_service="grpc://localhost:50051",
+                rbe_instance="main",
+                auth_type="none",
+            )
+            env = custom_prof.to_env_dict()
+            specs = rbe_diagnose._resolve_endpoints(fuchsia_dir, env)
+            self.assertSequenceEqual(
+                specs,
+                (
+                    rbe_diagnose._EndpointSpec(
+                        host="localhost",
+                        port=50051,
+                        use_tls=False,
+                        ca_cert=None,
+                    ),
+                ),
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                rbe_diagnose._diagnose_credentials(
+                    env=env, fuchsia_dir=fuchsia_dir
+                )
+            mock_loas.assert_not_called()
+            self.assertIn("auth_type='none'", output.getvalue())
+
+    @mock.patch.object(rbe_diagnose, "_diagnose_credentials", autospec=True)
+    @mock.patch.object(
+        rbe_diagnose, "_diagnose_endpoints", autospec=True, return_value=True
+    )
+    @mock.patch.object(rbe_profile, "load", autospec=True)
+    def test_main_override_profile_strips_ambient_rbe_instance_and_preserves_rs_profile(
+        self,
+        mock_load: mock.Mock,
+        mock_endpoints: mock.Mock,
+        mock_creds: mock.Mock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = pathlib.Path(td)
+            mock_load.return_value = rbe_profile.fake(
+                profile_name="buildgrid",
+                rbe_service="grpc://localhost:50051",
+                rbe_instance="main",
+                auth_type="none",
+            )
+            ambient_rbe_env = rbe_profile.fake(
+                rbe_instance="projects/ambient/instances/default"
+            ).to_env_dict()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = rbe_diagnose.main(
+                    ("--fuchsia-dir", str(fuchsia_dir), "-p", "buildgrid"),
+                    env=ambient_rbe_env
+                    | {"FX_BUILD_RESULTSTORE_OVERRIDE": "all"},
+                )
+            self.assertEqual(rc, 0)
+            mock_load.assert_called_once_with(
+                fuchsia_dir, mock.ANY, name="buildgrid"
+            )
+            passed_env = mock_endpoints.call_args.kwargs["env"]
+            self.assertEqual(
+                passed_env[rbe_profile.ENV_PROFILE_NAME], "buildgrid"
+            )
+            for key in ambient_rbe_env:
+                self.assertNotIn(key, passed_env)
+            self.assertNotIn(rs_profile.ENV_PROFILE_NAME, passed_env)
+            mock_creds.assert_called_once_with(
+                env=passed_env, fuchsia_dir=fuchsia_dir
+            )
+
+    def test_main_invalid_env_profile_fails_visibly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fuchsia_dir = pathlib.Path(td)
+            stderr = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = rbe_diagnose.main(
+                    ("--fuchsia-dir", str(fuchsia_dir)),
+                    env={rbe_profile.ENV_PROFILE_NAME: "nonexistent"},
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("Unknown RBE profile", stderr.getvalue())
 
 
 if __name__ == "__main__":

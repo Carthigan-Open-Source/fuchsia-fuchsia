@@ -23,12 +23,13 @@ The workspace/ sub-directory will be populated with:
 
 import argparse
 import json
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from build.bazel.scripts import build_utils, remote_services_utils
-from build.rbe import rbe_settings
+from build.rbe import rbe_profile, rbe_settings
 
 _THIS_SCRIPT = Path(__file__)
 _SCRIPT_DIR = _THIS_SCRIPT.resolve().parent
@@ -77,7 +78,7 @@ def write_file(dest: Path, content: str) -> None:
     dest.write_text(content)
 
 
-def main(argv: Sequence[str]) -> int:
+def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
     args = _MAIN_ARG_PARSER.parse_args(argv)
     verbosity = args.verbose - args.quiet
 
@@ -160,8 +161,13 @@ def main(argv: Sequence[str]) -> int:
         _SCRIPT_DIR / "minimal_workspace.MODULE.bazel",
     )
     force_symlink(
-        workspace_dir / "expect_pwd.txt",
-        _SCRIPT_DIR / "expect_pwd.txt",
+        workspace_dir / "check_pwd.sh",
+        _SCRIPT_DIR / "minimal_workspace_check_pwd.sh",
+    )
+
+    exec_root_pattern = str(rbe_profile.load(fuchsia_dir, env).remote_exec_root)
+    write_file(
+        workspace_dir / "expect_pwd_pattern.txt", f"{exec_root_pattern}\n"
     )
 
     # Generate args.json expected by fuchsia_platform_build.bzl
@@ -202,6 +208,7 @@ def main(argv: Sequence[str]) -> int:
         build_dir=topdir,
         output_path=workspace_dir / "remote_services.bazelrc",
         download_outputs="all",  # does not matter here.
+        environ=env,
         settings=fake_settings,
     )
 
@@ -223,4 +230,4 @@ import remote_services.bazelrc
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main(sys.argv[1:], os.environ))

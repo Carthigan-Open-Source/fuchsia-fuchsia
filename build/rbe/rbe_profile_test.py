@@ -50,6 +50,7 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.os_family, "fake-os")
         self.assertEqual(profile.auth_type, "fake-auth")
         self.assertEqual(profile.rbe_service, rbe_profile.DEFAULT_RBE_SERVICE)
+        self.assertEqual(profile.rbe_endpoint.port, 443)
         self.assertEqual(
             profile.rbe_endpoint.host_port,
             "remotebuildexecution.googleapis.com:443",

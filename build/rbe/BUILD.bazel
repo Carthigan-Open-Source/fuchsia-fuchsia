@@ -117,14 +117,23 @@ py_library(
     name = "rbe_diagnose",
     srcs = ["rbe_diagnose.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = ["//build/auth:auth_env"],
+    deps = [
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
 )
 
 host_py_test(
     name = "rbe_diagnose_test",
     srcs = ["rbe_diagnose_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":rbe_diagnose"],
+    deps = [
+        ":rbe_diagnose",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
 )
 
 # Bazel-only: no GN consumers.
@@ -145,7 +154,12 @@ host_py_test(
     name = "reclient_e2e_test",
     srcs = ["reclient_e2e_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":reclient_e2e"],
+    deps = [
+        ":casfs",
+        ":rbe_profile",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+    ],
 )
 
 # Bazel-only: no GN consumers.
@@ -157,6 +171,7 @@ py_library(
     deps = [
         ":rbe_profile",
         "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
         "//build/scripts:python_subprocess",
     ],
 )
@@ -165,7 +180,12 @@ host_py_test(
     name = "bazel_rbe_e2e_test",
     srcs = ["bazel_rbe_e2e_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":bazel_rbe_e2e"],
+    deps = [
+        ":bazel_rbe_e2e",
+        ":rbe_profile",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
 )
 
 # Bazel-only: no GN consumers.
@@ -183,6 +203,7 @@ py_library(
         ":rbe_settings",
         ":reclient_e2e",
         "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
     ],
 )
 
@@ -190,7 +211,16 @@ host_py_test(
     name = "rbe_cli_test",
     srcs = ["rbe_cli_test.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
-    deps = [":rbe_cli"],
+    deps = [
+        ":bazel_rbe_e2e",
+        ":rbe_cli",
+        ":rbe_diagnose",
+        ":rbe_profile",
+        ":rbe_settings",
+        ":reclient_e2e",
+        "//build/auth:auth_env",
+        "//build/resultstore:rs_profile",
+    ],
 )
 
 # Bazel-only: no GN consumers.

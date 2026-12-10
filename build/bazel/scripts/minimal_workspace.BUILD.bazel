@@ -2,24 +2,31 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@bazel_skylib//rules:diff_test.bzl", "diff_test")
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@rules_license//rules:license.bzl", "license")
 load("//build/bazel/rbe:rbe.bzl", "RBE_USE_LARGE_WORKER")
 
 # These actions can all be run remotely, and do not require any toolchain.
 
-# The working directory depends on local vs. remote execution.
 genrule(
     name = "pwd",
     outs = ["pwd.txt"],
     cmd = "pwd > $@",
 )
 
-# This test will pass only if :pwd was run remotely.
-diff_test(
+# This test will pass only if :pwd was run remotely inside `remote_exec_root`.
+native_test(
     name = "remote_pwd_test",
-    file1 = "expect_pwd.txt",
-    file2 = ":pwd",
+    src = "check_pwd.sh",
+    out = "remote_pwd_test.sh",
+    args = [
+        "$(rootpath expect_pwd_pattern.txt)",
+        "$(rootpath :pwd)",
+    ],
+    data = [
+        "expect_pwd_pattern.txt",
+        ":pwd",
+    ],
 )
 
 # Explicitly test remote execution on the larger worker pool.
@@ -31,10 +38,18 @@ genrule(
 )
 
 # This test will pass only if :pwd_large was run remotely on the large worker pool.
-diff_test(
+native_test(
     name = "remote_pwd_large_test",
-    file1 = "expect_pwd.txt",
-    file2 = ":pwd_large",
+    src = "check_pwd.sh",
+    out = "remote_pwd_large_test.sh",
+    args = [
+        "$(rootpath expect_pwd_pattern.txt)",
+        "$(rootpath :pwd_large)",
+    ],
+    data = [
+        "expect_pwd_pattern.txt",
+        ":pwd_large",
+    ],
 )
 
 license(
