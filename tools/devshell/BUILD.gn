@@ -86,8 +86,6 @@ group("tests") {
   testonly = true
   deps = [
     ":build_forkserver_test($host_toolchain)",
-    "//tools/devshell/fx_cli:tests($host_toolchain)",
-    "//tools/devshell/lib:tests($host_toolchain)",
     "//tools/devshell/python:tests($host_toolchain)",
   ]
 }

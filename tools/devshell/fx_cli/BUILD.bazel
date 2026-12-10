@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host:defs.bzl", "fx_script_host_tool")
 load("//build/bazel/rules/host_tests:host_py_test.bzl", "host_py_test")
 
@@ -58,8 +57,6 @@ host_py_test(
     ],
     data = [":registry"],
     imports = ["."],
-    main = "registry_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )
 
@@ -72,8 +69,6 @@ host_py_test(
         "registry.py",
     ],
     imports = ["."],
-    main = "locator_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )
 
@@ -87,8 +82,6 @@ host_py_test(
         "test_utils.py",
     ],
     imports = ["."],
-    main = "builder_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
@@ -108,8 +101,6 @@ host_py_test(
         "//tools/devshell/lib:fx-optional-features.sh",
     ],
     imports = ["."],
-    main = "metrics_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
 )
 
@@ -131,8 +122,6 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "fx_builtins_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
@@ -151,8 +140,6 @@ host_py_test(
         "//tools/devshell/lib:fx-optional-features.sh",
     ],
     imports = ["."],
-    main = "helpdoc_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
 )
 
 host_py_test(
@@ -174,8 +161,6 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "suggestions_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = ["//build/scripts:lock_utils"],
 )
 
@@ -201,8 +186,6 @@ host_py_test(
         "//tools/devshell/lib:platform.sh",
     ],
     imports = ["."],
-    main = "main_test.py",
-    target_compatible_with = HOST_OS_CONSTRAINTS,
     visibility = ["//tools:__subpackages__"],
     deps = ["//build/scripts:lock_utils"],
 )
