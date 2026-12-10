@@ -2508,4 +2508,94 @@ TEST_F(OverlayFsTest, OpenReadOnlyTruncLowerSwitchesToUpper) {
   ASSERT_THAT(sync_fd.get(), SyscallSucceeds());
   EXPECT_THAT(fsync(sync_fd.get()), SyscallSucceeds());
 }
+
+// Verify that copying up a lower regular file or symlink via `utimensat(..., UTIME_OMIT, ...)` or
+// `chmod()` preserves `lower`'s omitted `atime`/`mtime`, and that nested child copy-ups preserve
+// the parent directory's `atime`/`mtime`.
+TEST_F(OverlayFsTest, CopyUpPreservesOmittedLowerTimestamps) {
+  constexpr struct timespec kLowerAtime = {.tv_sec = 10, .tv_nsec = 123};
+  constexpr struct timespec kLowerMtime = {.tv_sec = 20, .tv_nsec = 456};
+  const struct timespec kLowerTimes[2] = {kLowerAtime, kLowerMtime};
+
+  std::string lower_utimens = lower_ + "/lower_utimens";
+  ASSERT_TRUE(files::WriteFile(lower_utimens, "lower_payload"));
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_utimens.c_str(), kLowerTimes, 0), SyscallSucceeds());
+
+  std::string lower_chmod = lower_ + "/lower_chmod";
+  ASSERT_TRUE(files::WriteFile(lower_chmod, "lower_payload"));
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_chmod.c_str(), kLowerTimes, 0), SyscallSucceeds());
+
+  std::string lower_symlink = lower_ + "/lower_symlink";
+  ASSERT_THAT(symlink("symlink_target", lower_symlink.c_str()), SyscallSucceeds());
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_symlink.c_str(), kLowerTimes, AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+
+  constexpr struct timespec kParentAtime = {.tv_sec = 50, .tv_nsec = 111};
+  constexpr struct timespec kParentMtime = {.tv_sec = 60, .tv_nsec = 222};
+  const struct timespec kParentTimes[2] = {kParentAtime, kParentMtime};
+  std::string lower_parent = lower_ + "/parent_dir";
+  ASSERT_THAT(mkdir(lower_parent.c_str(), 0755), SyscallSucceeds());
+  for (const char* child_name : {"child1", "child2"}) {
+    std::string lower_child = lower_parent + "/" + child_name;
+    ASSERT_TRUE(files::WriteFile(lower_child, "nested_payload"));
+    ASSERT_THAT(utimensat(AT_FDCWD, lower_child.c_str(), kLowerTimes, 0), SyscallSucceeds());
+  }
+  ASSERT_THAT(utimensat(AT_FDCWD, lower_parent.c_str(), kParentTimes, 0), SyscallSucceeds());
+
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  auto expect_times = [](const std::string& path, const struct timespec& expected_atime,
+                         const struct timespec& expected_mtime) {
+    SCOPED_TRACE(path);
+    struct stat st{};
+    ASSERT_THAT(lstat(path.c_str(), &st), SyscallSucceeds());
+    EXPECT_EQ(std::tie(st.st_atim.tv_sec, st.st_atim.tv_nsec),
+              std::tie(expected_atime.tv_sec, expected_atime.tv_nsec));
+    EXPECT_EQ(std::tie(st.st_mtim.tv_sec, st.st_mtim.tv_nsec),
+              std::tie(expected_mtime.tv_sec, expected_mtime.tv_nsec));
+  };
+
+  // 1. `utimensat(UTIME_OMIT, new_mtime)` on a lower regular file preserves `lower`'s `atime`.
+  constexpr struct timespec kNewMtime = {.tv_sec = 30, .tv_nsec = 789};
+  const struct timespec kOmitAtimeUpdate[2] = {{.tv_sec = 0, .tv_nsec = UTIME_OMIT}, kNewMtime};
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_utimens").c_str(), kOmitAtimeUpdate, 0),
+              SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_utimens", upper_ + "/lower_utimens"}) {
+    expect_times(path, kLowerAtime, kNewMtime);
+  }
+
+  // 2. `chmod()` copying up a lower regular file preserves both `lower`'s `atime` and `mtime`.
+  ASSERT_THAT(chmod((overlay_ + "/lower_chmod").c_str(), 0600), SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_chmod", upper_ + "/lower_chmod"}) {
+    expect_times(path, kLowerAtime, kLowerMtime);
+  }
+
+  // 3. `utimensat(..., AT_SYMLINK_NOFOLLOW)` copying up a lower symlink preserves `lower`'s
+  // omitted `atime`.
+  constexpr struct timespec kNewSymlinkMtime = {.tv_sec = 40, .tv_nsec = 999};
+  const struct timespec kOmitSymlinkAtime[2] = {
+      {.tv_sec = 0, .tv_nsec = UTIME_OMIT},
+      kNewSymlinkMtime,
+  };
+  ASSERT_THAT(utimensat(AT_FDCWD, (overlay_ + "/lower_symlink").c_str(), kOmitSymlinkAtime,
+                        AT_SYMLINK_NOFOLLOW),
+              SyscallSucceeds());
+  for (const std::string& path : {overlay_ + "/lower_symlink", upper_ + "/lower_symlink"}) {
+    expect_times(path, kLowerAtime, kNewSymlinkMtime);
+  }
+
+  // 4. Copying up children inside a lower directory preserves both the newly copied-up (`child1`)
+  // and already-upper (`child2`) parent directory's `atime`/`mtime`.
+  for (const char* child_name : {"child1", "child2"}) {
+    SCOPED_TRACE(child_name);
+    std::string overlay_child = overlay_ + "/parent_dir/" + child_name;
+    ASSERT_THAT(chmod(overlay_child.c_str(), 0600), SyscallSucceeds());
+    for (const std::string& path : {overlay_ + "/parent_dir", upper_ + "/parent_dir"}) {
+      expect_times(path, kParentAtime, kParentMtime);
+    }
+    for (const std::string& path : {overlay_child, upper_ + "/parent_dir/" + child_name}) {
+      expect_times(path, kLowerAtime, kLowerMtime);
+    }
+  }
+}
 }  // namespace

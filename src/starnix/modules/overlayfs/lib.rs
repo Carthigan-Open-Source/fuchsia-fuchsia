@@ -27,7 +27,8 @@ use starnix_core::vfs::{
 use starnix_logging::{log_error, log_warn, track_stub};
 use starnix_sync::{
     DynamicLockDepRwLock, LockDepMutex, LockDepReadGuard, LockDepRwLock, LockDepWriteGuard,
-    OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock, WriteProofToken,
+    OverlayFsCopyUpParentLock, OverlayFsDirEntriesLock, OverlayFsNodeCacheLock, OverlayFsStateLock,
+    WriteProofToken,
 };
 use starnix_uapi::arc_key::{PtrKey, WeakKey};
 use starnix_uapi::auth::{Credentials, FsCred};
@@ -222,6 +223,10 @@ struct OverlayNode {
     // `init_fs_node_for_child()` so copy-up promotion and `forget()` can update `stack.node_cache`.
     fs_node: OnceCell<WeakFsNodeHandle>,
 
+    // Serializes concurrent sibling copy-ups' `{ snapshot -> rename -> restore }` sequence on this
+    // parent directory so one sibling does not snapshot another's transient post-rename timestamps.
+    copy_up_parent_lock: LockDepMutex<(), OverlayFsCopyUpParentLock>,
+
     parent: Option<Arc<OverlayNode>>,
 }
 
@@ -245,6 +250,7 @@ impl OverlayNode {
             lower,
             upper_is_opaque: OnceCell::new(),
             fs_node: OnceCell::new(),
+            copy_up_parent_lock: LockDepMutex::new(()),
             parent,
         })
     }
@@ -314,10 +320,9 @@ impl OverlayNode {
             let parent = self.parent.as_ref().expect("Parent is expected when upper is missing");
             let parent_upper = parent.ensure_upper(current_task, fs)?;
             let name = lower.entry.local_name(&RcuReadScope::new()).to_owned();
-            let info = {
-                let info = lower.entry.node.info();
-                info.clone()
-            };
+            let info = self
+                .as_mounter(current_task, || lower.entry.node.fetch_and_refresh_info(current_task))?
+                .clone();
             let cred = info.cred();
 
             let link_path = if info.mode.is_lnk() {
@@ -336,7 +341,7 @@ impl OverlayNode {
             let copy_up_creds = Arc::new(copy_up_creds);
             let mut staged_upper_node = None;
             let res = self.as_mounter(current_task, || {
-                self.stack.create_upper_entry(
+                self.stack.create_upper_entry_with_rename(
                     current_task,
                     parent_upper,
                     name.as_ref(),
@@ -362,44 +367,50 @@ impl OverlayNode {
                         })
                     },
                     |entry| {
-                        if link_path.is_none() {
-                            if info.mode.is_reg() {
-                                copy_file_content(current_task, lower, entry)?;
-                                if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
-                                    entry.entry().node.fetch_and_refresh_info(current_task)?;
-                                }
+                        let mut copy_up_attr_flags =
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY;
+                        if info.mode.is_reg() {
+                            copy_file_content(current_task, lower, entry)?;
+                            if info.mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                                // Writing the copied payload can clear SUID/SGID on the backing
+                                // filesystem even if cached metadata still carries them.
+                                copy_up_attr_flags |= FsNodeAttrFlags::MODE;
                             }
-                            entry.entry().node.update_attributes(
-                                current_task,
-                                FsNodeAttrFlags::empty(),
-                                |node_info| {
-                                    node_info.uid = cred.uid;
-                                    node_info.gid = cred.gid;
+                        }
+                        entry.entry().node.update_attributes(
+                            current_task,
+                            copy_up_attr_flags,
+                            |node_info| {
+                                node_info.uid = cred.uid;
+                                node_info.gid = cred.gid;
+                                if link_path.is_none() {
                                     node_info.mode = info.mode;
-                                    Ok(())
-                                },
-                            )?;
-                            if info.mode.is_reg() {
-                                match lower.entry.node.get_xattr(
-                                    current_task,
-                                    &lower.mount,
-                                    XATTR_NAME_CAPS.to_bytes().into(),
-                                    usize::MAX,
-                                ) {
-                                    Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
-                                        current_task,
-                                        entry.mount(),
-                                        XATTR_NAME_CAPS.to_bytes().into(),
-                                        &caps,
-                                        XattrOp::Set,
-                                    )?,
-                                    Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
-                                    // Nothing to copy if the attribute is not set on the lower
-                                    // node, or if the lower filesystem does not support extended
-                                    // attributes.
-                                    Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
-                                    Err(err) => return Err(err),
                                 }
+                                node_info.time_access = info.time_access;
+                                node_info.time_modify = info.time_modify;
+                                Ok(())
+                            },
+                        )?;
+                        if info.mode.is_reg() {
+                            match lower.entry.node.get_xattr(
+                                current_task,
+                                &lower.mount,
+                                XATTR_NAME_CAPS.to_bytes().into(),
+                                usize::MAX,
+                            ) {
+                                Ok(ValueOrSize::Value(caps)) => entry.entry().node.set_xattr(
+                                    current_task,
+                                    entry.mount(),
+                                    XATTR_NAME_CAPS.to_bytes().into(),
+                                    &caps,
+                                    XattrOp::Set,
+                                )?,
+                                Ok(ValueOrSize::Size(_)) => return error!(EINVAL),
+                                // Nothing to copy if the attribute is not set on the lower
+                                // node, or if the lower filesystem does not support extended
+                                // attributes.
+                                Err(err) if matches!(err.code, ENODATA | ENOTSUP | ENOSYS) => {}
+                                Err(err) => return Err(err),
                             }
                         }
                         if !info.mode.is_dir()
@@ -410,6 +421,38 @@ impl OverlayNode {
                             // outer `FsNode`.
                             self.stack.node_cache.insert(&entry.entry().node, outer);
                             staged_upper_node = Some(entry.entry().node.clone());
+                        }
+                        Ok(())
+                    },
+                    |rename| {
+                        // Serialize sibling copy-ups' `{ snapshot -> rename -> restore }` sequence
+                        // on `parent` so concurrent sibling copy-ups cannot snapshot a sibling's
+                        // transient post-rename `parent_upper` timestamps.
+                        // TODO(https://fxbug.dev/591937934): Concurrent non-copy-up mutations
+                        // directly modifying `parent_upper` can still interleave with this
+                        // best-effort restore.
+                        let _parent_copy_up_guard = parent.copy_up_parent_lock.lock();
+                        let parent_upper_times = parent_upper
+                            .entry()
+                            .node
+                            .fetch_and_refresh_info(current_task)
+                            .ok()
+                            .map(|parent_info| (parent_info.time_access, parent_info.time_modify));
+                        rename()?;
+                        if let Some((parent_atime, parent_mtime)) = parent_upper_times {
+                            // Linking the staged entry into `parent_upper` advances
+                            // `parent_upper`'s timestamps on the backing filesystem. Restore them
+                            // on a best-effort basis to match Linux overlayfs, still enforcing the
+                            // mounter's `dir { setattr }` check without failing copy-up if denied.
+                            let _ = parent_upper.entry().node.update_attributes(
+                                current_task,
+                                FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                                |node_info| {
+                                    node_info.time_access = parent_atime;
+                                    node_info.time_modify = parent_mtime;
+                                    Ok(())
+                                },
+                            );
                         }
                         Ok(())
                     },
@@ -1611,6 +1654,30 @@ impl OverlayStack {
         FCreate: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
         FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
     {
+        self.create_upper_entry_with_rename(
+            current_task,
+            target_dir,
+            name,
+            try_create,
+            do_init,
+            |rename| rename(),
+        )
+    }
+
+    fn create_upper_entry_with_rename<FCreate, FInit, FRename>(
+        &self,
+        current_task: &CurrentTask,
+        target_dir: &ActiveEntry,
+        name: &FsStr,
+        try_create: FCreate,
+        do_init: FInit,
+        around_rename: FRename,
+    ) -> Result<ActiveEntry, Errno>
+    where
+        FCreate: Fn(&ActiveEntry, &FsStr) -> Result<ActiveEntry, Errno>,
+        FInit: FnOnce(&ActiveEntry) -> Result<(), Errno>,
+        FRename: FnOnce(&mut dyn FnMut() -> Result<(), Errno>) -> Result<(), Errno>,
+    {
         let mut rng = rand::rng();
         let (temp_name, entry) = loop {
             let x: u64 = rng.random();
@@ -1624,16 +1691,19 @@ impl OverlayStack {
 
         do_init(&entry)
             .and_then(|()| {
-                DirEntry::rename(
-                    current_task,
-                    self.work.entry(),
-                    self.work.mount(),
-                    temp_name.as_ref(),
-                    target_dir.entry(),
-                    target_dir.mount(),
-                    name,
-                    RenameFlags::REPLACE_ANY,
-                )
+                let mut do_rename = || {
+                    DirEntry::rename(
+                        current_task,
+                        self.work.entry(),
+                        self.work.mount(),
+                        temp_name.as_ref(),
+                        target_dir.entry(),
+                        target_dir.mount(),
+                        name,
+                        RenameFlags::REPLACE_ANY,
+                    )
+                };
+                around_rename(&mut do_rename)
             })
             .map_err(|e| {
                 // Remove the temp entry in case of a failure.
@@ -1968,19 +2038,21 @@ mod test {
     use fxfs_testing::{Hooks, TestFixture, TestFixtureOptions};
     use starnix_core::fs::fuchsia::RemoteFs;
     use starnix_core::task::KernelFeatures;
+    use starnix_core::task::dynamic_thread_spawner::SpawnRequestBuilder;
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
     use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
     use starnix_core::vfs::{
-        FdFlags, FsNodeAttributesUpdate, LookupContext, Namespace, NamespaceNode, TimeUpdateType,
-        WhatToMount, fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless,
-        fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
+        FdFlags, FsNodeAttributesUpdate, LookupContext, Namespace, NamespaceNode, SymlinkMode,
+        TimeUpdateType, WhatToMount, fileops_impl_dataless, fileops_impl_noop_sync,
+        fileops_impl_seekless, fileops_impl_unbounded_seek, fs_node_impl_dir_readonly,
+        fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
     use starnix_uapi::resource_limits::Resource;
     use starnix_uapi::signals::SIGXFSZ;
     use starnix_uapi::{VFS_CAP_FLAGS_EFFECTIVE, VFS_CAP_REVISION_2, rlimit};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
     use storage_device::DeviceHolder;
     use storage_device::fake_device::FakeDevice;
 
@@ -3687,5 +3759,1093 @@ mod test {
         })
         .await;
         fixture.close().await;
+    }
+
+    fn set_atime_mtime(
+        current_task: &CurrentTask,
+        node: &NamespaceNode,
+        atime_nanos: i64,
+        mtime_nanos: i64,
+    ) {
+        node.entry
+            .node
+            .update_atime_mtime(
+                current_task,
+                &node.mount,
+                TimeUpdateType::Time(zx::Instant::from_nanos(atime_nanos)),
+                TimeUpdateType::Time(zx::Instant::from_nanos(mtime_nanos)),
+            )
+            .expect("set atime/mtime");
+    }
+
+    fn assert_atime_mtime(
+        current_task: &CurrentTask,
+        node: &NamespaceNode,
+        expected_atime_nanos: i64,
+        expected_mtime_nanos: i64,
+    ) {
+        let info = node.entry.node.fetch_and_refresh_info(current_task).expect("refresh info");
+        assert_eq!(info.time_access, zx::Instant::from_nanos(expected_atime_nanos));
+        assert_eq!(info.time_modify, zx::Instant::from_nanos(expected_mtime_nanos));
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_preserves_timestamps() {
+        spawn_kernel_and_run(async move |current_task| {
+            let (lower_root, overlay_root, _overlay_fs) = mount_tmpfs_overlay(current_task);
+
+            const LOWER_ATIME: i64 = 1_000_000_000;
+            const LOWER_MTIME: i64 = 2_000_000_000;
+            const NEW_MTIME: i64 = 3_000_000_000;
+
+            // Copy-up via `utimensat(UTIME_OMIT, ...)` preserves `lower`'s `atime`.
+            let lower_utimens = lower_root
+                .create_node(current_task, "utimens".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower utimens");
+            set_atime_mtime(current_task, &lower_utimens, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_utimens = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "utimens".into())
+                .expect("lookup utimens");
+            overlay_utimens
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_utimens.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(NEW_MTIME)),
+                )
+                .expect("copy-up utimensat");
+            assert_atime_mtime(current_task, &overlay_utimens, LOWER_ATIME, NEW_MTIME);
+
+            // Copy-up via `chmod()` preserves both `lower`'s `atime` and `mtime`.
+            let lower_chmod = lower_root
+                .create_node(current_task, "chmod".into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                .expect("create lower chmod");
+            set_atime_mtime(current_task, &lower_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "chmod".into())
+                .expect("lookup chmod");
+            overlay_chmod
+                .entry
+                .node
+                .chmod(current_task, &overlay_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod");
+            assert_atime_mtime(current_task, &overlay_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            // Copy-up of a symlink via `utimensat(UTIME_OMIT, ...)` preserves `lower`'s `atime`.
+            let lower_symlink = lower_root
+                .create_symlink(current_task, "symlink".into(), "target".into())
+                .expect("create lower symlink");
+            set_atime_mtime(current_task, &lower_symlink, LOWER_ATIME, LOWER_MTIME);
+
+            let overlay_symlink = overlay_root
+                .lookup_child(
+                    current_task,
+                    &mut LookupContext::new(SymlinkMode::NoFollow),
+                    "symlink".into(),
+                )
+                .expect("lookup symlink");
+            overlay_symlink
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_symlink.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(NEW_MTIME)),
+                )
+                .expect("copy-up symlink utimensat");
+            assert_atime_mtime(current_task, &overlay_symlink, LOWER_ATIME, NEW_MTIME);
+
+            // Copy-up of children inside a lower directory preserves both the newly copied-up
+            // parent directory's and an already-upper parent directory's `atime`/`mtime`.
+            const PARENT_ATIME: i64 = 4_000_000_000;
+            const PARENT_MTIME: i64 = 5_000_000_000;
+            let lower_parent = lower_root
+                .create_node(current_task, "parent_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create lower parent_dir");
+            for child_name in ["child1", "child2"] {
+                let lower_child = lower_parent
+                    .create_node(
+                        current_task,
+                        child_name.into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create lower child");
+                set_atime_mtime(current_task, &lower_child, LOWER_ATIME, LOWER_MTIME);
+            }
+            set_atime_mtime(current_task, &lower_parent, PARENT_ATIME, PARENT_MTIME);
+
+            let overlay_parent = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "parent_dir".into())
+                .expect("lookup parent_dir");
+            for child_name in ["child1", "child2"] {
+                let overlay_child = overlay_parent
+                    .lookup_child(current_task, &mut LookupContext::default(), child_name.into())
+                    .expect("lookup child");
+                overlay_child
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_child.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up child via chmod");
+                assert_atime_mtime(current_task, &overlay_parent, PARENT_ATIME, PARENT_MTIME);
+                assert_atime_mtime(current_task, &overlay_child, LOWER_ATIME, LOWER_MTIME);
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_refreshes_stale_lower_info() {
+        spawn_kernel_and_run(async move |current_task| {
+            struct StaleLowerFs;
+            impl FileSystemOps for StaleLowerFs {
+                fn statfs(
+                    &self,
+                    _fs: &FileSystem,
+                    _current_task: &CurrentTask,
+                ) -> Result<statfs, Errno> {
+                    Ok(Default::default())
+                }
+
+                fn name(&self) -> &'static FsStr {
+                    "stale_lower".into()
+                }
+            }
+
+            struct StaleLowerFileOps;
+            impl FileOps for StaleLowerFileOps {
+                fileops_impl_seekless!();
+                fileops_impl_noop_sync!();
+
+                fn read(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn OutputBuffer,
+                ) -> Result<usize, Errno> {
+                    Ok(0)
+                }
+
+                fn write(
+                    &self,
+                    _file: &FileObject,
+                    _current_task: &CurrentTask,
+                    _offset: usize,
+                    _data: &mut dyn InputBuffer,
+                ) -> Result<usize, Errno> {
+                    error!(EROFS)
+                }
+            }
+
+            struct StaleLowerNode {
+                refreshes: Arc<AtomicUsize>,
+                refreshed_atime_nanos: i64,
+                refreshed_mtime_nanos: i64,
+            }
+            impl FsNodeOps for StaleLowerNode {
+                fs_node_impl_not_dir!();
+
+                fn create_file_ops(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    _flags: OpenFlags,
+                ) -> Result<Box<dyn FileOps>, Errno> {
+                    Ok(Box::new(StaleLowerFileOps))
+                }
+
+                fn fetch_and_refresh_info<'a>(
+                    &self,
+                    _node: &FsNode,
+                    _current_task: &CurrentTask,
+                    info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+                    _flags: StatxFlags,
+                ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+                    self.refreshes.fetch_add(1, Ordering::SeqCst);
+                    let mut lock = info.write();
+                    lock.time_access = zx::Instant::from_nanos(self.refreshed_atime_nanos);
+                    lock.time_modify = zx::Instant::from_nanos(self.refreshed_mtime_nanos);
+                    Ok(LockDepWriteGuard::downgrade(lock))
+                }
+            }
+
+            let kernel = current_task.kernel();
+            const STALE_ATIME: i64 = 1_000_000_000;
+            const STALE_MTIME: i64 = 2_000_000_000;
+            const REFRESHED_ATIME: i64 = 11_000_000_000;
+            const REFRESHED_MTIME: i64 = 22_000_000_000;
+            let refreshes = Arc::new(AtomicUsize::new(0));
+
+            let lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Permanent,
+                StaleLowerFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create stale lower fs");
+            let mut lower_info = FsNodeInfo::new(mode!(IFREG, 0o644), FsCred::root());
+            lower_info.time_access = zx::Instant::from_nanos(STALE_ATIME);
+            lower_info.time_modify = zx::Instant::from_nanos(STALE_MTIME);
+            let lower_node = lower_fs.create_node_and_allocate_node_id(
+                StaleLowerNode {
+                    refreshes: refreshes.clone(),
+                    refreshed_atime_nanos: REFRESHED_ATIME,
+                    refreshed_mtime_nanos: REFRESHED_MTIME,
+                },
+                lower_info,
+            );
+            let lower_dir = SimpleDirectory::new();
+            lower_dir.edit(&lower_fs, |dir| {
+                dir.node("file".into(), lower_node.clone());
+            });
+            lower_fs.create_root(lower_fs.allocate_ino(), lower_dir);
+
+            let overlay_fs = OverlayStack::wrap_fs_in_writable_layer(current_task, lower_fs)
+                .expect("wrap stale lower fs");
+            let overlay_root = Namespace::new(overlay_fs).root();
+            let overlay_file = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+                .expect("lookup stale lower file");
+
+            // Before copy-up, `lower_node` has stale cached timestamps and has not been refreshed.
+            assert_eq!(refreshes.load(Ordering::SeqCst), 0);
+            assert_eq!(lower_node.info().time_access, zx::Instant::from_nanos(STALE_ATIME));
+            assert_eq!(lower_node.info().time_modify, zx::Instant::from_nanos(STALE_MTIME));
+
+            // Copy-up via `chmod()` must refresh `lower_node` first and persist the refreshed
+            // timestamps onto `upper`.
+            overlay_file
+                .entry
+                .node
+                .chmod(current_task, &overlay_file.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod");
+            assert!(refreshes.load(Ordering::SeqCst) >= 1);
+            assert_atime_mtime(current_task, &overlay_file, REFRESHED_ATIME, REFRESHED_MTIME);
+        })
+        .await;
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CopyUpEvent {
+        Write(usize),
+        RefreshChild,
+        CheckChildSetattrAccess(FsNodeAttrFlags),
+        UpdateAttributes(FsNodeAttrFlags),
+        RefreshParent,
+        Rename,
+        CheckParentSetattrAccess(FsNodeAttrFlags),
+        UpdateParentAttributes(FsNodeAttrFlags),
+    }
+
+    struct RecordingCopyUpState {
+        events: starnix_sync::Mutex<Vec<CopyUpEvent>>,
+        deny_parent_setattr: AtomicBool,
+        initial_atime_nanos: i64,
+        initial_mtime_nanos: i64,
+        backing_mtime: Option<AtomicI64>,
+        rename_transient_mtime: Option<i64>,
+        on_child_update_attributes: Option<Box<dyn Fn() + Send + Sync>>,
+        on_parent_check_setattr: Option<Box<dyn Fn() + Send + Sync>>,
+    }
+
+    struct SinkFileOps {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FileOps for SinkFileOps {
+        fileops_impl_seekless!();
+        fileops_impl_noop_sync!();
+
+        fn read(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            _data: &mut dyn OutputBuffer,
+        ) -> Result<usize, Errno> {
+            Ok(0)
+        }
+
+        fn write(
+            &self,
+            _file: &FileObject,
+            _current_task: &CurrentTask,
+            _offset: usize,
+            data: &mut dyn InputBuffer,
+        ) -> Result<usize, Errno> {
+            let written = data.drain();
+            self.state.events.lock().push(CopyUpEvent::Write(written));
+            Ok(written)
+        }
+    }
+
+    struct RecordingCopyUpNode {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FsNodeOps for RecordingCopyUpNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            Ok(Box::new(SinkFileOps { state: self.state.clone() }))
+        }
+
+        fn fetch_and_refresh_info<'a>(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+            _flags: StatxFlags,
+        ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+            self.state.events.lock().push(CopyUpEvent::RefreshChild);
+            Ok(info.read())
+        }
+
+        fn check_setattr_access(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            has: FsNodeAttrFlags,
+            _file: Option<&FileObject>,
+            _audit_context: security::Auditable<'_>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::CheckChildSetattrAccess(has));
+            Ok(())
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::UpdateAttributes(has));
+            if let Some(hook) = &self.state.on_child_update_attributes {
+                hook();
+            }
+            Ok(())
+        }
+    }
+
+    struct RecordingCopyUpDir {
+        state: Arc<RecordingCopyUpState>,
+    }
+    impl FsNodeOps for RecordingCopyUpDir {
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(EIO)
+        }
+
+        fn lookup(
+            &self,
+            _entry: &DirEntry,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+        ) -> Result<FsNodeHandle, Errno> {
+            error!(ENOENT)
+        }
+
+        fn fetch_and_refresh_info<'a>(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &'a DynamicLockDepRwLock<FsNodeInfo>,
+            _flags: StatxFlags,
+        ) -> Result<LockDepReadGuard<'a, FsNodeInfo>, Errno> {
+            // Read simulated backing metadata and record `RefreshParent` before acquiring
+            // `info.write()`, mirroring backing filesystems like `RemoteFs` that query metadata
+            // before taking the node info write lock.
+            let refreshed_mtime =
+                self.state.backing_mtime.as_ref().map(|m| m.load(Ordering::SeqCst));
+            self.state.events.lock().push(CopyUpEvent::RefreshParent);
+            if let Some(mtime) = refreshed_mtime {
+                let mut lock = info.write();
+                lock.time_modify = zx::Instant::from_nanos(mtime);
+                Ok(LockDepWriteGuard::downgrade(lock))
+            } else {
+                Ok(info.read())
+            }
+        }
+
+        fn check_setattr_access(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            has: FsNodeAttrFlags,
+            _file: Option<&FileObject>,
+            _audit_context: security::Auditable<'_>,
+        ) -> Result<(), Errno> {
+            self.state.events.lock().push(CopyUpEvent::CheckParentSetattrAccess(has));
+            if let Some(hook) = &self.state.on_parent_check_setattr {
+                hook();
+            }
+            if self.state.deny_parent_setattr.load(Ordering::SeqCst) {
+                return error!(EACCES);
+            }
+            Ok(())
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            if has.contains(FsNodeAttrFlags::TIME_MODIFY)
+                && let Some(backing_mtime) = &self.state.backing_mtime
+            {
+                backing_mtime.store(info.time_modify.into_nanos(), Ordering::SeqCst);
+            }
+            self.state.events.lock().push(CopyUpEvent::UpdateParentAttributes(has));
+            Ok(())
+        }
+
+        fn mknod(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            dev: DeviceId,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(mode, owner);
+            info.rdev = dev;
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpNode { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn mkdir(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            mode: FileMode,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(mode, owner);
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpDir { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn create_symlink(
+            &self,
+            node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _target: &FsStr,
+            owner: FsCred,
+        ) -> Result<FsNodeHandle, Errno> {
+            let mut info = FsNodeInfo::new(FileMode::IFLNK | FileMode::ALLOW_ALL, owner);
+            info.time_access = zx::Instant::from_nanos(self.state.initial_atime_nanos);
+            info.time_modify = zx::Instant::from_nanos(self.state.initial_mtime_nanos);
+            Ok(node.fs().create_node_and_allocate_node_id(
+                RecordingCopyUpNode { state: self.state.clone() },
+                info,
+            ))
+        }
+
+        fn unlink(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _name: &FsStr,
+            _child: &FsNodeHandle,
+        ) -> Result<(), Errno> {
+            Ok(())
+        }
+    }
+
+    struct RecordingCopyUpFs {
+        state: Arc<RecordingCopyUpState>,
+        manages_timestamps: bool,
+    }
+    impl FileSystemOps for RecordingCopyUpFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(Default::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "recording_copy_up".into()
+        }
+
+        fn manages_timestamps(&self) -> bool {
+            self.manages_timestamps
+        }
+
+        fn rename(
+            &self,
+            _fs: &FileSystem,
+            _current_task: &CurrentTask,
+            _context: &mut RenameContext<'_>,
+            _old_name: &FsStr,
+            _new_name: &FsStr,
+        ) -> Result<(), Errno> {
+            if let Some(transient_mtime) = self.state.rename_transient_mtime
+                && let Some(backing_mtime) = &self.state.backing_mtime
+            {
+                backing_mtime.store(transient_mtime, Ordering::SeqCst);
+            }
+            self.state.events.lock().push(CopyUpEvent::Rename);
+            Ok(())
+        }
+    }
+
+    fn mount_recording_copy_up_overlay(
+        current_task: &CurrentTask,
+        state: Arc<RecordingCopyUpState>,
+        manages_timestamps: bool,
+        lower_root: NamespaceNode,
+    ) -> NamespaceNode {
+        let kernel = current_task.kernel();
+        let upper_fs = FileSystem::new(
+            kernel,
+            CacheMode::Permanent,
+            RecordingCopyUpFs { state: state.clone(), manages_timestamps },
+            FileSystemOptions::default(),
+        )
+        .expect("create recording upper fs");
+        upper_fs.create_root(upper_fs.allocate_ino(), RecordingCopyUpDir { state });
+        let upper_ns_root = Namespace::new(upper_fs).root();
+        let upper_dir = upper_ns_root
+            .create_node(current_task, "upper".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+            .expect("create upper dir");
+        let work_dir = upper_ns_root
+            .create_node(current_task, "work".into(), mode!(IFDIR, 0o700), DeviceId::NONE)
+            .expect("create work dir");
+        let overlay_fs = OverlayStack::build_fs(
+            kernel,
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            ActiveEntry { entry: upper_dir.entry, mount: upper_dir.mount },
+            || Ok(ActiveEntry { entry: work_dir.entry, mount: work_dir.mount }),
+            Credentials::root(),
+            FileSystemOptions::default(),
+        )
+        .expect("build recording overlay fs");
+        Namespace::new(overlay_fs).root()
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_copy_up_forwards_timestamp_flags_when_cached_match() {
+        spawn_kernel_and_run(async move |current_task| {
+            const LOWER_PAYLOAD: &[u8] = b"lower_payload";
+            const MATCHING_ATIME: i64 = 10_000_000_000;
+            const MATCHING_MTIME: i64 = 20_000_000_000;
+            let kernel = current_task.kernel();
+
+            // Verify copy-up ordering, unconditional timestamp/SUID-SGID flag forwarding (whether
+            // or not `upper_fs.manages_timestamps()` is true) even when cached attributes match,
+            // non-`FORCE` `check_setattr_access` on both child and parent, and best-effort
+            // `parent_upper` restoration.
+            for manages_timestamps in [false, true] {
+                let state = Arc::new(RecordingCopyUpState {
+                    events: starnix_sync::Mutex::new(Vec::new()),
+                    deny_parent_setattr: AtomicBool::new(false),
+                    initial_atime_nanos: MATCHING_ATIME,
+                    initial_mtime_nanos: MATCHING_MTIME,
+                    backing_mtime: None,
+                    rename_transient_mtime: None,
+                    on_child_update_attributes: None,
+                    on_parent_check_setattr: None,
+                });
+                let events = &state.events;
+                let deny_parent_setattr = &state.deny_parent_setattr;
+
+                let lower_fs = TmpFs::new_fs(kernel);
+                let lower_root = Namespace::new(lower_fs).root();
+                for (name, mode) in [
+                    ("reg", mode!(IFREG, 0o644)),
+                    ("suid_reg", mode!(IFREG, 0o6755)),
+                    ("reg_parent_denied", mode!(IFREG, 0o644)),
+                ] {
+                    let lower_reg = lower_root
+                        .create_node(current_task, name.into(), mode, DeviceId::NONE)
+                        .expect("create lower reg");
+                    let lower_reg_handle =
+                        lower_reg.open(current_task, OpenFlags::RDWR).expect("open lower reg");
+                    lower_reg_handle
+                        .write(current_task, &mut VecInputBuffer::new(LOWER_PAYLOAD))
+                        .expect("write lower reg payload");
+                    drop(lower_reg_handle);
+                    if mode.intersects(FileMode::ISUID | FileMode::ISGID) {
+                        lower_reg
+                            .entry
+                            .node
+                            .chmod(current_task, &lower_reg.mount, mode)
+                            .expect("restore suid/sgid mode after lower write");
+                    }
+                    set_atime_mtime(current_task, &lower_reg, MATCHING_ATIME, MATCHING_MTIME);
+                }
+
+                let lower_lnk = lower_root
+                    .create_symlink(current_task, "lnk".into(), "target".into())
+                    .expect("create lower lnk");
+                set_atime_mtime(current_task, &lower_lnk, MATCHING_ATIME, MATCHING_MTIME);
+
+                let overlay_root = mount_recording_copy_up_overlay(
+                    current_task,
+                    state.clone(),
+                    manages_timestamps,
+                    lower_root,
+                );
+
+                events.lock().clear();
+                let overlay_reg = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "reg".into())
+                    .expect("lookup reg");
+                overlay_reg
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_reg.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up reg via chmod");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                    ],
+                    "expected payload copy, child check+timestamps, parent refresh, rename, parent check+restore, and mode for reg (manages_timestamps={manages_timestamps})"
+                );
+
+                // SUID/SGID regular file copy-up forwards `MODE` alongside timestamps without an
+                // extra child `fetch_and_refresh_info()` round-trip.
+                events.lock().clear();
+                let overlay_suid = overlay_root
+                    .lookup_child(current_task, &mut LookupContext::default(), "suid_reg".into())
+                    .expect("lookup suid_reg");
+                let new_mtime = zx::Instant::from_nanos(30_000_000_000);
+                overlay_suid
+                    .entry
+                    .node
+                    .update_atime_mtime(
+                        current_task,
+                        &overlay_suid.mount,
+                        TimeUpdateType::Omit,
+                        TimeUpdateType::Time(new_mtime),
+                    )
+                    .expect("copy-up suid_reg via utimensat");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::MODE
+                                | FsNodeAttrFlags::TIME_ACCESS
+                                | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::MODE
+                                | FsNodeAttrFlags::TIME_ACCESS
+                                | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
+                    ],
+                    "expected MODE + timestamps check/update without child refresh for suid_reg (manages_timestamps={manages_timestamps})"
+                );
+
+                events.lock().clear();
+                let overlay_lnk = overlay_root
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::new(SymlinkMode::NoFollow),
+                        "lnk".into(),
+                    )
+                    .expect("lookup lnk");
+                overlay_lnk
+                    .entry
+                    .node
+                    .update_atime_mtime(
+                        current_task,
+                        &overlay_lnk.mount,
+                        TimeUpdateType::Omit,
+                        TimeUpdateType::Time(new_mtime),
+                    )
+                    .expect("copy-up lnk via utimensat");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateParentAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::TIME_MODIFY),
+                    ],
+                    "expected copy-up child check+timestamps, parent refresh, rename, and parent check+restore for lnk (manages_timestamps={manages_timestamps})"
+                );
+
+                // When `parent_upper`'s `check_setattr_access` denies the restore, copy-up still
+                // succeeds on a best-effort basis without updating `parent_upper`.
+                deny_parent_setattr.store(true, Ordering::SeqCst);
+                events.lock().clear();
+                let overlay_denied = overlay_root
+                    .lookup_child(
+                        current_task,
+                        &mut LookupContext::default(),
+                        "reg_parent_denied".into(),
+                    )
+                    .expect("lookup reg_parent_denied");
+                overlay_denied
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_denied.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up reg_parent_denied succeeds when parent setattr is denied");
+                assert_eq!(
+                    *events.lock(),
+                    vec![
+                        CopyUpEvent::Write(LOWER_PAYLOAD.len()),
+                        CopyUpEvent::CheckChildSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::RefreshParent,
+                        CopyUpEvent::Rename,
+                        CopyUpEvent::CheckParentSetattrAccess(
+                            FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY,
+                        ),
+                        CopyUpEvent::UpdateAttributes(FsNodeAttrFlags::MODE),
+                    ],
+                    "expected best-effort copy-up success when parent check_setattr_access returns EACCES (manages_timestamps={manages_timestamps})"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_copy_up_preserves_timestamps() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            // Copy-up onto Fxfs upper preserves `lower`'s `atime` and `mtime` even after
+            // `copy_file_content()` writes non-empty data to Fxfs.
+            let lower_dir = current_task
+                .fs()
+                .root()
+                .lookup_child(current_task, &mut LookupContext::default(), "lower".into())
+                .expect("lookup /lower");
+            const LOWER_ATIME: i64 = 6_000_000_000;
+            const LOWER_MTIME: i64 = 7_000_000_000;
+            const COPY_NEW_MTIME: i64 = 8_000_000_000;
+            for name in ["copy_utimens", "copy_chmod"] {
+                let lower_entry = lower_dir
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create lower");
+                let lower_handle =
+                    lower_entry.open(current_task, OpenFlags::RDWR).expect("open lower");
+                lower_handle
+                    .write(current_task, &mut VecInputBuffer::new(b"lower_payload"))
+                    .expect("write lower payload");
+                drop(lower_handle);
+                set_atime_mtime(current_task, &lower_entry, LOWER_ATIME, LOWER_MTIME);
+            }
+
+            let copy_utimens = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "copy_utimens".into())
+                .expect("lookup copy_utimens");
+            copy_utimens
+                .entry
+                .node
+                .update_atime_mtime(
+                    current_task,
+                    &copy_utimens.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(zx::Instant::from_nanos(COPY_NEW_MTIME)),
+                )
+                .expect("copy-up utimens on fxfs");
+            assert_atime_mtime(current_task, &copy_utimens, LOWER_ATIME, COPY_NEW_MTIME);
+
+            let copy_chmod = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "copy_chmod".into())
+                .expect("lookup copy_chmod");
+            copy_chmod
+                .entry
+                .node
+                .chmod(current_task, &copy_chmod.mount, mode!(IFREG, 0o600))
+                .expect("copy-up chmod on fxfs");
+            assert_atime_mtime(current_task, &copy_chmod, LOWER_ATIME, LOWER_MTIME);
+
+            // Copying up children inside a lower directory onto Fxfs preserves `parent_dir`'s
+            // `atime` and `mtime` across both the initial copy-up of `parent_dir` (`child1`) and
+            // a subsequent copy-up into the already-upper Fxfs directory (`child2`), even though
+            // linking each staged child advances `parent_upper`'s on-disk `mtime` on Fxfs.
+            const PARENT_ATIME: i64 = 9_000_000_000;
+            const PARENT_MTIME: i64 = 10_000_000_000;
+            let lower_parent = lower_dir
+                .create_node(current_task, "parent_dir".into(), mode!(IFDIR, 0o755), DeviceId::NONE)
+                .expect("create lower parent_dir");
+            for child_name in ["child1", "child2", "child3"] {
+                let lower_child = lower_parent
+                    .create_node(
+                        current_task,
+                        child_name.into(),
+                        mode!(IFREG, 0o644),
+                        DeviceId::NONE,
+                    )
+                    .expect("create lower child");
+                let lower_child_handle =
+                    lower_child.open(current_task, OpenFlags::RDWR).expect("open lower child");
+                lower_child_handle
+                    .write(current_task, &mut VecInputBuffer::new(b"nested_payload"))
+                    .expect("write lower child payload");
+                drop(lower_child_handle);
+                set_atime_mtime(current_task, &lower_child, LOWER_ATIME, LOWER_MTIME);
+            }
+            set_atime_mtime(current_task, &lower_parent, PARENT_ATIME, PARENT_MTIME);
+
+            let overlay_parent = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "parent_dir".into())
+                .expect("lookup parent_dir on fxfs");
+            for child_name in ["child1", "child2"] {
+                let overlay_child = overlay_parent
+                    .lookup_child(current_task, &mut LookupContext::default(), child_name.into())
+                    .expect("lookup child on fxfs");
+                overlay_child
+                    .entry
+                    .node
+                    .chmod(current_task, &overlay_child.mount, mode!(IFREG, 0o600))
+                    .expect("copy-up child on fxfs");
+                assert_atime_mtime(current_task, &overlay_parent, PARENT_ATIME, PARENT_MTIME);
+                assert_atime_mtime(current_task, &overlay_child, LOWER_ATIME, LOWER_MTIME);
+            }
+
+            // Creating a new upper sibling advances `parent_upper`'s on-disk `mtime` on Fxfs while
+            // leaving `parent_upper`'s cached `info()` stale at `PARENT_MTIME` (because Fxfs
+            // manages its own timestamps). Copying up `child3` must refresh `parent_upper` before
+            // snapshotting so it preserves Fxfs's newer `mtime` instead of rolling back to the
+            // stale cached `PARENT_MTIME`.
+            overlay_parent
+                .create_node(
+                    current_task,
+                    "upper_sibling".into(),
+                    mode!(IFREG, 0o644),
+                    DeviceId::NONE,
+                )
+                .expect("create upper_sibling in parent_dir");
+            let parent_upper_node = OverlayNode::from_fs_node(&overlay_parent.entry.node)
+                .expect("overlay parent")
+                .upper
+                .get()
+                .expect("parent upper")
+                .entry()
+                .node
+                .clone();
+            assert_eq!(parent_upper_node.info().time_modify, zx::Instant::from_nanos(PARENT_MTIME));
+
+            let overlay_child3 = overlay_parent
+                .lookup_child(current_task, &mut LookupContext::default(), "child3".into())
+                .expect("lookup child3 on fxfs");
+            overlay_child3
+                .entry
+                .node
+                .chmod(current_task, &overlay_child3.mount, mode!(IFREG, 0o600))
+                .expect("copy-up child3 on fxfs");
+            assert_atime_mtime(current_task, &overlay_child3, LOWER_ATIME, LOWER_MTIME);
+            let refreshed_parent = overlay_parent
+                .entry
+                .node
+                .fetch_and_refresh_info(current_task)
+                .expect("refresh parent_dir after child3 copy-up");
+            assert!(
+                refreshed_parent.time_modify > zx::Instant::from_nanos(PARENT_MTIME),
+                "expected parent_dir mtime to reflect upper_sibling creation rather than stale cached PARENT_MTIME"
+            );
+        })
+        .await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_concurrent_sibling_copy_up_preserves_parent_timestamps() {
+        spawn_kernel_and_run(async move |current_task| {
+            const PAYLOAD: &[u8] = b"sibling_payload";
+            const PARENT_ATIME: i64 = 10_000_000_000;
+            const PARENT_MTIME: i64 = 20_000_000_000;
+            const TRANSIENT_MTIME: i64 = 99_000_000_000;
+            const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+            let child_updates = Arc::new(AtomicUsize::new(0));
+            let first_check = Arc::new(AtomicBool::new(true));
+            let (child1_in_restore_tx, child1_in_restore_rx) = std::sync::mpsc::channel();
+            let (child2_ready_tx, child2_ready_rx) = std::sync::mpsc::channel();
+            let child1_in_restore_tx = starnix_sync::Mutex::new(Some(child1_in_restore_tx));
+            let child2_ready_tx = starnix_sync::Mutex::new(Some(child2_ready_tx));
+            let child2_ready_rx = starnix_sync::Mutex::new(Some(child2_ready_rx));
+
+            let state = Arc::new(RecordingCopyUpState {
+                events: starnix_sync::Mutex::new(Vec::new()),
+                deny_parent_setattr: AtomicBool::new(false),
+                initial_atime_nanos: PARENT_ATIME,
+                initial_mtime_nanos: PARENT_MTIME,
+                backing_mtime: Some(AtomicI64::new(PARENT_MTIME)),
+                rename_transient_mtime: Some(TRANSIENT_MTIME),
+                on_child_update_attributes: Some(Box::new(move || {
+                    // Signal thread 1 on the second child's copy-up `update_attributes()`, right
+                    // before thread 2 reaches `parent.copy_up_parent_lock`.
+                    if child_updates.fetch_add(1, Ordering::SeqCst) == 1
+                        && let Some(tx) = child2_ready_tx.lock().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })),
+                on_parent_check_setattr: Some(Box::new(move || {
+                    if first_check.swap(false, Ordering::SeqCst) {
+                        if let Some(tx) = child1_in_restore_tx.lock().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = child2_ready_rx.lock().take() {
+                            rx.recv_timeout(TIMEOUT)
+                                .expect("child2 should reach pre-lock point before timeout");
+                        }
+                        // Give thread 2 time to reach `parent.copy_up_parent_lock` (or race into
+                        // `fetch_and_refresh_info` if serialization regressed).
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                })),
+            });
+
+            let kernel = current_task.kernel();
+            let lower_fs = TmpFs::new_fs(kernel);
+            let lower_root = Namespace::new(lower_fs).root();
+            for name in ["child1", "child2"] {
+                let lower_child = lower_root
+                    .create_node(current_task, name.into(), mode!(IFREG, 0o644), DeviceId::NONE)
+                    .expect("create lower child");
+                let h = lower_child.open(current_task, OpenFlags::RDWR).expect("open lower child");
+                h.write(current_task, &mut VecInputBuffer::new(PAYLOAD)).expect("write payload");
+                drop(h);
+            }
+
+            let overlay_root =
+                mount_recording_copy_up_overlay(current_task, state.clone(), true, lower_root);
+            let overlay_child1 = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "child1".into())
+                .expect("lookup child1");
+            let overlay_child2 = overlay_root
+                .lookup_child(current_task, &mut LookupContext::default(), "child2".into())
+                .expect("lookup child2");
+
+            state.events.lock().clear();
+            state.backing_mtime.as_ref().unwrap().store(PARENT_MTIME, Ordering::SeqCst);
+
+            let (child2_done, req) = SpawnRequestBuilder::new()
+                .with_sync_closure(move |task: &CurrentTask| {
+                    child1_in_restore_rx
+                        .recv_timeout(TIMEOUT)
+                        .expect("wait for child1 restore window");
+                    overlay_child2.entry.node.chmod(
+                        task,
+                        &overlay_child2.mount,
+                        mode!(IFREG, 0o600),
+                    )
+                })
+                .build_with_sync_result();
+            kernel.kthreads.spawner().spawn_from_request(req);
+
+            overlay_child1
+                .entry
+                .node
+                .chmod(current_task, &overlay_child1.mount, mode!(IFREG, 0o600))
+                .expect("copy-up child1");
+            child2_done().expect("join child2 thread").expect("copy-up child2");
+
+            assert_eq!(
+                state.backing_mtime.as_ref().unwrap().load(Ordering::SeqCst),
+                PARENT_MTIME,
+                "concurrent sibling copy-up must not persist transient post-rename mtime"
+            );
+            let parent_events: Vec<_> = state
+                .events
+                .lock()
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        CopyUpEvent::RefreshParent
+                            | CopyUpEvent::Rename
+                            | CopyUpEvent::CheckParentSetattrAccess(_)
+                            | CopyUpEvent::UpdateParentAttributes(_)
+                    )
+                })
+                .cloned()
+                .collect();
+            let parent_flags = FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY;
+            assert_eq!(
+                parent_events,
+                vec![
+                    CopyUpEvent::RefreshParent,
+                    CopyUpEvent::Rename,
+                    CopyUpEvent::CheckParentSetattrAccess(parent_flags),
+                    CopyUpEvent::UpdateParentAttributes(parent_flags),
+                    CopyUpEvent::RefreshParent,
+                    CopyUpEvent::Rename,
+                    CopyUpEvent::CheckParentSetattrAccess(parent_flags),
+                    CopyUpEvent::UpdateParentAttributes(parent_flags),
+                ],
+                "expected sibling copy-ups to serialize snapshot -> rename -> restore per parent"
+            );
+        })
+        .await;
     }
 }
