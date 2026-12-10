@@ -158,6 +158,11 @@ void TestView::CreateView2(fuchsia::ui::app::CreateView2Args args) {
     FX_LOGS(ERROR) << "Error from fuchsia::ui::composition::Flatland: "
                    << zx_status_get_string(status);
   });
+  // Must be set: an HLCPP proxy aborts on an unknown flexible event when
+  // `handle_unknown_event` is unset.
+  flatland_.events().handle_unknown_event = [](uint64_t ordinal) {
+    FX_LOGS(WARNING) << "Ignoring unknown Flatland event with ordinal " << ordinal;
+  };
   flatland_->SetDebugName("TestView");
 
   // Set up parent watcher to retrieve layout info.
