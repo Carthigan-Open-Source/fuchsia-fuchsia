@@ -65,7 +65,13 @@ namespace fuchsia_wlan_fullmac_wire = fuchsia_wlan_fullmac::wire;
 #define BRCMF_RX_FREEZE_THRESHOLD         ZX_MIN(1)
 // The time period to wait before which the connection is flagged for high wme rx error rate.
 #define BRCMF_HIGH_WME_RX_ERROR_RATE_PERIOD_THRESHOLD ZX_MIN(1)
-// Maximum number of times we can trigger a deauth for data path errors.
+// Base backoff duration after the first WME RX error deauth on a BSSID.
+#define BRCMF_WME_RX_ERR_DEAUTH_BASE_BACKOFF_DUR ZX_MIN(30)
+// Maximum backoff duration between WME RX error deauths on a BSSID.
+#define BRCMF_WME_RX_ERR_DEAUTH_MAX_BACKOFF_DUR ZX_HOUR(24)
+// Connected duration without hitting the WME RX error deauth condition before resetting backoff.
+#define BRCMF_WME_RX_ERR_DEAUTH_RESET_DUR ZX_HOUR(24)
+// Maximum number of times per hour we can trigger a deauth for each kind of data path error.
 #define BRCMF_MAX_DEAUTHS_PER_HOUR 2
 // FW data rate stuck at a low value for at least this long.
 #define BRCMF_LOW_DATA_RATE_DUR_THRESHOLD           ZX_MIN(5)
