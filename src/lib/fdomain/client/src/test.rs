@@ -12,7 +12,7 @@ use fdomain_container::wire::FDomainCodec;
 use fidl_fuchsia_fdomain_common::Error as FDomainError;
 use fuchsia_sync::Mutex;
 use futures::stream::Stream;
-use futures::{AsyncReadExt, FutureExt, StreamExt};
+use futures::{AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker, ready};
@@ -1015,4 +1015,85 @@ async fn channel_read_request_pending_deduplication() {
     a.fdomain_write(b"world", vec![]).await.unwrap();
     let stream_msg = stream.next().await.unwrap().unwrap();
     assert_eq!(stream_msg.bytes.as_slice(), b"world");
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_async_write_applies_backpressure() {
+    let (client, _) = TestFDomain::new_client();
+    let (mut a, mut b) = client.create_stream_socket();
+    let a_hid = a.0.proto();
+
+    // Write significantly more than both the kernel socket buffer and
+    // MAX_IN_FLIGHT_SOCKET_WRITE_BYTES without draining the peer.
+    let payload: Vec<u8> =
+        (0..(crate::MAX_IN_FLIGHT_SOCKET_WRITE_BYTES * 4)).map(|i| (i % 251) as u8).collect();
+    let mut write_fut = Box::pin(async {
+        for chunk in payload.chunks(64 * 1024) {
+            a.write_all(chunk).await?;
+        }
+        a.flush().await
+    });
+
+    assert!(fuchsia_async::TestExecutor::poll_until_stalled(&mut write_fut).await.is_pending());
+    assert!(
+        client.0.lock().socket_write_states.get(&a_hid).unwrap().in_flight_bytes
+            >= crate::MAX_IN_FLIGHT_SOCKET_WRITE_BYTES
+    );
+
+    // Concurrently drain the peer socket so backpressure clears and the writer finishes.
+    let mut received = vec![0u8; payload.len()];
+    let read_fut = b.read_exact(&mut received);
+    let (write_res, read_res) = futures::future::join(write_fut, read_fut).await;
+    write_res.unwrap();
+    read_res.unwrap();
+
+    assert_eq!(received, payload);
+    assert_eq!(client.0.lock().socket_write_states.get(&a_hid).unwrap().in_flight_bytes, 0);
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_async_write_propagates_peer_closed() {
+    let (client, _) = TestFDomain::new_client();
+    let (mut a, b) = client.create_stream_socket();
+
+    b.close().await.unwrap();
+
+    // First write queues WRITE_SOCKET; wait for the target PEER_CLOSED error to arrive.
+    a.write_all(b"first").await.unwrap();
+    let _ = fuchsia_async::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+
+    let err = a.flush().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+    // Subsequent writes also report BrokenPipe once the write error arrives.
+    a.write_all(b"second").await.unwrap();
+    let _ = fuchsia_async::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+
+    let err = a.write_all(b"third").await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+    // Closing the writer also surfaces any already-arrived write error and stays idempotent.
+    a.write_all(b"fourth").await.unwrap();
+    let _ = fuchsia_async::TestExecutor::poll_until_stalled(futures::future::pending::<()>()).await;
+
+    let err = AsyncWriteExt::close(&mut a).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+    AsyncWriteExt::close(&mut a).await.unwrap();
+}
+
+#[fuchsia::test(allow_stalls = false)]
+async fn socket_async_write_wakes_on_transport_error() {
+    let (client, _fault_injector, client_loop) = TestFDomain::new_client_and_fut();
+    let _loop_task = fuchsia_async::Task::spawn(client_loop);
+    let (mut a, _b) = client.create_stream_socket();
+
+    let payload = vec![0x5au8; crate::MAX_IN_FLIGHT_SOCKET_WRITE_BYTES * 4];
+    let mut write_fut = Box::pin(a.write_all(&payload));
+
+    assert!(fuchsia_async::TestExecutor::poll_until_stalled(&mut write_fut).await.is_pending());
+
+    // Dropping the client loop task must wake the blocked writer with an error.
+    drop(_loop_task);
+    let err = write_fut.await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Other);
 }
