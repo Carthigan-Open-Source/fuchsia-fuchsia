@@ -6,4 +6,7 @@
     program: {
         binary: "driver/power_manager_driver_root.so",
     },
+    capabilities: [
+        { devfs_class: "test" },
+    ],
 }
