@@ -247,7 +247,8 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(loaded, profile)
 
         tls_profile = rbe_profile.fake(
-            rbe_service="grpcs://my-rbe.example.com:8980"
+            rbe_service="grpcs://my-rbe.example.com:8980",
+            tls_ca_cert="build/rbe/certs/ca.pem",
         )
         tls_env = tls_profile.to_env_dict()
         self.assertEqual(
@@ -256,6 +257,17 @@ class RbeProfileTest(unittest.TestCase):
         )
         self.assertEqual(
             tls_env[rbe_profile._ENV_RECLIENT_SERVICE_NO_SECURITY], "false"
+        )
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_TLS_CA_CERT], "build/rbe/certs/ca.pem"
+        )
+        self.assertNotIn(rbe_profile._ENV_RECLIENT_TLS_CA_CERT, tls_env)
+        tls_env_resolved = tls_profile.to_env_dict(
+            fuchsia_dir=pathlib.Path("/fake/fuchsia")
+        )
+        self.assertEqual(
+            tls_env_resolved[rbe_profile._ENV_RECLIENT_TLS_CA_CERT],
+            "/fake/fuchsia/build/rbe/certs/ca.pem",
         )
         self.assertEqual(
             rbe_profile.RbeProfile.from_env_dict(tls_env), tls_profile
@@ -661,6 +673,69 @@ class RbeProfileTest(unittest.TestCase):
                 rbe_service="grpc://localhost:50051", auth_type="google"
             )
         self.assertIn("Plaintext 'grpc://'", str(ctx.exception))
+
+    def test_tls_ca_cert_resolution_and_validation(self) -> None:
+        fuchsia_dir = pathlib.Path("/fake/fuchsia")
+        self.assertIsNone(rbe_profile.fake().resolve_tls_ca_cert(fuchsia_dir))
+        self.assertIsNone(
+            rbe_profile.fake(tls_ca_cert="").resolve_tls_ca_cert(fuchsia_dir)
+        )
+
+        abs_prof = rbe_profile.fake(tls_ca_cert="/etc/ssl/certs/ca.pem")
+        self.assertEqual(
+            abs_prof.resolve_tls_ca_cert(fuchsia_dir),
+            pathlib.Path("/etc/ssl/certs/ca.pem"),
+        )
+
+        rel_prof = rbe_profile.fake(tls_ca_cert="build/rbe/certs/ca.pem")
+        self.assertEqual(
+            rel_prof.resolve_tls_ca_cert(fuchsia_dir),
+            pathlib.Path("/fake/fuchsia/build/rbe/certs/ca.pem"),
+        )
+        # Even when fuchsia_dir itself is relative, the resolved certificate
+        # path must be absolute so Bazel and reclient remain cwd-independent.
+        rel_fuchsia_resolved = rel_prof.resolve_tls_ca_cert(
+            pathlib.Path("rel/fuchsia")
+        )
+        assert rel_fuchsia_resolved is not None
+        self.assertTrue(rel_fuchsia_resolved.is_absolute())
+        self.assertEqual(
+            rel_fuchsia_resolved,
+            pathlib.Path("rel/fuchsia").absolute() / "build/rbe/certs/ca.pem",
+        )
+
+        with mock.patch.dict("os.environ", {"HOME": "/home/tester"}):
+            tilde_prof = rbe_profile.fake(tls_ca_cert="~/certs/ca.pem")
+            self.assertEqual(
+                tilde_prof.resolve_tls_ca_cert(fuchsia_dir),
+                pathlib.Path("/home/tester/certs/ca.pem"),
+            )
+
+        with mock.patch.object(
+            pathlib.Path,
+            "expanduser",
+            autospec=True,
+            side_effect=RuntimeError("no home directory"),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                rbe_profile.fake(
+                    tls_ca_cert="~/certs/ca.pem"
+                ).resolve_tls_ca_cert(fuchsia_dir)
+            self.assertIn(
+                "Failed to expand TLS CA cert path", str(ctx.exception)
+            )
+
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051",
+                tls_ca_cert="/etc/ssl/certs/ca.pem",
+            )
+        self.assertIn("plaintext 'grpc://'", str(ctx.exception))
+
+        for bad_cert in ("   ", "/etc/ssl/ca.pem\ninjected"):
+            with self.subTest(bad_cert=bad_cert):
+                with self.assertRaises(ValueError):
+                    rbe_profile.fake(tls_ca_cert=bad_cert)
 
 
 if __name__ == "__main__":

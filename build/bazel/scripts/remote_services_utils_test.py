@@ -88,6 +88,7 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_service": "grpcs://remotebuildexecution.googleapis.com:443",
+                "rbe_tls_ca_cert": "",
                 "rbe_instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_auth_type": "google",
                 "container_image": "docker://gcr.io/fake/image",
@@ -102,7 +103,13 @@ class RemoteServicesUtilsTest(unittest.TestCase):
 
     def test_generate_rbe_config_with_env_bypass(self) -> None:
         # Simulate Option C production path using explicit environment dictionary
-        mock_env = (
+        rs_env = rs_profile.fake(
+            rs_instance="projects/env-project/instances/env-rs",
+            cas_instance="projects/env-project/instances/env-cas",
+            results_url="http://env-results/",
+            auth_type="google",
+        ).to_env_dict()
+        plaintext_env = (
             rbe_profile.fake(
                 rbe_instance="main",
                 rbe_service="grpc://localhost:50051",
@@ -115,24 +122,20 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "large": "Pool=env-large",
                 },
             ).to_env_dict()
-            | rs_profile.fake(
-                rs_instance="projects/env-project/instances/env-rs",
-                cas_instance="projects/env-project/instances/env-cas",
-                results_url="http://env-results/",
-                auth_type="google",
-            ).to_env_dict()
+            | rs_env
         )
         (
             config_dict,
             input_files,
         ) = remote_services_utils.generate_rbe_config(
-            self.source_dir, environ=mock_env
+            self.source_dir, environ=plaintext_env
         )
         self.assertDictEqual(
             config_dict,
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_service": "grpc://localhost:50051",
+                "rbe_tls_ca_cert": "",
                 "rbe_instance": "main",
                 "rbe_auth_type": "none",
                 "container_image": "docker://gcr.io/fake/image",
@@ -143,6 +146,33 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "results_url": "http://env-results",
                 "platform": "container-image=docker://gcr.io/test_project/debian11,something_else",
             },
+        )
+
+        tls_env = (
+            rbe_profile.fake(
+                rbe_instance="projects/env-project/instances/env-rbe",
+                rbe_service="grpcs://my-rbe.example.com:8980",
+                tls_ca_cert="certs/ca.pem",
+                auth_type="google",
+                remote_exec_root="/env/exec/root",
+                container_image="docker://gcr.io/fake/image",
+                os_family="fake-os",
+                worker_pools={
+                    "default": "Pool=env-default",
+                    "large": "Pool=env-large",
+                },
+            ).to_env_dict()
+            | rs_env
+        )
+        tls_config, _ = remote_services_utils.generate_rbe_config(
+            self.source_dir, environ=tls_env
+        )
+        self.assertEqual(
+            tls_config["rbe_service"], "grpcs://my-rbe.example.com:8980"
+        )
+        self.assertEqual(
+            tls_config["rbe_tls_ca_cert"],
+            str(self.source_dir.absolute() / "certs/ca.pem"),
         )
 
     def test_generate_rbe_template_substitutions(self) -> None:
@@ -163,6 +193,7 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "remote_instance_name": "projects/test_project1/instances/1",
                     "remote_executor": "grpcs://remotebuildexecution.googleapis.com:443",
                     "remote_cache": "grpcs://remotebuildexecution.googleapis.com:443",
+                    "rbe_tls_ca_cert_config": "",
                     "rbe_google_default_credentials_config": "build:_remote_common --google_default_credentials=true\n",
                     "rs_instance": "projects/test_rs_project/instances/1",
                     "rs_project": "test_rs_project",
@@ -190,6 +221,67 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "remote_instance_name": "main",
                     "remote_executor": "grpc://localhost:50051",
                     "remote_cache": "grpc://localhost:50051",
+                    "rbe_tls_ca_cert_config": "",
+                    "rbe_google_default_credentials_config": "",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_google_default_credentials_config": "",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                    "container_image": "",
+                },
+            },
+            {
+                "name": "custom_tls_ca_cert_and_unauthenticated_rbe",
+                "config_dict": {
+                    "rbe_service": "grpcs://my-rbe.example.com:8980",
+                    "rbe_tls_ca_cert": "/etc/ssl/certs/my-ca.pem",
+                    "rbe_instance": "main",
+                    "rbe_auth_type": "none",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_auth_type": "none",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                },
+                "remote_download_outputs": "minimal",
+                "expected": {
+                    "remote_download_outputs": "minimal",
+                    "remote_instance_name": "main",
+                    "remote_executor": "grpcs://my-rbe.example.com:8980",
+                    "remote_cache": "grpcs://my-rbe.example.com:8980",
+                    "rbe_tls_ca_cert_config": "build:_remote_common --tls_certificate=/etc/ssl/certs/my-ca.pem\n",
+                    "rbe_google_default_credentials_config": "",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_google_default_credentials_config": "",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                    "container_image": "",
+                },
+            },
+            {
+                "name": "custom_tls_ca_cert_with_special_chars",
+                "config_dict": {
+                    "rbe_service": "grpcs://my-rbe.example.com:8980",
+                    "rbe_tls_ca_cert": r'/tmp/my certs/a"b\c#d.pem',
+                    "rbe_instance": "main",
+                    "rbe_auth_type": "none",
+                    "rs_instance": "",
+                    "rs_project": "",
+                    "rs_auth_type": "none",
+                    "cas_instance": "",
+                    "results_url": "http://local-results",
+                },
+                "remote_download_outputs": "minimal",
+                "expected": {
+                    "remote_download_outputs": "minimal",
+                    "remote_instance_name": "main",
+                    "remote_executor": "grpcs://my-rbe.example.com:8980",
+                    "remote_cache": "grpcs://my-rbe.example.com:8980",
+                    "rbe_tls_ca_cert_config": (
+                        'build:_remote_common "--tls_certificate=/tmp/my certs/a\\"b\\\\c#d.pem"\n'
+                    ),
                     "rbe_google_default_credentials_config": "",
                     "rs_instance": "",
                     "rs_project": "",
@@ -231,7 +323,7 @@ class RemoteServicesUtilsTest(unittest.TestCase):
         template_file.write_text(
             r"""# AUTO-GENERATED
 my_download_outputs={remote_download_outputs}
-my_remote_instance_name={remote_instance_name}
+{rbe_tls_ca_cert_config}my_remote_instance_name={remote_instance_name}
 my_remote_executor={remote_executor}
 my_remote_cache={remote_cache}
 {rbe_google_default_credentials_config}my_rs_instance={rs_instance}
@@ -267,6 +359,25 @@ my_cas_instance=projects/test_cas_project/instances/test_cas_instance
 my_results_url=http://fake-results-url
 my_container_image=docker://gcr.io/fake/image
 """,
+        )
+
+        remote_services_utils.generate_remote_services_bazelrc(
+            fuchsia_dir=self.source_dir,
+            build_dir=build_dir,
+            output_path=output_file,
+            download_outputs="find-me",
+            environ=rbe_profile.fake(
+                rbe_instance="main",
+                rbe_service="grpcs://my-rbe.example.com:8980",
+                tls_ca_cert="/etc/ssl/certs/my-ca.pem",
+                auth_type="none",
+                remote_exec_root="/b/f/w",
+            ).to_env_dict(),
+            settings=fake_settings,
+        )
+        self.assertIn(
+            "build:_remote_common --tls_certificate=/etc/ssl/certs/my-ca.pem\n",
+            output_file.read_text(),
         )
 
         # Resolve the active profile path objects expected in input_files

@@ -280,6 +280,8 @@ class RemoteTool(object):
         ]
         if self.config.get("service_no_security") == "true":
             auto_args.append("--service_no_security=true")
+        if tls_ca_cert := self.config.get("tls_ca_cert"):
+            auto_args.append(f"--tls_ca_cert={tls_ca_cert}")
 
         try:
             resolved_auth = auth_env.resolve_build_auth_type(
@@ -451,12 +453,24 @@ def configure(
     else:
         service_no_security = prof.rbe_endpoint.no_security
 
+    resolved_ca_cert = prof.resolve_tls_ca_cert(PROJECT_ROOT)
+    default_tls_ca_cert = (
+        str(resolved_ca_cert) if resolved_ca_cert is not None else None
+    )
+    tls_ca_cert = (
+        cfg_dict.get("tls_ca_cert")
+        if "service" in cfg_dict
+        else cfg_dict.get("tls_ca_cert", default_tls_ca_cert)
+    )
+
     reproxy_cfg = {
         "service": service,
         "instance": prof.rbe_instance,
     }
     if service_no_security:
         reproxy_cfg["service_no_security"] = "true"
+    if tls_ca_cert and not service_no_security:
+        reproxy_cfg["tls_ca_cert"] = tls_ca_cert
 
     return RemoteTool(
         reproxy_cfg,

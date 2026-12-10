@@ -27,9 +27,11 @@ DEFAULT_RBE_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
 _ENV_RBE_INSTANCE = "RBE_instance"
 _ENV_RECLIENT_SERVICE = "RBE_service"
 _ENV_RECLIENT_SERVICE_NO_SECURITY = "RBE_service_no_security"
+_ENV_RECLIENT_TLS_CA_CERT = "RBE_tls_ca_cert"
 # Preserves the profile's logical gRPC URI even when RBE_service is overridden
 # to a local unix:// proxy socket by main_build.py.
 _ENV_RBE_SERVICE_URI = "FX_BUILD_INTERNAL_RBE_SERVICE"
+_ENV_TLS_CA_CERT = "FX_BUILD_INTERNAL_RBE_TLS_CA_CERT"
 _ENV_EXEC_ROOT = "FX_BUILD_INTERNAL_RBE_REMOTE_EXEC_ROOT"
 _ENV_CONTAINER_IMAGE = "FX_BUILD_INTERNAL_RBE_CONTAINER_IMAGE"
 _ENV_OS_FAMILY = "FX_BUILD_INTERNAL_RBE_OS_FAMILY"
@@ -54,7 +56,9 @@ _SERIALIZED_ENV_VARS = frozenset(
         _ENV_RBE_INSTANCE,
         _ENV_RECLIENT_SERVICE,
         _ENV_RECLIENT_SERVICE_NO_SECURITY,
+        _ENV_RECLIENT_TLS_CA_CERT,
         _ENV_RBE_SERVICE_URI,
+        _ENV_TLS_CA_CERT,
         _ENV_EXEC_ROOT,
         _ENV_CONTAINER_IMAGE,
         _ENV_OS_FAMILY,
@@ -172,6 +176,11 @@ class RbeProfile:
             optional `cas_service: str | None = None` field (defaulting to
             `rbe_service` when omitted, and using the same `grpc://` vs.
             `grpcs://` TLS mode) can be added to the profile schema.
+        tls_ca_cert: Optional path to a PEM-encoded TLS root CA certificate
+            bundle for verifying self-signed or private-CA `grpcs://` RBE
+            endpoints. May be absolute, `~`-prefixed, or relative to the
+            Fuchsia checkout root; cannot be used with plaintext `grpc://`
+            endpoints.
     """
 
     rbe_instance: str
@@ -184,6 +193,7 @@ class RbeProfile:
     os_family: str
     auth_type: str = "google"
     rbe_service: str = DEFAULT_RBE_SERVICE
+    tls_ca_cert: str | None = None
 
     def __post_init__(self) -> None:
         rbe_endpoint = service_profile.parse_grpc_uri(
@@ -198,6 +208,14 @@ class RbeProfile:
                 "Plaintext 'grpc://' rbe_service cannot be used when auth_type "
                 "is 'google'; use 'grpcs://' or set auth_type to 'none'"
             )
+        object.__setattr__(
+            self,
+            "tls_ca_cert",
+            service_profile.validate_tls_ca_cert(
+                self.tls_ca_cert,
+                allow_tls=rbe_endpoint.use_tls,
+            ),
+        )
         # Non-Google backends (auth_type != "google") may use any REAPI
         # instance name (including "", "main", or "default").
         if self.auth_type == "google" and not self.rbe_instance.startswith(
@@ -230,6 +248,14 @@ class RbeProfile:
         """Returns the normalized gRPC endpoint metadata for `rbe_service`."""
         return service_profile.parse_grpc_uri(
             self.rbe_service, field_name="rbe_service"
+        )
+
+    def resolve_tls_ca_cert(
+        self, fuchsia_dir: pathlib.Path
+    ) -> pathlib.Path | None:
+        """Resolves `tls_ca_cert` against `~` and `fuchsia_dir` if configured."""
+        return service_profile.resolve_tls_ca_cert(
+            self.tls_ca_cert, fuchsia_dir
         )
 
     @property
@@ -303,14 +329,13 @@ class RbeProfile:
         self, *, fuchsia_dir: pathlib.Path | None = None
     ) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
-        _ = fuchsia_dir
         default_pool = self.worker_pools.get("default")
         if not default_pool:
             raise ValueError(
                 "worker_pools must define a 'default' worker pool entry"
             )
         platform_spec = f"container-image={self.container_image},{default_pool}"
-        return {
+        env_dict = {
             _ENV_RBE_INSTANCE: self.rbe_instance,
             _ENV_RBE_SERVICE_URI: self.rbe_service,
             _ENV_RECLIENT_SERVICE: self.rbe_endpoint.host_port,
@@ -325,6 +350,13 @@ class RbeProfile:
             _ENV_INTERNAL_PROFILE_NAME: self.profile_name,
             _ENV_RBE_PLATFORM: platform_spec,
         }
+        if self.tls_ca_cert is not None:
+            env_dict[_ENV_TLS_CA_CERT] = self.tls_ca_cert
+            if fuchsia_dir is not None:
+                resolved_ca_cert = self.resolve_tls_ca_cert(fuchsia_dir)
+                if resolved_ca_cert is not None:
+                    env_dict[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
+        return env_dict
 
     @classmethod
     def from_dict(cls, data: JSONObject) -> "RbeProfile":
@@ -375,6 +407,12 @@ class RbeProfile:
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
         rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
+        raw_tls_ca_cert = environ.get(_ENV_TLS_CA_CERT)
+        tls_ca_cert = (
+            raw_tls_ca_cert
+            if raw_tls_ca_cert is not None and raw_tls_ca_cert != ""
+            else None
+        )
 
         return cls(
             rbe_instance=rbe_instance,
@@ -385,6 +423,7 @@ class RbeProfile:
             os_family=os_family,
             auth_type=auth_type,
             rbe_service=rbe_service,
+            tls_ca_cert=tls_ca_cert,
         )
 
 
@@ -440,6 +479,7 @@ def fake(**overrides: Any) -> RbeProfile:
         "os_family": "fake-os",
         "auth_type": "fake-auth",
         "rbe_service": DEFAULT_RBE_SERVICE,
+        "tls_ca_cert": None,
     }
     valid_keys = frozenset(defaults.keys())
     for k in overrides:

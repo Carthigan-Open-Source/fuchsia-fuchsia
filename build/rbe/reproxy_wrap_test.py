@@ -253,6 +253,7 @@ def _make_bootstrap_env(
     casfs_virtualize: bool = False,
     base_env: Mapping[str, str] | None = None,
     profile: rbe_profile.RbeProfile | None = None,
+    fuchsia_dir: pathlib.Path = pathlib.Path("/fake/fuchsia"),
     cli_flags: reproxy_wrap._CliBootstrapFlags | None = None,
 ) -> dict[str, str]:
     return reproxy_wrap._generate_bootstrap_env(
@@ -264,6 +265,7 @@ def _make_bootstrap_env(
         casfs_virtualize=casfs_virtualize,
         base_env={} if base_env is None else base_env,
         profile=profile,
+        fuchsia_dir=fuchsia_dir,
         cli_flags=(
             reproxy_wrap._CliBootstrapFlags()
             if cli_flags is None
@@ -388,6 +390,7 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
     def test_bootstrap_env_custom_tls_service_and_proxy_sni(self) -> None:
         custom_tls_profile = rbe_profile.fake(
             rbe_service="grpcs://my-rbe.example.com:8980",
+            tls_ca_cert="/etc/ssl/certs/my-ca.pem",
             rbe_instance="main",
             auth_type="none",
         )
@@ -399,10 +402,24 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
             direct_env[reproxy_wrap._ENV_RECLIENT_SERVICE],
             "my-rbe.example.com:8980",
         )
+        self.assertEqual(
+            direct_env[reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT],
+            "/etc/ssl/certs/my-ca.pem",
+        )
         self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, direct_env)
         self.assertNotIn(
             reproxy_wrap._ENV_RECLIENT_SERVICE_NO_SECURITY, direct_env
         )
+
+        # Explicit --tls_ca_cert CLI flag suppresses env injection.
+        cli_ca_env = _make_bootstrap_env(
+            auth_type=auth_env.AuthType.NONE,
+            profile=custom_tls_profile,
+            cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(
+                ["--tls_ca_cert=/override/ca.pem"]
+            ),
+        )
+        self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT, cli_ca_env)
 
         # When RBE_service is already overridden to a unix:// proxy socket,
         # base_env["RBE_service"] is preserved and TLS SNI uses the profile host.
@@ -447,6 +464,7 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
                     auth_type=auth_env.AuthType.NONE,
                     base_env={
                         reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME: "stale.example.com",
+                        reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT: "/stale/ca.pem",
                     },
                     profile=plaintext_profile,
                     cli_flags=reproxy_wrap._parse_bootstrap_cli_flags(cli_opts),
@@ -457,6 +475,7 @@ class GenerateBootstrapEnvTest(unittest.TestCase):
                 self.assertNotIn(
                     reproxy_wrap._ENV_RECLIENT_TLS_SERVER_NAME, env
                 )
+                self.assertNotIn(reproxy_wrap._ENV_RECLIENT_TLS_CA_CERT, env)
 
         # When a non-unix CLI `--service` overrides a plaintext profile (even
         # after an earlier unix socket flag), inherited RBE_service_no_security

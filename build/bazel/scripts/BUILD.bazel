@@ -383,6 +383,7 @@ py_library(
     srcs = ["remote_services_utils.py"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
+        ":bazel_invocation",
         "//build/rbe:rbe_profile",
         "//build/rbe:rbe_settings",
         "//build/resultstore:rs_profile",

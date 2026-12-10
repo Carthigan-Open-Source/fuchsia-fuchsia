@@ -24,6 +24,16 @@ Each profile JSON file supports the following fields:
   *(Note: If split deployments hosting CAS/ActionCache on a separate endpoint
   from the execution service are needed in the future, an optional
   `cas_service` URI override defaulting to `rbe_service` can be added).*
+- `tls_ca_cert` (string, optional, defaults to `null`): Path to a PEM-encoded
+  TLS root CA certificate bundle for verifying self-signed or private-CA
+  `grpcs://` RBE endpoints. Supports absolute paths, `~` home expansion, and
+  paths relative to the Fuchsia checkout root. Propagated to `reproxy`
+  (`RBE_tls_ca_cert`), `remotetool` (`--tls_ca_cert`), and Bazel
+  (`--tls_certificate`). Cannot be combined with plaintext `grpc://` endpoints.
+  *(Note: Bazel's `--tls_certificate` replaces rather than appends to the
+  default JVM/system trust store for all gRPC connections in the invocation, so
+  builds that also enable ResultStore/BES must either include the BES root CAs
+  in this PEM bundle or disable ResultStore).*
 - `rbe_instance` (string, required): The target RBE instance name. When
   `auth_type` is `"google"`, this must use the GCP resource format
   `projects/<project-id>/instances/<instance-name>`. Non-Google RBE services

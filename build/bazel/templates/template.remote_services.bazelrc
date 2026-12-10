@@ -38,7 +38,9 @@ build:_remote_common --noremote_upload_local_results
 # --remote_proxy may be passed at run time, with a pointer to a temporary socket.
 # Tell bazel to download (all,minimal,toplevel) remote build artifacts.
 build:_remote_common --remote_download_outputs={remote_download_outputs}
-
+# Note: Bazel's --tls_certificate replaces the JVM default trust store across
+# both RBE and BES; see build/rbe/profiles/README.md if combining with BES.
+{rbe_tls_ca_cert_config}
 # remote: will request remote execution on cache-misses
 # (Note: if RbeProfile adds a separate cas_service override in the future,
 # --remote_cache={remote_cache} can also be set here when it differs.)

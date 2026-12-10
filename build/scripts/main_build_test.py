@@ -124,6 +124,7 @@ class MainBuildTestBase(unittest.TestCase):
         self.rbe_load_patcher = mock.patch.object(
             rbe_profile,
             "load",
+            autospec=True,
             return_value=self._get_fake_rbe_profile(),
         )
         self.mock_rbe_load = self.rbe_load_patcher.start()
@@ -1639,6 +1640,18 @@ class BuildInvocationTest(MainBuildTestBase):
         self.assertEqual(
             env["FX_BUILD_INTERNAL_RBE_WORKER_POOLS"],
             '{"default": "Pool=fake-default-pool", "large": "Pool=fake-large-pool"}',
+        )
+        self.assertNotIn("RBE_tls_ca_cert", env)
+
+        self.mock_rbe_load.return_value = rbe_profile.fake(
+            tls_ca_cert="certs/ca.pem"
+        )
+        tls_context = self.create_context(
+            source_dir=pathlib.Path("/fake/src"), rbe=True
+        )
+        self.assertEqual(
+            tls_context.build_service_env["RBE_tls_ca_cert"],
+            "/fake/src/certs/ca.pem",
         )
 
     def test_configured_env_rbe_profile_matches_caller(self) -> None:

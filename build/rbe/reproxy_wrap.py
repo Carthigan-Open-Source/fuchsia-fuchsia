@@ -48,6 +48,7 @@ _ENV_RECLIENT_PROXY_LOG_DIR = "RBE_proxy_log_dir"
 _ENV_RECLIENT_OUTPUT_DIR = "RBE_output_dir"
 _ENV_RECLIENT_CACHE_DIR = "RBE_cache_dir"
 _ENV_RECLIENT_INVOCATION_ID = "RBE_invocation_id"
+_ENV_RECLIENT_TLS_CA_CERT = "RBE_tls_ca_cert"
 _ENV_RECLIENT_TLS_SERVER_NAME = "RBE_tls_server_name"
 _ENV_RECLIENT_SERVICE_NO_AUTH = "RBE_service_no_auth"
 _ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS = (
@@ -234,6 +235,7 @@ def _generate_bootstrap_env(
     casfs_virtualize: bool,
     base_env: Mapping[str, str],
     profile: rbe_profile.RbeProfile | None,
+    fuchsia_dir: Path | None,
     cli_flags: _CliBootstrapFlags,
 ) -> dict[str, str]:
     """Assembles the environment variables passed to the reproxy bootstrap command.
@@ -306,12 +308,22 @@ def _generate_bootstrap_env(
     if service_no_security:
         env[_ENV_RECLIENT_SERVICE_NO_SECURITY] = "true"
         env.pop(_ENV_RECLIENT_TLS_SERVER_NAME, None)
+        env.pop(_ENV_RECLIENT_TLS_CA_CERT, None)
     else:
         # Clear any stale RBE_service_no_security=true from the caller's
         # environment so a TLS-enabled profile or override enforces TLS.
         env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
         if is_unix_socket:
             env[_ENV_RECLIENT_TLS_SERVER_NAME] = tls_server_name
+        if (
+            profile is not None
+            and fuchsia_dir is not None
+            and _ENV_RECLIENT_TLS_CA_CERT not in env
+            and "--tls_ca_cert" not in cli_flags.present
+        ):
+            resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+            if resolved_ca_cert is not None:
+                env[_ENV_RECLIENT_TLS_CA_CERT] = str(resolved_ca_cert)
 
     if casfs_virtualize:
         env[_ENV_RECLIENT_XATTR_DIGEST] = "casfs.rbe_ari_hash"
@@ -620,6 +632,7 @@ def main(argv: Sequence[str], env: Mapping[str, str]) -> int:
         casfs_virtualize=casfs_virtualize,
         base_env=env,
         profile=profile,
+        fuchsia_dir=fuchsia_dir,
         cli_flags=cli_flags,
     )
 

@@ -930,7 +930,9 @@ class FuchsiaBuildContext(object):
             env.update(self.resultstore_profile.to_env_dict())
 
         if self.rbe_enabled:
-            env.update(self.rbe_profile.to_env_dict())
+            env.update(
+                self.rbe_profile.to_env_dict(fuchsia_dir=self.source_dir)
+            )
 
         # Override the remote execution and resultstore proxy endpoints with
         # unix:// socket paths if explicit CLI sockets are passed. Applied
