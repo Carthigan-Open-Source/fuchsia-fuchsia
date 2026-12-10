@@ -16,7 +16,9 @@ use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::profile::{psms_from_service_definitions, server_channels_from_service_definitions};
-use crate::rfcomm::{Error as RfcommError, InboundChannelFn};
+use crate::rfcomm::{
+    Error as RfcommError, InboundChannelFn, SecurityRequirements as RfcommSecurityRequirements,
+};
 
 /// Every group of registered services will be assigned a ServiceGroupHandle to track
 /// relevant information about the advertisement. There can be multiple `ServiceGroupHandle`s
@@ -302,6 +304,15 @@ impl ServiceGroup {
         self.allocated_psms = psms_from_service_definitions(&defs);
         self.allocated_server_channels = server_channels_from_service_definitions(&defs);
         self.service_defs = defs;
+    }
+}
+
+impl From<&SecurityRequirements> for RfcommSecurityRequirements {
+    fn from(src: &SecurityRequirements) -> Self {
+        Self {
+            authentication_required: src.authentication_required.unwrap_or(false),
+            secure_connections_required: src.secure_connections_required.unwrap_or(false),
+        }
     }
 }
 

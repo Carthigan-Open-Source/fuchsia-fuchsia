@@ -26,4 +26,4 @@ pub(crate) mod test_util;
 
 pub use crate::rfcomm::server::{InboundChannelFn, RfcommServer};
 pub use crate::rfcomm::session::OutboundChannelFn;
-pub use crate::rfcomm::types::Error;
+pub use crate::rfcomm::types::{Error, SecurityRequirements};

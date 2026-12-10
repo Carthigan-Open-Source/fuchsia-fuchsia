@@ -244,7 +244,11 @@ impl ProfileRegistrar {
                 let session_fut = self.rfcomm_server.new_l2cap_connection(
                     peer_id,
                     channel.try_into()?,
-                    self.registered_services.security_requirements(),
+                    self.registered_services
+                        .security_requirements()
+                        .as_ref()
+                        .map(Into::into)
+                        .unwrap_or_default(),
                 )?;
                 let _ = self.session_tasks.spawn(session_fut);
                 Ok(())
@@ -284,7 +288,11 @@ impl ProfileRegistrar {
             };
         let session_fut = self
             .rfcomm_server
-            .new_l2cap_connection(peer_id, l2cap_channel, security_requirements)
+            .new_l2cap_connection(
+                peer_id,
+                l2cap_channel,
+                security_requirements.as_ref().map(Into::into).unwrap_or_default(),
+            )
             .map_err(|_| ErrorCode::Failed)?;
         let _ = self.session_tasks.spawn(session_fut);
         Ok(())
@@ -436,7 +444,7 @@ impl ProfileRegistrar {
                 .rfcomm_server
                 .allocate_server_channel(
                     receiver.inbound_channel_fn(),
-                    parameters.security_requirements.clone(),
+                    parameters.security_requirements.as_ref().map(Into::into).unwrap_or_default(),
                 )
                 .await
                 .expect("just checked");
