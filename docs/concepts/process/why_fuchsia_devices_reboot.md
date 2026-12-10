@@ -79,6 +79,10 @@ The user held the power button to hard reset it.
 
 The end user of the device explicitly requested a reboot of the device.
 
+### User request (device stuck)
+
+The end user initiated a reboot because the device was stuck.
+
 ### Developer request
 
 The developer initiated the reboot, typically via a shell command or similar
@@ -88,7 +92,7 @@ interface, including within an automated test.
 
 A component responsible for system updates must update a package, or multiple
 packages, that cannot be updated ephemerally. These packages are canonically
-know as base packages.
+known as base packages.
 
 ### Retry system update
 
@@ -104,6 +108,18 @@ If the Zircon boot image is swapped, the device reboots to apply the change.
 A component responsible for power management detects that a device's temperature
 is too high and the system cannot adequately reduce the device's temperature by
 throttling the CPU or reducing the audio volume.
+
+### Battery drained
+
+The device shut down because its battery was drained.
+
+### Suspension failure
+
+The system failed to suspend or resume within the expected time.
+
+### Power level transition stuck
+
+The system failed to transition between power levels within the expected time.
 
 ### Session failure
 
@@ -127,12 +143,36 @@ Following a data reset to the factory defaults, the device reboots.
 If the userspace root job is terminated, e.g., because one of its critical
 processes crashes, the device reboots.
 
+### Android unexpected reason
+
+Android initiated a shutdown and supplied a reason that Starnix did not
+recognize.
+
+### Android no reason
+
+Android initiated a shutdown without supplying a reason. This also covers
+reboots to bootloader or recovery, where Starnix sets the shutdown action
+without parsing a reason.
+
+### Android RescueParty
+
+Android initiated a RescueParty reboot.
+
+### Android critical process failure
+
+One of Android's critical processes failed, causing the device to reboot.
+
 ### Generic graceful
 
 The platform can know whether the reboot was graceful, but cannot distinguish
 between a software update, a user request or some higher-level component
 detecting the device as overheating. All the platform knows is that the reboot
 was graceful.
+
+### Unexpected reason graceful
+
+The platform knows the reboot was graceful, but received an unexpected
+combination of shutdown reasons.
 
 ### Unknown
 
@@ -147,7 +187,7 @@ and the crash server.
 
 #### Culprits
 
-Reboots that at are the result of an error in a specific component have crash
+Reboots that are the result of an error in a specific component have crash
 signatures that attribute that component as the cause of the reboot. They follow
 a general pattern of combining the reboot reason and the component deemed
 responsible for the reboot, a.k.a. the culprit.
@@ -160,25 +200,34 @@ Cold boot                    | `COLD`                       | `Cold`            
 Brownout                     | `BROWNOUT`                   | `Brownout`                 | `fuchsia-brownout`
 Hardware watchdog timeout    | `HARDWARE_WATCHDOG_TIMEOUT`  | `HardwareWatchdogTimeout`  | `fuchsia-hw-watchdog-timeout`
 Software watchdog timeout    | `SOFTWARE_WATCHDOG_TIMEOUT`  | `SoftwareWatchdogTimeout`  | `fuchsia-sw-watchdog-timeout`
-Brief power loss             | `BRIEF POWER LOSS`           | `BriefPowerLoss`           | `fuchsia-brief-power-loss`
+Brief power loss             | `BRIEF_POWER_LOSS`           | `BriefPowerLoss`           | `fuchsia-brief-power-loss`\*\*
 Spontaneous reboot during shutdown | `SPONTANEOUS_REBOOT_DURING_SHUTDOWN` | `SpontaneousRebootDuringShutdown` | `fuchsia-brief-power-loss-during-shutdown`\*\*
 User hard reset              | `USER_HARD_RESET`            | `UserHardReset`            | `fuchsia-hard-reset-user-requested`
 User request                 | `USER_REQUEST`               | `UserRequest`              | N/A\*
+User request (device stuck)  | `USER_REQUEST_DEVICE_STUCK`  | `UserRequestDeviceStuck`   | `fuchsia-shutdown-user-request-device-stuck`
 Developer request            | `DEVELOPER_REQUEST`          | `DeveloperRequest`         | N/A\*
 System update                | `SYSTEM_UPDATE`              | `SystemUpdate`             | N/A\*
 Retry system update          | `RETRY_SYSTEM_UPDATE`        | `RetrySystemUpdate`        | `fuchsia-retry-system-update`
 ZBI swap                     | `ZBI_SWAP`                   | `ZbiSwap`                  | N/A\*
-High temperature             | `HIGH_TEMPERATURE`           | `HighTemperature`          | `fuchsia-reboot-high-temperature`
+High temperature             | `HIGH_TEMPERATURE`           | `HighTemperature`          | `fuchsia-shutdown-high-temperature`
+Battery drained              | `BATTERY_DRAINED`            | `BatteryDrained`           | N/A\*
+Suspension failure           | `SUSPENSION_FAILURE`         | `SuspensionFailure`        | `fuchsia-shutdown-suspension-failure`
+Power level transition stuck | `POWER_LEVEL_TRANSITION_STUCK` | `PowerLevelTransitionStuck` | `fuchsia-shutdown-power-level-transition-stuck`
 Session failure              | `SESSION_FAILURE`            | `SessionFailure`           | `fuchsia-session-failure`
 Critical component failure   | `CRITICAL_COMPONENT_FAILURE` | `CriticalComponentFailure` | `fuchsia-critical-component-failure` or `fuchsia-reboot-$CULPRIT-terminated`
 Critical driver failure      | `CRITICAL_DRIVER_FAILURE`    | `CriticalDriverFailure`    | `fuchsia-critical-driver-failure`
 Factory data reset           | `FACTORY_DATA_RESET`         | `FactoryDataReset`         | N/A\*
 Root job termination         | `ROOT_JOB_TERMINATION`       | `RootJobTermination`       | `fuchsia-root-job-termination` or `fuchsia-reboot-$CULPRIT-terminated`
-Generic graceful             | *graceful* field set to true | `GenericGraceful`          | `fuchsia-undetermined-userspace-reboot`
+Android unexpected reason    | `ANDROID_UNEXPECTED_REASON`  | `AndroidUnexpectedReason`  | `fuchsia-shutdown-android-unexpected-reason`
+Android no reason            | `ANDROID_NO_REASON`          | `AndroidNoReason`          | N/A\*
+Android RescueParty          | `ANDROID_RESCUE_PARTY`       | `AndroidRescueParty`       | `fuchsia-shutdown-android-rescue-party`
+Android critical process failure | `ANDROID_CRITICAL_PROCESS_FAILURE` | `AndroidCriticalProcessFailure` | `fuchsia-shutdown-android-critical-process-failure` or `fuchsia-reboot-android-$CULPRIT-terminated`
+Generic graceful             | *graceful* field set to true | `GenericGraceful`          | `fuchsia-shutdown-undetermined-userspace-reason`
+Unexpected reason graceful   | *graceful* field set to true | `UnexpectedReasonGraceful` | `fuchsia-shutdown-unexpected-userspace-reason`
 Unknown                      | *graceful* field not set     | `Unknown`                  | `fuchsia-reboot-log-not-parseable`
 
 \* Not a crash. \
 
 \*\* The prefix follows how the product interprets spontaneous reboots, e.g.
-`fuchsia-hard-reset-during-shutdown` on products that interpret them as hard
-resets.
+`fuchsia-hard-reset` or `fuchsia-hard-reset-during-shutdown` on products that
+interpret them as hard resets.
