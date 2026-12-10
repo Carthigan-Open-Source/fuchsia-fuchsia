@@ -10,13 +10,16 @@
 #include <zircon/errors.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "src/developer/forensics/feedback/reboot_log/final_shutdown_info.h"
 #include "src/developer/forensics/feedback/reboot_log/graceful_shutdown_info.h"
 #include "src/developer/forensics/feedback/reboot_log/reboot_log.h"
 #include "src/developer/forensics/testing/gpretty_printers.h"  // IWYU pragma: keep
@@ -36,10 +39,13 @@ namespace forensics {
 namespace last_reboot {
 namespace {
 
+using ::forensics::feedback::FinalShutdownInfo;
+using ::forensics::feedback::FinalShutdownReason;
 using ::forensics::feedback::GracefulShutdownAction;
 using ::forensics::feedback::GracefulShutdownReason;
 using ::forensics::feedback::SpontaneousRebootReason;
 using ::forensics::feedback::ToJson;
+using ::forensics::feedback::ToString;
 using ::testing::IsEmpty;
 using ::testing::TestParamInfo;
 using ::testing::UnorderedElementsAreArray;
@@ -909,6 +915,163 @@ TEST_P(GracefulWithCrashReporterTest, SucceedForLegacyFile) {
               UnorderedElementsAreArray({
                   cobalt::Event(param.output_last_reboot_reason, output_uptime.to_usecs()),
               }));
+}
+
+TEST(ReporterReasonCoverageTest, AllFinalShutdownReasonsTested) {
+  std::unordered_set<cobalt::LastRebootReason> ungraceful_cobalt_reasons;
+  for (const UngracefulShutdownTestParam& param : UngracefulShutdownTestCases()) {
+    ungraceful_cobalt_reasons.insert(param.output_last_reboot_reason);
+  }
+
+  std::unordered_set<cobalt::LastRebootReason> graceful_no_crash_cobalt_reasons;
+  for (const GracefulShutdownTestParam& param : GracefulShutdownTestCases()) {
+    graceful_no_crash_cobalt_reasons.insert(param.output_last_reboot_reason);
+  }
+
+  std::unordered_set<cobalt::LastRebootReason> graceful_crash_cobalt_reasons;
+  for (const GracefulShutdownWithCrashTestParam& param : GracefulShutdownWithCrashTestCases()) {
+    graceful_crash_cobalt_reasons.insert(param.output_last_reboot_reason);
+  }
+
+  std::unordered_set<cobalt::LastRebootReason> seen_cobalt_reasons;
+  const auto extract_unique_cobalt_reason = [&](const FinalShutdownReason reason) {
+    const FinalShutdownInfo info(reason);
+    const cobalt::LastRebootReason cobalt_reason = info.ToCobaltLastRebootReason();
+    EXPECT_TRUE(seen_cobalt_reasons.insert(cobalt_reason).second)
+        << "Duplicate Cobalt reason for " << info.ToRebootReasonString();
+    return cobalt_reason;
+  };
+
+  // Looping to uint8_t::max() over an exhaustive switch ensures that adding a new
+  // FinalShutdownReason requires adding a corresponding test case.
+  for (uint32_t i = 0; i <= static_cast<uint32_t>(std::numeric_limits<std::uint8_t>::max()); ++i) {
+    const auto reason = static_cast<FinalShutdownReason>(i);
+    switch (reason) {
+      case FinalShutdownReason::kNotParseable:
+      case FinalShutdownReason::kBrownout:
+      case FinalShutdownReason::kHwWatchdog:
+      case FinalShutdownReason::kUserHardReset:
+      case FinalShutdownReason::kSpontaneousReboot:
+      case FinalShutdownReason::kKernelPanic:
+      case FinalShutdownReason::kSwWatchdog:
+      case FinalShutdownReason::kRootJobTermination: {
+        const cobalt::LastRebootReason cobalt_reason = extract_unique_cobalt_reason(reason);
+        EXPECT_TRUE(ungraceful_cobalt_reasons.contains(cobalt_reason))
+            << "Missing ungraceful test case for "
+            << FinalShutdownInfo(reason).ToRebootReasonString();
+        break;
+      }
+      case FinalShutdownReason::kOom: {
+        const cobalt::LastRebootReason cobalt_reason = extract_unique_cobalt_reason(reason);
+        EXPECT_TRUE(ungraceful_cobalt_reasons.contains(cobalt_reason))
+            << "Missing ungraceful test case for "
+            << FinalShutdownInfo(reason).ToRebootReasonString();
+        EXPECT_TRUE(graceful_crash_cobalt_reasons.contains(cobalt_reason))
+            << "Missing graceful crash test case for "
+            << FinalShutdownInfo(reason).ToRebootReasonString();
+        break;
+      }
+      case FinalShutdownReason::kUserRequest:
+      case FinalShutdownReason::kSystemUpdate:
+      case FinalShutdownReason::kFdr:
+      case FinalShutdownReason::kZbiSwap:
+      case FinalShutdownReason::kNetstackMigration:
+      case FinalShutdownReason::kAndroidNoReason:
+      case FinalShutdownReason::kDeveloperRequest:
+      case FinalShutdownReason::kBatteryDrained: {
+        const cobalt::LastRebootReason cobalt_reason = extract_unique_cobalt_reason(reason);
+        EXPECT_TRUE(graceful_no_crash_cobalt_reasons.contains(cobalt_reason))
+            << "Missing graceful test case for "
+            << FinalShutdownInfo(reason).ToRebootReasonString();
+        break;
+      }
+      case FinalShutdownReason::kGenericGraceful:
+      case FinalShutdownReason::kUnexpectedReasonGraceful:
+      case FinalShutdownReason::kRetrySystemUpdate:
+      case FinalShutdownReason::kHighTemperature:
+      case FinalShutdownReason::kSessionFailure:
+      case FinalShutdownReason::kSysmgrFailure:
+      case FinalShutdownReason::kCriticalComponentFailure:
+      case FinalShutdownReason::kAndroidUnexpectedReason:
+      case FinalShutdownReason::kAndroidRescueParty:
+      case FinalShutdownReason::kAndroidCriticalProcessFailure:
+      case FinalShutdownReason::kUserRequestDeviceStuck:
+      case FinalShutdownReason::kSuspensionFailure:
+      case FinalShutdownReason::kCriticalDriverFailure:
+      case FinalShutdownReason::kPowerLevelTransitionStuck: {
+        const cobalt::LastRebootReason cobalt_reason = extract_unique_cobalt_reason(reason);
+        EXPECT_TRUE(graceful_crash_cobalt_reasons.contains(cobalt_reason))
+            << "Missing graceful crash test case for "
+            << FinalShutdownInfo(reason).ToRebootReasonString();
+        break;
+      }
+      case FinalShutdownReason::kCold:
+      case FinalShutdownReason::kSpontaneousRebootDuringShutdown: {
+        const cobalt::LastRebootReason cobalt_reason = extract_unique_cobalt_reason(reason);
+
+        // Covered directly in GenericReporterTest because these do not fit the standard
+        // parameterized setups. kCold files no crash report, and kSpontaneousRebootDuringShutdown
+        // combines an ungraceful Zircon log with graceful shutdown state or FDR.
+        EXPECT_FALSE(ungraceful_cobalt_reasons.contains(cobalt_reason));
+        EXPECT_FALSE(graceful_no_crash_cobalt_reasons.contains(cobalt_reason));
+        EXPECT_FALSE(graceful_crash_cobalt_reasons.contains(cobalt_reason));
+        break;
+      }
+    }
+  }
+}
+
+TEST(ReporterReasonCoverageTest, AllGracefulShutdownReasonsTested) {
+  std::unordered_set<GracefulShutdownReason> tested_reasons;
+  for (const GracefulShutdownTestParam& param : GracefulShutdownTestCases()) {
+    if (param.graceful_shutdown_reasons.size() == 1) {
+      tested_reasons.insert(param.graceful_shutdown_reasons[0]);
+    }
+  }
+  for (const GracefulShutdownWithCrashTestParam& param : GracefulShutdownWithCrashTestCases()) {
+    if (param.graceful_shutdown_reasons.size() == 1) {
+      tested_reasons.insert(param.graceful_shutdown_reasons[0]);
+    }
+  }
+
+  // Looping to uint8_t::max() over an exhaustive switch ensures that adding a new
+  // GracefulShutdownReason requires adding a single-reason case to either GracefulReporterTest or
+  // GracefulWithCrashReporterTest.
+  for (uint32_t i = 0; i <= static_cast<uint32_t>(std::numeric_limits<std::uint8_t>::max()); ++i) {
+    const auto reason = static_cast<GracefulShutdownReason>(i);
+    switch (reason) {
+      case GracefulShutdownReason::kUserRequest:
+      case GracefulShutdownReason::kSystemUpdate:
+      case GracefulShutdownReason::kRetrySystemUpdate:
+      case GracefulShutdownReason::kHighTemperature:
+      case GracefulShutdownReason::kSessionFailure:
+      case GracefulShutdownReason::kSysmgrFailure:
+      case GracefulShutdownReason::kCriticalComponentFailure:
+      case GracefulShutdownReason::kFdr:
+      case GracefulShutdownReason::kZbiSwap:
+      case GracefulShutdownReason::kOutOfMemory:
+      case GracefulShutdownReason::kNetstackMigration:
+      case GracefulShutdownReason::kAndroidUnexpectedReason:
+      case GracefulShutdownReason::kAndroidNoReason:
+      case GracefulShutdownReason::kAndroidRescueParty:
+      case GracefulShutdownReason::kAndroidCriticalProcessFailure:
+      case GracefulShutdownReason::kDeveloperRequest:
+      case GracefulShutdownReason::kUserRequestDeviceStuck:
+      case GracefulShutdownReason::kSuspensionFailure:
+      case GracefulShutdownReason::kBatteryDrained:
+      case GracefulShutdownReason::kCriticalDriverFailure:
+      case GracefulShutdownReason::kPowerLevelTransitionStuck:
+      case GracefulShutdownReason::kNotSupported:
+      case GracefulShutdownReason::kNotParseable:
+        EXPECT_TRUE(tested_reasons.contains(reason))
+            << "Missing graceful shutdown test case for " << ToString(reason);
+        break;
+      case GracefulShutdownReason::kNotSet:
+        // kNotSet is fatal in ConsolidateGracefulShutdownReasons().
+        EXPECT_FALSE(tested_reasons.contains(reason));
+        break;
+    }
+  }
 }
 
 }  // namespace
