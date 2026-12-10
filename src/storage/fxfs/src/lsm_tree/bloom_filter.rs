@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 use crate::lsm_tree::types::{FuzzyHash, MaybeContainsKey};
+use crate::stable_hash::{StableHashSeed, stable_hash_seeded};
 use anyhow::{Error, Result};
 use bit_vec::BitVec;
 use std::marker::PhantomData;
@@ -92,12 +93,25 @@ fn max_hashes_for_filter(bits: usize, num_hashes: usize) -> usize {
     ((bits as f64 * max_load) / num_hashes as f64).floor() as usize
 }
 
+// Cap precomputed per-probe rapidhash secrets so a corrupted on-disk `num_hashes` cannot trigger an
+// unbounded allocation. `estimate_params` produces at most 10 hashes in practice; if
+// `estimate_params` or on-disk metadata ever exceeds this cap, remaining probes fall back to
+// deriving secrets dynamically on the fly, producing identical hashes at a small extra CPU cost.
+const MAX_CACHED_SEEDS: usize = 16;
+
+fn cached_seeds(seed: u64, num_hashes: usize) -> Box<[StableHashSeed]> {
+    (0..num_hashes.min(MAX_CACHED_SEEDS))
+        .map(|i| StableHashSeed::new(seed.wrapping_add(i as u64)))
+        .collect()
+}
+
 /// A read-only handle to a bloom filter.  To create a bloom filter, use `BloomFilterWriter`.
 /// Note that the bloom filter is *not* versioned; this must be managed by the caller.
 pub struct BloomFilterReader<V> {
     data: BitVec,
     seed: u64,
     num_hashes: usize,
+    cached_seeds: Box<[StableHashSeed]>,
     _type: PhantomData<V>,
 }
 
@@ -131,7 +145,13 @@ impl<V: FuzzyHash> BloomFilterReader<V> {
     /// Creates a BloomFilterReader from a byte slice.
     /// `seed` and `num_hashes` must match the values passed into BloomFilterWriter.
     pub fn from_bytes(bytes: &[u8], seed: u64, num_hashes: usize) -> Self {
-        Self { data: BitVec::from_bytes(bytes), seed, num_hashes, _type: PhantomData::default() }
+        Self {
+            data: BitVec::from_bytes(bytes),
+            seed,
+            num_hashes,
+            cached_seeds: cached_seeds(seed, num_hashes),
+            _type: PhantomData::default(),
+        }
     }
 
     /// Returns whether the bloom filter *might* contain the given value (or any part of it, for
@@ -153,9 +173,16 @@ impl<V: FuzzyHash> BloomFilterReader<V> {
     }
 
     fn maybe_contains_inner(&self, initial_hash: u64) -> bool {
-        for i in 0..self.num_hashes as u64 {
-            let seed = self.seed.wrapping_add(i);
-            let hash = crate::stable_hash::stable_hash_seeded(initial_hash, seed);
+        for seed in &self.cached_seeds {
+            let hash = seed.hash_u64(initial_hash);
+            let idx = hash as usize % self.data.len();
+            if !self.data.get(idx).unwrap() {
+                return false;
+            }
+        }
+        for i in self.cached_seeds.len()..self.num_hashes {
+            let seed = self.seed.wrapping_add(i as u64);
+            let hash = stable_hash_seeded(initial_hash, seed);
             let idx = hash as usize % self.data.len();
             if !self.data.get(idx).unwrap() {
                 return false;
@@ -188,6 +215,7 @@ impl<V: FuzzyHash> BloomFilterReader<V> {
             data: BitVec::from_elem(bits, false),
             seed: 0,
             num_hashes,
+            cached_seeds: cached_seeds(0, num_hashes),
             _type: PhantomData::default(),
         }
     }
@@ -199,6 +227,7 @@ impl<V: FuzzyHash> BloomFilterReader<V> {
             data: BitVec::from_elem(bits, true),
             seed: 0,
             num_hashes,
+            cached_seeds: cached_seeds(0, num_hashes),
             _type: PhantomData::default(),
         }
     }
@@ -210,6 +239,7 @@ pub struct BloomFilterWriter<V> {
     data: BitVec,
     seed: u64,
     num_hashes: usize,
+    cached_seeds: Box<[StableHashSeed]>,
     remaining_hashes: usize,
     _type: PhantomData<V>,
 }
@@ -226,6 +256,7 @@ impl<V: FuzzyHash> BloomFilterWriter<V> {
             data: BitVec::from_elem(bits, false),
             seed,
             num_hashes,
+            cached_seeds: cached_seeds(seed, num_hashes),
             remaining_hashes: max_hashes_for_filter(bits, num_hashes),
             _type: PhantomData::default(),
         }
@@ -271,9 +302,14 @@ impl<V: FuzzyHash> BloomFilterWriter<V> {
     }
 
     fn insert_inner(&mut self, initial_hash: u64) {
-        for i in 0..self.num_hashes as u64 {
-            let seed = self.seed.wrapping_add(i);
-            let hash = crate::stable_hash::stable_hash_seeded(initial_hash, seed);
+        for seed in &self.cached_seeds {
+            let hash = seed.hash_u64(initial_hash);
+            let idx = hash as usize % self.data.len();
+            self.data.set(idx, true);
+        }
+        for i in self.cached_seeds.len()..self.num_hashes {
+            let seed = self.seed.wrapping_add(i as u64);
+            let hash = stable_hash_seeded(initial_hash, seed);
             let idx = hash as usize % self.data.len();
             self.data.set(idx, true);
         }
@@ -294,6 +330,7 @@ impl<T> From<BloomFilterWriter<T>> for BloomFilterReader<T> {
             data: writer.data,
             seed: writer.seed,
             num_hashes: writer.num_hashes,
+            cached_seeds: writer.cached_seeds,
             _type: PhantomData::default(),
         }
     }
@@ -301,10 +338,14 @@ impl<T> From<BloomFilterWriter<T>> for BloomFilterReader<T> {
 
 #[cfg(test)]
 mod tests {
-    use crate::lsm_tree::bloom_filter::{BloomFilterReader, BloomFilterWriter, estimate_params};
-    use crate::lsm_tree::types::MaybeContainsKey;
+    use crate::lsm_tree::bloom_filter::{
+        BloomFilterReader, BloomFilterWriter, MAX_CACHED_SEEDS, estimate_params,
+    };
+    use crate::lsm_tree::types::{FuzzyHash, MaybeContainsKey};
     use crate::object_store::allocator::AllocatorKey;
     use crate::object_store::{AttributeId, ObjectKey};
+    use crate::stable_hash::stable_hash_seeded;
+    use bit_vec::BitVec;
     use storage_ptr_slice::PtrByteSlice;
 
     #[test]
@@ -526,5 +567,37 @@ mod tests {
             filter.maybe_contains(&AllocatorKey { device_range: (0..4096).into() }),
             MaybeContainsKey::Maybe
         );
+    }
+
+    #[test]
+    fn test_uncached_num_hashes_fallback() {
+        const SEED: u64 = 0x1234_5678_9ABC_DEF0;
+        const NUM_HASHES: usize = MAX_CACHED_SEEDS + 4;
+        const BITS: usize = 4096;
+        let key: i32 = 42;
+        let initial_hash = key.fuzzy_hash().next().unwrap();
+
+        let mut bits = BitVec::from_elem(BITS, false);
+        let probe_indices: Vec<usize> = (0..NUM_HASHES)
+            .map(|i| stable_hash_seeded(initial_hash, SEED.wrapping_add(i as u64)) as usize % BITS)
+            .collect();
+        for &idx in &probe_indices {
+            bits.set(idx, true);
+        }
+
+        let reader = BloomFilterReader::<i32>::from_bytes(&bits.to_bytes(), SEED, NUM_HASHES);
+        assert_eq!(reader.cached_seeds.len(), MAX_CACHED_SEEDS);
+        assert_eq!(reader.maybe_contains(&key), MaybeContainsKey::Maybe);
+
+        // Clear a bit probed strictly by the uncached fallback path (not colliding with any cached
+        // probe index) and verify `maybe_contains` returns `False`.
+        let uncached_only_idx = probe_indices[MAX_CACHED_SEEDS..]
+            .iter()
+            .copied()
+            .find(|idx| !probe_indices[..MAX_CACHED_SEEDS].contains(idx))
+            .expect("expected an uncached probe index distinct from cached probes");
+        bits.set(uncached_only_idx, false);
+        let reader = BloomFilterReader::<i32>::from_bytes(&bits.to_bytes(), SEED, NUM_HASHES);
+        assert_eq!(reader.maybe_contains(&key), MaybeContainsKey::False);
     }
 }

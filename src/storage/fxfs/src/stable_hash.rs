@@ -4,7 +4,8 @@
 
 //! Provides a set of stable, performant, non-cryptographic hash functions. The main purpose of this
 //! module is to ensure consistency in calculating hashes for values persisted on disk. For
-//! simplicity, this only provides high-level [`stable_hash`] and [`stable_hash_seeded`] functions.
+//! simplicity, this provides high-level [`stable_hash`], [`stable_hash_seeded`], and
+//! [`StableHashSeed`] APIs.
 //!
 //! Currently uses the `rapidhash` algorithm.
 //!
@@ -22,17 +23,41 @@ pub fn stable_hash(value: impl Hash) -> u64 {
     stable_hash_seeded(value, SEED)
 }
 
+/// Precomputed seed state for repeated seeded stable hashing with the same seed.
+#[derive(Clone, Copy, Debug)]
+pub struct StableHashSeed(u64);
+
+impl StableHashSeed {
+    /// Derives reusable seed state from `seed`.
+    #[inline]
+    pub const fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Calculates the stable hash of `value` using this seed state.
+    #[inline(always)]
+    pub fn hash(&self, value: impl Hash) -> u64 {
+        let mut hasher = RapidInlineHasher::new(self.0);
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Calculates the stable hash of a `u64`. Produces identical output to [`Self::hash`].
+    #[inline(always)]
+    pub fn hash_u64(&self, value: u64) -> u64 {
+        self.hash(value)
+    }
+}
+
 /// Calculate the stable hash of `value` using the given `seed`. `value` must implement [`Hash`].
 #[inline(always)]
 pub fn stable_hash_seeded(value: impl Hash, seed: u64) -> u64 {
-    let mut hasher = RapidInlineHasher::new(seed);
-    value.hash(&mut hasher);
-    hasher.finish()
+    StableHashSeed::new(seed).hash(value)
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::stable_hash::{stable_hash, stable_hash_seeded};
+    use crate::stable_hash::{StableHashSeed, stable_hash, stable_hash_seeded};
 
     const HASH_CHANGED_ERROR: &'static str = "ERROR: Hash calculation has changed!
 This is a breaking change for the fxfs on-disk format and will result in filesystem corruption.
@@ -71,9 +96,19 @@ Please consult the storage team for further information, or see https://fxbug.de
             ("Na-na-na-na-na, na-na-na-na", 0xCE95B7A14540CD0E),
         ];
 
+        let precomputed = StableHashSeed::new(CUSTOM_SEED);
         for (input, expected_hash) in TEST_CASES_CUSTOM_SEED {
             let calculated_hash = stable_hash_seeded(input, CUSTOM_SEED);
             assert_eq!(calculated_hash, expected_hash, "{}", HASH_CHANGED_ERROR);
+            assert_eq!(precomputed.hash(input), expected_hash, "{}", HASH_CHANGED_ERROR);
+        }
+        for value in [0u64, 1, 0x0123456789ABCDEF, u64::MAX] {
+            assert_eq!(
+                precomputed.hash_u64(value),
+                stable_hash_seeded(value, CUSTOM_SEED),
+                "{}",
+                HASH_CHANGED_ERROR
+            );
         }
     }
 }
