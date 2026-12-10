@@ -392,6 +392,30 @@ configs: {
 }
 
 configs: {
+  id: "fuchsia-assembly-config-schema-review"
+  display_name: "Fuchsia Assembly Config Schema Review"
+  description: "Product Assembly config_schema data modeling, serde defaults, WalkPaths, doc-comments, OOT compatibility, and testing rubric."
+  automatic: true
+  skills: "src/lib/assembly/.agents/skills/assembly-config-schema-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/lib/assembly/config_schema/.*\\.rs"
+  }
+}
+
+configs: {
+  id: "fuchsia-assembly-platform-config-review"
+  display_name: "Fuchsia Assembly Platform Configuration Review"
+  description: "Product Assembly platform_configuration subsystem ownership, boundaries, AIB/capability choices, gating, readability, and testing rubric."
+  automatic: true
+  skills: "src/lib/assembly/.agents/skills/assembly-platform-config-review"
+  include_filters: {
+    project: "fuchsia"
+    path_regex: "src/lib/assembly/platform_configuration/.*\\.rs"
+  }
+}
+
+configs: {
   id: "fuchsia-wlan-review-api"
   display_name: "Fuchsia WLAN FIDL API Review"
   description: "WLAN FIDL API review guidelines and layer stability boundaries."
