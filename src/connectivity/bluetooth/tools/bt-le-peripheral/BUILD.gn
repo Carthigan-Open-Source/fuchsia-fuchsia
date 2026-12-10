@@ -51,8 +51,8 @@ rustc_binary("bin") {
     "//src/lib/fuchsia",
     "//src/lib/fuchsia-component",
     "//third_party/rust_crates:anyhow",
+    "//third_party/rust_crates:argh",
     "//third_party/rust_crates:base64",
-    "//third_party/rust_crates:clap",
     "//third_party/rust_crates:futures",
   ]
 }
@@ -68,8 +68,8 @@ if (is_fuchsia) {
       "//src/lib/fuchsia",
       "//src/lib/fuchsia-component",
       "//third_party/rust_crates:anyhow",
+      "//third_party/rust_crates:argh",
       "//third_party/rust_crates:base64",
-      "//third_party/rust_crates:clap",
       "//third_party/rust_crates:futures",
     ]
     source_root = "src/main.rs"
