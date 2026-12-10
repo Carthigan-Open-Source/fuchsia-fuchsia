@@ -1,16 +1,17 @@
 # Copyright 2026 The Fuchsia Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Unit tests for Nrf52840Device."""
+"""Unit tests for the nRF52840 OpenThread CLI Mobly controller."""
 
 from __future__ import annotations
 
 import termios
 import time
 import unittest
-from typing import cast
+from typing import Any, cast
 from unittest import mock
 
+import nrf52840
 import serial
 from honeydew.affordances.connectivity.thread.errors import (
     HoneydewThreadError,
@@ -32,6 +33,167 @@ def _make_serial_mock() -> mock.MagicMock:
     )
     serial_mock.is_open = True
     return serial_mock
+
+
+class Nrf52840ControllerTests(unittest.TestCase):
+    """Unit tests for Mobly controller lifecycle hooks."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.mock_serial = _make_serial_mock()
+        time_patcher = mock.patch.object(
+            nrf52840_device, "time", autospec=True, spec_set=True
+        )
+        open_serial_patcher = mock.patch.object(
+            serial_utils, "open_serial", autospec=True, spec_set=True
+        )
+        self.mock_time = time_patcher.start()
+        self.mock_open_serial = open_serial_patcher.start()
+        self.addCleanup(time_patcher.stop)
+        self.addCleanup(open_serial_patcher.stop)
+        self.mock_time.monotonic.side_effect = time.monotonic
+
+    def test_create_destroy_get_info(self) -> None:
+        self.mock_open_serial.return_value = self.mock_serial
+        self.mock_serial.readline.side_effect = [
+            # create(): pre-reset state probe + post-reset disabled probe
+            b"child\r\n",
+            b"Done\r\n",
+            b"disabled\r\n",
+            b"Done\r\n",
+            # destroy(): prefix already detected -> only post-reset probe
+            b"disabled\r\n",
+            b"Done\r\n",
+        ]
+        devices = nrf52840.create(
+            [{"serial_port": "/dev/ttyACM0", "baudrate": 115200}]
+        )
+        self.assertEqual(len(devices), 1)
+        written_on_create = [
+            call.args[0].decode("utf-8").strip()
+            for call in self.mock_serial.write.call_args_list
+        ]
+        self.assertSequenceEqual(
+            written_on_create, ("state", "factoryreset", "state")
+        )
+        info = nrf52840.get_info(devices)
+        self.assertSequenceEqual(
+            info, ({"serial_port": "/dev/ttyACM0", "baudrate": 115200},)
+        )
+
+        self.mock_serial.write.reset_mock()
+        nrf52840.destroy(devices)
+        written_on_destroy = [
+            call.args[0].decode("utf-8").strip()
+            for call in self.mock_serial.write.call_args_list
+        ]
+        self.assertSequenceEqual(written_on_destroy, ("factoryreset", "state"))
+        # Closed during create's reset, destroy's reset, and destroy's final close.
+        self.assertEqual(self.mock_serial.close.call_count, 3)
+
+    def test_create_rejects_invalid_configs(self) -> None:
+        invalid_configs: tuple[object, ...] = (
+            "not-a-mapping",
+            {},
+            {"serial_port": None},
+            {"serial_port": ""},
+            {"serial_port": "   "},
+            {"serial_port": 123},
+        )
+        for bad_cfg in invalid_configs:
+            with self.subTest(bad_cfg=bad_cfg):
+                with self.assertRaises(ValueError):
+                    nrf52840.create(cast(Any, [bad_cfg]))
+
+    def test_create_closes_devices_on_failure(self) -> None:
+        now = 0.0
+
+        def fake_monotonic() -> float:
+            return now
+
+        def fake_readline() -> bytes:
+            nonlocal now
+            now += 0.2
+            return b""
+
+        self.mock_time.monotonic.side_effect = fake_monotonic
+        self.mock_open_serial.return_value = self.mock_serial
+        self.mock_serial.readline.side_effect = fake_readline
+
+        with self.assertRaises(HoneydewThreadError):
+            nrf52840.create(
+                [
+                    {
+                        "serial_port": "/dev/ttyACM0",
+                        "baudrate": 115200,
+                        "timeout": 0.05,
+                    }
+                ]
+            )
+        self.mock_serial.close.assert_called_once()
+
+    def test_create_closes_all_devices_on_second_device_failure(self) -> None:
+        first_serial = _make_serial_mock()
+        first_reopened = _make_serial_mock()
+        second_serial = _make_serial_mock()
+        first_serial.readline.side_effect = [b"child\r\n", b"Done\r\n"]
+        first_reopened.readline.side_effect = [b"disabled\r\n", b"Done\r\n"]
+        second_serial.write.side_effect = serial.SerialException("write failed")
+        second_serial.readline.side_effect = [b"child\r\n", b"Done\r\n"]
+
+        self.mock_open_serial.side_effect = [
+            first_serial,
+            first_reopened,
+            second_serial,
+        ]
+
+        with self.assertRaises(HoneydewThreadError):
+            nrf52840.create(
+                [
+                    {"serial_port": "/dev/ttyACM0"},
+                    {"serial_port": "/dev/ttyACM1"},
+                ]
+            )
+        first_serial.close.assert_called_once()
+        first_reopened.close.assert_called_once()
+        second_serial.close.assert_called_once()
+
+    def test_create_closes_devices_on_keyboard_interrupt(self) -> None:
+        self.mock_open_serial.return_value = self.mock_serial
+        self.mock_serial.readline.side_effect = KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            nrf52840.create([{"serial_port": "/dev/ttyACM0"}])
+        self.mock_serial.close.assert_called_once()
+
+    def test_destroy_continues_on_reset_error_and_closes_all(self) -> None:
+        dev1 = mock.create_autospec(Nrf52840Device, instance=True)
+        dev1.serial_port = "/dev/ttyACM0"
+        dev1.factory_reset.side_effect = HoneydewThreadError("reset failed")
+        dev2 = mock.create_autospec(Nrf52840Device, instance=True)
+        dev2.serial_port = "/dev/ttyACM1"
+
+        nrf52840.destroy((dev1, dev2))
+
+        dev1.factory_reset.assert_called_once_with()
+        dev2.factory_reset.assert_called_once_with()
+        dev1.close.assert_called_once_with()
+        dev2.close.assert_called_once_with()
+
+    def test_destroy_propagates_abort_and_closes_all(self) -> None:
+        dev1 = mock.create_autospec(Nrf52840Device, instance=True)
+        dev1.serial_port = "/dev/ttyACM0"
+        dev1.factory_reset.side_effect = _FakeAbortSignal("SIGTERM")
+        dev2 = mock.create_autospec(Nrf52840Device, instance=True)
+        dev2.serial_port = "/dev/ttyACM1"
+
+        with self.assertRaises(_FakeAbortSignal):
+            nrf52840.destroy((dev1, dev2))
+
+        dev1.factory_reset.assert_called_once_with()
+        dev2.factory_reset.assert_not_called()
+        dev1.close.assert_called_once_with()
+        dev2.close.assert_called_once_with()
 
 
 class Nrf52840FactoryResetTests(unittest.TestCase):

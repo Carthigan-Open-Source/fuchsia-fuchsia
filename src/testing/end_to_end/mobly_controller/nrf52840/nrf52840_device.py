@@ -25,8 +25,8 @@ _FACTORY_RESET_POLL_ERRORS: tuple[type[Exception], ...] = (
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
 
-_DEFAULT_BAUDRATE = serial_utils.DEFAULT_BAUDRATE
-_DEFAULT_TIMEOUT_SEC = 10.0
+DEFAULT_BAUDRATE: int = serial_utils.DEFAULT_BAUDRATE
+DEFAULT_TIMEOUT_SEC: float = 10.0
 _FACTORY_RESET_TIMEOUT_SEC = 15.0
 _FACTORY_RESET_SETTLE_SEC = 0.5
 _FACTORY_RESET_RETRY_DELAY_SEC = 0.25
@@ -44,8 +44,8 @@ class Nrf52840Device:
     def __init__(
         self,
         serial_port: str,
-        baudrate: int = _DEFAULT_BAUDRATE,
-        timeout: float = _DEFAULT_TIMEOUT_SEC,
+        baudrate: int = DEFAULT_BAUDRATE,
+        timeout: float = DEFAULT_TIMEOUT_SEC,
         serial_conn: serial.Serial | None = None,
     ) -> None:
         """Initializes an nRF52840 OpenThread CLI serial controller.
@@ -54,9 +54,9 @@ class Nrf52840Device:
             serial_port: Path to the USB serial device node (e.g.
                 `"/dev/ttyACM0"` or `"/dev/serial/by-id/..."`).
             baudrate: UART baud rate in bits per second. Defaults to
-                `_DEFAULT_BAUDRATE` (115200).
+                `DEFAULT_BAUDRATE` (115200).
             timeout: Default command and write timeout in seconds.
-                Defaults to `_DEFAULT_TIMEOUT_SEC` (10.0s).
+                Defaults to `DEFAULT_TIMEOUT_SEC` (10.0s).
             serial_conn: Optional pre-opened `serial.Serial` connection
                 (primarily for injecting a mock in unit tests). When `None`,
                 opens a `serial.Serial` connection to `serial_port`.
