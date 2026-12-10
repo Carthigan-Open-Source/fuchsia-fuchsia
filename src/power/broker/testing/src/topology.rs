@@ -14,8 +14,9 @@ use futures::StreamExt;
 use futures::lock::Mutex as AsyncMutex;
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use zx::Peered;
 
 struct ServerLeaseToken {
@@ -29,16 +30,6 @@ struct ServerLeaseToken {
 impl ServerLeaseToken {
     fn new(token: fpb::LeaseToken) -> Self {
         Self { token, modified: Mutex::new(false) }
-    }
-
-    // Signals `LEASE_SIGNAL_SATISFIED` while `token` is still unshared so callers holding an
-    // outer state lock (`TopologyState`) do not nest `modified` under that lock.
-    fn new_satisfied(token: fpb::LeaseToken) -> Self {
-        let _ = token.signal_peer(
-            zx::Signals::NONE,
-            zx::Signals::from_bits_retain(fpb::LEASE_SIGNAL_SATISFIED),
-        );
-        Self { token, modified: Mutex::new(true) }
     }
 
     fn is_active(&self) -> bool {
@@ -77,6 +68,65 @@ impl ServerLeaseToken {
 
     async fn wait_until_dropped(&self) {
         let _ = fasync::OnSignals::new(&self.token, zx::Signals::EVENTPAIR_PEER_CLOSED).await;
+    }
+}
+
+struct LeaseTokenReceiver(Weak<fasync::condition::Condition<DirectLeaseToken>>);
+
+impl fasync::PacketReceiver for LeaseTokenReceiver {
+    fn receive_packet(&self, packet: zx::Packet) {
+        let zx::PacketContents::SignalOne(sig) = packet.contents() else {
+            return;
+        };
+        if !sig.observed().contains(zx::Signals::EVENTPAIR_PEER_CLOSED) {
+            return;
+        }
+        let (registration, wakers): (_, Vec<_>) = match self.0.upgrade() {
+            Some(token) => {
+                let mut guard = token.lock();
+                guard.peer_closed = true;
+                (guard.registration.take(), guard.drain_wakers().collect())
+            }
+            None => (None, Vec::new()),
+        };
+        drop(registration);
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+}
+
+struct DirectLeaseToken {
+    token: Option<fpb::LeaseToken>,
+    registration: Option<fasync::ReceiverRegistration<LeaseTokenReceiver>>,
+    active_waiters: usize,
+    peer_closed: bool,
+}
+
+impl Drop for DirectLeaseToken {
+    fn drop(&mut self) {
+        if let Some(reg) = self.registration.take() {
+            let _ = reg.port().cancel(reg.key());
+            drop(reg);
+        }
+    }
+}
+
+struct WaitUntilDroppedGuard<'a> {
+    server_token: &'a fasync::condition::Condition<DirectLeaseToken>,
+}
+
+impl Drop for WaitUntilDroppedGuard<'_> {
+    fn drop(&mut self) {
+        let registration = {
+            let mut guard = self.server_token.lock();
+            guard.active_waiters -= 1;
+            if guard.active_waiters == 0 { guard.registration.take() } else { None }
+        };
+        if let Some(reg) = registration {
+            let _ = reg.port().cancel(reg.key());
+            drop(reg);
+        }
     }
 }
 
@@ -120,14 +170,15 @@ impl RecordedLeaseDependency {
 
 /// Inspectable handle for a lease created via `Topology::Lease`.
 ///
-/// Retaining an `Arc<DirectLeaseRecord>` keeps its server-side `LeaseToken` peer open even after
-/// all [`FakeTopology`] clones have been dropped.
+/// Retaining an `Arc<DirectLeaseRecord>` keeps its server-side `LeaseToken` peer open until
+/// dropped or [`DirectLeaseRecord::close_token`] is called, even after all [`FakeTopology`] clones
+/// have been dropped.
 pub struct DirectLeaseRecord {
     id: u64,
     lease_name: String,
     should_return_pending_lease: Option<bool>,
     dependencies: Vec<RecordedLeaseDependency>,
-    server_token: ServerLeaseToken,
+    server_token: Arc<fasync::condition::Condition<DirectLeaseToken>>,
     pending_responder: Mutex<Option<fpb::TopologyLeaseResponder>>,
 }
 
@@ -164,9 +215,11 @@ impl DirectLeaseRecord {
         &self.dependencies
     }
 
-    /// Returns `true` while the client's `LeaseToken` peer has not been closed.
+    /// Returns `true` while the client and server `LeaseToken` peers remain open.
     pub fn is_active(&self) -> bool {
-        self.server_token.is_active()
+        let guard = self.server_token.lock();
+        !guard.peer_closed
+            && guard.token.as_ref().is_some_and(|token| token.is_closed() == Ok(false))
     }
 
     /// Signals `fpb::LEASE_SIGNAL_SATISFIED` on the client's `LeaseToken` peer, and completes any
@@ -174,9 +227,19 @@ impl DirectLeaseRecord {
     ///
     /// # Errors
     ///
-    /// Returns `zx::Status::PEER_CLOSED` if the client already dropped its `LeaseToken` peer.
+    /// Returns `zx::Status::PEER_CLOSED` if the client dropped its `LeaseToken` peer or
+    /// [`Self::close_token`] was called.
     pub fn satisfy(&self) -> Result<(), zx::Status> {
-        let result = self.server_token.satisfy();
+        let result = {
+            let guard = self.server_token.lock();
+            match &guard.token {
+                Some(token) => token.signal_peer(
+                    zx::Signals::NONE,
+                    zx::Signals::from_bits_retain(fpb::LEASE_SIGNAL_SATISFIED),
+                ),
+                None => Err(zx::Status::PEER_CLOSED),
+            }
+        };
         if let Some(responder) = self.pending_responder.lock().take() {
             let _ = responder.send(Ok(()));
         }
@@ -187,14 +250,101 @@ impl DirectLeaseRecord {
     ///
     /// # Errors
     ///
-    /// Returns `zx::Status::PEER_CLOSED` if the client already dropped its `LeaseToken` peer.
+    /// Returns `zx::Status::PEER_CLOSED` if the client dropped its `LeaseToken` peer or
+    /// [`Self::close_token`] was called.
     pub fn unsatisfy(&self) -> Result<(), zx::Status> {
-        self.server_token.unsatisfy()
+        let guard = self.server_token.lock();
+        match &guard.token {
+            Some(token) => token.signal_peer(
+                zx::Signals::from_bits_retain(fpb::LEASE_SIGNAL_SATISFIED),
+                zx::Signals::NONE,
+            ),
+            None => Err(zx::Status::PEER_CLOSED),
+        }
     }
 
-    /// Waits until the client drops its `LeaseToken` peer.
+    /// Closes the server-side `LeaseToken` peer while keeping [`FakeTopology`] alive.
+    ///
+    /// Synchronously closes the kernel handle (so [`Self::is_active`] returns `false` and the
+    /// client observes `ZX_EVENTPAIR_PEER_CLOSED` immediately, even if [`Self::wait_until_dropped`]
+    /// futures are parked), completes any parked `Topology::Lease` responder with `Ok(())`, and
+    /// wakes all `wait_until_dropped` waiters. Call [`Self::drop_pending_responder`] beforehand if
+    /// you want channel closure instead of `Ok(())`.
+    pub fn close_token(&self) {
+        let (token, registration, wakers): (_, _, Vec<_>) = {
+            let mut guard = self.server_token.lock();
+            (guard.token.take(), guard.registration.take(), guard.drain_wakers().collect())
+        };
+        if let Some(reg) = registration {
+            let _ = reg.port().cancel(reg.key());
+            drop(reg);
+        }
+        drop(token);
+        if let Some(responder) = self.pending_responder.lock().take() {
+            let _ = responder.send(Ok(()));
+        }
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Drops any parked `Topology::Lease` responder without replying, closing the caller's
+    /// `Topology` channel to simulate a FIDL error mid-lease. Returns `true` if a parked
+    /// responder was present.
+    ///
+    /// If no other `Topology` channels or `ServiceFs` registrations remain open, closing the
+    /// channel causes [`FakeTopology::wait_for_element`], [`FakeTopology::wait_for_element_level`]
+    /// (pre-registration), and [`FakeTopology::next_lease`] to panic with a diagnostic error
+    /// (use [`FakeTopology::try_wait_for_element`] / [`FakeTopology::try_next_lease`] if callers
+    /// expect disconnect).
+    pub fn drop_pending_responder(&self) -> bool {
+        let responder = self.pending_responder.lock().take();
+        responder.is_some()
+    }
+
+    /// Waits until the client drops its `LeaseToken` peer or [`Self::close_token`] is called.
     pub async fn wait_until_dropped(&self) {
-        self.server_token.wait_until_dropped().await;
+        let _waiter_guard = {
+            let mut guard = self.server_token.lock();
+            if guard.peer_closed
+                || guard.token.as_ref().is_none_or(|token| token.is_closed() != Ok(false))
+            {
+                return;
+            }
+            guard.active_waiters += 1;
+            WaitUntilDroppedGuard { server_token: &self.server_token }
+        };
+        self.server_token
+            .when(|state| {
+                if state.peer_closed
+                    || state.token.as_ref().is_none_or(|token| token.is_closed() != Ok(false))
+                {
+                    return Poll::Ready(());
+                }
+                if state.registration.is_none() {
+                    let Some(token) = &state.token else {
+                        return Poll::Ready(());
+                    };
+                    let reg = fasync::EHandle::local()
+                        .register_receiver(LeaseTokenReceiver(Arc::downgrade(&self.server_token)));
+                    if token
+                        .wait_async(
+                            reg.port(),
+                            reg.key(),
+                            zx::Signals::EVENTPAIR_PEER_CLOSED,
+                            zx::WaitAsyncOpts::empty(),
+                        )
+                        .is_err()
+                    {
+                        state.peer_closed = true;
+                        drop(reg);
+                        return Poll::Ready(());
+                    }
+                    state.registration = Some(reg);
+                }
+                Poll::Pending
+            })
+            .await;
     }
 }
 
@@ -560,8 +710,9 @@ pub enum LeaseSatisfaction {
     #[default]
     Auto,
     /// Leave `Topology::Lease` pending until [`DirectLeaseRecord::satisfy`] is called (or the
-    /// client drops its `LeaseToken`), unless `LeaseSchema.should_return_pending_lease` is `true`,
-    /// and leave `initial_lease_token` unsatisfied until [`FakeElement::satisfy_initial_lease`].
+    /// client drops its `LeaseToken` or [`DirectLeaseRecord::close_token`] is called), unless
+    /// `LeaseSchema.should_return_pending_lease` is `true`, and leave `initial_lease_token`
+    /// unsatisfied until [`FakeElement::satisfy_initial_lease`].
     Manual,
 }
 
@@ -645,10 +796,59 @@ struct TopologyState {
     allow_unregistered_tokens: bool,
     add_element_error: Option<fpb::AddElementError>,
     lease_error: Option<fpb::LeaseError>,
+    drop_lease_requests: bool,
     next_lease_id: u64,
+    active_streams: usize,
+    active_service_fs: usize,
+    ever_served: bool,
     elements: Vec<FakeElement>,
     leases: Vec<Arc<DirectLeaseRecord>>,
     unconsumed_leases: VecDeque<Arc<DirectLeaseRecord>>,
+}
+
+impl TopologyState {
+    fn all_channels_closed(&self) -> bool {
+        self.ever_served && self.active_streams == 0 && self.active_service_fs == 0
+    }
+}
+
+fn decrement_and_collect_closed_wakers(
+    weak: &Weak<fasync::condition::Condition<TopologyState>>,
+    decrement: impl FnOnce(&mut TopologyState),
+) -> Vec<Waker> {
+    match weak.upgrade() {
+        Some(state) => {
+            let mut state = state.lock();
+            decrement(&mut state);
+            if state.all_channels_closed() { state.drain_wakers().collect() } else { Vec::new() }
+        }
+        None => Vec::new(),
+    }
+}
+
+struct ServiceFsRegistrationGuard {
+    weak: Weak<fasync::condition::Condition<TopologyState>>,
+    released: Arc<AtomicBool>,
+    _scope_task: Option<fasync::Task<()>>,
+}
+
+impl ServiceFsRegistrationGuard {
+    fn upgrade(&self) -> Option<Arc<fasync::condition::Condition<TopologyState>>> {
+        (!self.released.load(Ordering::Acquire)).then(|| self.weak.upgrade()).flatten()
+    }
+}
+
+impl Drop for ServiceFsRegistrationGuard {
+    fn drop(&mut self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            let wakers = decrement_and_collect_closed_wakers(&self.weak, |state| {
+                state.active_service_fs = state.active_service_fs.saturating_sub(1);
+            });
+            for waker in wakers {
+                waker.wake();
+            }
+        }
+    }
 }
 
 impl Drop for TopologyState {
@@ -657,6 +857,11 @@ impl Drop for TopologyState {
             element.close_runner();
         }
     }
+}
+
+enum TopologyStreamSource {
+    Stream(fpb::TopologyRequestStream),
+    Endpoint(ServerEnd<fpb::TopologyMarker>),
 }
 
 // Per-stream guard ensuring parked `TopologyLeaseResponder` handles created on this stream are
@@ -670,19 +875,40 @@ impl Drop for TopologyState {
 // all `FakeTopology` clones brings `Arc<Condition<TopologyState>>`'s strong count to zero before
 // `TopologyState::scope` drops and aborts stream tasks.
 struct TopologyStreamGuard {
-    stream: Option<fpb::TopologyRequestStream>,
+    source: Option<TopologyStreamSource>,
     parked_leases: Vec<Weak<DirectLeaseRecord>>,
+    weak: Weak<fasync::condition::Condition<TopologyState>>,
+}
+
+impl TopologyStreamGuard {
+    fn materialize_stream(&mut self) -> Option<&mut fpb::TopologyRequestStream> {
+        if matches!(self.source, Some(TopologyStreamSource::Endpoint(_)))
+            && let Some(TopologyStreamSource::Endpoint(server_end)) = self.source.take()
+        {
+            self.source = Some(TopologyStreamSource::Stream(server_end.into_stream()));
+        }
+        match self.source.as_mut() {
+            Some(TopologyStreamSource::Stream(stream)) => Some(stream),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for TopologyStreamGuard {
     fn drop(&mut self) {
         // Drop the request stream before evicting parked responders so the server channel closes
         // cleanly even when the stream task is aborted at an `.await` point.
-        drop(self.stream.take());
+        drop(self.source.take());
         for weak_lease in self.parked_leases.drain(..) {
             if let Some(record) = weak_lease.upgrade() {
                 drop(record.pending_responder.lock().take());
             }
+        }
+        let wakers = decrement_and_collect_closed_wakers(&self.weak, |state| {
+            state.active_streams = state.active_streams.saturating_sub(1);
+        });
+        for waker in wakers {
+            waker.wake();
         }
     }
 }
@@ -698,7 +924,7 @@ impl Drop for TopologyStreamGuard {
 /// `LeaseToken` server handles (cancelling the enclosing `Scope` while `FakeTopology` remains alive
 /// keeps them open); retaining a [`FakeElement`] keeps its `initial_lease_token` server handle open
 /// until dropped, and retaining an `Arc<`[`DirectLeaseRecord`]`>` keeps its `LeaseToken` server
-/// handle open until dropped.
+/// handle open until dropped or [`DirectLeaseRecord::close_token`] is called.
 /// Dropping an individual element's `ElementControl` channel closes only the `Status` channels
 /// opened via that `ElementControl`.
 #[must_use = "dropping FakeTopology aborts its server tasks and closes its channels"]
@@ -739,7 +965,11 @@ impl FakeTopology {
                 allow_unregistered_tokens,
                 add_element_error: None,
                 lease_error: None,
+                drop_lease_requests: false,
                 next_lease_id: 1,
+                active_streams: 0,
+                active_service_fs: 0,
+                ever_served: false,
                 elements: Vec::new(),
                 leases: Vec::new(),
                 unconsumed_leases: VecDeque::new(),
@@ -799,16 +1029,14 @@ impl FakeTopology {
     /// May be called from non-executor threads; binding the server end is deferred onto this
     /// topology's internal `Scope`. If that scope is already closed (or all clones of this
     /// `FakeTopology` are dropped before binding), the returned `ClientEnd` observes
-    /// `PEER_CLOSED`.
+    /// `PEER_CLOSED`. Note that closing all served `Topology` channels and `ServiceFs`
+    /// registrations causes [`Self::wait_for_element`], [`Self::wait_for_element_level`]
+    /// (pre-registration), and [`Self::next_lease`] to panic immediately; if a test disconnects
+    /// and reconnects lazily, keep another channel or `ServiceFs` registration active or use
+    /// [`Self::try_wait_for_element`] / [`Self::try_next_lease`].
     pub fn create_client_end(&self) -> ClientEnd<fpb::TopologyMarker> {
         let (client_end, server_end) = create_endpoints::<fpb::TopologyMarker>();
-        let scope = self.state.lock().scope.to_handle();
-        let weak = Arc::downgrade(&self.state);
-        scope.spawn(async move {
-            if let Some(state) = weak.upgrade() {
-                Self { state }.serve_stream(server_end.into_stream());
-            }
-        });
+        self.serve_source(TopologyStreamSource::Endpoint(server_end));
         client_end
     }
 
@@ -818,16 +1046,38 @@ impl FakeTopology {
     /// callers must keep at least one clone alive while `dir` serves connections; dropping all
     /// clones closes active channels and causes subsequent connection attempts on `dir` to drop
     /// incoming channels immediately.
+    ///
+    /// The registration counts as an open `Topology` source until `dir`'s `ServiceFs` drops its
+    /// service entry or this topology's `Scope` is cancelled, so [`Self::wait_for_element`],
+    /// [`Self::wait_for_element_level`] (pre-registration), and [`Self::next_lease`] keep waiting
+    /// instead of panicking while it is alive, even with no connected clients.
     pub fn add_to_service_fs<Obj>(&self, dir: &mut ServiceFsDir<'_, Obj>)
     where
         Obj: ServiceObjTrait + From<Box<dyn FnMut(zx::Channel) -> Option<Obj::Output> + Send>>,
         Obj::Output: 'static,
     {
+        let scope = {
+            let mut state = self.state.lock();
+            state.active_service_fs += 1;
+            state.ever_served = true;
+            state.scope.to_handle()
+        };
         let weak = Arc::downgrade(&self.state);
+        let released = Arc::new(AtomicBool::new(false));
+        let scope_guard = ServiceFsRegistrationGuard {
+            weak: weak.clone(),
+            released: released.clone(),
+            _scope_task: None,
+        };
+        let scope_task = scope.compute(async move {
+            let _guard = scope_guard;
+            std::future::pending::<()>().await;
+        });
+        let fs_guard = ServiceFsRegistrationGuard { weak, released, _scope_task: Some(scope_task) };
         dir.add_service_at(
             fpb::TopologyMarker::PROTOCOL_NAME,
             Box::new(move |channel| {
-                if let Some(state) = weak.upgrade() {
+                if let Some(state) = fs_guard.upgrade() {
                     Self { state }
                         .serve_stream(ServerEnd::<fpb::TopologyMarker>::new(channel).into_stream());
                 }
@@ -837,18 +1087,35 @@ impl FakeTopology {
     }
 
     /// Serves a `TopologyRequestStream` on this fake's internal `Scope`.
+    ///
+    /// Note that closing all served `Topology` channels and `ServiceFs` registrations causes
+    /// [`Self::wait_for_element`], [`Self::wait_for_element_level`] (pre-registration), and
+    /// [`Self::next_lease`] to panic immediately; use [`Self::try_wait_for_element`] or
+    /// [`Self::try_next_lease`] for disconnect-tolerant watchers.
     pub fn serve_stream(&self, stream: fpb::TopologyRequestStream) {
-        let scope = self.state.lock().scope.to_handle();
+        self.serve_source(TopologyStreamSource::Stream(stream));
+    }
+
+    fn serve_source(&self, source: TopologyStreamSource) {
+        let scope = {
+            let mut state = self.state.lock();
+            state.active_streams += 1;
+            state.ever_served = true;
+            state.scope.to_handle()
+        };
         let weak = Arc::downgrade(&self.state);
         // Construct the guard before `Scope::spawn` so cleanup still runs if the scope is already
         // closed or cancelled before the task is first polled.
-        let mut guard = TopologyStreamGuard { stream: Some(stream), parked_leases: Vec::new() };
+        let mut guard = TopologyStreamGuard {
+            source: Some(source),
+            parked_leases: Vec::new(),
+            weak: weak.clone(),
+        };
         scope.spawn(async move {
             loop {
                 let next_req = guard
-                    .stream
-                    .as_mut()
-                    .expect("stream stays Some until guard drops")
+                    .materialize_stream()
+                    .expect("source stays Some until guard drops")
                     .next()
                     .await;
                 let Some(Ok(request)) = next_req else {
@@ -1096,6 +1363,11 @@ impl FakeTopology {
     ) -> Option<Weak<DirectLeaseRecord>> {
         let (record, parked_weak, parked_scope, immediate_responder, wakers) = {
             let mut state = self.state.lock();
+            if state.drop_lease_requests {
+                drop(state);
+                drop(responder);
+                return None;
+            }
             let (server_token, lease_name, should_return_pending_lease, recorded_deps) =
                 match Self::validate_lease(&state, payload) {
                     Ok(validated) => validated,
@@ -1112,11 +1384,19 @@ impl FakeTopology {
                 if return_immediately { (Some(responder), None) } else { (None, Some(responder)) };
             // Assert LEASE_SIGNAL_SATISFIED before publishing `record` so next_lease() waiters
             // and leases() observers never see an unsatisfied auto-satisfied token.
-            let server_token = if auto_satisfy {
-                ServerLeaseToken::new_satisfied(server_token)
-            } else {
-                ServerLeaseToken::new(server_token)
-            };
+            if auto_satisfy {
+                let _ = server_token.signal_peer(
+                    zx::Signals::NONE,
+                    zx::Signals::from_bits_retain(fpb::LEASE_SIGNAL_SATISFIED),
+                );
+            }
+            let server_token_state =
+                Arc::new(fasync::condition::Condition::new(DirectLeaseToken {
+                    token: Some(server_token),
+                    registration: None,
+                    active_waiters: 0,
+                    peer_closed: false,
+                }));
             let id = state.next_lease_id;
             state.next_lease_id += 1;
             let record = Arc::new(DirectLeaseRecord {
@@ -1124,7 +1404,7 @@ impl FakeTopology {
                 lease_name,
                 should_return_pending_lease,
                 dependencies: recorded_deps,
-                server_token,
+                server_token: server_token_state,
                 pending_responder: Mutex::new(parked_responder),
             });
             let parked_weak = (!return_immediately).then(|| Arc::downgrade(&record));
@@ -1162,6 +1442,19 @@ impl FakeTopology {
         self.state.lock().lease_error = error;
     }
 
+    /// Configures whether incoming `Topology::Lease` requests drop their responder without
+    /// replying (closing the caller's channel to simulate a FIDL error).
+    ///
+    /// Dropped requests are not recorded: they never appear in [`Self::leases`] or
+    /// [`Self::next_lease`], and their `LeaseToken` server end is closed immediately. If no other
+    /// `Topology` channels or `ServiceFs` registrations remain open, closing the caller's channel
+    /// causes [`Self::wait_for_element`], [`Self::wait_for_element_level`] (pre-registration), and
+    /// [`Self::next_lease`] to panic (use [`Self::try_wait_for_element`] / [`Self::try_next_lease`]
+    /// if callers reconnect lazily).
+    pub fn set_drop_lease_requests(&self, drop_requests: bool) {
+        self.state.lock().drop_lease_requests = drop_requests;
+    }
+
     /// Returns `true` if an element with the given name has been registered.
     pub fn has_element(&self, name: &str) -> bool {
         self.state.lock().elements.iter().any(|element| element.name() == name)
@@ -1177,25 +1470,52 @@ impl FakeTopology {
         self.state.lock().elements.clone()
     }
 
-    async fn wait_for_element_with_registration(&self, name: &str) -> (FakeElement, bool) {
+    async fn wait_for_element_with_registration(
+        &self,
+        name: &str,
+    ) -> Result<(FakeElement, bool), Vec<String>> {
         let mut waited = false;
         self.state
             .when(|state| {
-                match state.elements.iter().rfind(|element| element.name() == name).cloned() {
-                    Some(element) => Poll::Ready((element, waited)),
-                    None => {
-                        waited = true;
-                        Poll::Pending
-                    }
+                if let Some(element) =
+                    state.elements.iter().rfind(|element| element.name() == name).cloned()
+                {
+                    return Poll::Ready(Ok((element, waited)));
                 }
+                if state.all_channels_closed() {
+                    return Poll::Ready(Err(state
+                        .elements
+                        .iter()
+                        .map(|element| element.name().to_string())
+                        .collect()));
+                }
+                waited = true;
+                Poll::Pending
             })
             .await
     }
 
+    /// Waits until an element with `name` is registered via `Topology::AddElement`, returning `None`
+    /// if all served `Topology` channels and `ServiceFs` registrations close before it arrives.
+    pub async fn try_wait_for_element(&self, name: &str) -> Option<FakeElement> {
+        self.wait_for_element_with_registration(name).await.ok().map(|(element, _)| element)
+    }
+
     /// Waits until an element with the given name is registered via `Topology::AddElement`,
     /// returning the most recently registered match.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all served `Topology` channels and `ServiceFs` registrations close before `name`
+    /// is registered. If no channel or `ServiceFs` registration has been served yet, this remains
+    /// pending until `name` is registered or all subsequently served channels close.
     pub async fn wait_for_element(&self, name: &str) -> FakeElement {
-        self.wait_for_element_with_registration(name).await.0
+        match self.wait_for_element_with_registration(name).await {
+            Ok((element, _)) => element,
+            Err(registered) => panic!(
+                "FakeTopology channels closed before element '{name}' was registered (registered: {registered:?})"
+            ),
+        }
     }
 
     /// Waits until element `name` is registered and reaches `expected` power level.
@@ -1204,9 +1524,22 @@ impl FakeTopology {
     /// semantics (matching `current_level` or any subsequent transition). If `name` is registered
     /// after first poll, any level recorded from registration onward (including
     /// `initial_current_level` and back-to-back transitions before re-poll) satisfies the wait.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all served `Topology` channels and `ServiceFs` registrations close before `name`
+    /// is registered. If no channel or `ServiceFs` registration has been served yet, this remains
+    /// pending until `name` is registered or all subsequently served channels close.
     pub async fn wait_for_element_level(&self, name: &str, expected: fpb::PowerLevel) {
-        let (element, waited_for_registration) =
-            self.wait_for_element_with_registration(name).await;
+        let (element, waited_for_registration) = match self
+            .wait_for_element_with_registration(name)
+            .await
+        {
+            Ok(res) => res,
+            Err(registered) => panic!(
+                "FakeTopology channels closed before element '{name}' was registered (registered: {registered:?})"
+            ),
+        };
         element.wait_for_level_from(expected, waited_for_registration.then_some(0)).await;
     }
 
@@ -1229,14 +1562,40 @@ impl FakeTopology {
             .any(|lease| lease.lease_name() == lease_name && lease.is_active())
     }
 
-    /// Awaits the next `Topology::Lease` request in FIFO order.
-    pub async fn next_lease(&self) -> Arc<DirectLeaseRecord> {
+    async fn next_lease_or_closed(&self) -> Result<Arc<DirectLeaseRecord>, usize> {
         self.state
-            .when(|state| match state.unconsumed_leases.pop_front() {
-                Some(lease) => Poll::Ready(lease),
-                None => Poll::Pending,
+            .when(|state| {
+                if let Some(lease) = state.unconsumed_leases.pop_front() {
+                    return Poll::Ready(Ok(lease));
+                }
+                if state.all_channels_closed() {
+                    return Poll::Ready(Err(state.leases.len()));
+                }
+                Poll::Pending
             })
             .await
+    }
+
+    /// Awaits the next `Topology::Lease` request in FIFO order, returning `None` if all served
+    /// `Topology` channels and `ServiceFs` registrations close before another lease arrives.
+    pub async fn try_next_lease(&self) -> Option<Arc<DirectLeaseRecord>> {
+        self.next_lease_or_closed().await.ok()
+    }
+
+    /// Awaits the next `Topology::Lease` request in FIFO order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if all served `Topology` channels and `ServiceFs` registrations close before another
+    /// lease request arrives. If no channel or `ServiceFs` registration has been served yet, this
+    /// remains pending until a lease arrives or all subsequently served channels close.
+    pub async fn next_lease(&self) -> Arc<DirectLeaseRecord> {
+        match self.next_lease_or_closed().await {
+            Ok(lease) => lease,
+            Err(recorded_leases) => panic!(
+                "FakeTopology channels closed before another Topology::Lease arrived (recorded leases: {recorded_leases})"
+            ),
+        }
     }
 }
 
@@ -1353,7 +1712,7 @@ mod tests {
 
     // Verify FakeTopology ServiceFs registration, AddElement error injection, and ServiceFs
     // teardown when FakeTopology drops.
-    #[fuchsia::test]
+    #[fuchsia::test(allow_stalls = false)]
     async fn topology_service_fs_integration() {
         // Verify add_to_service_fs serves Topology over ServiceFs.
         let topology = FakeTopology::new();
@@ -1386,10 +1745,38 @@ mod tests {
             .unwrap();
         assert!(topology.has_element("svc_elem"));
 
+        // Verify dropping a short-lived ServiceFs client proxy does not panic parked
+        // wait_for_element / next_lease futures while ServiceFs is still serving, and return an
+        // already-established second proxy to verify drop(topology) closes active ServiceFs channels.
+        let proxy2 = {
+            let mut wait_second = pin!(topology.wait_for_element("svc_elem_2"));
+            let mut wait_lease = pin!(topology.next_lease());
+            assert!(futures::poll!(&mut wait_second).is_pending());
+            assert!(futures::poll!(&mut wait_lease).is_pending());
+            drop(proxy);
+            let mut drain = std::future::pending::<()>();
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut drain).await.is_pending());
+            assert!(futures::poll!(&mut wait_second).is_pending());
+            assert!(futures::poll!(&mut wait_lease).is_pending());
+
+            let proxy2 =
+                connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
+            proxy2
+                .add_element(fpb::ElementSchema {
+                    element_name: Some("svc_elem_2".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(wait_second.await.name(), "svc_elem_2");
+            proxy2
+        };
+
         // Verify dropping FakeTopology while ServiceFs is serving closes active proxies and drops
         // subsequent connection attempts.
         drop(topology);
-        assert!(proxy.add_element(fpb::ElementSchema::default()).await.unwrap_err().is_closed());
+        assert!(proxy2.add_element(fpb::ElementSchema::default()).await.unwrap_err().is_closed());
         let post_drop_proxy =
             connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
         assert!(
@@ -3458,6 +3845,194 @@ mod tests {
         );
     }
 
+    // Verify DirectLeaseRecord::close_token revokes a single lease in isolation, synchronously
+    // closes the client LeaseToken peer even while concurrent wait_until_dropped futures or
+    // post-satisfy parked watchers remain, updates is_active/is_lease_active and satisfy/unsatisfy
+    // errors, and synchronously completes a parked Topology::Lease call with Ok(()).
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_direct_lease_close_token_revokes_single_lease() {
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
+        let dep_token = add_element_with_registered_dep_token(&proxy, "fault_elem").await;
+
+        let (c1, s1) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s1, "lease_1", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        let r1 = topology.next_lease().await;
+
+        let (c_keep, s_keep) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s_keep, "lease_keep", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        let r_keep = topology.next_lease().await;
+
+        assert!(r1.is_active());
+        assert_eq!(topology.active_leases().len(), 2);
+
+        let mut wait_r1_dropped = fasync::Scope::current().compute({
+            let r1 = r1.clone();
+            async move { r1.wait_until_dropped().await }
+        });
+        let mut wait_r1_dropped_b = fasync::Scope::current().compute({
+            let r1 = r1.clone();
+            async move { r1.wait_until_dropped().await }
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_r1_dropped).await.is_pending());
+        assert!(futures::poll!(&mut wait_r1_dropped_b).is_pending());
+
+        // Revoking r1 closes c1 synchronously (while wait_r1_dropped and wait_r1_dropped_b tasks
+        // are parked), updates active_leases/is_lease_active, wakes both waiters, and preserves
+        // r_keep.
+        r1.close_token();
+        assert_eq!(c1.is_closed(), Ok(true));
+        assert!(!r1.is_active());
+        assert!(r_keep.is_active());
+        assert_eq!(topology.active_leases().len(), 1);
+        assert!(!topology.is_lease_active("lease_1"));
+        assert!(topology.is_lease_active("lease_keep"));
+        assert_eq!(r1.satisfy(), Err(zx::Status::PEER_CLOSED));
+        assert_eq!(r1.unsatisfy(), Err(zx::Status::PEER_CLOSED));
+        wait_r1_dropped.await;
+        wait_r1_dropped_b.await;
+        r1.wait_until_dropped().await;
+        assert_eq!(c_keep.is_closed(), Ok(false));
+
+        // Revoking a Manual lease after satisfy() still closes its client peer synchronously even
+        // though the background handle_lease watcher remains parked.
+        let (c_sat, s_sat) = fpb::LeaseToken::create();
+        let sat_schema = direct_lease_schema(s_sat, "lease_post_satisfy", &dep_token, None);
+        let mut sat_fut = fasync::Scope::current().compute({
+            let proxy = proxy.clone();
+            async move { proxy.lease(sat_schema).await }
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut sat_fut).await.is_pending());
+        let r_sat = topology.next_lease().await;
+        r_sat.satisfy().unwrap();
+        assert_eq!(sat_fut.await.unwrap(), Ok(()));
+        r_sat.close_token();
+        assert_eq!(c_sat.is_closed(), Ok(true));
+        r_sat.wait_until_dropped().await;
+
+        // Revoking a parked manual lease synchronously closes c_parked and completes Lease with
+        // Ok(()) (without asserting LEASE_SIGNAL_SATISFIED), beating subsequent topology drop.
+        let (c_parked, s_parked) = fpb::LeaseToken::create();
+        let parked_schema = direct_lease_schema(s_parked, "lease_parked", &dep_token, None);
+        let mut parked_fut =
+            fasync::Scope::current().compute(async move { proxy.lease(parked_schema).await });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut parked_fut).await.is_pending());
+        let r_parked = topology.next_lease().await;
+        r_parked.close_token();
+        drop(topology);
+        assert_eq!(c_parked.is_closed(), Ok(true));
+        assert_eq!(parked_fut.await.unwrap(), Ok(()));
+        assert_lease_satisfied(&c_parked, false);
+    }
+
+    // Verify DirectLeaseRecord::drop_pending_responder ignores unparked leases, drops a parked
+    // Topology::Lease responder once while leaving the server LeaseToken open until close_token(),
+    // closes the Topology channel, and transitions waiters to closed/fail-fast.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_drop_pending_responder_closes_channel() {
+        let (topology, proxy) =
+            FakeTopology::builder().lease_satisfaction(LeaseSatisfaction::Manual).spawn();
+        let dep_token = add_element_with_registered_dep_token(&proxy, "responder_elem").await;
+
+        let (_c_unparked, s_unparked) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s_unparked, "lease_unparked", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        let unparked_record = topology.next_lease().await;
+        assert!(!unparked_record.drop_pending_responder());
+
+        let (c, s) = fpb::LeaseToken::create();
+        let schema = direct_lease_schema(s, "lease_drop_responder", &dep_token, None);
+        let mut parked_fut =
+            fasync::Scope::current().compute(async move { proxy.lease(schema).await });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut parked_fut).await.is_pending());
+        let record = topology.next_lease().await;
+        assert!(record.drop_pending_responder());
+        assert!(!record.drop_pending_responder());
+        assert!(record.is_active());
+        assert_eq!(c.is_closed(), Ok(false));
+        record.close_token();
+        assert_eq!(c.is_closed(), Ok(true));
+        assert!(parked_fut.await.unwrap_err().is_closed());
+        assert!(topology.try_next_lease().await.is_none());
+    }
+
+    // Verify retained FakeTopology and DirectLeaseRecord handles (even after polling
+    // wait_until_dropped) can outlive their executor without panicking at executor drop.
+    #[fuchsia::test]
+    fn topology_direct_lease_record_can_outlive_executor() {
+        let mut exec = fasync::LocalExecutor::default();
+        let (topology, record, client_lease) = exec.run_singlethreaded(async {
+            let (topology, proxy) = FakeTopology::spawn();
+            let dep_token = add_element_with_registered_dep_token(&proxy, "exec_elem").await;
+            let (client_lease, server_lease) = fpb::LeaseToken::create();
+            proxy
+                .lease(direct_lease_schema(server_lease, "exec_lease", &dep_token, None))
+                .await
+                .unwrap()
+                .unwrap();
+            let record = topology.next_lease().await;
+            {
+                let mut wait = pin!(record.wait_until_dropped());
+                assert!(futures::poll!(&mut wait).is_pending());
+            }
+            (topology, record, client_lease)
+        });
+        drop(exec);
+        drop(client_lease);
+        assert!(!record.is_active());
+        drop(record);
+        drop(topology);
+    }
+
+    // Verify set_drop_lease_requests drops Lease requests without recording them, preserves
+    // non-Lease RPCs, and restores normal Lease handling when disabled again.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_set_drop_lease_requests_injects_and_recovers() {
+        let (topology, proxy) = FakeTopology::spawn();
+        let dep_token = add_element_with_registered_dep_token(&proxy, "drop_req_elem").await;
+        topology.set_drop_lease_requests(true);
+
+        proxy
+            .add_element(fpb::ElementSchema {
+                element_name: Some("allowed_while_dropping".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let (c_drop, s_drop) = fpb::LeaseToken::create();
+        assert!(
+            proxy
+                .lease(direct_lease_schema(s_drop, "dropped_lease", &dep_token, Some(true)))
+                .await
+                .unwrap_err()
+                .is_closed()
+        );
+        assert!(topology.leases().is_empty());
+        assert_eq!(c_drop.is_closed(), Ok(true));
+
+        topology.set_drop_lease_requests(false);
+        let proxy2 = topology.create_proxy();
+        let (_c_ok, s_ok) = fpb::LeaseToken::create();
+        proxy2
+            .lease(direct_lease_schema(s_ok, "recovered_lease", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(topology.next_lease().await.lease_name(), "recovered_lease");
+    }
+
     // Verify FakeTopologyBuilder::spawn_sync and FakeTopology::create_sync_proxy serve synchronous
     // TopologySynchronousProxy callers, including create_sync_proxy invoked off the executor thread.
     #[fuchsia::test]
@@ -3722,5 +4297,431 @@ mod tests {
         assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_pending).await.is_pending());
         pending_element.set_level(2).await.unwrap();
         wait_pending.await;
+    }
+
+    // Verify wait_for_element and next_lease fail fast with a diagnostic panic when all served
+    // Topology channels close before the expected element or lease arrives.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered"
+    )]
+    async fn topology_wait_for_element_panics_when_channels_closed() {
+        let (topology, proxy) = FakeTopology::spawn();
+        {
+            let mut probe = pin!(topology.wait_for_element("probe_before_close"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.wait_for_element("missing"));
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(proxy);
+        wait.await;
+    }
+
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before another Topology::Lease arrived (recorded leases: 1)"
+    )]
+    async fn topology_next_lease_panics_when_channels_closed() {
+        let (topology, proxy) = FakeTopology::spawn();
+        let dep_token = add_element_with_registered_dep_token(&proxy, "lease_elem").await;
+        let (_c, s) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s, "prior_lease", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(topology.next_lease().await.lease_name(), "prior_lease");
+
+        {
+            let mut probe = pin!(topology.try_next_lease());
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.next_lease());
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(proxy);
+        wait.await;
+    }
+
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered (registered: [\"first\"])"
+    )]
+    async fn topology_wait_for_element_panics_after_service_fs_and_clients_close() {
+        let topology = FakeTopology::new();
+        let mut fs = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs.root_dir());
+        let (dir_client, dir_server) = create_endpoints();
+        fs.serve_connection(dir_server).unwrap();
+        let fs_scope = fasync::Scope::new();
+        fs_scope.spawn(fs.collect::<()>());
+
+        let dir_proxy = dir_client.into_proxy();
+        let proxy = connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
+        proxy
+            .add_element(fpb::ElementSchema {
+                element_name: Some("first".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        {
+            let mut wait_before_fs_close = pin!(topology.wait_for_element("before_fs_close"));
+            assert!(futures::poll!(&mut wait_before_fs_close).is_pending());
+            drop(proxy);
+            assert!(
+                fasync::TestExecutor::poll_until_stalled(&mut wait_before_fs_close)
+                    .await
+                    .is_pending()
+            );
+        }
+
+        let mut wait = pin!(topology.wait_for_element("missing"));
+        assert!(futures::poll!(&mut wait).is_pending());
+        fasync::Scope::current().spawn(async move {
+            fs_scope.cancel().await;
+        });
+        wait.await;
+    }
+
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'unused_fs' was registered"
+    )]
+    async fn topology_wait_for_element_panics_when_unused_service_fs_closes() {
+        let topology = FakeTopology::new();
+        let mut fs = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs.root_dir());
+        let (_dir_client, dir_server) = create_endpoints();
+        fs.serve_connection(dir_server).unwrap();
+        let fs_scope = fasync::Scope::new();
+        fs_scope.spawn(fs.collect::<()>());
+
+        {
+            let mut probe = pin!(topology.wait_for_element("probe_before_fs_close"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.wait_for_element("unused_fs"));
+        assert!(futures::poll!(&mut wait).is_pending());
+        fs_scope.cancel().await;
+        wait.await;
+    }
+
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered"
+    )]
+    async fn topology_wait_for_element_level_panics_when_channels_closed() {
+        let (topology, proxy) = FakeTopology::spawn();
+        {
+            let mut probe = pin!(topology.wait_for_element_level("probe_before_close", 1));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.wait_for_element_level("missing", 1));
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(proxy);
+        wait.await;
+    }
+
+    // Verify wait_for_element_level still resolves via FakeElement::set_level once registered even
+    // if all Topology channels close before the expected level is reached.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_wait_for_element_level_resolves_after_channels_close_if_registered() {
+        let (topology, proxy) = FakeTopology::spawn();
+        let _dep = add_element_with_registered_dep_token(&proxy, "post_reg_elem").await;
+        let elem = topology.element("post_reg_elem").unwrap();
+        let mut wait_level = pin!(topology.wait_for_element_level("post_reg_elem", 1));
+        assert!(futures::poll!(&mut wait_level).is_pending());
+
+        drop(proxy);
+        let _: Poll<()> =
+            fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+        assert!(futures::poll!(&mut wait_level).is_pending());
+
+        elem.set_level(1).await.unwrap();
+        wait_level.await;
+    }
+
+    // Verify try_wait_for_element and try_next_lease resolve to Some when an element/lease
+    // arrives while channels are active and return None without panicking once all channels close.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_try_waiters_return_none_when_channels_closed() {
+        let (topology, proxy) = FakeTopology::spawn();
+        let mut try_arriving_elem = pin!(topology.try_wait_for_element("arrived"));
+        let mut try_arriving_lease = pin!(topology.try_next_lease());
+        assert!(
+            fasync::TestExecutor::poll_until_stalled(&mut try_arriving_elem).await.is_pending()
+        );
+        assert!(futures::poll!(&mut try_arriving_lease).is_pending());
+
+        let dep_token = add_element_with_registered_dep_token(&proxy, "arrived").await;
+        let (_c, s) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s, "arrived_lease", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(try_arriving_elem.await.unwrap().name(), "arrived");
+        assert_eq!(try_arriving_lease.await.unwrap().lease_name(), "arrived_lease");
+
+        let mut try_elem = pin!(topology.try_wait_for_element("never"));
+        let mut try_lease = pin!(topology.try_next_lease());
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut try_elem).await.is_pending());
+        assert!(futures::poll!(&mut try_lease).is_pending());
+
+        drop(proxy);
+        assert!(try_elem.await.is_none());
+        assert!(try_lease.await.is_none());
+    }
+
+    // Verify fresh FakeTopology::new() (ever_served == false) keeps waiters pending, and already
+    // registered elements / queued leases still resolve after all served channels close.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_waiters_before_first_serve_and_for_existing_items_after_close() {
+        let topology = FakeTopology::new();
+        let mut wait_elem = pin!(topology.wait_for_element("late"));
+        let mut wait_lease = pin!(topology.next_lease());
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut wait_elem).await.is_pending());
+        assert!(futures::poll!(&mut wait_lease).is_pending());
+
+        let proxy = topology.create_proxy();
+        let dep_token = add_element_with_registered_dep_token(&proxy, "late").await;
+        let (_c, s) = fpb::LeaseToken::create();
+        proxy
+            .lease(direct_lease_schema(s, "queued", &dep_token, Some(true)))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(proxy);
+        let _: Poll<()> =
+            fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+
+        assert_eq!(wait_elem.await.name(), "late");
+        assert_eq!(topology.wait_for_element("late").await.name(), "late");
+        assert_eq!(wait_lease.await.lease_name(), "queued");
+    }
+
+    // Verify reverse close order (ServiceFs closes while a connected client stays open) and
+    // multi-stream refcounting (2 -> 1 -> 0) keep waiters pending until the final stream closes.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'never_registered' was registered"
+    )]
+    async fn topology_fail_fast_reverse_close_order_and_multi_stream_refcount() {
+        let topology = FakeTopology::new();
+        let mut fs = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs.root_dir());
+        let (dir_client, dir_server) = create_endpoints();
+        fs.serve_connection(dir_server).unwrap();
+        let fs_scope = fasync::Scope::new();
+        fs_scope.spawn(fs.collect::<()>());
+
+        let dir_proxy = dir_client.into_proxy();
+        let svc_proxy = connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
+        svc_proxy
+            .add_element(fpb::ElementSchema {
+                element_name: Some("connected_via_fs".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let extra_proxy = topology.create_proxy();
+
+        {
+            let mut probe = pin!(topology.wait_for_element("before_any_close"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.wait_for_element("never_registered"));
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        // Cancel ServiceFs first: active_streams == 2 keeps wait pending.
+        fs_scope.cancel().await;
+        {
+            let mut probe = pin!(topology.wait_for_element("after_fs_cancel"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        // Drop extra_proxy: active_streams == 1 still keeps wait pending.
+        drop(extra_proxy);
+        {
+            let mut probe = pin!(topology.wait_for_element("after_extra_drop"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        // Drop the final connected proxy: wait must now wake and panic.
+        drop(svc_proxy);
+        wait.await;
+    }
+
+    // Verify creating a client end on an already-cancelled enclosing Scope closes its endpoint,
+    // cleans up active_streams, and wakes parked waiters.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before another Topology::Lease arrived"
+    )]
+    async fn topology_cancelled_scope_client_end_panics_next_lease() {
+        let child_scope = fasync::Scope::new();
+        let topology = child_scope.compute(async { FakeTopology::new() }).await;
+        child_scope.cancel().await;
+
+        {
+            let mut probe = pin!(topology.try_next_lease());
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.next_lease());
+        assert!(futures::poll!(&mut wait).is_pending());
+        let topology_for_task = topology.clone();
+        fasync::Scope::current().spawn(async move {
+            let client_end = topology_for_task.create_client_end();
+            assert_eq!(client_end.channel().is_closed(), Ok(true));
+        });
+        wait.await;
+    }
+
+    // Verify multiple ServiceFs registrations refcount active_service_fs (2 -> 1 -> 0) without
+    // double-decrementing when the first ServiceFs drops its internal scope task.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_multi_service_fs_refcount_keeps_waiter_until_last_closes() {
+        let topology = FakeTopology::new();
+        let mut fs1 = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs1.root_dir());
+        let (_dir_client1, dir_server1) = create_endpoints();
+        fs1.serve_connection(dir_server1).unwrap();
+        let fs_scope1 = fasync::Scope::new();
+        fs_scope1.spawn(fs1.collect::<()>());
+
+        let mut fs2 = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs2.root_dir());
+        let (_dir_client2, dir_server2) = create_endpoints();
+        fs2.serve_connection(dir_server2).unwrap();
+        let fs_scope2 = fasync::Scope::new();
+        fs_scope2.spawn(fs2.collect::<()>());
+
+        let mut try_wait = fasync::Scope::current().compute({
+            let topology = topology.clone();
+            async move { topology.try_wait_for_element("never").await }
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut try_wait).await.is_pending());
+
+        fs_scope1.cancel().await;
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut try_wait).await.is_pending());
+
+        fs_scope2.cancel().await;
+        assert!(try_wait.await.is_none());
+    }
+
+    // Verify cancelling FakeTopology's enclosing Scope while a stream is active cleans up
+    // active_streams and wakes parked waiters even while the client proxy remains open.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered"
+    )]
+    async fn topology_scope_cancel_while_serving_panics_parked_waiter() {
+        let child_scope = fasync::Scope::new();
+        let (topology, _proxy) = child_scope.compute(async { FakeTopology::spawn() }).await;
+        {
+            let mut probe = pin!(topology.wait_for_element("probe_before_cancel"));
+            assert!(fasync::TestExecutor::poll_until_stalled(&mut probe).await.is_pending());
+        }
+        let mut wait = pin!(topology.wait_for_element("missing"));
+        assert!(futures::poll!(&mut wait).is_pending());
+        fasync::Scope::current().spawn(async move {
+            child_scope.cancel().await;
+        });
+        wait.await;
+    }
+
+    // Verify cancelling FakeTopology's enclosing Scope while registered in a live ServiceFs clears
+    // active_service_fs, rejects subsequent ServiceFs connections, and wakes parked waiters.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered"
+    )]
+    async fn topology_service_fs_scope_cancel_panics_parked_waiter() {
+        let child_scope = fasync::Scope::new();
+        let topology = child_scope.compute(async { FakeTopology::new() }).await;
+        let mut fs = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs.root_dir());
+        let (dir_client, dir_server) = create_endpoints();
+        fs.serve_connection(dir_server).unwrap();
+        let fs_scope = fasync::Scope::new();
+        fs_scope.spawn(fs.collect::<()>());
+        let dir_proxy = dir_client.into_proxy();
+
+        let mut parked_try = fasync::Scope::current().compute({
+            let topology = topology.clone();
+            async move { topology.try_wait_for_element("parked_before_scope_cancel").await }
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut parked_try).await.is_pending());
+        let mut wait = pin!(topology.wait_for_element("missing"));
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        child_scope.cancel().await;
+        assert!(parked_try.await.is_none());
+        let late_proxy =
+            connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
+        assert_eq!(late_proxy.on_closed().await, Ok(zx::Signals::CHANNEL_PEER_CLOSED));
+        wait.await;
+    }
+
+    // Verify registering add_to_service_fs on an already-cancelled FakeTopology Scope still wakes
+    // parked waiters and closes incoming ServiceFs connections immediately.
+    #[fuchsia::test(logging = false, allow_stalls = false)]
+    #[should_panic(
+        expected = "FakeTopology channels closed before element 'missing' was registered"
+    )]
+    async fn topology_add_to_service_fs_on_cancelled_scope_panics_waiter() {
+        let child_scope = fasync::Scope::new();
+        let topology = child_scope.compute(async { FakeTopology::new() }).await;
+        child_scope.cancel().await;
+
+        let mut parked_try = fasync::Scope::current().compute({
+            let topology = topology.clone();
+            async move { topology.try_wait_for_element("parked_before_service_fs").await }
+        });
+        assert!(fasync::TestExecutor::poll_until_stalled(&mut parked_try).await.is_pending());
+
+        let mut fs = ServiceFs::new();
+        topology.add_to_service_fs(&mut fs.root_dir());
+        assert!(parked_try.await.is_none());
+        let (dir_client, dir_server) = create_endpoints();
+        fs.serve_connection(dir_server).unwrap();
+        let fs_scope = fasync::Scope::new();
+        fs_scope.spawn(fs.collect::<()>());
+        let dir_proxy = dir_client.into_proxy();
+        let late_proxy =
+            connect_to_protocol_at_dir_root::<fpb::TopologyMarker>(&dir_proxy).unwrap();
+        assert_eq!(late_proxy.on_closed().await, Ok(zx::Signals::CHANNEL_PEER_CLOSED));
+
+        topology.wait_for_element("missing").await;
+    }
+
+    // Verify create_client_end synchronously reserves active_streams before the spawned task polls
+    // so waiters do not fail fast when opening a new client end after a prior stream closed.
+    #[fuchsia::test(allow_stalls = false)]
+    async fn topology_create_client_end_after_prior_close_keeps_waiter_alive() {
+        let (topology, proxy1) = FakeTopology::spawn();
+        drop(proxy1);
+        let _: Poll<()> =
+            fasync::TestExecutor::poll_until_stalled(std::future::pending::<()>()).await;
+
+        let client_end = topology.create_client_end();
+        let mut wait = pin!(topology.wait_for_element("reopened"));
+        assert!(futures::poll!(&mut wait).is_pending());
+
+        let proxy2 = client_end.into_proxy();
+        proxy2
+            .add_element(fpb::ElementSchema {
+                element_name: Some("reopened".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait.await.name(), "reopened");
     }
 }
