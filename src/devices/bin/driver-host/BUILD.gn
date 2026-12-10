@@ -156,11 +156,7 @@ fuchsia_component_manifest("component_manifest") {
 
 fuchsia_component("component") {
   cm_label = ":component_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm:*",
-    "//src/devices/block/drivers/usb-mass-storage:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ ":bin" ]
 }
 
@@ -171,12 +167,7 @@ fuchsia_component_manifest("next_component_manifest") {
 
 fuchsia_component("next_component") {
   cm_label = ":next_component_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm:*",
-    "//src/devices/block/drivers/usb-mass-storage:*",
-    "//src/starnix/tests/diagnostics/suspend_inspect/testing/suspend_driver_realm_proxy:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ ":bin" ]
 }
 

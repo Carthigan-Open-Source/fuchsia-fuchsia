@@ -132,10 +132,7 @@ fx_packaged_binary(
 fx_component(
     name = "component",
     compiled_manifest = ":manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm:__pkg__",
-        "//src/devices/tests/ddk-firmware-test:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [":driver_index_packaged_bin"],
 )
 

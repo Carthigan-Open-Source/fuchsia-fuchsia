@@ -149,23 +149,17 @@ fx_packaged_binary(
 fx_component(
     name = "driver_test_realm_component",
     compiled_manifest = ":manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
-        "//src/connectivity/wlan/tests/helpers/realm-factory:__pkg__",
-        "//src/devices/tests:__subpackages__",
-        "//src/sys/component_manager/tests/structured_config/client_integration/cpp_driver:__pkg__",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        ":bin_packaged",
+        ":test_realm_manifest",
     ],
-    deps = [":bin_packaged"],
 )
 
 fx_component(
     name = "dtr_support_component",
     compiled_manifest = ":dtr_support_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [":dtr_support_bin_packaged"],
 )
 
@@ -209,13 +203,7 @@ fx_component_manifest(
 fx_component(
     name = "fake_resolver",
     compiled_manifest = ":fake_resolver_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
-        "//src/devices/tests/ddk-firmware-test:__pkg__",
-        "//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__",
-        "//src/devices/usb/testing/usb-function-fidl-test:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [":fake_resolver_bin_packaged"],
 )
 
@@ -279,11 +267,7 @@ fx_component_manifest(
 fx_component(
     name = "manifest_provider",
     compiled_manifest = ":manifest_provider_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
-        "//src/devices/tests/generic-board/tests:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [
         ":driver_test_realm_base_no_subpackage",
         ":driver_test_realm_base_subpackage",
@@ -316,13 +300,7 @@ fx_component_manifest(
 fx_component(
     name = "driver_manager_test",
     compiled_manifest = ":driver_manager_manifest",
-    visibility = [
-        "//sdk/lib/driver_test_realm/realm_builder/cpp:__pkg__",
-        "//sdk/lib/driver_test_realm/realm_builder/rust:__pkg__",
-        "//src/devices/tests:__subpackages__",
-        "//src/devices/usb/drivers/usb-virtual-bus/tests:__pkg__",
-        "//src/devices/usb/testing/usb-function-fidl-test:__pkg__",
-    ],
+    visibility = ["//:__subpackages__"],
     deps = [
         # bazel2gn only unwraps same-package fx_packaged_binary targets; GN
         # fuchsia_component depends directly on the driver_manager binary.

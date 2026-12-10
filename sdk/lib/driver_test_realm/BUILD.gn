@@ -230,24 +230,16 @@ executable("dtr_support_bin") {
 
 fuchsia_component("driver_test_realm_component") {
   cm_label = ":manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
-    "//src/connectivity/wlan/tests/helpers/realm-factory:*",
-    "//src/devices/tests/*",
-    "//src/sys/component_manager/tests/structured_config/client_integration/cpp_driver:*",
+  visibility = [ "//*" ]
+  deps = [
+    ":bin",
+    ":test_realm_manifest",
   ]
-  deps = [ ":bin" ]
 }
 
 fuchsia_component("dtr_support_component") {
   cm_label = ":dtr_support_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ ":dtr_support_bin" ]
 }
 
@@ -278,14 +270,7 @@ fuchsia_component_manifest("fake_resolver_manifest") {
 
 fuchsia_component("fake_resolver") {
   cm_label = ":fake_resolver_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
-    "//src/devices/tests/ddk-firmware-test:*",
-    "//src/devices/usb/drivers/usb-virtual-bus/tests:*",
-    "//src/devices/usb/testing/usb-function-fidl-test:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ ":fake_resolver_bin" ]
 }
 
@@ -322,12 +307,7 @@ fuchsia_component_manifest("driver_test_realm_base_subpackage") {
 
 fuchsia_component("manifest_provider") {
   cm_label = ":manifest_provider_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
-    "//src/devices/tests/generic-board/tests:*",
-  ]
+  visibility = [ "//*" ]
   deps = [
     ":driver_test_realm_base_no_subpackage",
     ":driver_test_realm_base_subpackage",
@@ -347,14 +327,7 @@ fuchsia_component_manifest("driver_manager_manifest_rust") {
 
 fuchsia_component("driver_manager_test") {
   cm_label = ":driver_manager_manifest"
-  visibility = [
-    ":*",
-    "//sdk/lib/driver_test_realm/realm_builder/cpp:*",
-    "//sdk/lib/driver_test_realm/realm_builder/rust:*",
-    "//src/devices/tests/*",
-    "//src/devices/usb/drivers/usb-virtual-bus/tests:*",
-    "//src/devices/usb/testing/usb-function-fidl-test:*",
-  ]
+  visibility = [ "//*" ]
   deps = [ "//src/devices/bin/driver_manager" ]
 }
 

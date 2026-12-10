@@ -53,5 +53,5 @@ fx_component_manifest(
 fx_component(
     name = "component",
     compiled_manifest = ":manifest",
-    visibility = ["//sdk/lib/driver_test_realm:__pkg__"],
+    visibility = ["//:__subpackages__"],
 )

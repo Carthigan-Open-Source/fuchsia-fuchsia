@@ -9,11 +9,13 @@ package(default_applicable_licenses = ["//:license"])
 
 cml_shard(
     name = "client.shard",
-    shard = "client.shard.cml",
-    visibility = [
-        "//src/starnix/modules/usbfs:__pkg__",
-        "//vendor/google:__subpackages__",
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:offer.shard",
     ],
+    shard = "client.shard.cml",
+    visibility = ["//:__subpackages__"],
 )
 
 expect_includes(

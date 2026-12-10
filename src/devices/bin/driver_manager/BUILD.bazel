@@ -18,6 +18,10 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load(
+    ":driver_shared_libraries.bzl",
+    "driver_shared_libraries_bundle",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -270,4 +274,24 @@ fx_component(
     name = "component_with_heapdump",
     compiled_manifest = ":manifest_with_heapdump",
     deps = [":driver_manager_with_heapdump_packaged"],
+)
+
+# GN defines group("driver_shared_libraries") above the bazel2gn sentinel.
+# @bazel2gn:skip
+driver_shared_libraries_bundle(
+    name = "driver_shared_libraries",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//sdk/lib/async-default",
+        "//sdk/lib/fdio",
+        "//sdk/lib/svc",
+        "//sdk/lib/syslog/cpp:backend_fuchsia_globals",
+        "//sdk/lib/vfs/internal:vfs_internal",
+        "//src/devices/bin/driver_runtime",
+        "//src/devices/lib/driver",
+        "//src/security/lib/tee/tee-client-api",
+        "//src/storage/lib/vfs/rust:vfs",
+        "//third_party/boringssl:crypto-shared",
+        "//zircon/system/ulib/trace-engine",
+    ],
 )
