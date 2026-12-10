@@ -42,7 +42,7 @@ fx_cc_test_binary(
         "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
         "//sdk/fidl/fuchsia.process.explorer:fuchsia.process.explorer_cpp",
         "//sdk/lib/fdio",
-        "//sdk/lib/sys/component/cpp/testing:cpp_library",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
         "//src/developer/process_explorer:lib",
         "//src/lib/fsl",
         "//src/lib/fxl/test:gtest_main",
