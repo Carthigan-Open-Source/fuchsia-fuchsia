@@ -17,7 +17,6 @@ zx::result<> VirtualAudio::Start(fdf::DriverContext context) {
 
   auto devfs_args = fuchsia_driver_framework::DevfsAddArgs{{
       .connector = std::move(connector.value()),
-      .class_name{kClassName},
   }};
 
   zx::result child = AddOwnedChild(kChildNodeName, devfs_args);
