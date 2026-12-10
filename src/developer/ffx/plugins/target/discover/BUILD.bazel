@@ -24,6 +24,7 @@ ffx_plugin(
         "//src/developer/ffx/lib/addr:lib",
         "//src/developer/ffx/lib/fho:lib",
         "//src/developer/ffx/lib/process:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/target:lib",
         "//src/developer/ffx/lib/writer:lib",
         "//src/lib/fuchsia-async",
