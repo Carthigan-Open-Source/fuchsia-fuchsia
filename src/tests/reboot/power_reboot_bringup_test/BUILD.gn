@@ -28,7 +28,7 @@ if (is_linux) {
 
   go_library("lib") {
     testonly = true
-    deps = [ "//src/tests/reboot:reboottest" ]
+    deps = [ "//src/tests/reboot/reboottest" ]
     sources = [ "power_reboot_bringup_test.go" ]
   }
 
