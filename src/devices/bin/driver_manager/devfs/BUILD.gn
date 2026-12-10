@@ -46,6 +46,7 @@ source_set("devfs") {
   ]
   public = [ "devfs.h" ]
   deps = [
+    "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
     "//src/devices/lib/log",
     "//src/lib/fxl",
   ]

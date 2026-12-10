@@ -26,6 +26,7 @@ driver_bind_bytecode(
     ],
 )
 
+# @bazel2gn:raw_attribute:public = []
 cc_driver(
     name = "virtio_rng-driver",
     srcs = [
@@ -43,6 +44,8 @@ cc_driver(
         "//src/devices/bus/lib/virtio",
         "//src/devices/lib/dma-buffer",
         "//src/devices/lib/driver:driver_runtime",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
+        "//zircon/system/ulib/fbl",
     ],
 )
 

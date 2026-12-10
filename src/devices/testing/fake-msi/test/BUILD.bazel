@@ -16,6 +16,8 @@ fx_cc_test_binary(
     gn_output_name = "fake-msi-test",
     deps = [
         "//src/devices/testing/fake-msi",
+        "//src/devices/testing/fake-object",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",

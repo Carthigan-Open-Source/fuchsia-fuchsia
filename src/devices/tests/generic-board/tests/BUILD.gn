@@ -15,6 +15,7 @@ test("generic-board-test-bin") {
     "//sdk/lib/async-loop:async-loop-default",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
+    "//sdk/lib/sys/component/cpp/testing:cpp",
     "//src/lib/fxl/test:gtest_main",
     "//zircon/system/ulib/sync",
   ]

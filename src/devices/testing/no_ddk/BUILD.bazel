@@ -15,6 +15,7 @@ fx_cc_library(
     implementation_deps = [
         "//sdk/lib/fdio",
         "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/zx",
     ] + select({
         "@platforms//os:fuchsia": [

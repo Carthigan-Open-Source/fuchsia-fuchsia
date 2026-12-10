@@ -21,6 +21,7 @@ fx_cc_library(
     ],
     hdrs = ["devfs.h"],
     implementation_deps = [
+        "//sdk/fidl/fuchsia.component:fuchsia.component_cpp",
         "//src/devices/lib/log",
         "//src/lib/fxl",
     ],

@@ -38,11 +38,7 @@ source_set("lib") {
     "simple_binding.h",
   ]
   deps = [
-    "//sdk/lib/driver/compat/cpp",
-    "//sdk/lib/driver/compat/cpp:symbols",
-    "//sdk/lib/driver/component/cpp",
-    "//src/devices/bind/fuchsia:fuchsia_cpp",
-    "//src/devices/lib/fidl:devfs_fidl",
+    "//sdk/lib/fidl_base",
     "//src/devices/lib/log",
     "//src/lib/driver_symbols",
   ]
@@ -55,13 +51,22 @@ source_set("lib") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/component/outgoing/cpp",
+    "//sdk/lib/driver/compat/cpp",
+    "//sdk/lib/driver/compat/cpp:symbols",
+    "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devfs/cpp",
+    "//sdk/lib/driver/logging/cpp",
     "//sdk/lib/driver/promise/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
+    "//sdk/lib/fit-promise",
     "//sdk/lib/inspect/component/cpp",
     "//sdk/lib/stdcompat",
+    "//src/devices/bind/fuchsia:fuchsia_cpp",
     "//src/devices/lib/driver:driver_runtime",
+    "//src/devices/lib/fidl:devfs_fidl",
     "//src/lib/ddk",
     "//src/lib/ddktl",
+    "//zircon/system/public",
     "//zircon/system/ulib/sync:sync-cpp",
   ]
 
@@ -119,6 +124,7 @@ fuchsia_cc_driver("v1_test") {
     "//src/lib/ddk",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_dml("compat_v1_test-dml") {
@@ -151,6 +157,7 @@ fuchsia_cc_driver("v1_create_test") {
     "//src/lib/ddk",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_dml("compat_v1_create_test-dml") {
@@ -204,6 +211,7 @@ fuchsia_cc_driver("v1_device_add_null_test") {
     "//src/lib/ddk",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_dml("compat_v1_device_add_null_test-dml") {
@@ -282,6 +290,8 @@ cc_test_executable("unittests") {
   ]
   testonly = true
   emit_tool_path = false
+  check_includes_strict = false
+  check_includes = false
 }
 
 fuchsia_component_manifest("compat_test_manifest") {

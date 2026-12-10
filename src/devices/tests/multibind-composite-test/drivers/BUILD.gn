@@ -75,6 +75,7 @@ fuchsia_cc_driver("root-driver") {
     "//src/lib/ddktl",
   ]
   legacy = true
+  public = []
 }
 
 fuchsia_driver_component("root") {

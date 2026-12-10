@@ -22,6 +22,8 @@ fidl_library(
     deps = ["//zircon/vdso/zx"],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_binary(
     name = "bin",
     testonly = True,
@@ -50,9 +52,11 @@ fx_cc_binary(
         "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
         "//sdk/lib/driver/runtime:driver_runtime_testing",
         "//sdk/lib/driver/runtime/testing/cpp",
+        "//sdk/lib/fidl_driver",
         "//sdk/lib/syslog/cpp",
         "//src/devices/bin/driver_runtime",
         "//src/devices/bin/driver_runtime:driver_runtime_impl",
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/perftest",
         "//zircon/system/ulib/sync",

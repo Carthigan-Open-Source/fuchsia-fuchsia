@@ -83,6 +83,7 @@ fx_cc_library(
         "//sdk/lib/component/incoming/cpp",
         "//sdk/lib/driver/runtime:driver_runtime_internal",
         "//sdk/lib/driver/runtime:driver_runtime_testing",
+        "//sdk/lib/stdcompat",
         "//src/devices/lib/log",
         "//zircon/system/ulib/trace",
     ],
@@ -95,8 +96,11 @@ fx_cc_library(
         "//src/tests/benchmarks/fidl/driver_cpp_wire:__pkg__",
     ],
     deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async:async-cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/driver/runtime:driver_runtime",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/driver/runtime:driver_runtime_env",
         "//sdk/lib/fidl/cpp/wire",
         "//src/zircon/lib/zircon:headers",
@@ -106,6 +110,8 @@ fx_cc_library(
     alwayslink = True,
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "driver_runtime_test",
     srcs = [
@@ -122,7 +128,9 @@ fx_cc_test_binary(
     ],
     deps = [
         ":driver_runtime_impl",
+        "//sdk/lib/async",
         "//sdk/lib/async:async-cpp",
+        "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/driver/component/cpp",
         "//sdk/lib/driver/runtime:driver_runtime",
@@ -142,6 +150,8 @@ fx_cc_test_binary(
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "driver_runtime_scheduler_role_test",
     srcs = [
@@ -164,6 +174,8 @@ fx_cc_test_binary(
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "driver_runtime_death_test",
     srcs = [
@@ -175,6 +187,7 @@ fx_cc_test_binary(
         "//sdk/lib/driver/runtime:driver_runtime",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
         "//sdk/lib/fidl/cpp/wire",
+        "//sdk/lib/fit",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/sync:sync-cpp",
         "//zircon/system/ulib/zx",
@@ -202,6 +215,8 @@ fx_cc_test_binary(
     ],
 )
 
+# Binaries do not export public headers in GN.
+# @bazel2gn:raw_attribute:public = []
 fx_cc_test_binary(
     name = "driver_runtime_shutdown_process_test",
     srcs = [
@@ -212,6 +227,7 @@ fx_cc_test_binary(
         ":driver_runtime_impl",
         "//sdk/lib/driver/runtime:driver_runtime",
         "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_env_cpp",
         "//sdk/lib/driver/runtime:driver_runtime_testing",
         "//sdk/lib/driver/testing/cpp",
         "//sdk/lib/fidl/cpp/wire",

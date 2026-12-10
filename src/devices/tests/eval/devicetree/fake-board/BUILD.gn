@@ -22,6 +22,7 @@ fuchsia_cc_driver("fake-board-driver") {
     "fake-board.cc",
     "fake-board.h",
   ]
+  public = []
   deps = [
     ":fake-board-bind",
     "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
@@ -30,6 +31,7 @@ fuchsia_cc_driver("fake-board-driver") {
     "//sdk/lib/driver/devicetree/visitors:load-visitors",
     "//sdk/lib/driver/logging/cpp",
     "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/ulib/zx",
   ]
 }
 

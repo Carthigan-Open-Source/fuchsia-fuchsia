@@ -34,13 +34,20 @@ driver_bind_rules("bind") {
 }
 
 fuchsia_cc_driver("root_driver") {
+  # Includes headers from visibility-restricted
+  # //sdk/lib/driver/component/cpp:node transitively.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   testonly = true
   output_name = "reload_test_nested_root_driver"
   sources = [ "root_driver.cc" ]
   deps = [
     ":bind",
+    "//sdk/lib/driver/component/cpp",
+    "//sdk/lib/driver/logging/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/tests/v2/reload-driver:driver_helpers",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
   ]
 }
 
@@ -60,13 +67,19 @@ driver_bind_rules("bind_composite_a") {
 }
 
 fuchsia_cc_driver("driver_composite_a") {
+  # Includes headers from visibility-restricted
+  # //sdk/lib/driver/component/cpp:node transitively.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   testonly = true
   output_name = "reload_test_nested_composite_a_driver"
   sources = [ "composite_a.cc" ]
   deps = [
     ":bind_composite_a",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/tests/v2/reload-driver:driver_helpers",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
   ]
 }
 
@@ -86,13 +99,19 @@ driver_bind_rules("bind_composite_b") {
 }
 
 fuchsia_cc_driver("driver_composite_b") {
+  # Includes headers from visibility-restricted
+  # //sdk/lib/driver/component/cpp:node transitively.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   testonly = true
   output_name = "reload_test_nested_composite_b_driver"
   sources = [ "composite_b.cc" ]
   deps = [
     ":bind_composite_b",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/tests/v2/reload-driver:driver_helpers",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
   ]
 }
 
@@ -112,13 +131,19 @@ driver_bind_rules("bind_top_b") {
 }
 
 fuchsia_cc_driver("driver_top_b") {
+  # Includes headers from visibility-restricted
+  # //sdk/lib/driver/component/cpp:node transitively.
+  # TODO(https://fxbug.dev/573092893): Remove check_includes_strict = false.
+  check_includes_strict = false
   testonly = true
   output_name = "reload_test_nested_top_b_driver"
   sources = [ "top_b.cc" ]
   deps = [
     ":bind_top_b",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/tests/v2/reload-driver:driver_helpers",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
   ]
 }
 

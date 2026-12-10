@@ -35,6 +35,7 @@ cc_test_executable("fake-bti-test-bin") {
   output_name = "fake-bti-test"
   deps = [
     "//src/devices/testing/fake-bti",
+    "//zircon/system/public",
     "//zircon/system/ulib/fbl",
     "//zircon/system/ulib/zx",
     "//zircon/system/ulib/zxtest",

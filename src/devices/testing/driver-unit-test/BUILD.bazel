@@ -20,9 +20,12 @@ fx_cc_library_headers(
 
         # lib/driver-unit-test/logger.h has #include <fbl/string.h>.
         "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
     ],
 )
 
+# Forward :headers to dependents under strict include checking.
+# @bazel2gn:raw_attribute:check_includes_strict = false
 fx_cc_library(
     name = "driver-unit-test",
     srcs = [
@@ -30,8 +33,11 @@ fx_cc_library(
         "utils.cc",
     ],
     implementation_deps = [
+        "//sdk/fidl/fuchsia.driver.test.logger:fuchsia.driver.test.logger_cpp",
         "//sdk/lib/fidl",
+        "//sdk/lib/fidl_base",
         "//src/lib/ddk",
+        "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",
     ],

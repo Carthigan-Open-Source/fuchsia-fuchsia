@@ -13,10 +13,12 @@ fx_cc_test_binary(
     gn_output_name = "logger-unit-test",
     deps = [
         "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/fidl/fuchsia.driver.test.logger:fuchsia.driver.test.logger_cpp",
         "//sdk/lib/async-loop:async-loop-cpp",
         "//sdk/lib/async-loop:async-loop-default",
         "//sdk/lib/fdio",
         "//sdk/lib/fidl",
+        "//sdk/lib/fidl_base",
         "//src/devices/testing/driver-unit-test",
         "//zircon/system/ulib/zxtest",
     ],

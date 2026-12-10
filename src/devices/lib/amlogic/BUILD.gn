@@ -110,6 +110,7 @@ if (is_fuchsia) {
     configs += [ "//build/config:Wno-conversion" ]
     if (is_fuchsia) {
       deps = [
+        "//src/zircon/lib/zircon",
         "//zircon/system/ulib/sync",
         "//zircon/system/ulib/zx",
       ]
@@ -122,10 +123,14 @@ if (is_fuchsia) {
       public_deps = [
         "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
         "//sdk/lib/driver/mmio/cpp",
+        "//sdk/lib/stdcompat",
         "//src/lib/ddk:ddk_metadata",
+        "//zircon/system/public",
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/fzl",
         "//zircon/system/ulib/hwreg",
+        "//zircon/system/ulib/hwreg:headers",
+        "//zircon/system/ulib/mmio-ptr",
       ]
     } else {
       public_deps = []

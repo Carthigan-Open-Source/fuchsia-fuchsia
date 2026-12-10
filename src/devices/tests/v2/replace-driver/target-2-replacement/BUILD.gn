@@ -25,8 +25,10 @@ fuchsia_cc_driver("driver") {
   sources = [ "target_2_driver.cc" ]
   deps = [
     ":bind",
+    "//sdk/lib/driver/component/cpp",
     "//src/devices/lib/driver:driver_runtime",
     "//src/devices/tests/v2/reload-driver:driver_helpers",
+    "//src/devices/tests/v2/reload-driver/bindlib:fuchsia.reloaddriverbind.test_cpp",
   ]
 }
 

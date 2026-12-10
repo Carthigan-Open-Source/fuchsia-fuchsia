@@ -22,5 +22,8 @@ fx_cc_source_library_zx(
         "//src/devices/usb/drivers/usb-hub:__pkg__",
         "//src/devices/usb/drivers/xhci:__pkg__",
     ],
-    deps = ["//sdk/lib/fit-promise"],
+    deps = [
+        "//sdk/lib/fit",
+        "//sdk/lib/fit-promise",
+    ],
 )

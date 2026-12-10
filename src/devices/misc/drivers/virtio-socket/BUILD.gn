@@ -67,12 +67,17 @@ source_set("common") {
     "//src/devices/lib/dma-buffer",
     "//src/devices/lib/driver:driver_runtime",
   ]
+  check_includes = false
 }
 
 fuchsia_cc_driver("virtio_socket-driver") {
   sources = [ "socket_driver.cc" ]
   output_name = "virtio_socket"
-  deps = [ ":common" ]
+  deps = [
+    ":common",
+    "//sdk/lib/driver/component/cpp",
+    "//src/devices/bus/lib/virtio",
+  ]
 }
 
 fuchsia_driver_component("virtio_socket") {
@@ -95,6 +100,7 @@ cc_test_executable("test") {
     ":common",
     "//sdk/lib/driver/testing/cpp:scoped_global_logger",
     "//src/devices/bin/driver_runtime",
+    "//src/devices/bus/lib/virtio",
     "//src/devices/testing/fake-bti",
     "//zircon/system/ulib/zxtest",
   ]

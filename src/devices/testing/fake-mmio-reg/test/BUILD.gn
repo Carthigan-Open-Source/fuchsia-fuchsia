@@ -39,6 +39,7 @@ if (is_fuchsia) {
       "//sdk/lib/fit",
       "//src/devices/testing/fake-mmio-reg",
       "//src/lib/ddk",
+      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zx",
       "//zircon/system/ulib/zxtest",
     ]

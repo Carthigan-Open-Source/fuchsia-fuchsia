@@ -71,7 +71,10 @@ fuchsia_cc_driver("virtio_rng-driver") {
     "//src/devices/bus/lib/virtio",
     "//src/devices/lib/dma-buffer",
     "//src/devices/lib/driver:driver_runtime",
+    "//zircon/system/public",
+    "//zircon/system/ulib/fbl",
   ]
+  public = []
 }
 
 fuchsia_driver_component("virtio_rng") {

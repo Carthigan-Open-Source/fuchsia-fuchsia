@@ -18,6 +18,7 @@ test("mock-ddk-test-bin") {
     "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/outgoing/cpp",
     "//sdk/lib/driver/outgoing/cpp",
+    "//sdk/lib/driver/runtime:driver_runtime_cpp",
     "//src/devices/tests/fidl-service:echo_cpp",
     "//src/lib/ddktl",
     "//zircon/system/ulib/fbl",

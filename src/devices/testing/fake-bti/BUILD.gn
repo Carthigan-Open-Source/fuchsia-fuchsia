@@ -37,6 +37,8 @@ if (is_fuchsia) {
     sources = [ "fake-bti.cc" ]
     public = [ "include/lib/fake-bti/bti.h" ]
     deps = [
+      "//sdk/lib/stdcompat",
+      "//src/zircon/lib/zircon",
       "//zircon/system/ulib/zircon-internal",
       "//zircon/system/ulib/zx",
     ]
@@ -45,6 +47,7 @@ if (is_fuchsia) {
     public_deps = [
       "//sdk/lib/fdio",
       "//src/devices/testing/fake-object",
+      "//zircon/system/public",
     ]
     sdk = "static"
   }

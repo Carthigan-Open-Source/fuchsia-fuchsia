@@ -38,6 +38,7 @@ fuchsia_cc_driver("board_driver_bin") {
   sources = [ "board_driver.cc" ]
   deps = [
     ":board_bind",
+    "//sdk/fidl/fuchsia.hardware.platform.bus:fuchsia.hardware.platform.bus_cpp",
     "//sdk/lib/driver/component/cpp",
     "//sdk/lib/driver/devicetree/manager",
     "//sdk/lib/driver/devicetree/visitors:registry",

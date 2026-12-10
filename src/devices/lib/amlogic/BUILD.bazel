@@ -89,6 +89,7 @@ fx_cc_library(
     copts = ["-Wno-conversion"],
     implementation_deps = select({
         "//build/bazel/platforms:is_fuchsia_platform": [
+            "//src/zircon/lib/zircon",
             "//zircon/system/ulib/sync",
             "//zircon/system/ulib/zx",
         ],
@@ -108,10 +109,16 @@ fx_cc_library(
         "//build/bazel/platforms:is_fuchsia_platform": [
             "//sdk/fidl/fuchsia.hardware.thermal:fuchsia.hardware.thermal_cpp",
             "//sdk/lib/driver/mmio/cpp",
+            "//sdk/lib/stdcompat",
             "//src/lib/ddk:ddk_metadata",
+            # On Fuchsia, //zircon/system/public would shadow the sysroot's
+            # <zircon/syscalls.h> without the generated syscalls/gen/*.inc files.
+            "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
             "//zircon/system/ulib/fbl",
             "//zircon/system/ulib/fzl",
             "//zircon/system/ulib/hwreg",
+            "//zircon/system/ulib/hwreg:headers",
+            "//zircon/system/ulib/mmio-ptr",
         ],
         "//build/bazel/platforms:is_fuchsia_with_sdk_rules": [
             "@fuchsia_sdk//pkg/driver_mmio_cpp",

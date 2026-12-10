@@ -141,8 +141,11 @@ source_set("component_owner") {
     ":*",
     "//src/devices/bin/driver_manager/devfs:*",
   ]
-  public_deps =
-      [ "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
+    "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
+    "//zircon/system/ulib/zx",
+  ]
 }
 if (is_fuchsia) {
   source_set("driver_runner") {
@@ -203,7 +206,9 @@ if (is_fuchsia) {
       "shutdown/shutdown_manager.h",
     ]
     deps = [
+      "//sdk/fidl/fuchsia.logger:fuchsia.logger_cpp",
       "//sdk/lib/driver/component/cpp",
+      "//sdk/lib/syslog/cpp",
       "//src/lib/fsl",
       "//src/lib/fxl",
     ]
@@ -219,24 +224,34 @@ if (is_fuchsia) {
       "//sdk/fidl/fuchsia.component.decl:fuchsia.component.decl_cpp",
       "//sdk/fidl/fuchsia.component.runner:fuchsia.component.runner_cpp",
       "//sdk/fidl/fuchsia.component.runtime:fuchsia.component.runtime_cpp",
+      "//sdk/fidl/fuchsia.device:fuchsia.device_cpp",
+      "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
       "//sdk/fidl/fuchsia.diagnostics:fuchsia.diagnostics_cpp",
       "//sdk/fidl/fuchsia.driver.crash:fuchsia.driver.crash_cpp",
       "//sdk/fidl/fuchsia.driver.development:fuchsia.driver.development_cpp",
+      "//sdk/fidl/fuchsia.driver.framework:fuchsia.driver.framework_cpp",
       "//sdk/fidl/fuchsia.driver.host:fuchsia.driver.host_cpp",
       "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+      "//sdk/fidl/fuchsia.driver.loader:fuchsia.driver.loader_cpp",
       "//sdk/fidl/fuchsia.driver.token:fuchsia.driver.token_cpp",
       "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
       "//sdk/fidl/fuchsia.kernel:fuchsia.kernel_cpp",
+      "//sdk/fidl/fuchsia.ldsvc:fuchsia.ldsvc_cpp",
       "//sdk/fidl/fuchsia.memory.attribution:fuchsia.memory.attribution_cpp",
       "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
       "//sdk/fidl/fuchsia.power.system:fuchsia.power.system_cpp",
+      "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
       "//sdk/fidl/fuchsia.process.lifecycle:fuchsia.process.lifecycle_cpp",
       "//sdk/fidl/fuchsia.system.state:fuchsia.system.state_cpp",
+      "//sdk/lib/async:async-cpp",
       "//sdk/lib/async-loop:async-loop-cpp",
       "//sdk/lib/async_patterns/cpp",
       "//sdk/lib/component/incoming/cpp",
       "//sdk/lib/component/outgoing/cpp",
+      "//sdk/lib/fit",
+      "//sdk/lib/fit-promise",
       "//sdk/lib/inspect/component/cpp",
+      "//sdk/lib/stdcompat",
       "//sdk/lib/vfs/cpp",
       "//src/devices/bin/driver_loader",
       "//src/devices/bin/driver_manager/devfs",
@@ -244,6 +259,9 @@ if (is_fuchsia) {
       "//src/devices/lib/log",
       "//src/lib/ddk",
       "//src/storage/lib/vfs/cpp",
+      "//zircon/system/public",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/inspect",
       "//zircon/system/ulib/zircon-internal",
     ]
   }
@@ -252,11 +270,26 @@ _DRIVER_MANAGER_DEPS = [
   ":driver_host_loader_service",
   ":driver_manager_config",
   ":driver_runner",
+  "//sdk/fidl/fuchsia.boot:fuchsia.boot_cpp",
+  "//sdk/fidl/fuchsia.driver.index:fuchsia.driver.index_cpp",
+  "//sdk/fidl/fuchsia.hardware.power.statecontrol:fuchsia.hardware.power.statecontrol_cpp",
+  "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+  "//sdk/fidl/fuchsia.power.broker:fuchsia.power.broker_cpp",
+  "//sdk/lib/async-loop:async-loop-cpp",
+  "//sdk/lib/async-loop:async-loop-default",
+  "//sdk/lib/async:async-cpp",
+  "//sdk/lib/component/incoming/cpp",
+  "//sdk/lib/component/outgoing/cpp",
+  "//sdk/lib/inspect/component/cpp",
   "//src/devices/bin/driver_manager/devfs",
   "//src/devices/bin/driver_manager/driver_development:driver_development_service",
   "//src/devices/bin/driver_manager/firmware_crash",
   "//src/devices/lib/log",
+  "//src/storage/lib/vfs/cpp",
   "//src/sys/lib/stdout-to-debuglog/cpp",
+  "//src/zircon/lib/zircon",
+  "//zircon/system/public",
+  "//zircon/system/ulib/fbl",
 ]
 
 # To avoid "Assignment had no effect" from GN.

@@ -75,12 +75,15 @@ test("devfs_topological_test") {
   deps = [
     "//sdk/fidl/fuchsia.device.fs:fuchsia.device.fs_cpp",
     "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+    "//sdk/lib/async-loop",
+    "//sdk/lib/async-loop:async-loop-cpp",
     "//sdk/lib/component/incoming/cpp",
     "//sdk/lib/device-watcher/cpp",
     "//sdk/lib/driver_test_realm/realm_builder/cpp",
     "//sdk/lib/syslog/cpp",
     "//src/devices/lib/client:device_topology",
     "//src/lib/fxl/test:gtest_main",
+    "//src/zircon/lib/zircon",
   ]
 }
 

@@ -23,6 +23,7 @@ fx_cc_library(
         "//sdk/lib/fdio",
         "//sdk/lib/fit",
         "//sdk/lib/syslog/structured_backend",
+        "//zircon/system/ulib/zx",
     ],
     alwayslink = True,
 )

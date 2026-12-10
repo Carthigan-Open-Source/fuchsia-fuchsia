@@ -44,6 +44,7 @@ fuchsia_library_fuzzer("sdk-fuzzer") {
   deps = [
     "//sdk/lib/syslog/structured_backend",
     "//zircon/system/ulib/zircon-internal",
+    "//zircon/system/ulib/zx",
   ]
 }
 

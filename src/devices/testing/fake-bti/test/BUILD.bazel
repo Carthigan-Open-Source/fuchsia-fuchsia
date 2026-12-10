@@ -17,6 +17,7 @@ fx_cc_test_binary(
     tags = ["manual"],
     deps = [
         "//src/devices/testing/fake-bti",
+        "//src/zircon/lib/zircon:headers",  # @bazel2gn:path_overwrite://zircon/system/public
         "//zircon/system/ulib/fbl",
         "//zircon/system/ulib/zx",
         "//zircon/system/ulib/zxtest",

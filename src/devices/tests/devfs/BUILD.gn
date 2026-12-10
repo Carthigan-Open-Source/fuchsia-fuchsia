@@ -11,12 +11,14 @@ test("devfs-bin") {
     "fidl-tests.cc",
   ]
   deps = [
+    "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
     "//sdk/lib/driver_test_realm/simple",
     "//sdk/lib/fdio",
     "//src/lib/fxl/test:gtest_main",
     "//src/lib/testing/predicates",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 }
 

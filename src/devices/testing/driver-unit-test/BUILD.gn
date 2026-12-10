@@ -40,6 +40,7 @@ library_headers("headers") {
   public_deps = [
     "//sdk/fidl/fuchsia.driver.test.logger:fuchsia.driver.test.logger_cpp",
     "//zircon/system/ulib/fbl",
+    "//zircon/system/ulib/zx",
   ]
 }
 if (is_fuchsia) {
@@ -49,12 +50,16 @@ if (is_fuchsia) {
       "utils.cc",
     ]
     deps = [
+      "//sdk/fidl/fuchsia.driver.test.logger:fuchsia.driver.test.logger_cpp",
       "//sdk/lib/fidl",
+      "//sdk/lib/fidl_base",
       "//src/lib/ddk",
+      "//zircon/system/ulib/fbl",
       "//zircon/system/ulib/zx",
       "//zircon/system/ulib/zxtest",
     ]
     visibility = [ "//*" ]
     public_deps = [ ":headers" ]
+    check_includes_strict = false
   }
 }

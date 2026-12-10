@@ -28,6 +28,7 @@ fx_cc_library(
     deps = [
         "//sdk/fidl/fuchsia.hardware.acpi:fuchsia.hardware.acpi_cpp",
         "//src/lib/ddk",
+        "//src/zircon/lib/zircon:headers",
         "//zircon/system/ulib/zx",
     ],
     alwayslink = True,

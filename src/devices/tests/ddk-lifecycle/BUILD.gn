@@ -65,6 +65,7 @@ test("ddk-lifecycle-test") {
     "//sdk/fidl/fuchsia.hardware.serial:fuchsia.hardware.serial_cpp",
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/lib/fdio-caller",
+    "//sdk/lib/fidl/cpp/wire",
     "//sdk/lib/fit",
     "//src/devices/testing/driver-integration-test-shim",
     "//src/lib/ddk",
