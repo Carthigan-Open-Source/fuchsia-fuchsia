@@ -24,6 +24,7 @@ namespace forensics::feedback {
 // Responsible for the storage and collection of attachments.
 class AttachmentManager {
  public:
+  // |GetAttachments| invokes |providers| in the order given.
   explicit AttachmentManager(async_dispatcher_t* dispatcher, timekeeper::Clock* clock,
                              const std::set<std::string>& allowlist,
                              const std::vector<AttachmentProvider*>& providers = {});

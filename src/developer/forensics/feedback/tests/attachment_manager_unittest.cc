@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -277,6 +278,41 @@ TEST_F(AttachmentManagerTest, ProviderPromiseErrorReturnsLogicError) {
   EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
               UnorderedElementsAre(Pair("key1", AttachmentValueIs(Error::kLogicError)),
                                    Pair("key2", AttachmentValueIs(Error::kLogicError))));
+}
+
+class OrderRecordingProvider : public AttachmentProvider {
+ public:
+  OrderRecordingProvider(AttachmentKey key, std::vector<std::string>* call_order)
+      : key_(std::move(key)), call_order_(call_order) {}
+
+  AttachmentKeys GetKeys() const override { return {key_}; }
+
+  ::fpromise::promise<AttachmentDataMap> Get(uint64_t ticket) override {
+    call_order_->push_back(key_);
+    return ::fpromise::make_ok_promise(MakeAttachmentDataMap(key_, AttachmentData("value")));
+  }
+
+  void ForceCompletion(uint64_t ticket, Error error) override {}
+
+ private:
+  AttachmentKey key_;
+  std::vector<std::string>* call_order_;
+};
+
+TEST_F(AttachmentManagerTest, CallsProvidersInOrder) {
+  std::vector<std::string> call_order;
+  OrderRecordingProvider first("first", &call_order);
+  OrderRecordingProvider second("second", &call_order);
+  OrderRecordingProvider third("third", &call_order);
+
+  AttachmentManager manager(dispatcher(), Clock(), {"first", "second", "third"},
+                            {&third, &first, &second});
+
+  EXPECT_THAT(Run(manager.GetAttachments(zx::duration::infinite())),
+              UnorderedElementsAre(Pair("first", AttachmentValueIs("value")),
+                                   Pair("second", AttachmentValueIs("value")),
+                                   Pair("third", AttachmentValueIs("value"))));
+  EXPECT_THAT(call_order, ElementsAre("third", "first", "second"));
 }
 
 }  // namespace
