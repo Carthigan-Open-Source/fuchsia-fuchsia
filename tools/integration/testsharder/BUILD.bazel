@@ -60,6 +60,7 @@ go_library(
         "//tools/lib/hostplatform",
         "//tools/lib/jsonutil",
         "//tools/lib/logger",
+        "//tools/lib/productbundle",
         "//tools/testing/runtests",
     ],
 )
@@ -174,5 +175,6 @@ host_go_test(
         "//tools/lib/ffxutil",
         "//tools/lib/jsonutil",
         "//tools/lib/osmisc",
+        "//tools/lib/productbundle",
     ],
 )

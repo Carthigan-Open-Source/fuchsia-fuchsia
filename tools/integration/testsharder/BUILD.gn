@@ -90,6 +90,7 @@ if (is_host) {
       "//tools/lib/hostplatform",
       "//tools/lib/jsonutil",
       "//tools/lib/logger",
+      "//tools/lib/productbundle",
       "//tools/testing/runtests",
     ]
   }

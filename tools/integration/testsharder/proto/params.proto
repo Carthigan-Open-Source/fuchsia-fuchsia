@@ -97,4 +97,9 @@ message Params {
 
   // Kernel command-line arguments to pass on boot.
   repeated string zircon_args = 20;
+
+  // Whether GCE shards should include product bundle boot/storage image
+  // dependencies (Stage-1 netbooting with a static bootloader) rather than
+  // relying on baked-in GCE disk images.
+  bool use_static_bootloader = 22;
 }

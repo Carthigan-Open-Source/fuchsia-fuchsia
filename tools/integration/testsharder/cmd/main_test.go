@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"go.fuchsia.dev/fuchsia/tools/lib/ffxutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/jsonutil"
 	"go.fuchsia.dev/fuchsia/tools/lib/osmisc"
+	"go.fuchsia.dev/fuchsia/tools/lib/productbundle"
 
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -1183,6 +1185,166 @@ func TestPerfShards(t *testing.T) {
 	})
 }
 
+func defaultProductBundleJSON(t *testing.T, overrides productbundle.ProductBundle) string {
+	t.Helper()
+	if overrides.Version == "" {
+		overrides.Version = "2"
+	}
+	if overrides.ProductVersion == "" {
+		overrides.ProductVersion = "1.0.0"
+	}
+	if overrides.SdkVersion == "" {
+		overrides.SdkVersion = "1.0.0"
+	}
+	if overrides.Partitions.HardwareRevision == "" {
+		overrides.Partitions = productbundle.PartitionsConfig{
+			HardwareRevision: "x64",
+			BootloaderPartitions: []productbundle.BootloaderPartition{
+				{Type: "esp", Name: "fuchsia-esp", Image: "partitions/fuchsia.esp.blk"},
+			},
+		}
+	}
+	if overrides.SystemR == nil {
+		overrides.SystemR = []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-r", Path: "system_r/zedboot.zbi"},
+			{Type: "vbmeta", Name: "zircon-r", Path: "system_r/zedboot.vbmeta"},
+		}
+	}
+	raw, err := json.Marshal(overrides)
+	if err != nil {
+		t.Fatalf("failed to marshal product bundle: %v", err)
+	}
+	return string(raw)
+}
+
+func TestGCEStaticBootloaderDeps(t *testing.T) {
+	corePB := defaultProductBundleJSON(t, productbundle.ProductBundle{
+		ProductName: "core.x64",
+		SystemA: []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "system_a/fuchsia.zbi"},
+			{Type: "vbmeta", Name: "zircon-a", Path: "system_a/fuchsia.vbmeta"},
+			{Type: "blk", Name: "fxfs.fastboot", Path: "system_a/fxfs.sparse.blk"},
+			{Type: "blk", Name: "fvm.fastboot", Path: "system_a/fvm.fastboot.blk"},
+			{Type: "kernel", Name: "qemu-kernel", Path: "system_a/qemu-kernel.bin"},
+		},
+	})
+	bringupPB := defaultProductBundleJSON(t, productbundle.ProductBundle{
+		ProductName: "boot-test_product_bundle",
+		SystemA: []productbundle.SystemImage{
+			{Type: "zbi", Name: "zircon-a", Path: "system_a/bringup.zbi"},
+		},
+	})
+
+	coreSpec := fuchsiaTestSpec("core_gce_test", "GCE")
+	bringupSpec := fuchsiaTestSpec("bringup_gce_test", "GCE")
+	bringupSpec.ProductBundle = "boot-test_product_bundle"
+
+	checkoutFiles := map[string]string{
+		"out/temp/product_bundle/product_bundle.json":           corePB,
+		"out/temp/boot-test_product_bundle/product_bundle.json": bringupPB,
+	}
+
+	diffAddedDeps := func(base, got []string) []string {
+		baseSet := make(map[string]bool, len(base))
+		for _, dep := range base {
+			baseSet[dep] = true
+		}
+		var added []string
+		for _, dep := range got {
+			if !baseSet[dep] {
+				added = append(added, dep)
+			}
+		}
+		return added
+	}
+
+	testCases := []struct {
+		name         string
+		testSpec     build.TestSpec
+		wantAddedDep []string
+		forbiddenDep []string
+	}{
+		{
+			name:     "core",
+			testSpec: coreSpec,
+			wantAddedDep: []string{
+				"product_bundles.json",
+				"product_bundle/product_bundle.json",
+				"product_bundle/system_a/fuchsia.zbi",
+				"product_bundle/system_a/fuchsia.vbmeta",
+				"product_bundle/system_a/fxfs.sparse.blk",
+			},
+			forbiddenDep: []string{
+				"product_bundle/partitions/fuchsia.esp.blk",
+				"product_bundle/system_a/fvm.fastboot.blk",
+				"product_bundle/system_a/qemu-kernel.bin",
+				"product_bundle/system_r/zedboot.zbi",
+				"product_bundle/system_r/zedboot.vbmeta",
+			},
+		},
+		{
+			name:     "bringup",
+			testSpec: bringupSpec,
+			wantAddedDep: []string{
+				"product_bundles.json",
+				"boot-test_product_bundle/product_bundle.json",
+				"boot-test_product_bundle/system_a/bringup.zbi",
+			},
+			forbiddenDep: []string{
+				"boot-test_product_bundle/partitions/fuchsia.esp.blk",
+				"boot-test_product_bundle/system_r/zedboot.zbi",
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacyShards, _ := runTestsharder(t, testCase{
+				testSpecs:     []build.TestSpec{tc.testSpec},
+				params:        &proto.Params{UseStaticBootloader: false},
+				checkoutFiles: checkoutFiles,
+			})
+			if len(legacyShards) != 1 {
+				t.Fatalf("legacy got %d shards, want 1", len(legacyShards))
+			}
+
+			gotLegacySet := make(map[string]bool, len(legacyShards[0].Deps))
+			for _, dep := range legacyShards[0].Deps {
+				gotLegacySet[dep] = true
+			}
+			for _, dep := range append(append([]string{}, tc.wantAddedDep...), tc.forbiddenDep...) {
+				if gotLegacySet[dep] {
+					t.Errorf("legacy GCE shard unexpectedly included dep %q", dep)
+				}
+			}
+
+			staticShards, _ := runTestsharder(t, testCase{
+				testSpecs:     []build.TestSpec{tc.testSpec},
+				params:        &proto.Params{UseStaticBootloader: true},
+				checkoutFiles: checkoutFiles,
+			})
+			if len(staticShards) != 1 {
+				t.Fatalf("static bootloader got %d shards, want 1", len(staticShards))
+			}
+
+			wantAdded := append([]string(nil), tc.wantAddedDep...)
+			sort.Strings(wantAdded)
+			gotAdded := diffAddedDeps(legacyShards[0].Deps, staticShards[0].Deps)
+			sort.Strings(gotAdded)
+			if diff := cmp.Diff(wantAdded, gotAdded); diff != "" {
+				t.Errorf("static bootloader added deps mismatch (-want +got):\n%s", diff)
+			}
+			for _, forbidden := range tc.forbiddenDep {
+				for _, dep := range staticShards[0].Deps {
+					if dep == forbidden {
+						t.Errorf("static bootloader GCE shard unexpectedly included dep %q", forbidden)
+					}
+				}
+			}
+		})
+	}
+}
+
 type fakeModules struct {
 	testSpecs           []build.TestSpec
 	testList            string
@@ -1201,6 +1363,9 @@ func (m *fakeModules) Platforms() []build.DimensionSet {
 		},
 		{
 			"device_type": "NUC",
+		},
+		{
+			"device_type": "GCE",
 		},
 		{
 			"cpu": "x64",
