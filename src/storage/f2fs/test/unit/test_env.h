@@ -55,6 +55,12 @@ class OpenVnode {
 };
 
 struct TestEnvOptions {
+  // It sets |option| of |mount_options| to |value|.
+  TestEnvOptions &SetMountOption(MountOption option, size_t value) {
+    EXPECT_EQ(mount_options.SetValue(option, value), ZX_OK);
+    return *this;
+  }
+
   uint64_t block_count = kDefaultSectorCount;
   uint32_t block_size = kDefaultSectorSize;
   bool supports_trim = true;
@@ -82,6 +88,8 @@ class F2fsTestEnv {
   void Mount();
   // It writes a checkpoint, and unmounts f2fs.
   void Unmount();
+  // It unmounts f2fs, and mounts it again.
+  void Remount();
   // It unmounts f2fs as if the device lost power. The device keeps only what f2fs wrote.
   void PowerCut();
   // It runs fsck on the device that f2fs does not mount.

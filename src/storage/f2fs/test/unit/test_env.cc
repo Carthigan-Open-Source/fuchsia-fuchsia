@@ -83,6 +83,11 @@ void F2fsTestEnv::Unmount() {
   FileTester::Unmount(std::move(fs_), &bc_);
 }
 
+void F2fsTestEnv::Remount() {
+  Unmount();
+  Mount();
+}
+
 void F2fsTestEnv::PowerCut() {
   ASSERT_TRUE(is_mounted());
   ASSERT_EQ(root_->Close(), ZX_OK);
