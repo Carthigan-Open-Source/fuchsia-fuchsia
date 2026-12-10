@@ -4,32 +4,6 @@
 
 import("//build/components.gni")
 
-# Retained in BUILD.gn because `meta/test_manager.cml` includes
-# `meta/common.shard.cml`, which includes GN-only shard
-# `//src/lib/vulkan/vulkan_test_realm.shard.cml`.
-fuchsia_component("test_manager_cmp") {
-  testonly = true
-  component_name = "test_manager"
-  deps = [ ":bin" ]
-  manifest = "meta/test_manager.cml"
-
-  # Don't package this component as it as relative dependency, instead
-  # subpackage test_manager_pkg in your package to use test manager.
-  visibility = [ ":*" ]
-}
-
-# Retained in BUILD.gn because `meta/test_manager_for_bootstrap.cml` includes
-# unexported shards under `//src/sys/testing/meta`.
-fuchsia_component("test_manager_for_bootstrap_cmp") {
-  testonly = true
-  component_name = "test_manager_for_bootstrap"
-  deps = [ ":bin" ]
-  manifest = "meta/test_manager_for_bootstrap.cml"
-
-  # Don't package this component in other packages.
-  visibility = [ ":*" ]
-}
-
 # Enabling a soft-transition, rename to 'test_manager' when complete.
 # TODO(122864) Remove transitional labels
 # Retained in GN because `//src/storage/lib/vfs/rust:vfs_dylib` is dual-built in
@@ -348,6 +322,32 @@ rustc_binary("bin") {
     "//third_party/rust_crates:futures-util",
     "//third_party/rust_crates:log",
   ]
+}
+
+fuchsia_component_manifest("test_manager_manifest") {
+  testonly = true
+  component_name = "test_manager"
+  manifest = "meta/test_manager.cml"
+}
+
+fuchsia_component("test_manager_cmp") {
+  testonly = true
+  cm_label = ":test_manager_manifest"
+  visibility = [ ":*" ]
+  deps = [ ":bin" ]
+}
+
+fuchsia_component_manifest("test_manager_for_bootstrap_manifest") {
+  testonly = true
+  component_name = "test_manager_for_bootstrap"
+  manifest = "meta/test_manager_for_bootstrap.cml"
+}
+
+fuchsia_component("test_manager_for_bootstrap_cmp") {
+  testonly = true
+  cm_label = ":test_manager_for_bootstrap_manifest"
+  visibility = [ ":*" ]
+  deps = [ ":bin" ]
 }
 
 rustc_binary("fxfs_backed_data_for_tests_bin") {

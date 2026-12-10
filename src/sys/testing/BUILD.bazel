@@ -40,6 +40,12 @@ cml_shard(
 )
 
 cml_shard(
+    name = "meta/chromium_system_test_realm.shard",
+    shard = "meta/chromium_system_test_realm.shard.cml",
+    visibility = ["//src/sys/test_manager:__pkg__"],
+)
+
+cml_shard(
     name = "meta/chromium_test_realm.shard",
     shard = "meta/chromium_test_realm.shard.cml",
     visibility = ["//:__subpackages__"],
