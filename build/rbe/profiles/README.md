@@ -14,6 +14,16 @@ select these profiles via the `fx rbe profile` CLI subcommand.
 
 Each profile JSON file supports the following fields:
 
+- `rbe_service` (string, optional, defaults to
+  `"grpcs://remotebuildexecution.googleapis.com:443"`): The gRPC endpoint URI
+  for the RBE service, using `grpcs://host[:port]` (TLS, default port `443`) or
+  `grpc://host[:port]` (plaintext without TLS, default port `80`, e.g.,
+  `"grpc://localhost:50051"`). Configures both remote execution and remote
+  action/CAS cache endpoints across Bazel and reclient (`reproxy` /
+  `remotetool`).
+  *(Note: If split deployments hosting CAS/ActionCache on a separate endpoint
+  from the execution service are needed in the future, an optional
+  `cas_service` URI override defaulting to `rbe_service` can be added).*
 - `rbe_instance` (string, required): The target RBE instance name. When
   `auth_type` is `"google"`, this must use the GCP resource format
   `projects/<project-id>/instances/<instance-name>`. Non-Google RBE services

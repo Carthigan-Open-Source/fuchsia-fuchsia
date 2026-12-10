@@ -7,6 +7,7 @@
 
 import dataclasses
 import fnmatch
+import functools
 import json
 import os
 import pathlib
@@ -18,9 +19,17 @@ from typing import Any
 from build.python.modules.serialization import serialization
 from build.scripts import service_profile
 
+DEFAULT_RBE_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
+
 # Environment variables used for serialization and child process communication.
-# RBE_instance is read directly by reclient's reproxy tool to select the RBE endpoint.
+# RBE_instance, RBE_service, and RBE_service_no_security are read directly by
+# reclient's reproxy tool to select the RBE endpoint and transport security.
 _ENV_RBE_INSTANCE = "RBE_instance"
+_ENV_RECLIENT_SERVICE = "RBE_service"
+_ENV_RECLIENT_SERVICE_NO_SECURITY = "RBE_service_no_security"
+# Preserves the profile's logical gRPC URI even when RBE_service is overridden
+# to a local unix:// proxy socket by main_build.py.
+_ENV_RBE_SERVICE_URI = "FX_BUILD_INTERNAL_RBE_SERVICE"
 _ENV_EXEC_ROOT = "FX_BUILD_INTERNAL_RBE_REMOTE_EXEC_ROOT"
 _ENV_CONTAINER_IMAGE = "FX_BUILD_INTERNAL_RBE_CONTAINER_IMAGE"
 _ENV_OS_FAMILY = "FX_BUILD_INTERNAL_RBE_OS_FAMILY"
@@ -43,6 +52,9 @@ _ENV_RBE_PLATFORM = "RBE_platform"
 _SERIALIZED_ENV_VARS = frozenset(
     {
         _ENV_RBE_INSTANCE,
+        _ENV_RECLIENT_SERVICE,
+        _ENV_RECLIENT_SERVICE_NO_SECURITY,
+        _ENV_RBE_SERVICE_URI,
         _ENV_EXEC_ROOT,
         _ENV_CONTAINER_IMAGE,
         _ENV_OS_FAMILY,
@@ -150,6 +162,16 @@ class RbeProfile:
             `exec_properties = {"key": "value"}`. Both the property key (e.g.,
             "Pool") and property value are derived directly from this string.
         auth_type: Authentication mechanism ("google" or "none").
+        rbe_service: The gRPC endpoint URI for the RBE service, using `grpcs://`
+            (TLS, default port 443) or `grpc://` (plaintext, default port 80),
+            such as `grpcs://remotebuildexecution.googleapis.com:443` or
+            `grpc://localhost:50051`. Configures both execution and remote
+            action/CAS cache endpoints in Bazel and reclient.
+            Note: If split deployments hosting CAS/ActionCache on a separate
+            endpoint from the execution service are needed in the future, an
+            optional `cas_service: str | None = None` field (defaulting to
+            `rbe_service` when omitted, and using the same `grpc://` vs.
+            `grpcs://` TLS mode) can be added to the profile schema.
     """
 
     rbe_instance: str
@@ -161,13 +183,30 @@ class RbeProfile:
     profile_name: str
     os_family: str
     auth_type: str = "google"
+    rbe_service: str = DEFAULT_RBE_SERVICE
 
     def __post_init__(self) -> None:
+        rbe_endpoint = service_profile.parse_grpc_uri(
+            self.rbe_service, field_name="rbe_service"
+        )
+        object.__setattr__(self, "rbe_service", rbe_endpoint.uri)
+        # Pre-populate the cached_property so serialization.py does not see an
+        # annotated field while repeated accesses avoid re-parsing the URI.
+        object.__setattr__(self, "rbe_endpoint", rbe_endpoint)
+        if rbe_endpoint.no_security and self.auth_type == "google":
+            raise ValueError(
+                "Plaintext 'grpc://' rbe_service cannot be used when auth_type "
+                "is 'google'; use 'grpcs://' or set auth_type to 'none'"
+            )
+        # Non-Google backends (auth_type != "google") may use any REAPI
+        # instance name (including "", "main", or "default").
         if self.auth_type == "google" and not self.rbe_instance.startswith(
             "projects/"
         ):
             raise ValueError(
-                f"rbe_instance must start with 'projects/' when auth_type is 'google', got '{self.rbe_instance}'"
+                "rbe_instance must start with 'projects/' when auth_type is "
+                "'google' (non-Google auth types allow any instance name), "
+                f"got '{self.rbe_instance}'"
             )
         # object.__setattr__ is required to normalize fields on a frozen dataclass.
         object.__setattr__(
@@ -185,6 +224,13 @@ class RbeProfile:
                 raise ValueError(
                     f"worker_pools['{pool_name}'] must be a 'key=value' platform property string, got '{pool_spec}'"
                 )
+
+    @functools.cached_property
+    def rbe_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the normalized gRPC endpoint metadata for `rbe_service`."""
+        return service_profile.parse_grpc_uri(
+            self.rbe_service, field_name="rbe_service"
+        )
 
     @property
     def remote_exec_root_has_wildcards(self) -> bool:
@@ -266,6 +312,11 @@ class RbeProfile:
         platform_spec = f"container-image={self.container_image},{default_pool}"
         return {
             _ENV_RBE_INSTANCE: self.rbe_instance,
+            _ENV_RBE_SERVICE_URI: self.rbe_service,
+            _ENV_RECLIENT_SERVICE: self.rbe_endpoint.host_port,
+            _ENV_RECLIENT_SERVICE_NO_SECURITY: (
+                "true" if self.rbe_endpoint.no_security else "false"
+            ),
             _ENV_EXEC_ROOT: str(self.remote_exec_root),
             _ENV_CONTAINER_IMAGE: self.container_image,
             _ENV_OS_FAMILY: self.os_family,
@@ -323,6 +374,7 @@ class RbeProfile:
 
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
+        rbe_service = environ.get(_ENV_RBE_SERVICE_URI, DEFAULT_RBE_SERVICE)
 
         return cls(
             rbe_instance=rbe_instance,
@@ -332,6 +384,7 @@ class RbeProfile:
             profile_name=profile_name,
             os_family=os_family,
             auth_type=auth_type,
+            rbe_service=rbe_service,
         )
 
 
@@ -386,6 +439,7 @@ def fake(**overrides: Any) -> RbeProfile:
         "profile_name": "fake-profile",
         "os_family": "fake-os",
         "auth_type": "fake-auth",
+        "rbe_service": DEFAULT_RBE_SERVICE,
     }
     valid_keys = frozenset(defaults.keys())
     for k in overrides:

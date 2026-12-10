@@ -87,6 +87,7 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             config_dict,
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
+                "rbe_service": "grpcs://remotebuildexecution.googleapis.com:443",
                 "rbe_instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_auth_type": "google",
                 "container_image": "docker://gcr.io/fake/image",
@@ -101,16 +102,26 @@ class RemoteServicesUtilsTest(unittest.TestCase):
 
     def test_generate_rbe_config_with_env_bypass(self) -> None:
         # Simulate Option C production path using explicit environment dictionary
-        mock_env = {
-            "RBE_instance": "projects/env-project/instances/env-rbe",
-            "FX_BUILD_INTERNAL_RBE_REMOTE_EXEC_ROOT": "/env/exec/root",
-            "FX_BUILD_INTERNAL_RBE_CONTAINER_IMAGE": "docker://gcr.io/fake/image",
-            "FX_BUILD_INTERNAL_RBE_OS_FAMILY": "fake-os",
-            "FX_BUILD_INTERNAL_RBE_WORKER_POOLS": '{"default": "Pool=env-default", "large": "Pool=env-large"}',
-            "RS_rs_instance": "projects/env-project/instances/env-rs",
-            "RS_cas_instance": "projects/env-project/instances/env-cas",
-            "RS_results_url": "http://env-results/",
-        }
+        mock_env = (
+            rbe_profile.fake(
+                rbe_instance="main",
+                rbe_service="grpc://localhost:50051",
+                auth_type="none",
+                remote_exec_root="/env/exec/root",
+                container_image="docker://gcr.io/fake/image",
+                os_family="fake-os",
+                worker_pools={
+                    "default": "Pool=env-default",
+                    "large": "Pool=env-large",
+                },
+            ).to_env_dict()
+            | rs_profile.fake(
+                rs_instance="projects/env-project/instances/env-rs",
+                cas_instance="projects/env-project/instances/env-cas",
+                results_url="http://env-results/",
+                auth_type="google",
+            ).to_env_dict()
+        )
         (
             config_dict,
             input_files,
@@ -121,8 +132,9 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             config_dict,
             {
                 "instance": "projects/test_project_name/instances/test_instance_name",
-                "rbe_instance": "projects/env-project/instances/env-rbe",
-                "rbe_auth_type": "google",
+                "rbe_service": "grpc://localhost:50051",
+                "rbe_instance": "main",
+                "rbe_auth_type": "none",
                 "container_image": "docker://gcr.io/fake/image",
                 "rs_instance": "projects/env-project/instances/env-rs",
                 "rs_project": "env-project",
@@ -149,6 +161,8 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "expected": {
                     "remote_download_outputs": "all",
                     "remote_instance_name": "projects/test_project1/instances/1",
+                    "remote_executor": "grpcs://remotebuildexecution.googleapis.com:443",
+                    "remote_cache": "grpcs://remotebuildexecution.googleapis.com:443",
                     "rbe_google_default_credentials_config": "build:_remote_common --google_default_credentials=true\n",
                     "rs_instance": "projects/test_rs_project/instances/1",
                     "rs_project": "test_rs_project",
@@ -161,6 +175,7 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             {
                 "name": "unauthenticated_rbe_and_rs",
                 "config_dict": {
+                    "rbe_service": "grpc://localhost:50051",
                     "rbe_instance": "main",
                     "rbe_auth_type": "none",
                     "rs_instance": "",
@@ -173,6 +188,8 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "expected": {
                     "remote_download_outputs": "minimal",
                     "remote_instance_name": "main",
+                    "remote_executor": "grpc://localhost:50051",
+                    "remote_cache": "grpc://localhost:50051",
                     "rbe_google_default_credentials_config": "",
                     "rs_instance": "",
                     "rs_project": "",
@@ -215,6 +232,8 @@ class RemoteServicesUtilsTest(unittest.TestCase):
             r"""# AUTO-GENERATED
 my_download_outputs={remote_download_outputs}
 my_remote_instance_name={remote_instance_name}
+my_remote_executor={remote_executor}
+my_remote_cache={remote_cache}
 {rbe_google_default_credentials_config}my_rs_instance={rs_instance}
 my_rs_project={rs_project}
 {rs_google_default_credentials_config}my_cas_instance={cas_instance}
@@ -238,6 +257,8 @@ my_container_image={container_image}
             """# AUTO-GENERATED
 my_download_outputs=find-me
 my_remote_instance_name=projects/test_project_name/instances/test_instance_name
+my_remote_executor=grpcs://remotebuildexecution.googleapis.com:443
+my_remote_cache=grpcs://remotebuildexecution.googleapis.com:443
 build:_remote_common --google_default_credentials=true
 my_rs_instance=projects/test_rs_project/instances/test_rs_instance
 my_rs_project=test_rs_project

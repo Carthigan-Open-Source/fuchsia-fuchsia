@@ -1620,6 +1620,13 @@ class BuildInvocationTest(MainBuildTestBase):
             env["RBE_instance"], "projects/fake-rbe-instance/instances/default"
         )
         self.assertEqual(
+            env["RBE_service"], "remotebuildexecution.googleapis.com:443"
+        )
+        self.assertEqual(
+            env["FX_BUILD_INTERNAL_RBE_SERVICE"],
+            "grpcs://remotebuildexecution.googleapis.com:443",
+        )
+        self.assertEqual(
             env["RS_rs_instance"], "projects/fake-rs-instance/instances/default"
         )
         self.assertEqual(
@@ -1694,6 +1701,10 @@ class BuildInvocationTest(MainBuildTestBase):
             env["RBE_instance"], "projects/custom-rbe/instances/default"
         )
         self.assertEqual(env["RBE_service"], "unix:///tmp/rbe.sock")
+        self.assertEqual(
+            env["FX_BUILD_INTERNAL_RBE_SERVICE"],
+            "grpcs://remotebuildexecution.googleapis.com:443",
+        )
         self.assertEqual(env["RS_cas_service"], "unix:///tmp/rbe.sock")
         self.assertEqual(env["RS_rs_service"], "unix:///tmp/rs.sock")
 

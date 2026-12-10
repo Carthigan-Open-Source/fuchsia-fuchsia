@@ -41,6 +41,7 @@ RRPL_NAME: str = "reproxy.rrpl"
 # These control daemon lifecycle, IPC socket paths, and authentication.
 _ENV_RECLIENT_INSTANCE = "RBE_instance"
 _ENV_RECLIENT_SERVICE = "RBE_service"
+_ENV_RECLIENT_SERVICE_NO_SECURITY = "RBE_service_no_security"
 _ENV_RECLIENT_SERVER_ADDRESS = "RBE_server_address"
 _ENV_RECLIENT_LOG_DIR = "RBE_log_dir"
 _ENV_RECLIENT_PROXY_LOG_DIR = "RBE_proxy_log_dir"
@@ -55,6 +56,8 @@ _ENV_RECLIENT_USE_APPLICATION_DEFAULT_CREDENTIALS = (
 _ENV_RECLIENT_USE_GCE_CREDENTIALS = "RBE_use_gce_credentials"
 _ENV_RECLIENT_CREDENTIALS_HELPER = "RBE_credentials_helper"
 _ENV_RECLIENT_XATTR_DIGEST = "RBE_xattr_digest"
+
+_DEFAULT_TLS_SERVER_NAME = "remotebuildexecution.googleapis.com"
 
 _DEFAULT_CFG = _SCRIPT_DIR / "fuchsia-reproxy.cfg"
 _GCERTAUTH_CFG = _SCRIPT_DIR / "fuchsia-reproxy-gcertauth.cfg"
@@ -157,6 +160,17 @@ class _CliBootstrapFlags:
     present: frozenset[str] = frozenset()
     effective_service: str | None = None
 
+    @property
+    def has_unix_service(self) -> bool:
+        return (
+            self.effective_service is not None
+            and self.effective_service.startswith("unix://")
+        )
+
+    @property
+    def has_non_unix_service(self) -> bool:
+        return "--service" in self.present and not self.has_unix_service
+
 
 def _parse_bootstrap_cli_flags(opts: Sequence[str]) -> _CliBootstrapFlags:
     """Parses forwarded bootstrap CLI flags in a single pass."""
@@ -189,6 +203,7 @@ def _resolve_auth_type(
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
+    *,
     profile: rbe_profile.RbeProfile | None = None,
 ) -> auth_env.AuthType:
     """Resolves the effective auth type for reproxy."""
@@ -221,7 +236,12 @@ def _generate_bootstrap_env(
     profile: rbe_profile.RbeProfile | None,
     cli_flags: _CliBootstrapFlags,
 ) -> dict[str, str]:
-    """Assembles the environment variables passed to the reproxy bootstrap command."""
+    """Assembles the environment variables passed to the reproxy bootstrap command.
+
+    Note: If RbeProfile adds an optional `cas_service` override in the future
+    for split Execution vs. CAS deployments, `RBE_cas_service` can be populated
+    here alongside `RBE_service` (when not overridden by a `unix://` proxy).
+    """
     env = dict(base_env)
     env["TMPDIR"] = str(tmp_dir)
     env[_ENV_RECLIENT_PROXY_LOG_DIR] = str(log_dir)
@@ -236,6 +256,13 @@ def _generate_bootstrap_env(
         and "--instance" not in cli_flags.present
     ):
         env[_ENV_RECLIENT_INSTANCE] = profile.rbe_instance
+
+    if (
+        profile is not None
+        and _ENV_RECLIENT_SERVICE not in env
+        and "--service" not in cli_flags.present
+    ):
+        env[_ENV_RECLIENT_SERVICE] = profile.rbe_endpoint.host_port
 
     if auth_type == auth_env.AuthType.MACHINE:
         # Clear any stale RBE_service_no_auth from the caller environment so
@@ -264,10 +291,27 @@ def _generate_bootstrap_env(
         if cli_flags.effective_service is not None
         else base_env.get(_ENV_RECLIENT_SERVICE, "")
     )
-    if effective_service.startswith("unix://"):
-        env[
-            _ENV_RECLIENT_TLS_SERVER_NAME
-        ] = "remotebuildexecution.googleapis.com"
+    is_unix_socket = effective_service.startswith("unix://")
+    service_no_security = (
+        profile.rbe_endpoint.no_security
+        if profile is not None and not cli_flags.has_non_unix_service
+        else False
+    )
+    tls_server_name = (
+        profile.rbe_endpoint.effective_tls_server_name
+        if profile is not None
+        else _DEFAULT_TLS_SERVER_NAME
+    )
+
+    if service_no_security:
+        env[_ENV_RECLIENT_SERVICE_NO_SECURITY] = "true"
+        env.pop(_ENV_RECLIENT_TLS_SERVER_NAME, None)
+    else:
+        # Clear any stale RBE_service_no_security=true from the caller's
+        # environment so a TLS-enabled profile or override enforces TLS.
+        env.pop(_ENV_RECLIENT_SERVICE_NO_SECURITY, None)
+        if is_unix_socket:
+            env[_ENV_RECLIENT_TLS_SERVER_NAME] = tls_server_name
 
     if casfs_virtualize:
         env[_ENV_RECLIENT_XATTR_DIGEST] = "casfs.rbe_ari_hash"

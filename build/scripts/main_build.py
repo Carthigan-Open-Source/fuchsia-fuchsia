@@ -923,8 +923,19 @@ class FuchsiaBuildContext(object):
         """Returns a dictionary of environment variables related to build-service proxying/overrides."""
         env: dict[str, str] = {}
 
+        # Export service and instance configurations from active profiles (or
+        # CLI overrides), which directly drive/influence the reproxy and
+        # rsproxy daemons.
+        if self.config.resultstore != "none":
+            env.update(self.resultstore_profile.to_env_dict())
+
+        if self.rbe_enabled:
+            env.update(self.rbe_profile.to_env_dict())
+
         # Override the remote execution and resultstore proxy endpoints with
-        # unix:// socket paths if explicit CLI sockets are passed.
+        # unix:// socket paths if explicit CLI sockets are passed. Applied
+        # after profile exports so RBE_service points to the local proxy socket
+        # while FX_BUILD_INTERNAL_RBE_SERVICE preserves the profile's endpoint.
         if self.config.remote_proxy_socket:
             socket_str = str(self.config.remote_proxy_socket)
             # Override for reproxy, through build/rbe/fuchsia-reproxy-wrap.sh:
@@ -944,14 +955,6 @@ class FuchsiaBuildContext(object):
                 bes_socket=self.config.bes_proxy_socket,
             )
         )
-
-        # Export instance configurations from active profiles (or CLI overrides),
-        # which directly drive/influence the reproxy and rsproxy daemons.
-        if self.config.resultstore != "none":
-            env.update(self.resultstore_profile.to_env_dict())
-
-        if self.rbe_enabled:
-            env.update(self.rbe_profile.to_env_dict())
 
         return env
 

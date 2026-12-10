@@ -77,6 +77,7 @@ def generate_rbe_config(
             if path.is_file():
                 input_files.add(path)
 
+    config["rbe_service"] = rbe_prof.rbe_service
     config["rbe_instance"] = rbe_prof.rbe_instance
     config["rbe_auth_type"] = rbe_prof.auth_type
     config["container_image"] = rbe_prof.container_image
@@ -109,12 +110,20 @@ def generate_rbe_template_substitutions(
         k, _, v = pv.partition("=")
         platform_vars[k] = v
 
+    rbe_service = config_dict.get(
+        "rbe_service", rbe_profile.DEFAULT_RBE_SERVICE
+    )
     rbe_auth_type = config_dict.get("rbe_auth_type", "google")
     rs_auth_type = config_dict.get("rs_auth_type", "google")
 
+    # Note: If RbeProfile gains an optional `cas_service` override in the
+    # future for split Execution vs. CAS/ActionCache deployments, populate
+    # `remote_cache` from `config_dict.get("cas_service") or rbe_service`.
     return {
         "remote_download_outputs": remote_download_outputs,
         "remote_instance_name": config_dict["rbe_instance"],
+        "remote_executor": rbe_service,
+        "remote_cache": rbe_service,
         "rbe_google_default_credentials_config": (
             "build:_remote_common --google_default_credentials=true\n"
             if rbe_auth_type == "google"

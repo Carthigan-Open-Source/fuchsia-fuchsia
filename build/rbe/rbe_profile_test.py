@@ -5,6 +5,7 @@
 
 """Unit-tests for rbe_profile.py."""
 
+import dataclasses
 import pathlib
 import tempfile
 import unittest
@@ -48,6 +49,12 @@ class RbeProfileTest(unittest.TestCase):
         self.assertEqual(profile.profile_name, "fake-profile")
         self.assertEqual(profile.os_family, "fake-os")
         self.assertEqual(profile.auth_type, "fake-auth")
+        self.assertEqual(profile.rbe_service, rbe_profile.DEFAULT_RBE_SERVICE)
+        self.assertEqual(
+            profile.rbe_endpoint.host_port,
+            "remotebuildexecution.googleapis.com:443",
+        )
+        self.assertFalse(profile.rbe_endpoint.no_security)
         self.assertEqual(profile.quota_project, "fake-project")
 
     def test_rbe_profile_from_dict_success(self) -> None:
@@ -211,12 +218,16 @@ class RbeProfileTest(unittest.TestCase):
             profile_name="default",
             os_family="fake-os",
             auth_type="fake-auth",
+            rbe_service="grpc://localhost:50051",
         )
         env_dict = profile.to_env_dict()
         self.assertDictEqual(
             env_dict,
             {
                 rbe_profile._ENV_RBE_INSTANCE: "projects/test-project/instances/default",
+                rbe_profile._ENV_RBE_SERVICE_URI: "grpc://localhost:50051",
+                rbe_profile._ENV_RECLIENT_SERVICE: "localhost:50051",
+                rbe_profile._ENV_RECLIENT_SERVICE_NO_SECURITY: "true",
                 rbe_profile._ENV_EXEC_ROOT: "/test/exec/root",
                 rbe_profile._ENV_CONTAINER_IMAGE: "docker://gcr.io/fake/image",
                 rbe_profile._ENV_OS_FAMILY: "fake-os",
@@ -234,6 +245,21 @@ class RbeProfileTest(unittest.TestCase):
         # Fast path: load reconstructs this exact profile directly from env without disk I/O
         loaded = rbe_profile.load(pathlib.Path("/nonexistent"), env_dict)
         self.assertEqual(loaded, profile)
+
+        tls_profile = rbe_profile.fake(
+            rbe_service="grpcs://my-rbe.example.com:8980"
+        )
+        tls_env = tls_profile.to_env_dict()
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_RECLIENT_SERVICE],
+            "my-rbe.example.com:8980",
+        )
+        self.assertEqual(
+            tls_env[rbe_profile._ENV_RECLIENT_SERVICE_NO_SECURITY], "false"
+        )
+        self.assertEqual(
+            rbe_profile.RbeProfile.from_env_dict(tls_env), tls_profile
+        )
 
     def test_from_env_dict_missing_rbe_instance_raises(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -540,6 +566,101 @@ class RbeProfileTest(unittest.TestCase):
             )
             with self.assertRaises(AttributeError):
                 setattr(rbe_profile.fake(), "rbe_instance", "mutated")
+
+    def test_rbe_service_parsing_and_validation(self) -> None:
+        for (
+            raw_uri,
+            expected_uri,
+            expected_host,
+            expected_reclient,
+            expected_no_sec,
+        ) in (
+            (
+                "grpcs://remotebuildexecution.googleapis.com:443",
+                "grpcs://remotebuildexecution.googleapis.com:443",
+                "remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com:443",
+                False,
+            ),
+            (
+                "grpcs://remotebuildexecution.googleapis.com",
+                "grpcs://remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com",
+                "remotebuildexecution.googleapis.com:443",
+                False,
+            ),
+            (
+                "GRPCS://My-RBE.Example.com:8980/",
+                "grpcs://my-rbe.example.com:8980",
+                "my-rbe.example.com",
+                "my-rbe.example.com:8980",
+                False,
+            ),
+            (
+                "grpc://localhost:50051",
+                "grpc://localhost:50051",
+                "localhost",
+                "localhost:50051",
+                True,
+            ),
+            (
+                "grpc://buildgrid.local",
+                "grpc://buildgrid.local",
+                "buildgrid.local",
+                "buildgrid.local:80",
+                True,
+            ),
+            (
+                "grpc://[::1]:50051",
+                "grpc://[::1]:50051",
+                "::1",
+                "[::1]:50051",
+                True,
+            ),
+        ):
+            with self.subTest(valid_service=raw_uri):
+                prof = rbe_profile.fake(rbe_service=raw_uri)
+                self.assertEqual(prof.rbe_service, expected_uri)
+                self.assertEqual(prof.rbe_endpoint.uri, expected_uri)
+                self.assertEqual(prof.rbe_endpoint.host, expected_host)
+                self.assertEqual(prof.rbe_endpoint.host_port, expected_reclient)
+                self.assertEqual(prof.rbe_endpoint.no_security, expected_no_sec)
+                self.assertEqual(prof.rbe_endpoint.use_tls, not expected_no_sec)
+
+        replaced = dataclasses.replace(
+            rbe_profile.fake(rbe_service="grpcs://old.example.com:443"),
+            rbe_service="grpc://new.example.com:50051",
+        )
+        self.assertEqual(
+            replaced.rbe_endpoint.host_port, "new.example.com:50051"
+        )
+        self.assertTrue(replaced.rbe_endpoint.no_security)
+
+        for invalid_uri, expected_msg in (
+            ("", "non-empty URI"),
+            ("grpcs://host :443", "without whitespace"),
+            ("remotebuildexecution.googleapis.com:443", "scheme"),
+            ("https://remotebuildexecution.googleapis.com:443", "scheme"),
+            ("grpcs://", "hostname"),
+            ("grpc://:50051", "hostname"),
+            ("grpc://localhost:0", "port 0"),
+            ("grpc://localhost:99999", "Invalid port"),
+            ("grpc://localhost:abc", "Invalid port"),
+            ("grpcs://host:443/v2", "path"),
+            ("grpcs://user@host:443", "credentials"),
+            ("grpcs://@host:443", "credentials"),
+            ("grpcs://host:443?tls=1", "query"),
+        ):
+            with self.subTest(invalid_service=invalid_uri):
+                with self.assertRaises(ValueError) as ctx:
+                    rbe_profile.fake(rbe_service=invalid_uri)
+                self.assertIn(expected_msg, str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            rbe_profile.fake(
+                rbe_service="grpc://localhost:50051", auth_type="google"
+            )
+        self.assertIn("Plaintext 'grpc://'", str(ctx.exception))
 
 
 if __name__ == "__main__":

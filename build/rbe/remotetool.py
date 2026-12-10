@@ -272,10 +272,14 @@ class RemoteTool(object):
         instance = self.config["instance"]
         # Note: service and instance default to the active RBE profile, and can be
         # overridden by explicit flags in `args` (which are appended after `auto_args`).
+        # If RbeProfile adds an optional `cas_service` override in the future,
+        # `self.config.get("cas_service")` can also be forwarded as `--cas_service`.
         auto_args = [
             f"--service={service}",
             f"--instance={instance}",
         ]
+        if self.config.get("service_no_security") == "true":
+            auto_args.append("--service_no_security=true")
 
         try:
             resolved_auth = auth_env.resolve_build_auth_type(
@@ -410,30 +414,52 @@ class RemoteTool(object):
         return self.run(args, **final_kwargs)
 
 
+def _read_override_cfg(cfg: Path | None) -> dict[str, str]:
+    """Reads an explicit non-default reproxy config override file if present."""
+    if (
+        cfg is None
+        or cfg.resolve() == _REPROXY_CFG.resolve()
+        or not cfg.is_file()
+    ):
+        return {}
+    try:
+        return cl_utils.read_config_file_lines(cfg.read_text().splitlines())
+    except OSError as e:
+        print(
+            f"Warning: Failed to read legacy configuration from {cfg}: {e}",
+            file=sys.stderr,
+        )
+        return {}
+
+
 def configure(
     cfg: Path | None,
     env: Mapping[str, str],
 ) -> RemoteTool:
     """Configures a RemoteTool instance dynamically, prioritizing profiles."""
     prof = rbe_profile.load(PROJECT_ROOT, env)
-    service = "remotebuildexecution.googleapis.com:443"
+    # Honor explicit non-default `--cfg` overrides (such as `rpl_tool.py --cfg`),
+    # while prioritizing the active RbeProfile over the static fallback
+    # `fuchsia-reproxy.cfg`.
+    cfg_dict = _read_override_cfg(cfg)
 
-    if cfg is not None and cfg.is_file():
-        try:
-            cfg_lines = cfg.read_text().splitlines()
-            cfg_dict = cl_utils.read_config_file_lines(cfg_lines)
-            service = cfg_dict.get("service", service)
-        except OSError as e:
-            print(
-                f"Warning: Failed to read legacy configuration from {cfg}: {e}",
-                file=sys.stderr,
-            )
+    service = cfg_dict.get("service", prof.rbe_endpoint.host_port)
+    if "service_no_security" in cfg_dict:
+        service_no_security = cfg_dict["service_no_security"].lower() == "true"
+    elif "service" in cfg_dict:
+        service_no_security = False
+    else:
+        service_no_security = prof.rbe_endpoint.no_security
+
+    reproxy_cfg = {
+        "service": service,
+        "instance": prof.rbe_instance,
+    }
+    if service_no_security:
+        reproxy_cfg["service_no_security"] = "true"
 
     return RemoteTool(
-        {
-            "service": service,
-            "instance": prof.rbe_instance,
-        },
+        reproxy_cfg,
         auth_type=prof.auth_type,
     )
 
