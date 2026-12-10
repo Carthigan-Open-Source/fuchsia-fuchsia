@@ -5,6 +5,14 @@
 """Analysis tests for linux_resource transitions."""
 
 load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts")
+load(
+    "@fuchsia_rules_common//debug_symbols:providers.bzl",
+    "FuchsiaDebugSymbolInfo",
+)
+load(
+    "@fuchsia_rules_common//packages:providers.bzl",
+    "FuchsiaPackageResourcesInfo",
+)
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
 load("//src/starnix/containers:linux_resource.bzl", "linux_resource")
 
@@ -60,6 +68,21 @@ _clears_extra_rustc_flags_test = analysistest.make(
     extra_target_under_test_aspects = [_transitioned_rustc_actions_aspect],
 )
 
+def _strips_binary_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    target = analysistest.target_under_test(env)
+    asserts.true(env, FuchsiaDebugSymbolInfo in target)
+    asserts.true(env, FuchsiaPackageResourcesInfo in target)
+    resources = target[FuchsiaPackageResourcesInfo].resources
+    asserts.equals(env, 1, len(resources))
+    asserts.equals(env, "data/tests/hello", resources[0].dest)
+    asserts.true(env, resources[0].src.basename.endswith("_stripped"))
+    if env.failures:
+        fail("\n".join(env.failures))
+    return analysistest.end(env)
+
+_strips_binary_test = analysistest.make(_strips_binary_test_impl)
+
 def _linux_resource_test_suite_impl(name, visibility, srcs, **kwargs):
     rustc_binary(
         name = name + "_rust_bin",
@@ -85,10 +108,17 @@ def _linux_resource_test_suite_impl(name, visibility, srcs, **kwargs):
         target_compatible_with = _NOT_RISCV64,
     )
 
+    _strips_binary_test(
+        name = name + "_strips_binary_test",
+        target_under_test = ":" + name + "_resource",
+        target_compatible_with = _NOT_RISCV64,
+    )
+
     native.test_suite(
         name = name,
         tests = [
             ":" + name + "_clears_extra_rustc_flags_test",
+            ":" + name + "_strips_binary_test",
         ],
         visibility = visibility,
         **kwargs

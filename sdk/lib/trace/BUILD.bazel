@@ -27,6 +27,7 @@ cml_shard(
     shard = "offer.shard.cml",
     visibility = [
         "//sdk/lib/driver_test_realm:__subpackages__",
+        "//src/starnix/tests:__pkg__",
         "//src/sys/component_manager:__pkg__",
         "//src/sys/pkg/lib/isolated-swd:__pkg__",
     ],

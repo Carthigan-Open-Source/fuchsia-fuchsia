@@ -150,6 +150,10 @@ filegroup(
             # linux_starnix_{x64,arm64}.
             "//build/bazel/toolchains/tests:build_only_tests",
             "//src/starnix/containers/tests",
+            # Tests `starnix_linux_test_component()`.
+            "//src/starnix/tests/build/tests",
+            "//src/starnix/tests/build/tests:build_only_tests",
+            "//src/starnix/tests/build/tests:quick_build_only_tests",
         ],
     }),
     # This target is only intended to be built in Fuchsia configurations.
