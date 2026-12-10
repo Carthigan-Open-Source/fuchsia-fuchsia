@@ -1,0 +1,29 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_binary.bzl", "fx_cc_binary")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_binary(
+    name = "codec_runner_sw_ffmpeg",
+    srcs = [
+        "avcodec_context.cc",
+        "avcodec_context.h",
+        "codec_adapter_ffmpeg_decoder.cc",
+        "codec_adapter_ffmpeg_decoder.h",
+        "codec_adapter_ffmpeg_encoder.cc",
+        "codec_adapter_ffmpeg_encoder.h",
+        "main.cc",
+    ],
+    visibility = ["//src/media/codec:__pkg__"],
+    deps = [
+        "//sdk/fidl/fuchsia.images2:fuchsia.images2_cpp",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_cpp",
+        "//src/media/codec/codecs/sw:codec_adapter_sw",
+        "//src/media/codec/codecs/sw:codec_runner_sw",
+        "//src/media/lib/codec_impl",
+        "//src/media/lib/ffmpeg",
+    ],
+)
