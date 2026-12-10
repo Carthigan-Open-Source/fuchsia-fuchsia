@@ -5,9 +5,35 @@
 #ifndef SRC_STORAGE_F2FS_LAYOUT_H_
 #define SRC_STORAGE_F2FS_LAYOUT_H_
 
-#include "src/storage/f2fs/common.h"
+#include <endian.h>
+#include <lib/syslog/cpp/macros.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <safemath/checked_math.h>
 
 namespace f2fs {
+
+#if BYTE_ORDER == BIG_ENDIAN
+inline uint16_t LeToCpu(uint16_t x) { return SWAP_16(x); }
+inline uint32_t LeToCpu(uint32_t x) { return SWAP_32(x); }
+inline uint64_t LeToCpu(uint64_t x) { return SWAP_64(x); }
+inline uint16_t CpuToLe(uint16_t x) { return SWAP_16(x); }
+inline uint32_t CpuToLe(uint32_t x) { return SWAP_32(x); }
+inline uint64_t CpuToLe(uint64_t x) { return SWAP_64(x); }
+#else
+inline uint16_t LeToCpu(uint16_t x) { return x; }
+inline uint32_t LeToCpu(uint32_t x) { return x; }
+inline uint64_t LeToCpu(uint64_t x) { return x; }
+inline uint16_t CpuToLe(uint16_t x) { return x; }
+inline uint32_t CpuToLe(uint32_t x) { return x; }
+inline uint64_t CpuToLe(uint64_t x) { return x; }
+#endif
+
+constexpr uint32_t kBlockSize = 4096;  // F2fs block size in byte
+constexpr uint32_t kBitsPerByte = 8;
+constexpr uint32_t kShiftForBitSize = 3;
 
 constexpr uint64_t kSuperOffset = 1024;     // byte-size offset
 constexpr uint32_t kMinLogSectorSize = 9;   // 9 bits for 512 byte
