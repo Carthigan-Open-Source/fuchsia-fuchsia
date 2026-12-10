@@ -117,7 +117,6 @@ const ALLOW_LIST: &'static [&'static str] = &[
     "fidlgen_rust",
     "fpublish",
     "fserve",
-    "funnel",
     "minfs",
     "pm",
     "symbolizer",

@@ -158,7 +158,6 @@ BUILD_HOST_TOOLS_ATOMS = [
 _NON_BUILD_HOST_TOOLS_ATOMS_REQUIRED_BY_BAZEL_SDK = [
     # buildifier: keep sorted
     "//build/assembly/tools/assembly_config:assembly_config_idk",
-    "//tools/funnel:funnel_idk",
     "//tools/symbolizer:symbolizer_idk",
     "//zircon/tools/merkleroot:merkleroot_idk",
 ]

@@ -30,8 +30,6 @@ toc:
     path: /reference/tools/sdk/zxdb.md
 - title: "Device management commands"
   section:
-  - title: "funnel"
-    path: /reference/tools/sdk/funnel.md
   - title: "minfs"
     path: /reference/tools/sdk/minfs.md
   - title: "zbi"

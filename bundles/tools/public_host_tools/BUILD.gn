@@ -15,7 +15,6 @@ group("public_host_tools") {
     "//tools/bundle_fetcher",
     "//tools/debug/buildidtool",
     "//tools/debug/debugsyms",
-    "//tools/funnel:host",
     "//tools/orchestrate",
     "//tools/vboot_reference",
   ]

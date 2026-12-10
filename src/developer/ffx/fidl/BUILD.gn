@@ -45,7 +45,6 @@ fidl("fuchsia.developer.ffx") {
     "//src/developer/fuchsia-controller/*",
     "//src/sys/pkg/lib/*",
     "//tools/fidl/fidlgen_python/tests/*",
-    "//tools/funnel/*",
     "//vendor/google/tools/*",
   ]
   public_deps = [ "//sdk/fidl/fuchsia.net" ]

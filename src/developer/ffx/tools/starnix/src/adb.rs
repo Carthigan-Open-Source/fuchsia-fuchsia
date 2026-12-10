@@ -162,7 +162,8 @@ impl AdbConnectArgs {
 
         // Try to connect directly. This will work if adbd is already reachable.
         // This only covers `--net tap` emulators, physical devices with CDC ethernet, and
-        // funnel. funnel also forwards adb to local 5555, so it's fine to use the default port.
+        // SSH port forwarding (which forwards adb to local 5555), so it's fine to use the default
+        // port.
         let mut direct_connect_addr = *ssh_address.clone();
         direct_connect_addr.set_port(ADB_DEFAULT_PORT);
         let output = run_adb_connect(&adb, &direct_connect_addr)?;

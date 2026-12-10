@@ -24,7 +24,6 @@ if (is_host) {
       "//tools/doc_checker",
       "//tools/fidl",
       "//tools/fidlcat:fidlcat_host",
-      "//tools/funnel:host",
       "//tools/gn_desc:install_gn_desc",
       "//tools/jq5",
       "//tools/loglistener:host",

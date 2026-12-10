@@ -513,7 +513,6 @@ if (is_host) {
       "//src/developer/ffx/plugins/product_bundle:sdk",
       "//src/developer/ffx/plugins/test:sdk",
       "//src/developer/ffx/tools/driver:sdk",
-      "//tools/funnel:funnel_sdk",
       "//tools/symbolizer:sdk",
       "//zircon/tools/merkleroot:merkleroot_sdk",
     ]
