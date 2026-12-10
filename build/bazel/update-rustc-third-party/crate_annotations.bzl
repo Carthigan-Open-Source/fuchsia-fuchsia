@@ -653,9 +653,9 @@ CRATE_ANNOTATIONS = {
     ],
     "zip": [
         crate.annotation(
-            version = "9.8.1",
+            version = "9.8.2",
             rustc_env = {
-                "CARGO_PKG_VERSION": "9.8.1",
+                "CARGO_PKG_VERSION": "9.8.2",
             },
         ),
     ],

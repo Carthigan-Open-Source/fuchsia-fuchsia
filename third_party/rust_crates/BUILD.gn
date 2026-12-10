@@ -2915,13 +2915,13 @@ group("zerotrie-0.2.5") {
 
 if (!(current_os == "fuchsia")) {
   group("zip") {
-    public_deps = [ ":zip-v9_8_1" ]
+    public_deps = [ ":zip-v9_8_2" ]
   }
 }
 
 if (!(current_os == "fuchsia")) {
-  group("zip-9.8.1") {
-    public_deps = [ ":zip-v9_8_1" ]
+  group("zip-9.8.2") {
+    public_deps = [ ":zip-v9_8_2" ]
   }
 }
 
@@ -26491,15 +26491,15 @@ rustc_macro("zerovec-derive-v0_11_7") {
   applicable_licenses = [ ":zerovec-derive-v0_11_7.license" ]
 }
 
-license("zip-v9_8_1.license") {
+license("zip-v9_8_2.license") {
   public_package_name = "zip"
-  license_files = [ "//third_party/rust_crates/vendor/zip-9.8.1/LICENSE" ]
+  license_files = [ "//third_party/rust_crates/vendor/zip-9.8.2/LICENSE" ]
 }
 
-rustc_library("zip-v9_8_1") {
+rustc_library("zip-v9_8_2") {
   crate_name = "zip"
-  source_root = "//third_party/rust_crates/vendor/zip-9.8.1/src/lib.rs"
-  output_name = "zip-a001a52d67421b4e"
+  source_root = "//third_party/rust_crates/vendor/zip-9.8.2/src/lib.rs"
+  output_name = "zip-3c4bfb789dbfcd9"
   edition = "2024"
   disable_clippy = true
   enforce_source_listing = false
@@ -26529,19 +26529,19 @@ rustc_library("zip-v9_8_1") {
     deps += [ ":windows-sys-v0_61_2" ]
   }
 
-  rustenv = [ "CARGO_PKG_VERSION=9.8.1" ]
+  rustenv = [ "CARGO_PKG_VERSION=9.8.2" ]
 
   rustflags = [
     "--cap-lints=allow",
-    "-Cmetadata=a001a52d67421b4e",
-    "-Cextra-filename=-a001a52d67421b4e",
+    "-Cmetadata=3c4bfb789dbfcd9",
+    "-Cextra-filename=-3c4bfb789dbfcd9",
     "--cfg=feature=\"_deflate-any\"",
     "--cfg=feature=\"deflate-flate2\"",
   ]
 
   visibility = [ ":*" ]
 
-  applicable_licenses = [ ":zip-v9_8_1.license" ]
+  applicable_licenses = [ ":zip-v9_8_2.license" ]
 }
 
 rustc_library("zlib-rs-v0_6_8") {
