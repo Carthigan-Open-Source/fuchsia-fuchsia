@@ -3,8 +3,8 @@
 This stressor is designed to be run as a component. It continually stresses the filesystem
 (whatever persistent storage happens to be configured) with various random operations.
 
-There are two runtime modes (`Gentle` and `Aggressive`) within the same binary/component,
-selected via `/data/config.json`. By default the `Gentle` mode is used.
+There are three runtime modes (`Gentle`, `Aggressive`, and `Mobile`) within the same
+binary/component, selected via `/data/config.json`. By default the `Gentle` mode is used.
 
 ## Gentle variant
 
@@ -80,4 +80,27 @@ You can inspect the logical and device IO ratios for the data partition via:
 
 ```
 $ ffx inspect show bootstrap/fshost/fxfs
+```
+
+## Mobile variant
+
+This variant models empirical mobile storage workloads to reproduce
+real-world fragmentation even at low-to-moderate disk utilization:
+
+- **Cold immutable anchors (~55% of target used bytes):** Larger files (`128 KiB..16 MiB`) written
+  in `512 KiB` batches and never deleted once created, pinning blocks across the address space.
+- **Hot-skewed churn (~3% of mutable files receive ~90% of mutations):** Mix of SQLite-like
+  `4..16 KiB` random in-place overwriters, `data`-like small incremental appenders, and large
+  `256 KiB..1.75 MiB` churn files.
+- **Bimodal write sizes (~72% `<= 16 KiB`, ~9% `>= 252 KiB`):** Matching typical mobile allocation
+  histograms.
+
+Enable via `/data/config.json` at different fill targets (e.g. 20%, 60%, 85%). When switching from
+`Gentle` or `Aggressive` mode, clear any existing numeric stressor files in `/data` first so cold
+anchor and mutable fill quotas start cleanly:
+
+```
+$ echo '{"Mobile":{"target_fill_percent":20,"cold_bytes_percent":55}}' > /data/persistent/storage_stressor:0/data/config.json
+$ echo '{"Mobile":{"target_fill_percent":60,"cold_bytes_percent":55}}' > /data/persistent/storage_stressor:0/data/config.json
+$ echo '{"Mobile":{"target_fill_percent":85,"cold_bytes_percent":55}}' > /data/persistent/storage_stressor:0/data/config.json
 ```

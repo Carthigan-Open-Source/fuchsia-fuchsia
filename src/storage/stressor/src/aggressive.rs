@@ -7,6 +7,7 @@
 //! operations. Note that 'truncate' is not exercised.
 //! This version also silently ignores errors such as out of space.
 
+use crate::DIRENT_CACHE_LIMIT;
 use fidl_fuchsia_io as fio;
 use fuchsia_sync::Mutex;
 use rand::distr::weighted::WeightedIndex;
@@ -90,11 +91,9 @@ const TRUNCATE: usize = 2;
 const NUM_OPS: usize = 3;
 
 /// The number of files to cycle through.
-/// This must be larger than DIRENT_CACHE_LIMIT to induce cache thrashing.
+/// This must be larger than `DIRENT_CACHE_LIMIT` to induce cache thrashing.
 const NUM_FILES: usize = 4000;
-
-/// See src/storage/fxfs/platform/src/fuchsia/volume.rs.
-const DIRENT_CACHE_LIMIT: usize = 2000;
+const _: () = assert!(NUM_FILES > DIRENT_CACHE_LIMIT);
 
 impl Stressor {
     /// Creates a new aggressive stressor that will try to fill the disk until

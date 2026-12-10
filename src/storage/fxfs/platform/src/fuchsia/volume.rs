@@ -56,10 +56,10 @@ use vfs::directory::entry::DirectoryEntry;
 use vfs::directory::simple::Simple;
 use vfs::execution_scope::ExecutionScope;
 
-// LINT.IfChange
+// LINT.IfChange(dirent_cache_limit)
 // TODO:(b/299919008) Fix this number to something reasonable, or maybe just for fxblob.
 const DIRENT_CACHE_LIMIT: usize = 2000;
-// LINT.ThenChange(//src/storage/stressor/src/aggressive.rs)
+// LINT.ThenChange(//src/storage/stressor/src/lib.rs:dirent_cache_limit)
 
 /// The read ahead/around size to target. Increase reads to be this size within the restrictions of
 /// the format for the target object.
