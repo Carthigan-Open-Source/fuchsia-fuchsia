@@ -80,7 +80,7 @@ PartitionInitSpec PartitionInitSpec::ForKnownPartition(Partition partition, Part
 }
 
 bool FilterByName(const GptPartitionMetadata& part, std::string_view name) {
-  if (name.length() != part.name.length()) {
+  if (name.empty() || name.length() != part.name.length()) {
     return false;
   }
   // We use a case-insensitive comparison to be compatible with the previous naming scheme.

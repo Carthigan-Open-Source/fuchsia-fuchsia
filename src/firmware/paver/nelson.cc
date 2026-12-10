@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
+#include <string_view>
 
 #include <gpt/gpt.h>
 #include <soc/aml-common/aml-guid.h>
@@ -150,7 +152,7 @@ zx::result<std::unique_ptr<PartitionClient>> NelsonPartitioner::FindPartition(
 
   std::optional<Uuid> type_guid;
   std::string_view part_name;
-  std::string_view secondary_part_name;
+  std::optional<std::string_view> secondary_part_name;
   switch (spec.partition) {
     case Partition::kBootloaderA: {
       if (spec.content_type == "bl2") {
@@ -213,15 +215,10 @@ zx::result<std::unique_ptr<PartitionClient>> NelsonPartitioner::FindPartition(
 
   auto status = gpt_->FindPartition(
       [&type_guid, &part_name, &secondary_part_name](const GptPartitionMetadata& part) {
-        bool type_guid_filter = false;
-        if (type_guid.has_value()) {
-          type_guid_filter = FilterByType(part, *type_guid);
-        }
-        return type_guid_filter || FilterByName(part, part_name) ||
-               FilterByName(part, secondary_part_name);
-      }
-
-  );
+        return (type_guid.has_value() && FilterByType(part, *type_guid)) ||
+               FilterByName(part, part_name) ||
+               (secondary_part_name.has_value() && FilterByName(part, *secondary_part_name));
+      });
   if (status.is_error()) {
     return status.take_error();
   }

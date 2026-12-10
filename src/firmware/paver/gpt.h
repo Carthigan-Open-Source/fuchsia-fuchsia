@@ -110,6 +110,8 @@ inline bool FilterByType(const GptPartitionMetadata& part, const uuid::Uuid& typ
   return type == part.type_guid;
 }
 
+// Returns true if `part.name` matches `name` (case-insensitively).
+// Returns false if `name` is empty.
 bool FilterByName(const GptPartitionMetadata& part, std::string_view name);
 
 bool FilterByTypeAndName(const GptPartitionMetadata& part, const uuid::Uuid& type,

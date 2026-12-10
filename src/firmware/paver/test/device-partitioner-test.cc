@@ -60,6 +60,7 @@
 #include <zxtest/zxtest.h>
 
 #include "src/firmware/paver/android.h"
+#include "src/firmware/paver/gpt.h"
 #include "src/firmware/paver/iris.h"
 #include "src/firmware/paver/luis.h"
 #include "src/firmware/paver/moonflower.h"
@@ -161,6 +162,22 @@ TEST(PartitionSpec, ToStringDefaultContentType) {
 TEST(PartitionSpec, ToStringWithContentType) {
   EXPECT_EQ(PartitionSpec(paver::Partition::kZirconA, "foo").ToString(), "Zircon A (foo)");
   EXPECT_EQ(PartitionSpec(paver::Partition::kVbMetaB, "a b c").ToString(), "VBMeta B (a b c)");
+}
+
+TEST(FilterByName, EmptyAndCaseInsensitiveMatching) {
+  const paver::GptPartitionMetadata empty_part{.name = ""};
+  const paver::GptPartitionMetadata vbmeta_part{.name = "vbmeta_a"};
+  const paver::GptPartitionMetadata bootloader_part{.name = "bootloader"};
+
+  EXPECT_FALSE(paver::FilterByName(empty_part, ""));
+  EXPECT_FALSE(paver::FilterByName(empty_part, std::string_view{}));
+  EXPECT_FALSE(paver::FilterByName(vbmeta_part, ""));
+  EXPECT_FALSE(paver::FilterByName(vbmeta_part, std::string_view{}));
+  EXPECT_FALSE(paver::FilterByName(empty_part, "vbmeta_a"));
+
+  EXPECT_TRUE(paver::FilterByName(vbmeta_part, "vbmeta_a"));
+  EXPECT_TRUE(paver::FilterByName(vbmeta_part, "VBMETA_A"));
+  EXPECT_FALSE(paver::FilterByName(bootloader_part, "boot"));
 }
 
 class GptDevicePartitionerTests : public PaverTest {
@@ -312,6 +329,19 @@ class GptDevicePartitionerTests : public PaverTest {
       EXPECT_EQ(part.start, match->start, "Partition %s wrong start", part.name.c_str());
       EXPECT_EQ(part.length, match->length, "Partition %s wrong length", part.name.c_str());
     }
+  }
+
+  static void ExpectBlockPartition(const paver::DevicePartitioner& partitioner,
+                                   const PartitionSpec& spec, std::string_view expected_name,
+                                   uint64_t expected_start_block) {
+    zx::result part = partitioner.FindPartition(spec);
+    ASSERT_OK(part);
+    ASSERT_TRUE(part->SupportsBlockPartition());
+    zx::result metadata =
+        static_cast<paver::BlockPartitionClient*>(part.value().get())->GetMetadata();
+    ASSERT_OK(metadata);
+    EXPECT_EQ(metadata->name, expected_name);
+    EXPECT_EQ(metadata->start_block_offset, expected_start_block);
   }
 
   static std::optional<PartitionDescription> GetPartitionDescription(
@@ -988,6 +1018,39 @@ class SherlockPartitionerTests : public GptDevicePartitionerTests {
     EXPECT_NOT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kZirconA)));
   }
 
+  void EmptyNamedPartitionDoesNotMatchTest() {
+    constexpr uint64_t kBlockCount = 0x748038;
+    std::unique_ptr<BlockDevice> gpt_dev;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateDiskWithGpt(&gpt_dev, kBlockCount * block_size_,
+                          {
+                              // Decoy empty-named partition at index 0 before real partitions.
+                              {"", Uuid(kDummyType), 0x1000, 0x1000},
+                              {GPT_DURABLE_BOOT_NAME, Uuid(kStateLinuxGuid), 0x10400, 0x10000},
+                              {GPT_VBMETA_A_NAME, Uuid(kStateLinuxGuid), 0x20400, 0x10000},
+                              {GPT_VBMETA_B_NAME, Uuid(kStateLinuxGuid), 0x30400, 0x10000},
+                              // Intentionally omit vbmeta_r to verify it returns NOT_FOUND.
+                              {GPT_FVM_NAME, Uuid(kStateLinuxGuid), 0x80400, 0x10000},
+                          }));
+
+    zx::result status = CreatePartitioner();
+    ASSERT_OK(status);
+    std::unique_ptr<paver::DevicePartitioner>& partitioner = status.value();
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kAbrMeta), GPT_DURABLE_BOOT_NAME, 0x10400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kVbMetaA), GPT_VBMETA_A_NAME, 0x20400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kVbMetaB), GPT_VBMETA_B_NAME, 0x30400));
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectBlockPartition(*partitioner, PartitionSpec(paver::Partition::kFuchsiaVolumeManager),
+                             GPT_FVM_NAME, 0x80400));
+    EXPECT_STATUS(
+        partitioner->FindPartition(PartitionSpec(paver::Partition::kVbMetaR)).status_value(),
+        ZX_ERR_NOT_FOUND);
+  }
+
   void FindBootloaderTest() {
     std::unique_ptr<BlockDevice> gpt_dev;
     ASSERT_NO_FATAL_FAILURE(CreateDiskWithGpt(&gpt_dev));
@@ -1052,6 +1115,10 @@ TEST_F(SherlockPartitionerTests, FindPartitionSecondary) {
 
 TEST_F(SherlockPartitionerTests, ShouldNotFindPartitionBoot) {
   ASSERT_NO_FATAL_FAILURE(ShouldNotFindPartitionBootTest());
+}
+
+TEST_F(SherlockPartitionerTests, EmptyNamedPartitionDoesNotMatch) {
+  ASSERT_NO_FATAL_FAILURE(EmptyNamedPartitionDoesNotMatchTest());
 }
 
 TEST_F(SherlockPartitionerTests, FindBootloader) { ASSERT_NO_FATAL_FAILURE(FindBootloaderTest()); }
@@ -2003,6 +2070,44 @@ class NelsonPartitionerTests : public GptDevicePartitionerTests {
     EXPECT_OK(partitioner->FindPartition(PartitionSpec(paver::Partition::kFuchsiaVolumeManager)));
   }
 
+  void EmptyNamedPartitionDoesNotMatchTest() {
+    constexpr uint64_t kBlockCount = 0x748038;
+    std::unique_ptr<BlockDevice> gpt_dev;
+    ASSERT_NO_FATAL_FAILURE(
+        CreateDiskWithGpt(&gpt_dev, kBlockCount * block_size_,
+                          {
+                              // Decoy empty-named partition at index 0 before real partitions.
+                              {"", Uuid(kDummyType), 0x1000, 0x1000},
+                              {"misc", Uuid(kDummyType), 0x10400, 0x10000},
+                              {"tpl_a", Uuid(kDummyType), 0x30400, 0x10000},
+                              {"tpl_b", Uuid(kDummyType), 0x40400, 0x10000},
+                              {"boot_a", Uuid(kDummyType), 0x50400, 0x10000},
+                              {"boot_b", Uuid(kDummyType), 0x60400, 0x10000},
+                              {GPT_VBMETA_A_NAME, Uuid(kDummyType), 0x90400, 0x10000},
+                              // Intentionally omit vbmeta_b to verify it returns NOT_FOUND.
+                          }));
+
+    zx::result status = CreatePartitioner();
+    ASSERT_OK(status);
+    std::unique_ptr<paver::DevicePartitioner>& partitioner = status.value();
+
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kAbrMeta), "misc", 0x10400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kBootloaderA, "tpl"), "tpl_a", 0x30400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kBootloaderB, "tpl"), "tpl_b", 0x40400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kZirconA), "boot_a", 0x50400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kZirconB), "boot_b", 0x60400));
+    ASSERT_NO_FATAL_FAILURE(ExpectBlockPartition(
+        *partitioner, PartitionSpec(paver::Partition::kVbMetaA), GPT_VBMETA_A_NAME, 0x90400));
+    EXPECT_STATUS(
+        partitioner->FindPartition(PartitionSpec(paver::Partition::kVbMetaB)).status_value(),
+        ZX_ERR_NOT_FOUND);
+  }
+
   void CreateAbrClientTest() {
     constexpr uint64_t kBlockCount = 0x748038;
     std::unique_ptr<BlockDevice> gpt_dev;
@@ -2143,6 +2248,10 @@ TEST_F(NelsonPartitionerTests, InitializeWithoutFvmSucceeds) {
 }
 
 TEST_F(NelsonPartitionerTests, FindPartition) { ASSERT_NO_FATAL_FAILURE(FindPartitionTest()); }
+
+TEST_F(NelsonPartitionerTests, EmptyNamedPartitionDoesNotMatch) {
+  ASSERT_NO_FATAL_FAILURE(EmptyNamedPartitionDoesNotMatchTest());
+}
 
 TEST_F(NelsonPartitionerTests, CreateAbrClient) { ASSERT_NO_FATAL_FAILURE(CreateAbrClientTest()); }
 
