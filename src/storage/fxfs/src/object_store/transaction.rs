@@ -6,24 +6,29 @@ use crate::checksum::Checksum;
 #[cfg(debug_assertions)]
 use crate::debug_assert_not_too_long::{self, ASSERT_NOT_TOO_LONG_TIMEOUT};
 use crate::errors::FxfsError;
-use crate::filesystem::Filesystem;
+use crate::filesystem::{Filesystem, MAX_FILE_SIZE};
 use crate::log::*;
 use crate::lsm_tree::types::Item;
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{AllocatorItem, Hold, Reservation};
+use crate::object_store::directory::MAX_INLINE_SYMLINK_SIZE;
 use crate::object_store::object_manager::{ObjectManager, reserved_space_from_journal_usage};
 use crate::object_store::object_record::{
-    BytesAndNodes, FxfsKey, FxfsKeyV49, ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62,
-    ObjectItemV63, ObjectItemV65, ObjectItemV66, ObjectKey, ObjectKeyData, ObjectValue,
-    ProjectProperty,
+    BytesAndNodes, EncryptionKey, ExtendedAttributeValue, FxfsKey, FxfsKeyV49, ObjectDescriptor,
+    ObjectItem, ObjectItemV56, ObjectItemV59, ObjectItemV62, ObjectItemV63, ObjectItemV65,
+    ObjectItemV66, ObjectKey, ObjectKeyData, ObjectKind, ObjectValue, ProjectProperty,
 };
-use crate::object_store::{AttributeId, AttributeKey, ProjectId};
+use crate::object_store::store_object_handle::{MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE};
+use crate::object_store::{
+    AttributeId, AttributeKey, FSCRYPT_KEY_ID, ProjectId, VOLUME_DATA_KEY_ID,
+};
 use crate::serialized_types::{Migrate, Versioned, migrate_nodefault, migrate_to_version};
 use anyhow::Error;
 use async_trait::async_trait;
 use either::{Either, Left, Right};
 use event_listener::Event;
 use fprint::TypeFingerprint;
+use fscrypt::MAX_FILENAME_LEN;
 use fuchsia_sync::{Condvar, Mutex, MutexGuard};
 use futures::future::poll_fn;
 use futures::pin_mut;
@@ -436,6 +441,21 @@ impl Mutation {
     pub fn counts_towards_object_journal_usage(&self) -> bool {
         !matches!(self, Mutation::BeginFlush | Mutation::EndFlush(_) | Mutation::DeleteVolume)
     }
+
+    /// Returns `true` if this mutation may appear in a remote-volume FIFO transaction.
+    pub fn accept_from_remote_volume(&self) -> bool {
+        match self {
+            Mutation::ObjectStore(mutation) => mutation.accept_from_remote_volume(),
+            Mutation::EncryptedObjectStore(_)
+            | Mutation::Allocator(_)
+            | Mutation::BeginFlush
+            | Mutation::EndFlush(_)
+            | Mutation::DeleteVolume
+            | Mutation::UpdateMutationsKey(_)
+            | Mutation::CreateInternalDir(_)
+            | Mutation::UpdateBorrowed(_) => false,
+        }
+    }
 }
 
 // We have custom comparison functions for mutations that just use the key, rather than the key and
@@ -500,6 +520,144 @@ pub enum OperationV32 {
     Insert,
     ReplaceOrInsert,
     Merge,
+}
+
+impl ObjectStoreMutation {
+    /// Returns `true` if this mutation's operation, key, and value form a valid structural
+    /// combination allowed from an out-of-process remote volume over the transaction FIFO.
+    ///
+    /// This allowlist is not intended to be the sole mechanism used to protect Fxfs from
+    /// malformed or untrusted remote-volume mutations; it is part of a broader defense-in-depth
+    /// strategy (alongside semantic validation, hardening internal Fxfs paths against invalid
+    /// inputs, and fuzzing).
+    fn accept_from_remote_volume(&self) -> bool {
+        if self.item.key.object_id == INVALID_OBJECT_ID {
+            return false;
+        }
+        let value = &self.item.value;
+        let is_non_insert = matches!(self.op, Operation::ReplaceOrInsert | Operation::Merge);
+        let value_allowed = match value {
+            ObjectValue::None | ObjectValue::Some | ObjectValue::BytesAndNodes(_) => true,
+            ObjectValue::ExtendedAttribute(ExtendedAttributeValue::Inline(inline)) => {
+                inline.len() <= MAX_INLINE_XATTR_SIZE
+            }
+            ObjectValue::Child(child) => match child.object_descriptor {
+                ObjectDescriptor::File
+                | ObjectDescriptor::Directory
+                | ObjectDescriptor::Symlink => child.object_id != INVALID_OBJECT_ID,
+                ObjectDescriptor::Volume => false,
+            },
+            ObjectValue::Keys(keys) => {
+                !keys.is_empty()
+                    && keys.len() <= 2
+                    && (keys.len() == 1 || keys[0].0 != keys[1].0)
+                    && keys.iter().all(|(key_id, key)| match (*key_id, key) {
+                        (VOLUME_DATA_KEY_ID, EncryptionKey::Fxfs(_)) => true,
+                        (
+                            FSCRYPT_KEY_ID,
+                            EncryptionKey::Fxfs(_)
+                            | EncryptionKey::FscryptInoLblk32File { .. }
+                            | EncryptionKey::FscryptInoLblk32Dir { .. }
+                            | EncryptionKey::FscryptInoLblk64File { .. }
+                            | EncryptionKey::FscryptInoLblk64Dir { .. },
+                        ) => true,
+                        _ => false,
+                    })
+            }
+            ObjectValue::Attribute { size, has_overwrite_extents } => {
+                !*has_overwrite_extents && *size <= MAX_FILE_SIZE
+            }
+            ObjectValue::Object { kind, .. } => match kind {
+                ObjectKind::File { .. }
+                | ObjectKind::Directory { .. }
+                | ObjectKind::NonInlineSymlink { .. } => true,
+                ObjectKind::Symlink { link, .. } | ObjectKind::EncryptedSymlink { link, .. } => {
+                    link.len() <= MAX_INLINE_SYMLINK_SIZE
+                }
+                ObjectKind::Graveyard => false,
+            },
+            ObjectValue::ExtendedAttribute(ExtendedAttributeValue::AttributeId(id)) => {
+                id.is_xattr()
+            }
+            ObjectValue::Extent(_)
+            | ObjectValue::Trim
+            | ObjectValue::VerifiedAttribute { .. }
+            | ObjectValue::BlobMetadataAttribute { .. } => false,
+        };
+        if !value_allowed {
+            return false;
+        }
+        match &self.item.key.data {
+            ObjectKeyData::Object => match (&self.op, value) {
+                (Operation::Insert, ObjectValue::Object { attributes, .. }) => {
+                    attributes.allocated_size == 0
+                }
+                (Operation::ReplaceOrInsert | Operation::Merge, ObjectValue::Object { .. })
+                | (Operation::Merge, ObjectValue::None) => true,
+                _ => false,
+            },
+            ObjectKeyData::Keys => {
+                matches!(self.op, Operation::ReplaceOrInsert)
+                    && matches!(value, ObjectValue::Keys(_))
+            }
+            ObjectKeyData::Attribute(attribute_id, AttributeKey::Attribute) => {
+                *attribute_id == AttributeId::DATA
+                    && is_non_insert
+                    && (matches!(value, ObjectValue::Attribute { .. })
+                        || matches!((&self.op, value), (Operation::Merge, ObjectValue::None)))
+            }
+            ObjectKeyData::Child { name } | ObjectKeyData::CasefoldChild { name, .. } => {
+                is_non_insert
+                    && name.len() <= MAX_FILENAME_LEN
+                    && matches!(value, ObjectValue::Child(_) | ObjectValue::None)
+            }
+            ObjectKeyData::LegacyCasefoldChild(name) => {
+                is_non_insert
+                    && name.as_str().len() <= MAX_FILENAME_LEN
+                    && matches!(value, ObjectValue::Child(_) | ObjectValue::None)
+            }
+            ObjectKeyData::EncryptedChild(child) => {
+                is_non_insert
+                    && child.0.len() <= MAX_FILENAME_LEN
+                    && matches!(value, ObjectValue::Child(_) | ObjectValue::None)
+            }
+            ObjectKeyData::EncryptedCasefoldChild(child) => {
+                is_non_insert
+                    && child.name.len() <= MAX_FILENAME_LEN
+                    && matches!(value, ObjectValue::Child(_) | ObjectValue::None)
+            }
+            ObjectKeyData::GraveyardEntry { object_id } => {
+                is_non_insert
+                    && *object_id != INVALID_OBJECT_ID
+                    && matches!(value, ObjectValue::Some | ObjectValue::None)
+            }
+            ObjectKeyData::GraveyardAttributeEntry { object_id, attribute_id } => {
+                is_non_insert
+                    && *object_id != INVALID_OBJECT_ID
+                    && attribute_id.is_xattr()
+                    && matches!(value, ObjectValue::Some | ObjectValue::None)
+            }
+            ObjectKeyData::ExtendedAttribute { name } => {
+                is_non_insert
+                    && name.len() <= MAX_XATTR_NAME_SIZE
+                    && matches!(value, ObjectValue::ExtendedAttribute(_) | ObjectValue::None)
+            }
+            ObjectKeyData::PosixOwner { .. }
+            | ObjectKeyData::Project { property: ProjectProperty::Usage, .. } => {
+                matches!(self.op, Operation::Merge)
+                    && matches!(value, ObjectValue::BytesAndNodes(delta) if !delta.is_zero())
+            }
+            ObjectKeyData::Project { property: ProjectProperty::Limit, .. } => {
+                is_non_insert
+                    && matches!(
+                        value,
+                        ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 0.., nodes: 0.. })
+                            | ObjectValue::None
+                    )
+            }
+            ObjectKeyData::Attribute(_, AttributeKey::Extent(_)) => false,
+        }
+    }
 }
 
 impl Ord for ObjectStoreMutationV66 {
@@ -4486,5 +4644,393 @@ mod tests {
         assert_eq!(item.value, ObjectValue::attribute(4096, false));
 
         fs.close().await.expect("close failed");
+    }
+
+    #[test]
+    fn test_accept_from_remote_volume_security_invariants() {
+        use super::AllocatorMutation;
+        use crate::filesystem::MAX_FILE_SIZE;
+        use crate::object_handle::INVALID_OBJECT_ID;
+        use crate::object_store::directory::MAX_INLINE_SYMLINK_SIZE;
+        use crate::object_store::object_record::{
+            ChildValue, DirType, EncryptionKey, ExtendedAttributeValue, FxfsKey, ObjectAttributes,
+            ObjectDescriptor, ObjectKind, PosixOwner, Timestamp,
+        };
+        use crate::object_store::store_object_handle::{
+            MAX_INLINE_XATTR_SIZE, MAX_XATTR_NAME_SIZE,
+        };
+        use crate::object_store::{FSCRYPT_KEY_ID, ProjectId, VOLUME_DATA_KEY_ID};
+        use fscrypt::MAX_FILENAME_LEN;
+        use fxfs_crypto::{FXFS_WRAPPED_KEY_SIZE, WrappedKeyBytes};
+
+        let oid = 100u64;
+        let dir_id = 10u64;
+        let graveyard_id = 20u64;
+        let project_id = ProjectId::new(1).unwrap();
+        let dummy_key = EncryptionKey::Fxfs(FxfsKey {
+            wrapping_key_id: [0; 16],
+            key: WrappedKeyBytes([0; FXFS_WRAPPED_KEY_SIZE]),
+        });
+
+        // 1. Operation::Insert is rejected (while ReplaceOrInsert is accepted) for Keys,
+        //    Attribute(DATA), Child (all variants), GraveyardEntry, GraveyardAttributeEntry,
+        //    ExtendedAttribute, and Project::Limit so repeated inserts cannot panic
+        //    `SkipListLayer::insert`.
+        let child_val = ObjectValue::Child(ChildValue {
+            object_id: oid,
+            object_descriptor: ObjectDescriptor::File,
+        });
+        let child_keys = [
+            ObjectKey::child(dir_id, "f", DirType::Normal),
+            ObjectKey::child(dir_id, "f", DirType::Casefold),
+            ObjectKey::child(dir_id, "f", DirType::LegacyCasefold),
+            ObjectKey::encrypted_child(dir_id, vec![1], None),
+            ObjectKey::encrypted_child(dir_id, vec![1], Some(2)),
+        ];
+        for key in child_keys {
+            assert!(
+                !Mutation::insert_object(key.clone(), child_val.clone())
+                    .accept_from_remote_volume()
+            );
+            assert!(
+                Mutation::replace_or_insert_object(key, child_val.clone())
+                    .accept_from_remote_volume()
+            );
+        }
+
+        let xattr_attr = AttributeId::XATTR_RANGE_START;
+        let non_insert_cases = [
+            (
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, dummy_key.clone())].into()),
+            ),
+            (
+                ObjectKey::attribute(oid, AttributeId::DATA, AttributeKey::Attribute),
+                ObjectValue::attribute(0, false),
+            ),
+            (ObjectKey::graveyard_entry(graveyard_id, oid), ObjectValue::Some),
+            (
+                ObjectKey::graveyard_attribute_entry(graveyard_id, oid, xattr_attr),
+                ObjectValue::Some,
+            ),
+            (
+                ObjectKey::extended_attribute(oid, b"user.k".to_vec()),
+                ObjectValue::ExtendedAttribute(ExtendedAttributeValue::Inline(b"v".to_vec())),
+            ),
+            (
+                ObjectKey::project_limit(dir_id, project_id),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: 1024, nodes: 10 }),
+            ),
+        ];
+        for (key, value) in non_insert_cases {
+            assert!(
+                !Mutation::insert_object(key.clone(), value.clone()).accept_from_remote_volume()
+            );
+            assert!(Mutation::replace_or_insert_object(key, value).accept_from_remote_volume());
+        }
+
+        // 2. INVALID_OBJECT_ID is rejected on key object_id, ChildValue, GraveyardEntry, and
+        //    GraveyardAttributeEntry.
+        assert!(
+            !Mutation::insert_object(
+                ObjectKey::object(INVALID_OBJECT_ID),
+                ObjectValue::file(
+                    1,
+                    0,
+                    Timestamp::zero(),
+                    Timestamp::zero(),
+                    Timestamp::zero(),
+                    Timestamp::zero(),
+                    None,
+                    None,
+                ),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::child(dir_id, "bad", DirType::Normal),
+                ObjectValue::Child(ChildValue {
+                    object_id: INVALID_OBJECT_ID,
+                    object_descriptor: ObjectDescriptor::File,
+                }),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(graveyard_id, INVALID_OBJECT_ID),
+                ObjectValue::Some,
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_attribute_entry(graveyard_id, INVALID_OBJECT_ID, xattr_attr),
+                ObjectValue::Some,
+            )
+            .accept_from_remote_volume()
+        );
+
+        // 3. ObjectDescriptor::Volume is rejected inside a child volume.
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::child(dir_id, "vol", DirType::Normal),
+                ObjectValue::Child(ChildValue {
+                    object_id: oid,
+                    object_descriptor: ObjectDescriptor::Volume,
+                }),
+            )
+            .accept_from_remote_volume()
+        );
+
+        // 4. Quota invariants: non-Merge or zero-delta usage updates and negative limits are
+        //    rejected; non-zero Merge deltas are accepted.
+        let usage_delta = BytesAndNodes { bytes: 4096, nodes: 1 };
+        let neg_delta = BytesAndNodes { bytes: -4096, nodes: -1 };
+        for usage_key in [
+            ObjectKey::project_usage(dir_id, project_id),
+            ObjectKey::posix_owner_usage(dir_id, PosixOwner::User(1000)),
+        ] {
+            assert!(
+                Mutation::merge_object(usage_key.clone(), ObjectValue::BytesAndNodes(usage_delta))
+                    .accept_from_remote_volume()
+            );
+            assert!(
+                Mutation::merge_object(usage_key.clone(), ObjectValue::BytesAndNodes(neg_delta))
+                    .accept_from_remote_volume()
+            );
+            assert!(
+                !Mutation::replace_or_insert_object(
+                    usage_key.clone(),
+                    ObjectValue::BytesAndNodes(usage_delta),
+                )
+                .accept_from_remote_volume()
+            );
+            assert!(
+                !Mutation::insert_object(
+                    usage_key.clone(),
+                    ObjectValue::BytesAndNodes(usage_delta),
+                )
+                .accept_from_remote_volume()
+            );
+            assert!(
+                !Mutation::merge_object(
+                    usage_key,
+                    ObjectValue::BytesAndNodes(BytesAndNodes::default()),
+                )
+                .accept_from_remote_volume()
+            );
+        }
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::project_limit(dir_id, project_id),
+                ObjectValue::BytesAndNodes(BytesAndNodes { bytes: -1, nodes: 0 }),
+            )
+            .accept_from_remote_volume()
+        );
+
+        // 5. Physical extents, internal records, and out-of-range attributes/keys are rejected.
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::extent(oid, AttributeId::DATA, 0..4096),
+                ObjectValue::None,
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::attribute(oid, AttributeId::DATA, AttributeKey::Attribute),
+                ObjectValue::Attribute { size: 0, has_overwrite_extents: true },
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::attribute(oid, AttributeId::DATA, AttributeKey::Attribute),
+                ObjectValue::Attribute { size: MAX_FILE_SIZE + 1, has_overwrite_extents: false },
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::attribute(oid, AttributeId::FSVERITY_MERKLE, AttributeKey::Attribute),
+                ObjectValue::Attribute { size: 0, has_overwrite_extents: false },
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::insert_object(
+                ObjectKey::object(oid),
+                ObjectValue::Object {
+                    kind: ObjectKind::File { refs: 1 },
+                    attributes: ObjectAttributes { allocated_size: 4096, ..Default::default() },
+                },
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::insert_object(
+                ObjectKey::object(oid),
+                ObjectValue::Object {
+                    kind: ObjectKind::Graveyard,
+                    attributes: ObjectAttributes::default(),
+                },
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(
+                    vec![
+                        (VOLUME_DATA_KEY_ID, dummy_key.clone()),
+                        (VOLUME_DATA_KEY_ID, dummy_key.clone())
+                    ]
+                    .into()
+                ),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(FSCRYPT_KEY_ID + 10, dummy_key.clone())].into()),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(
+                    vec![(
+                        VOLUME_DATA_KEY_ID,
+                        EncryptionKey::LegacyFxfs(FxfsKey {
+                            wrapping_key_id: [0; 16],
+                            key: WrappedKeyBytes([0; FXFS_WRAPPED_KEY_SIZE]),
+                        }),
+                    )]
+                    .into(),
+                ),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::merge_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, dummy_key.clone())].into()),
+            )
+            .accept_from_remote_volume()
+        );
+        let fscrypt_key = EncryptionKey::FscryptInoLblk32File { key_identifier: [0; 16] };
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, fscrypt_key.clone())].into()),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(FSCRYPT_KEY_ID, dummy_key)].into()),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            Mutation::replace_or_insert_object(
+                ObjectKey::keys(oid),
+                ObjectValue::keys(vec![(FSCRYPT_KEY_ID, fscrypt_key)].into()),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(ObjectKey::object(oid), ObjectValue::Trim)
+                .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::attribute(oid, AttributeId::BLOB_METADATA, AttributeKey::Attribute),
+                ObjectValue::blob_metadata_attribute(0, 0),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(!Mutation::BeginFlush.accept_from_remote_volume());
+        assert!(!Mutation::DeleteVolume.accept_from_remote_volume());
+        assert!(
+            !Mutation::Allocator(AllocatorMutation::MarkForDeletion(oid))
+                .accept_from_remote_volume()
+        );
+
+        // 6. Length bounds on inline xattrs, inline symlinks, xattr names, and child names.
+        assert!(
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(oid, vec![b'k'; MAX_XATTR_NAME_SIZE]),
+                ObjectValue::inline_extended_attribute(vec![b'v'; MAX_INLINE_XATTR_SIZE]),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(oid, vec![b'k'; MAX_XATTR_NAME_SIZE + 1]),
+                ObjectValue::inline_extended_attribute(vec![b'v'; MAX_INLINE_XATTR_SIZE]),
+            )
+            .accept_from_remote_volume()
+        );
+        assert!(
+            !Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(oid, vec![b'k'; MAX_XATTR_NAME_SIZE]),
+                ObjectValue::inline_extended_attribute(vec![b'v'; MAX_INLINE_XATTR_SIZE + 1]),
+            )
+            .accept_from_remote_volume()
+        );
+        for encrypted in [false, true] {
+            let make_symlink = |len| {
+                let kind = if encrypted {
+                    ObjectKind::EncryptedSymlink { refs: 1, link: vec![b't'; len].into() }
+                } else {
+                    ObjectKind::Symlink { refs: 1, link: vec![b't'; len].into() }
+                };
+                Mutation::insert_object(
+                    ObjectKey::object(oid),
+                    ObjectValue::Object { kind, attributes: ObjectAttributes::default() },
+                )
+            };
+            assert!(make_symlink(MAX_INLINE_SYMLINK_SIZE).accept_from_remote_volume());
+            assert!(!make_symlink(MAX_INLINE_SYMLINK_SIZE + 1).accept_from_remote_volume());
+        }
+        let max_name = "a".repeat(MAX_FILENAME_LEN);
+        let too_long_name = "a".repeat(MAX_FILENAME_LEN + 1);
+        for (ok_key, bad_key) in [
+            (
+                ObjectKey::child(dir_id, &max_name, DirType::Normal),
+                ObjectKey::child(dir_id, &too_long_name, DirType::Normal),
+            ),
+            (
+                ObjectKey::child(dir_id, &max_name, DirType::Casefold),
+                ObjectKey::child(dir_id, &too_long_name, DirType::Casefold),
+            ),
+            (
+                ObjectKey::child(dir_id, &max_name, DirType::LegacyCasefold),
+                ObjectKey::child(dir_id, &too_long_name, DirType::LegacyCasefold),
+            ),
+            (
+                ObjectKey::encrypted_child(dir_id, vec![b'a'; MAX_FILENAME_LEN], None),
+                ObjectKey::encrypted_child(dir_id, vec![b'a'; MAX_FILENAME_LEN + 1], None),
+            ),
+            (
+                ObjectKey::encrypted_child(dir_id, vec![b'a'; MAX_FILENAME_LEN], Some(1)),
+                ObjectKey::encrypted_child(dir_id, vec![b'a'; MAX_FILENAME_LEN + 1], Some(1)),
+            ),
+        ] {
+            assert!(
+                Mutation::replace_or_insert_object(ok_key, child_val.clone())
+                    .accept_from_remote_volume()
+            );
+            assert!(
+                !Mutation::replace_or_insert_object(bad_key, child_val.clone())
+                    .accept_from_remote_volume()
+            );
+        }
     }
 }

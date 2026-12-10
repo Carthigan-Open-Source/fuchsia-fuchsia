@@ -1209,14 +1209,16 @@ impl BytesAndNodes {
 impl std::ops::Add for BytesAndNodes {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self { bytes: self.bytes + rhs.bytes, nodes: self.nodes + rhs.nodes }
+        Self {
+            bytes: self.bytes.saturating_add(rhs.bytes),
+            nodes: self.nodes.saturating_add(rhs.nodes),
+        }
     }
 }
 
 impl std::ops::AddAssign for BytesAndNodes {
     fn add_assign(&mut self, rhs: Self) {
-        self.bytes += rhs.bytes;
-        self.nodes += rhs.nodes;
+        *self = *self + rhs;
     }
 }
 
@@ -1613,5 +1615,28 @@ mod tests {
         let mut buf = Vec::new();
         bincode::serialize_into(&mut buf, &key).expect("serialize succeeds");
         assert!(bincode::deserialize::<EncryptionKey>(&buf).is_err());
+    }
+
+    #[test]
+    fn test_bytes_and_nodes_saturating_add() {
+        use super::BytesAndNodes;
+
+        let max = BytesAndNodes { bytes: i64::MAX, nodes: i64::MAX };
+        let one = BytesAndNodes { bytes: 1, nodes: 1 };
+        assert_eq!(max + one, max);
+        let mut assigned = max;
+        assigned += one;
+        assert_eq!(assigned, max);
+
+        let min = BytesAndNodes { bytes: i64::MIN, nodes: i64::MIN };
+        let neg_one = BytesAndNodes { bytes: -1, nodes: -1 };
+        assert_eq!(min + neg_one, min);
+        let mut assigned_min = min;
+        assigned_min += neg_one;
+        assert_eq!(assigned_min, min);
+
+        let a = BytesAndNodes { bytes: 100, nodes: -5 };
+        let b = BytesAndNodes { bytes: -40, nodes: 12 };
+        assert_eq!(a + b, BytesAndNodes { bytes: 60, nodes: 7 });
     }
 }

@@ -1403,7 +1403,7 @@ impl ObjectStore {
             }
             transaction.add(
                 store.store_object_id(),
-                Mutation::insert_object(
+                Mutation::replace_or_insert_object(
                     ObjectKey::keys(object_id),
                     ObjectValue::keys(vec![(key_id, key)].into()),
                 ),
@@ -1411,7 +1411,7 @@ impl ObjectStore {
         }
         transaction.add(
             store.store_object_id(),
-            Mutation::insert_object(
+            Mutation::replace_or_insert_object(
                 ObjectKey::attribute(object_id, AttributeId::DATA, AttributeKey::Attribute),
                 // This is a new object so nothing has pre-allocated overwrite extents yet.
                 ObjectValue::attribute(0, false),

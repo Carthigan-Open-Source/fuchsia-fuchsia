@@ -690,7 +690,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                 let cipher = key_to_cipher(&key, &unwrapped_key)?;
                 transaction.add(
                     store.store_object_id(),
-                    Mutation::insert_object(
+                    Mutation::replace_or_insert_object(
                         ObjectKey::keys(object_id),
                         ObjectValue::keys(vec![(FSCRYPT_KEY_ID, key)].into()),
                     ),
@@ -767,7 +767,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                 None | Some(ObjectValue::None) => {
                     transaction.add(
                         store.store_object_id(),
-                        Mutation::insert_object(
+                        Mutation::replace_or_insert_object(
                             ObjectKey::keys(object_id),
                             ObjectValue::keys(vec![(FSCRYPT_KEY_ID, key)].into()),
                         ),
@@ -1172,7 +1172,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                     );
                     transaction.add(
                         store_id,
-                        Mutation::insert_object(
+                        Mutation::replace_or_insert_object(
                             ObjectKey::keys(symlink_id),
                             ObjectValue::keys(keys.into()),
                         ),
@@ -1237,7 +1237,7 @@ impl<S: LocalHandleOwner> Directory<S> {
                         let fxfs_cipher = key_to_cipher(&fxfs_key, &unwrapped_fxfs_key)?;
                         transaction.add(
                             store_id,
-                            Mutation::insert_object(
+                            Mutation::replace_or_insert_object(
                                 ObjectKey::keys(symlink_id),
                                 ObjectValue::keys(vec![(VOLUME_DATA_KEY_ID, fxfs_key)].into()),
                             ),
