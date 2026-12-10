@@ -14,18 +14,7 @@
     use: [
         { protocol: "fuchsia.diagnostics.ArchiveAccessor" },
         {
-            event_stream: [
-                "started",
-                "stopped",
-            ],
-        },
-        {
-            protocol: "fuchsia.component.StorageAdmin",
-            from: "#data",
-        },
-        {
-            protocol: "fuchsia.test.fxfs.StarnixVolumeAdmin",
-            from: "#test-fxfs",
+            event_stream: [ "stopped" ],
         },
     ],
     offer: [

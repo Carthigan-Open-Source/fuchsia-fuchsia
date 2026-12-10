@@ -4,26 +4,29 @@
 
 use super::remote::parse_casefold_option;
 use crate::fs::fuchsia::RemoteFs;
-use crate::task::CurrentTask;
 use crate::task::container_namespace::{NamespaceNodePurpose, NsMountLease};
 use crate::task::dynamic_thread_spawner::SpawnRequestBuilder;
+use crate::task::{CurrentTask, Kernel};
 use crate::vfs::fs_args::MountParams;
 use crate::vfs::{
     CacheMode, FileSystem, FileSystemHandle, FileSystemOps, FileSystemOptions, FsStr, RenameContext,
 };
-use fidl::endpoints::{DiscoverableProtocolMarker, SynchronousProxy, create_sync_proxy};
-use fidl_fuchsia_fshost::StarnixVolumeProviderMarker;
-use fidl_fuchsia_fxfs::{CryptMarker, DebugMarker};
+use fidl::endpoints::{ClientEnd, DiscoverableProtocolMarker, SynchronousProxy, create_sync_proxy};
+use fidl_fuchsia_fshost::{
+    MountMode, StarnixVolumeProviderMarker, StarnixVolumeProviderSynchronousProxy,
+};
+use fidl_fuchsia_fxfs::{CryptMarker, DebugMarker, RemoteVolumeMarker};
 use fidl_fuchsia_hardware_inlineencryption::DeviceMarker as InlineEncryptionDeviceMarker;
 use fidl_fuchsia_io as fio;
 use starnix_crypt::CryptService;
-use starnix_logging::{Level, log, log_error};
+use starnix_logging::{Level, log, log_error, track_stub};
+use starnix_sync::{FuchsiaRemoteVolumeLock, LockDepMutex};
 use starnix_uapi::errors::Errno;
 use starnix_uapi::mount_flags::FileSystemFlags;
 use starnix_uapi::{errno, error, from_status_like_fdio, statfs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use sync_io_client::SyncIo;
+use sync_io_client::{RemoteIo, SyncIo};
 use thiserror::Error;
 
 const CRYPT_THREAD_ROLE: &str = "fuchsia.starnix.remotevol.crypt";
@@ -31,34 +34,62 @@ const CRYPT_THREAD_ROLE: &str = "fuchsia.starnix.remotevol.crypt";
 // container's data storage capability.
 const KEY_FILE_PATH: &str = "key_file";
 
-/// Guards a mounted remote volume's exposed directory, ensuring `fuchsia.fs.Admin.Shutdown` is
-/// called at most once when explicitly unmounted or dropped on mount failure.
+enum RemoteVolumeBackend {
+    /// Mounted with `StarnixVolumeProvider.Mount`. Fxfs serves the volume over fuchsia.io, and
+    /// the proxy is the volume's exposed directory.
+    Fidl(fio::DirectorySynchronousProxy),
+    /// Mounted with `StarnixVolumeProvider.MountRemote` and read in-process. `unmount` takes the
+    /// `Volume` and calls `Volume::close` to flush and unmount the volume synchronously in Fxfs.
+    InProcess { volume: LockDepMutex<Option<remote_volume::Volume>, FuchsiaRemoteVolumeLock> },
+}
+
+/// Guards a mounted remote volume's backend, ensuring it is shut down at most once when explicitly
+/// unmounted or dropped on mount failure, while keeping any namespace mount lease alive until
+/// shutdown finishes.
 struct MountedVolume {
-    exposed_dir_proxy: fio::DirectorySynchronousProxy,
+    backend: RemoteVolumeBackend,
     unmounted: AtomicBool,
+    // `Drop::drop` runs `self.unmount()` before Rust drops fields, so the namespace mount lease
+    // stays alive until unmount completes.
+    _ns_lease: Option<NsMountLease>,
 }
 
 impl MountedVolume {
-    fn new(exposed_dir_proxy: fio::DirectorySynchronousProxy) -> Self {
-        Self { exposed_dir_proxy, unmounted: AtomicBool::new(false) }
+    fn new(backend: RemoteVolumeBackend, ns_lease: Option<NsMountLease>) -> Self {
+        Self { backend, unmounted: AtomicBool::new(false), _ns_lease: ns_lease }
     }
 
     fn unmount(&self) {
         if self.unmounted.swap(true, Ordering::AcqRel) {
             return;
         }
-        let (proxy, server_end) = create_sync_proxy::<fidl_fuchsia_fs::AdminMarker>();
-        if let Err(e) = fdio::service_connect_at(
-            self.exposed_dir_proxy.as_channel(),
-            &format!("svc/{}", fidl_fuchsia_fs::AdminMarker::PROTOCOL_NAME),
-            server_end.into(),
-        ) {
-            log_error!(e:%; "StarnixVolumeProvider.Unmount failed to connect to fuchsia.fs.Admin");
-            return;
-        }
+        match &self.backend {
+            RemoteVolumeBackend::Fidl(exposed_dir_proxy) => {
+                let (proxy, server_end) = create_sync_proxy::<fidl_fuchsia_fs::AdminMarker>();
+                if let Err(e) = fdio::service_connect_at(
+                    exposed_dir_proxy.as_channel(),
+                    &format!("svc/{}", fidl_fuchsia_fs::AdminMarker::PROTOCOL_NAME),
+                    server_end.into(),
+                ) {
+                    log_error!(
+                        e:%;
+                        "StarnixVolumeProvider.Unmount failed to connect to fuchsia.fs.Admin"
+                    );
+                    return;
+                }
 
-        if let Err(e) = proxy.shutdown(zx::MonotonicInstant::INFINITE) {
-            log_error!(e:%; "StarnixVolumeProvider.Unmount failed at FIDL layer");
+                if let Err(e) = proxy.shutdown(zx::MonotonicInstant::INFINITE) {
+                    log_error!(e:%; "StarnixVolumeProvider.Unmount failed at FIDL layer");
+                }
+            }
+            RemoteVolumeBackend::InProcess { volume } => {
+                let volume = volume.lock().take();
+                if let Some(volume) = volume {
+                    if let Err(e) = volume.close() {
+                        log_error!(e:%; "RemoteVolume.Close failed");
+                    }
+                }
+            }
         }
     }
 }
@@ -69,17 +100,62 @@ impl Drop for MountedVolume {
     }
 }
 
+struct RemoteVolumeMount {
+    crypt_service: Arc<CryptService>,
+    supports_hw_wrapped_keys: bool,
+    options: FileSystemOptions,
+    cache_mode: CacheMode,
+}
+
 pub struct RemoteVolume<I> {
     remotefs: RemoteFs<I>,
     volume: MountedVolume,
     crypt_service: Arc<CryptService>,
     supports_hw_wrapped_keys: bool,
-    _ns_lease: Option<NsMountLease>,
 }
 
 impl<I> RemoteVolume<I> {
     pub fn remotefs(&self) -> &RemoteFs<I> {
         &self.remotefs
+    }
+}
+
+impl<I: SyncIo> RemoteVolume<I> {
+    /// Creates a `remotevol` file system whose root is `root_io`.
+    ///
+    /// If `root_rights` does not allow writes, the file system is mounted read-only so the VFS
+    /// rejects writes with `EROFS` before they reach `root_io`.
+    fn new_fs(
+        kernel: &Kernel,
+        root_io: I,
+        root_rights: fio::Flags,
+        volume: MountedVolume,
+        mount: RemoteVolumeMount,
+    ) -> Result<FileSystemHandle, Errno> {
+        let (remotefs, root_node, info, node_id) =
+            RemoteFs::new_with_io(root_io, root_rights, &mount.options, "remotevol")?;
+
+        if !root_rights.contains(fio::PERM_WRITABLE) {
+            mount.options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
+        }
+
+        let use_remote_ids = remotefs.use_remote_ids();
+        let remotevol = RemoteVolume {
+            remotefs,
+            volume,
+            crypt_service: mount.crypt_service,
+            supports_hw_wrapped_keys: mount.supports_hw_wrapped_keys,
+        };
+        let fs = FileSystem::new(kernel, mount.cache_mode, remotevol, mount.options)?;
+
+        if use_remote_ids {
+            fs.create_root_with_info(node_id, root_node, info);
+        } else {
+            let root_ino = fs.allocate_ino();
+            fs.create_root_with_info(root_ino, root_node, info);
+        }
+
+        Ok(fs)
     }
 }
 
@@ -149,9 +225,13 @@ impl<I: SyncIo> FileSystemOps for RemoteVolume<I> {
     }
 
     fn drop_caches(&self, _fs: &FileSystem) -> Result<(), Errno> {
+        let RemoteVolumeBackend::Fidl(exposed_dir_proxy) = &self.volume.backend else {
+            track_stub!(TODO("https://fxbug.dev/570053552"), "remotevol in-process drop_caches");
+            return Ok(());
+        };
         let (proxy, server_end) = create_sync_proxy::<DebugMarker>();
         if let Err(e) = fdio::service_connect_at(
-            self.volume.exposed_dir_proxy.as_channel(),
+            exposed_dir_proxy.as_channel(),
             &format!("svc/{}", DebugMarker::PROTOCOL_NAME),
             server_end.into(),
         ) {
@@ -344,11 +424,6 @@ pub fn new_remote_vol(
     options: FileSystemOptions,
 ) -> Result<FileSystemHandle, Errno> {
     let kernel = current_task.kernel();
-    if kernel.features.remotevol_in_process {
-        // TODO(https://fxbug.dev/570047887): In process volume implementation is in progress.
-        log_error!("TODO(b/570047887): remotevol_in_process is not yet implemented");
-        return Err(errno!(ENOTSUP));
-    }
     parse_casefold_option(&options)?;
     // TODO(https://fxbug.dev/460156877): Starnix cannot handle multiple volumes.
     let volume_provider = current_task
@@ -408,9 +483,6 @@ pub fn new_remote_vol(
     let crypt_service =
         Arc::new(CryptService::new(&keys.metadata, &keys.data, inline_encryption_provider));
 
-    let (exposed_dir_client_end, exposed_dir_server) =
-        fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
-
     let crypt_service_clone = Arc::clone(&crypt_service);
     let closure = async move |_: &CurrentTask| {
         let (r1, r2) = futures::join!(
@@ -434,7 +506,7 @@ pub fn new_remote_vol(
     kernel.kthreads.spawner().spawn_from_request(req);
 
     let mode = if created_key_file {
-        fidl_fuchsia_fshost::MountMode::AlwaysCreate
+        MountMode::AlwaysCreate
     } else {
         // If fsck fails, return an error.  This might trigger a reboot, which is OK -- the device
         // should eventually land back into recovery mode.
@@ -451,10 +523,36 @@ pub fn new_remote_vol(
                     "Volume check failed. The filesystem might be corrupt!");
                 error
             })?;
-        fidl_fuchsia_fshost::MountMode::MaybeCreate
+        MountMode::MaybeCreate
     };
+
+    let mount = RemoteVolumeMount {
+        crypt_service,
+        supports_hw_wrapped_keys,
+        options,
+        cache_mode: CacheMode::Cached(kernel.fs_cache_config()),
+    };
+
+    if kernel.features.remotevol_in_process {
+        mount_in_process(kernel, &volume_provider, crypt_client_end, mode, ns_lease, mount)
+    } else {
+        mount_fidl(kernel, &volume_provider, crypt_client_end, mode, ns_lease, mount)
+    }
+}
+
+/// Mounts the volume with `StarnixVolumeProvider.Mount`, so Fxfs serves it over fuchsia.io.
+fn mount_fidl(
+    kernel: &Kernel,
+    volume_provider: &StarnixVolumeProviderSynchronousProxy,
+    crypt: ClientEnd<CryptMarker>,
+    mode: MountMode,
+    ns_lease: Option<NsMountLease>,
+    mount: RemoteVolumeMount,
+) -> Result<FileSystemHandle, Errno> {
+    let (exposed_dir_client_end, exposed_dir_server) =
+        fidl::endpoints::create_endpoints::<fio::DirectoryMarker>();
     let guid = volume_provider
-        .mount(crypt_client_end, mode, exposed_dir_server, zx::MonotonicInstant::INFINITE)
+        .mount(crypt, mode, exposed_dir_server, zx::MonotonicInstant::INFINITE)
         .map_err(|e| {
             log_error!("FIDL transport error on StarnixVolumeProvider.Mount {:?}", e);
             errno!(ENOENT)
@@ -465,61 +563,94 @@ pub fn new_remote_vol(
             error
         })?;
 
-    crypt_service.set_uuid(guid);
+    mount.crypt_service.set_uuid(guid);
 
-    let volume = MountedVolume::new(exposed_dir_client_end.into_sync_proxy());
-
+    let exposed_dir_proxy = exposed_dir_client_end.into_sync_proxy();
     let root = syncio::directory_open_directory_async(
-        &volume.exposed_dir_proxy,
+        &exposed_dir_proxy,
         "root",
         fio::PERM_READABLE | fio::PERM_WRITABLE,
-    )
-    .map_err(|e| errno!(EIO, format!("Failed to open root: {e}")))?;
+    );
+    let volume = MountedVolume::new(RemoteVolumeBackend::Fidl(exposed_dir_proxy), ns_lease);
+    let root = root.map_err(|e| errno!(EIO, format!("Failed to open root: {e}")))?;
 
     let rights = fio::PERM_READABLE | fio::PERM_WRITABLE;
+    let root_io = RemoteIo::new(fio::NodeSynchronousProxy::new(root.into_channel()));
 
-    let (remotefs, root_node, info, node_id) =
-        RemoteFs::new(root.into_channel(), rights, &options, "remotevol")?;
+    RemoteVolume::new_fs(kernel, root_io, rights, volume, mount)
+}
 
-    let use_remote_ids = remotefs.use_remote_ids();
-    let remotevol = RemoteVolume {
-        remotefs,
+/// Mounts the volume with `StarnixVolumeProvider.MountRemote` and reads it in-process.
+///
+/// The in-process volume is read-only for now, so the file system is mounted read-only.
+fn mount_in_process(
+    kernel: &Kernel,
+    volume_provider: &StarnixVolumeProviderSynchronousProxy,
+    crypt: ClientEnd<CryptMarker>,
+    mode: MountMode,
+    ns_lease: Option<NsMountLease>,
+    mount: RemoteVolumeMount,
+) -> Result<FileSystemHandle, Errno> {
+    let (volume_client_end, volume_server) =
+        fidl::endpoints::create_endpoints::<RemoteVolumeMarker>();
+    let (info, initial_layers, guid) = volume_provider
+        .mount_remote(crypt, mode, volume_server, zx::MonotonicInstant::INFINITE)
+        .map_err(|e| {
+            log_error!("FIDL transport error on StarnixVolumeProvider.MountRemote {:?}", e);
+            errno!(ENOENT)
+        })?
+        .map_err(|e| {
+            let error = from_status_like_fdio!(zx::Status::err_from_raw(e));
+            log_error!(error:?; "StarnixVolumeProvider.MountRemote failed");
+            error
+        })?;
+
+    mount.crypt_service.set_uuid(guid);
+
+    // This blocks on reads that Fxfs serves. That's fine here, because Fxfs runs in another
+    // process. On error, `Volume::new` closes the remote volume synchronously before returning so
+    // it is unmounted before `ns_lease` drops.
+    let volume = remote_volume::Volume::new(info, initial_layers, volume_client_end)
+        .map_err(|e| errno!(EIO, format!("Failed to open in-process volume: {e:#}")))?;
+    let root_io = volume.root();
+    let volume = MountedVolume::new(
+        RemoteVolumeBackend::InProcess { volume: LockDepMutex::new(Some(volume)) },
+        ns_lease,
+    );
+
+    RemoteVolume::new_fs(
+        kernel,
+        root_io,
+        // TODO(https://fxbug.dev/570053552): In-process volumes are read-only until client writes
+        // are supported.
+        fio::PERM_READABLE,
         volume,
-        crypt_service,
-        supports_hw_wrapped_keys,
-        _ns_lease: ns_lease,
-    };
-    let fs =
-        FileSystem::new(kernel, CacheMode::Cached(kernel.fs_cache_config()), remotevol, options)?;
-
-    if use_remote_ids {
-        fs.create_root_with_info(node_id, root_node, info);
-    } else {
-        let root_ino = fs.allocate_ino();
-        fs.create_root_with_info(root_ino, root_node, info);
-    }
-
-    Ok(fs)
+        mount,
+    )
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::task::Kernel;
+    use crate::task::KernelFeatures;
     use crate::task::container_namespace::ContainerNamespace;
-    use crate::testing::{spawn_kernel_and_run, spawn_kernel_with_namespace_and_run};
-    use crate::vfs::Namespace;
-    use crate::vfs::buffers::VecInputBuffer;
+    use crate::testing::{
+        spawn_kernel_and_run, spawn_kernel_with_namespace_and_features_and_run,
+        spawn_kernel_with_namespace_and_run,
+    };
+    use crate::vfs::buffers::{VecInputBuffer, VecOutputBuffer};
+    use crate::vfs::{LookupContext, Namespace};
     use fidl::endpoints::Proxy;
     use fidl_fuchsia_component_runner as frunner;
     use fidl_fuchsia_fshost::{StarnixVolumeProviderRequest, StarnixVolumeProviderRequestStream};
+    use fidl_fuchsia_fxfs::{LayerSet, RemoteVolumeRequest, VolumeInfo};
     use fidl_fuchsia_hardware_inlineencryption::DeviceRequestStream as InlineEncryptionDeviceRequestStream;
     use futures::TryStreamExt;
     use fxfs_testing::TestFixture;
     use starnix_uapi::device_id::DeviceId;
-    use starnix_uapi::file_mode::mode;
+    use starnix_uapi::file_mode::{FileMode, mode};
     use starnix_uapi::open_flags::OpenFlags;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::{OnceLock, Weak};
 
     fn new_test_remote_volume_with_rights(
@@ -527,25 +658,24 @@ mod test {
         client: zx::Channel,
         rights: fio::Flags,
     ) -> FileSystemHandle {
-        let options = FileSystemOptions::default();
-        if !rights.contains(fio::PERM_WRITABLE) {
-            options.flags.fetch_or(FileSystemFlags::RDONLY, Ordering::Relaxed);
-        }
-        let (remotefs, root_node, info, node_id) =
-            RemoteFs::new(client, rights, &options, "remotevol").expect("RemoteFs::new failed");
-        let remotevol = RemoteVolume {
-            remotefs,
-            volume: MountedVolume::new(fio::DirectorySynchronousProxy::new(
-                zx::Channel::create().0,
-            )),
-            crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
-            supports_hw_wrapped_keys: false,
-            _ns_lease: None,
-        };
-        let fs = FileSystem::new(current_task.kernel(), CacheMode::Uncached, remotevol, options)
-            .expect("FileSystem::new failed");
-        fs.create_root_with_info(node_id, root_node, info);
-        fs
+        RemoteVolume::new_fs(
+            current_task.kernel(),
+            RemoteIo::new(fio::NodeSynchronousProxy::new(client)),
+            rights,
+            MountedVolume::new(
+                RemoteVolumeBackend::Fidl(fio::DirectorySynchronousProxy::new(
+                    zx::Channel::create().0,
+                )),
+                None,
+            ),
+            RemoteVolumeMount {
+                crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+                supports_hw_wrapped_keys: false,
+                options: FileSystemOptions::default(),
+                cache_mode: CacheMode::Uncached,
+            },
+        )
+        .expect("RemoteVolume::new_fs failed")
     }
 
     fn new_test_remote_volume(current_task: &CurrentTask, client: zx::Channel) -> FileSystemHandle {
@@ -869,6 +999,436 @@ mod test {
         assert_eq!(shutdown_count.load(Ordering::Acquire), 4);
         scope.shutdown();
         scope.wait().await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_in_process_ns_lease_lifecycle() {
+        const VOLUME_NAME: &str = "in_process";
+        const MODE_FAIL_MOUNT_REMOTE: u8 = 0;
+        const MODE_FAIL_VOLUME_NEW: u8 = 1;
+        const MODE_MOUNT_REAL: u8 = 2;
+
+        fn assert_lease_held(kernel_ref: &OnceLock<Weak<Kernel>>, context: &str) {
+            let kernel =
+                kernel_ref.get().and_then(Weak::upgrade).expect("kernel alive during unmount");
+            // Volume teardown (on `Volume::new` failure, post-mount failure, or unmount) must
+            // finish before `_ns_lease` is dropped.
+            assert_eq!(
+                kernel.container_namespace.acquire_mount_lease("/data/fbe_keys").unwrap_err(),
+                errno!(EBUSY),
+                "lease must remain held during {context}"
+            );
+        }
+
+        let fixture = TestFixture::new_unencrypted().await;
+        let ns_data = fuchsia_fs::directory::open_directory(
+            fixture.root(),
+            "ns_data",
+            fio::PERM_READABLE | fio::PERM_WRITABLE | fio::Flags::FLAG_MAYBE_CREATE,
+        )
+        .await
+        .expect("create ns_data");
+
+        // Seed a volume with a casefolded root, then unmount it so `mount_remote_volume` can mount
+        // it in-process. Mounting without `casefold` then fails with `EUCLEAN` in
+        // `RemoteFs::new_with_io` after `Volume::new` succeeds.
+        {
+            let volumes_directory = fixture.volumes_directory();
+            let vol = volumes_directory
+                .create_and_mount_volume(VOLUME_NAME, None, false, Default::default())
+                .await
+                .expect("create_and_mount_volume failed");
+            let (exposed_dir, exposed_dir_server) =
+                fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+            volumes_directory
+                .serve_volume(&vol, exposed_dir_server, false)
+                .expect("serve_volume failed");
+            let root_dir = fuchsia_fs::directory::open_directory(
+                &exposed_dir,
+                "root",
+                fio::PERM_READABLE | fio::PERM_WRITABLE,
+            )
+            .await
+            .expect("open root failed");
+            root_dir
+                .update_attributes(&fio::MutableNodeAttributes {
+                    casefold: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .expect("update_attributes FIDL failed")
+                .map_err(zx::Status::err_from_raw)
+                .expect("enable casefold on volume root failed");
+            drop(root_dir);
+            drop(exposed_dir);
+
+            let store_id = vol.volume().store().store_object_id();
+            drop(vol);
+            volumes_directory.lock().await.unmount(store_id).await.expect("unmount failed");
+        }
+
+        let kernel_ref: Arc<OnceLock<Weak<Kernel>>> = Arc::new(OnceLock::new());
+        let kernel_ref_for_svc = Arc::clone(&kernel_ref);
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let close_count_for_svc = Arc::clone(&close_count);
+        let mount_mode = Arc::new(AtomicU8::new(MODE_FAIL_MOUNT_REMOTE));
+        let mount_mode_for_svc = Arc::clone(&mount_mode);
+        let volumes_directory_for_svc = Arc::clone(fixture.volumes_directory());
+        let scope = vfs::ExecutionScope::new();
+        let scope_for_svc = scope.clone();
+
+        let svc_dir = vfs::pseudo_directory! {
+            StarnixVolumeProviderMarker::PROTOCOL_NAME => vfs::service::host(
+                move |mut stream: StarnixVolumeProviderRequestStream| {
+                    let kernel_ref = Arc::clone(&kernel_ref_for_svc);
+                    let close_count = Arc::clone(&close_count_for_svc);
+                    let mount_mode = Arc::clone(&mount_mode_for_svc);
+                    let volumes_directory = Arc::clone(&volumes_directory_for_svc);
+                    let scope = scope_for_svc.clone();
+                    async move {
+                        while let Ok(Some(req)) = stream.try_next().await {
+                            match req {
+                                StarnixVolumeProviderRequest::Check { responder, .. } => {
+                                    let _ = responder.send(Ok(()));
+                                }
+                                StarnixVolumeProviderRequest::Mount { responder, .. } => {
+                                    let _ =
+                                        responder.send(Err(zx::Status::NOT_SUPPORTED.into_raw()));
+                                }
+                                StarnixVolumeProviderRequest::MountRemote {
+                                    volume,
+                                    responder,
+                                    ..
+                                } => match mount_mode.load(Ordering::Acquire) {
+                                    MODE_FAIL_MOUNT_REMOTE => {
+                                        let _ = responder.send(Err(zx::Status::IO.into_raw()));
+                                    }
+                                    MODE_FAIL_VOLUME_NEW => {
+                                        let kernel_ref = Arc::clone(&kernel_ref);
+                                        let close_count = Arc::clone(&close_count);
+                                        scope.spawn(async move {
+                                            let mut stream = volume.into_stream();
+                                            while let Ok(Some(req)) = stream.try_next().await {
+                                                match req {
+                                                    RemoteVolumeRequest::Close { responder } => {
+                                                        assert_lease_held(
+                                                            &kernel_ref,
+                                                            "Volume::new cleanup RemoteVolume.Close",
+                                                        );
+                                                        close_count.fetch_add(1, Ordering::AcqRel);
+                                                        let _ = responder.send(Ok(()));
+                                                        break;
+                                                    }
+                                                    other => panic!(
+                                                        "unexpected RemoteVolumeRequest: {other:?}"
+                                                    ),
+                                                }
+                                            }
+                                        });
+                                        let _ = responder.send(Ok((
+                                            VolumeInfo {
+                                                block_size: 0,
+                                                store_object_id: 1,
+                                                root_directory_object_id: 2,
+                                            },
+                                            LayerSet { layers: vec![] },
+                                            &[0u8; 16],
+                                        )));
+                                    }
+                                    MODE_MOUNT_REAL => {
+                                        let (real_proxy, real_server) =
+                                            fidl::endpoints::create_proxy::<RemoteVolumeMarker>();
+                                        let (info, initial_layers, guid) = volumes_directory
+                                            .mount_remote_volume(VOLUME_NAME, None, real_server)
+                                            .await
+                                            .expect("mount_remote_volume failed");
+                                        let remote_vol = volumes_directory
+                                            .mounted_remote_volume(info.store_object_id)
+                                            .expect("remote volume should be mounted");
+                                        let kernel_ref = Arc::clone(&kernel_ref);
+                                        let close_count = Arc::clone(&close_count);
+                                        scope.spawn(async move {
+                                            let mut stream = volume.into_stream();
+                                            let mut real_proxy = Some(real_proxy);
+                                            let mut remote_vol = Some(remote_vol);
+                                            while let Ok(Some(req)) = stream.try_next().await {
+                                                match req {
+                                                    RemoteVolumeRequest::QueryFilesystem {
+                                                        responder,
+                                                    } => {
+                                                        let res = real_proxy
+                                                            .as_ref()
+                                                            .expect("real_proxy open")
+                                                            .query_filesystem()
+                                                            .await
+                                                            .expect("QueryFilesystem FIDL failed");
+                                                        let _ = responder
+                                                            .send(res.as_ref().map_err(|&e| e));
+                                                    }
+                                                    RemoteVolumeRequest::Close { responder } => {
+                                                        assert_lease_held(
+                                                            &kernel_ref,
+                                                            "RemoteVolume.Close",
+                                                        );
+                                                        let res = real_proxy
+                                                            .take()
+                                                            .expect("real_proxy open")
+                                                            .close()
+                                                            .await
+                                                            .expect("Close FIDL failed");
+                                                        if let Some(remote_vol) = remote_vol.take()
+                                                        {
+                                                            remote_vol.wait().await;
+                                                        }
+                                                        close_count.fetch_add(1, Ordering::AcqRel);
+                                                        let _ = responder.send(res);
+                                                        break;
+                                                    }
+                                                    other => panic!(
+                                                        "unexpected RemoteVolumeRequest: {other:?}"
+                                                    ),
+                                                }
+                                            }
+                                            drop(real_proxy);
+                                            if let Some(remote_vol) = remote_vol {
+                                                remote_vol.wait().await;
+                                            }
+                                        });
+                                        let _ = responder.send(Ok((info, initial_layers, &guid)));
+                                    }
+                                    other => panic!("unexpected mount_mode: {other}"),
+                                },
+                            }
+                        }
+                    }
+                },
+            ),
+            InlineEncryptionDeviceMarker::PROTOCOL_NAME => vfs::service::host(
+                |mut stream: InlineEncryptionDeviceRequestStream| async move {
+                    while let Ok(Some(_)) = stream.try_next().await {}
+                },
+            ),
+        };
+        let svc_proxy = vfs::directory::serve_read_only(svc_dir, scope.clone());
+
+        let container_namespace = ContainerNamespace::from(vec![
+            frunner::ComponentNamespaceEntry {
+                path: Some("/svc".to_string()),
+                directory: Some(svc_proxy.into_client_end().expect("svc client_end")),
+                ..Default::default()
+            },
+            frunner::ComponentNamespaceEntry {
+                path: Some("/data".to_string()),
+                directory: Some(ns_data.into_client_end().expect("data client_end")),
+                ..Default::default()
+            },
+        ]);
+
+        let mount_options = |params: &[u8]| FileSystemOptions {
+            params: MountParams::parse(params.into()).expect("parse mount params"),
+            ..Default::default()
+        };
+
+        let close_count_for_test = Arc::clone(&close_count);
+        let features = KernelFeatures { remotevol_in_process: true, ..Default::default() };
+        spawn_kernel_with_namespace_and_features_and_run(
+            container_namespace,
+            features,
+            async move |current_task| {
+                kernel_ref.set(Arc::downgrade(current_task.kernel())).expect("set kernel");
+
+                // Failing in `StarnixVolumeProvider.MountRemote` after `open_ns_dir()` must
+                // release the `/data/fbe_keys` lease so a subsequent mount can proceed.
+                assert_eq!(
+                    new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                        .unwrap_err(),
+                    errno!(EIO),
+                    "expected EIO from failing StarnixVolumeProvider.MountRemote"
+                );
+                assert_eq!(close_count_for_test.load(Ordering::Acquire), 0);
+
+                // Failing in `Volume::new` after `MountRemote` succeeds must close the remote
+                // volume synchronously while still holding the lease, then release the lease.
+                mount_mode.store(MODE_FAIL_VOLUME_NEW, Ordering::Release);
+                assert_eq!(
+                    new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                        .unwrap_err(),
+                    errno!(EIO),
+                    "expected EIO from failing Volume::new"
+                );
+                assert_eq!(close_count_for_test.load(Ordering::Acquire), 1);
+
+                // Failing in `RemoteFs::new_with_io` after `Volume::new` succeeds must run
+                // `RemoteVolume.Close` while still holding the lease, then release the lease.
+                mount_mode.store(MODE_MOUNT_REAL, Ordering::Release);
+                assert_eq!(
+                    new_remote_vol(current_task, mount_options(b"keylocation=/data/fbe_keys"))
+                        .unwrap_err(),
+                    errno!(EUCLEAN),
+                    "expected EUCLEAN mounting casefolded volume root without casefold"
+                );
+                assert_eq!(close_count_for_test.load(Ordering::Acquire), 2);
+
+                // Mounting with `casefold` succeeds and holds the exclusive lease for the lifetime
+                // of the returned `FileSystem`.
+                let fs = new_remote_vol(
+                    current_task,
+                    mount_options(b"keylocation=/data/fbe_keys,casefold"),
+                )
+                .expect("mount should succeed after post-mount failure released lease");
+                assert!(fs.downcast_ops::<RemoteVolume<remote_volume::LocalFxIo>>().is_some());
+                assert!(!fs.supports_hw_wrapped_keys());
+                assert_eq!(
+                    new_remote_vol(
+                        current_task,
+                        mount_options(b"keylocation=/data/fbe_keys,casefold"),
+                    )
+                    .unwrap_err(),
+                    errno!(EBUSY)
+                );
+
+                // Dropping the `FileSystem` closes the remote volume while holding the lease, then
+                // releases the lease so the volume can be mounted again.
+                drop(fs);
+                assert_eq!(close_count_for_test.load(Ordering::Acquire), 3);
+
+                let inlinecrypt_fs = new_remote_vol(
+                    current_task,
+                    mount_options(b"keylocation=/data/fbe_keys,casefold,inlinecrypt"),
+                )
+                .expect("inlinecrypt mount should succeed");
+                assert!(inlinecrypt_fs.supports_hw_wrapped_keys());
+            },
+        )
+        .await;
+
+        assert_eq!(close_count.load(Ordering::Acquire), 4);
+        scope.shutdown();
+        scope.wait().await;
+        fixture.close().await;
+    }
+
+    #[::fuchsia::test(threads = 2)]
+    async fn test_in_process_mount() {
+        const VOLUME_NAME: &str = "in_process";
+        const FILE_NAME: &str = "hello.txt";
+        const FILE_CONTENTS: &[u8] = b"hello from fxfs";
+
+        let fixture = TestFixture::new_unencrypted().await;
+        let volumes_directory = fixture.volumes_directory();
+        // Seed a file, then unmount so `mount_remote_volume` can mount the volume remotely.
+        let vol = volumes_directory
+            .create_and_mount_volume(VOLUME_NAME, None, false, Default::default())
+            .await
+            .expect("create_and_mount_volume failed");
+        let (exposed_dir, exposed_dir_server) =
+            fidl::endpoints::create_proxy::<fio::DirectoryMarker>();
+        volumes_directory
+            .serve_volume(&vol, exposed_dir_server, false)
+            .expect("serve_volume failed");
+        let root_dir = fuchsia_fs::directory::open_directory(
+            &exposed_dir,
+            "root",
+            fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("open root failed");
+        let seeded_file = fuchsia_fs::directory::open_file(
+            &root_dir,
+            FILE_NAME,
+            fio::Flags::FLAG_MUST_CREATE | fio::PERM_READABLE | fio::PERM_WRITABLE,
+        )
+        .await
+        .expect("create seeded file failed");
+        fuchsia_fs::file::write(&seeded_file, FILE_CONTENTS).await.expect("write failed");
+        fuchsia_fs::file::close(seeded_file).await.expect("close failed");
+        drop(root_dir);
+        drop(exposed_dir);
+
+        let store_id = vol.volume().store().store_object_id();
+        drop(vol);
+        volumes_directory.lock().await.unmount(store_id).await.expect("unmount failed");
+
+        let (client_end, server_end) = fidl::endpoints::create_endpoints::<RemoteVolumeMarker>();
+        let (info, initial_layers, _guid) = volumes_directory
+            .mount_remote_volume(VOLUME_NAME, None, server_end)
+            .await
+            .expect("mount_remote_volume failed");
+        let remote_vol = volumes_directory
+            .mounted_remote_volume(info.store_object_id)
+            .expect("remote volume should be mounted");
+        let root_directory_object_id = info.root_directory_object_id;
+
+        // The kernel runs on its own thread, so `Volume::new` doesn't block the executor that
+        // serves the volume.
+        spawn_kernel_and_run(async move |current_task| {
+            let volume = remote_volume::Volume::new(info, initial_layers, client_end)
+                .expect("Volume::new failed");
+            let fs = RemoteVolume::new_fs(
+                current_task.kernel(),
+                volume.root(),
+                fio::PERM_READABLE,
+                MountedVolume::new(
+                    RemoteVolumeBackend::InProcess { volume: LockDepMutex::new(Some(volume)) },
+                    None,
+                ),
+                RemoteVolumeMount {
+                    crypt_service: Arc::new(CryptService::new(&[0; 32], &[1; 32], None)),
+                    supports_hw_wrapped_keys: false,
+                    options: FileSystemOptions::default(),
+                    cache_mode: CacheMode::Cached(current_task.kernel().fs_cache_config()),
+                },
+            )
+            .expect("RemoteVolume::new_fs failed");
+            let ns = Namespace::new(fs.clone());
+            let root = ns.root();
+            let create_file = || {
+                root.create_node(&current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+            };
+
+            // `query_filesystem` reports Fxfs, so the file system uses Fxfs's object IDs as inode
+            // numbers.
+            assert!(
+                fs.downcast_ops::<RemoteVolume<remote_volume::LocalFxIo>>()
+                    .expect("expected in-process RemoteVolume")
+                    .uses_external_node_ids()
+            );
+            let root_stat = root.entry.node.stat(&current_task).expect("stat failed");
+            assert!(FileMode::from_bits(root_stat.st_mode).is_dir());
+            assert_eq!(root_stat.st_ino, root_directory_object_id);
+
+            // Reading the seeded file succeeds.
+            let file = root
+                .lookup_child(&current_task, &mut LookupContext::default(), FILE_NAME.into())
+                .expect("lookup seeded file failed")
+                .open(&current_task, OpenFlags::RDONLY)
+                .expect("open seeded file failed");
+            let mut buf = VecOutputBuffer::new(FILE_CONTENTS.len());
+            let read_len = file.read(&current_task, &mut buf).expect("read failed");
+            assert_eq!(read_len, FILE_CONTENTS.len());
+            assert_eq!(buf.data(), FILE_CONTENTS);
+
+            assert_eq!(
+                root.lookup_child(&current_task, &mut LookupContext::default(), "missing".into())
+                    .err(),
+                Some(errno!(ENOENT))
+            );
+            assert_eq!(create_file().err(), Some(errno!(EROFS)));
+            // syncfs succeeds, because there's nothing to flush.
+            fs.sync(&current_task).expect("sync failed");
+
+            // Remounting read-write doesn't make the file system writable.
+            fs.reconfigure(&current_task, FileSystemFlags::empty(), &MountParams::default())
+                .expect("reconfigure failed");
+            assert_eq!(create_file().err(), Some(errno!(EROFS)));
+        })
+        .await;
+        // Wait for `FxRemoteVolume::serve` to finish exiting after `RemoteVolume.Close` replies
+        // so its `Arc<FxRemoteVolume>` (and transitive reference to `FakeDevice`) is dropped before
+        // `fixture.close()` checks device uniqueness.
+        remote_vol.wait().await;
+        drop(remote_vol);
         fixture.close().await;
     }
 }

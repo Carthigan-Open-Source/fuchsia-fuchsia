@@ -401,6 +401,7 @@ rustc_library(
         "//src/storage/ext4/lib/metadata",
         "//src/storage/fidl/fuchsia.storage.cache:fuchsia.storage.cache_rust",
         "//src/storage/fxfs/fidl/fuchsia.fxfs:fuchsia.fxfs_rust",
+        "//src/storage/fxfs/remote_volume",
         "//src/storage/fxfs/unicode",
         "//src/storage/lib/block_client/rust:block-client",
         "//src/storage/lib/sync_io_client",

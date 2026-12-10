@@ -418,6 +418,7 @@ lock_ordering! {
     Terminal(FsRegistryLock),
     Terminal(FuchsiaRemoteMemoryLock),
     Terminal(FuchsiaRemoteTargetLock),
+    Terminal(FuchsiaRemoteVolumeLock),
     Terminal(FunctionFsResultLock),
     Terminal(FuseConnectionsLock),
     Terminal(FuseNodeStateLock),

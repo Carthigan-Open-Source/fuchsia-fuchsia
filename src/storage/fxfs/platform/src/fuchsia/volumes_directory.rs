@@ -1274,6 +1274,14 @@ impl VolumesDirectory {
         self.lock().await.create_or_mount_remote_volume(name, crypt, Mode::Mount, server_end).await
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn mounted_remote_volume(&self, store_id: u64) -> Option<Arc<FxRemoteVolume>> {
+        match self.mounted_volumes.lock().get(&store_id).map(|m| &m.kind) {
+            Some(MountedVolumeKind::Remote(remote)) => Some(remote.clone()),
+            _ => None,
+        }
+    }
+
     async fn handle_volume_requests(
         self: &Arc<Self>,
         name: &str,

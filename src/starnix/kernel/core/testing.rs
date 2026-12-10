@@ -126,6 +126,24 @@ where
     )
 }
 
+/// Create and run a kernel with a caller-supplied [`ContainerNamespace`] and non-default
+/// [`KernelFeatures`].
+pub fn spawn_kernel_with_namespace_and_features_and_run<F, R>(
+    container_namespace: ContainerNamespace,
+    features: KernelFeatures,
+    callback: F,
+) -> impl Future<Output = R>
+where
+    F: AsyncFnOnce(&mut CurrentTask) -> R + Send + Sync + 'static,
+    R: Send + Sync + 'static,
+{
+    spawn_kernel_and_run_internal(
+        callback,
+        TmpFs::new_fs,
+        TestKernelOptions { container_namespace, features, ..Default::default() },
+    )
+}
+
 /// Create a Kernel object and run the given synchronous callback in the init process for that kernel.
 ///
 /// This function is useful if you want to test code that requires a CurrentTask because
