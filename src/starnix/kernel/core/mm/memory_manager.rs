@@ -1827,7 +1827,7 @@ impl MemoryManagerState {
         if old_range.end > original_range.end {
             return error!(EFAULT);
         }
-        let _ = self.single_uffd_for_range(mapping, &old_range)?;
+        let src_uffd = self.single_uffd_for_range(mapping, &old_range)?;
 
         if mapping.flags().contains(MappingFlags::DONT_EXPAND) {
             return error!(EFAULT);
@@ -1881,13 +1881,20 @@ impl MemoryManagerState {
             }
             MappingBacking::PrivateAnonymous => {
                 if original_mapping.mapping_mode() == MappingMode::Eager {
+                    // Grown pages of a UFFD-registered mapping start unpopulated and must be
+                    // mapped `PROT_NONE` in the user VMAR so accesses trap until populated.
+                    let vmar_flags = if src_uffd.is_some() {
+                        MappingFlags::empty()
+                    } else {
+                        original_mapping.vmar_flags()
+                    };
                     // Map new pages to back the growth.
                     mm.mapping_context.map_in_user_vmar(
                         SelectedAddress::FixedOverwrite(growth_start),
                         &mm.mapping_context.private_anonymous.backing,
                         growth_start.ptr() as u64,
                         growth_length,
-                        original_mapping.vmar_flags(),
+                        vmar_flags,
                         false,
                     )?;
                 }
@@ -1895,6 +1902,9 @@ impl MemoryManagerState {
                 released_mappings.extend(
                     self.mappings.insert(original_range.start..final_end, original_mapping.clone()),
                 );
+                if let Some(userfault) = src_uffd {
+                    userfault.insert_pages(growth_start..final_end, false);
+                }
             }
         }
 
@@ -2020,6 +2030,14 @@ impl MemoryManagerState {
                     &range_to_move,
                     dst_addr,
                 )?;
+                if keep_source {
+                    // Reset UFFD page state immediately after stripping source VMAR perms and
+                    // moving pages so a subsequent OOM in `dst` mapping cannot leave
+                    // `userfault_pages == true` with `PROT_NONE` VMAR permissions.
+                    if let Some(userfault) = src_uffd {
+                        userfault.insert_pages(range_to_move, false);
+                    }
+                }
 
                 // The destination mapping does not inherit `userfaultfd` registration; for remap
                 // modes other than `MREMAP_DONTUNMAP`, `sync_locked_after_remap_move` unmaps the
@@ -2044,12 +2062,6 @@ impl MemoryManagerState {
                 );
                 released_mappings
                     .extend(self.mappings.insert(dst_addr..dst_end, dst_mapping.clone()));
-
-                if keep_source {
-                    if let Some(userfault) = src_uffd {
-                        userfault.insert_pages(range_to_move, false);
-                    }
-                }
 
                 (dst_addr, dst_mapping)
             }
