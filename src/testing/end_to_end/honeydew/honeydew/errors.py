@@ -18,7 +18,7 @@ _LOGGER: logging.Logger = logging.getLogger(__name__)
 # - `ZxStatus`: raised by FIDL calls when the channel is closed with an epitaph
 #   (`EpitaphError` in
 #   //src/developer/fuchsia-controller/python/fidl/_fidl_common.py).
-FIDL_ERRORS: tuple[type[Exception], ...] = (
+FIDL_ERRORS: tuple[type[Exception], type[Exception]] = (
     fcp.FcTransportStatus,
     fcp.ZxStatus,
 )

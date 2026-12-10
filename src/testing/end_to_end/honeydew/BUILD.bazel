@@ -236,10 +236,6 @@ py_library(
         "//src/developer/ffx/tools/starnix:ffx_starnix_test_data",
     ],
     imports = ["."],
-    # TODO(https://fxbug.dev/575968075): Fix the Pyrefly errors in Honeydew
-    # (e.g. possibly unbound names and tuple-typed `except` clauses), and remove
-    # "no-pyrefly". GN still type checks this library with mypy.
-    tags = ["no-pyrefly"],
     # Bazel only registers a host Python toolchain; GN python_library is not
     # gated on is_host.
     target_compatible_with = HOST_OS_CONSTRAINTS,  # @bazel2gn:skip

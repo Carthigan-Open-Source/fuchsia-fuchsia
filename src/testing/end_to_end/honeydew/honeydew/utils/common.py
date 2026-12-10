@@ -286,25 +286,24 @@ def read_from_dict(
     Raises:
         errors.ConfigError: Failed to traverse to the key using path
     """
-    try:
-        traversed_path: list[str] = []
-        item_value: Any = d
-        for item in key_path:
-            item_value = item_value[item]
-            traversed_path.append(item)
-        return item_value
-    except KeyError as err:
+    traversed_path: list[str] = []
+    item_value: Any = d
+    for item in key_path:
         traversed_path.append(item)
-        _LOGGER.info(
-            "'%s' does not exist in the dict: %s",
-            traversed_path,
-            d,
-        )
-        if should_exist:
-            raise errors.ConfigError(
-                f"'{traversed_path}' does not exist in the config dict passed during init."
-            ) from err
-        return None
+        try:
+            item_value = item_value[item]
+        except KeyError as err:
+            _LOGGER.info(
+                "'%s' does not exist in the dict: %s",
+                traversed_path,
+                d,
+            )
+            if should_exist:
+                raise errors.ConfigError(
+                    f"'{traversed_path}' does not exist in the config dict passed during init."
+                ) from err
+            return None
+    return item_value
 
 
 class _TimeLimitExpired(BaseException):

@@ -150,8 +150,8 @@ class ClientIface:
         security: f_wlan_internal.Protocol = f_wlan_internal.Protocol.OPEN,
         channels: Sequence[int] | None = None,
     ) -> None:
+        scan_results = await self.passive_scan(channels=channels)
         try:
-            scan_results = await self.passive_scan(channels=channels)
             target_bss_desc_list = scan_results[ssid]
             assert (
                 len(target_bss_desc_list) > 0

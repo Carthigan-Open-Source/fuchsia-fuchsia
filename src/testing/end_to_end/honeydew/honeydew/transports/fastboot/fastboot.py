@@ -58,7 +58,7 @@ def _get_fastboot_binary() -> str:
         # If Honeydew is run outside of the build system, this package will not
         # be present so we wrap the import in a try-except block.
         # pylint: disable-next=import-outside-toplevel
-        from honeydew import data  # type: ignore[attr-defined,unused-ignore]
+        import honeydew.data as data
 
         bin_fd = tempfile.NamedTemporaryFile(suffix="fastboot", delete=False)
         bin_path = bin_fd.name

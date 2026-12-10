@@ -160,6 +160,7 @@ class PowerSource(Affordance, AsyncLazyReady):
     async def make_ready(self) -> None:
         """Establishes connection to the PowerSource FIDL service."""
         await super().make_ready()
+        endpoint: FidlEndpoint | None = None
         try:
             endpoint = self._discover_endpoint()
             channel = self._fc_transport.connect_device_proxy(endpoint)
@@ -169,6 +170,8 @@ class PowerSource(Affordance, AsyncLazyReady):
             # `FuchsiaControllerError` from `connect_device_proxy()`.
             raise PowerSourceDeviceNotFoundError(
                 f"Failed to connect to PowerSource proxy at {endpoint}"
+                if endpoint is not None
+                else "Failed to discover PowerSource endpoint"
             ) from err
 
     async def _close(self) -> None:

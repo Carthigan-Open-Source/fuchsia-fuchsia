@@ -205,17 +205,16 @@ class SystemPowerStateControllerUsingStarnix(
             resume_mode,
         )
 
+        proc: subprocess.Popen[str] | None = None
         if isinstance(
             resume_mode, system_power_state_controller_interface.TimerResume
         ):
-            proc: subprocess.Popen[str] = self._set_timer(resume_mode.duration)
+            proc = self._set_timer(resume_mode.duration)
             self._wait_for_timer_start(proc=proc)
 
         yield
 
-        if isinstance(
-            resume_mode, system_power_state_controller_interface.TimerResume
-        ):
+        if proc is not None:
             self._wait_for_timer_end(proc=proc)
 
     def _set_timer(self, duration: int) -> subprocess.Popen[str]:

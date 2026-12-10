@@ -108,7 +108,7 @@ def _extract_keys_tar(
 def _get_bundled_keys_tar() -> tempfile.TemporaryDirectory[str] | None:
     """Extracts bundled adb_keys.tar from honeydew.data if present."""
     try:
-        from honeydew import data  # type: ignore[attr-defined]
+        import honeydew.data as data
 
         with resources.as_file(
             resources.files(data).joinpath("adb_keys.tar")
@@ -187,7 +187,7 @@ def _get_adb_binary() -> str:
         return bin_path
 
     try:
-        from honeydew import data  # type: ignore[attr-defined,unused-ignore]
+        import honeydew.data as data
 
         bin_fd = tempfile.NamedTemporaryFile(suffix="adb", delete=False)
         bin_path = bin_fd.name

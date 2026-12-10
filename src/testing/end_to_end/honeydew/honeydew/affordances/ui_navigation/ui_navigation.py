@@ -32,6 +32,7 @@ from honeydew.affordances.ui_navigation.errors import (
     UnknownStateUiAutomatorError,
 )
 from honeydew.transports.adb import adb as adb_transport
+from honeydew.utils import properties
 from honeydew.utils.control_flows import RetryAbortingError, retry_for_duration
 from mobly import utils as mobly_utils
 from mobly.controllers import android_device as mobly_android_device
@@ -64,85 +65,22 @@ class UiAutomatorDevice(Protocol):
 class UiNavigationHost(Protocol):
     """Protocol for the host AndroidDevice capabilities used by UiNavigation."""
 
-    @property
+    @properties.Transport
     def adb(self) -> Any:
-        """ADB transport instance.
+        ...
 
-        Returns:
-            The underlying ADB transport instance.
-        """
-
-    @property
+    @properties.Affordance
     def screenshot(self) -> Any:
-        """Screenshot affordance instance.
+        ...
 
-        Returns:
-            The screenshot affordance instance.
-        """
-
-    @property
-    def launcher_package(self) -> str:
-        """Android launcher package name.
-
-        Returns:
-            The package name of the device launcher.
-        """
-
-    @property
-    def idle_screen_resource_id(self) -> str:
-        """Android idle screen workspace resource ID.
-
-        Returns:
-            The resource ID representing the idle workspace.
-        """
-
-    @property
-    def adb_auth_activity(self) -> str:
-        """Android ADB authorization activity component.
-
-        Returns:
-            The activity component string for the USB debugging prompt.
-        """
-
-    @property
-    def sysui_package(self) -> str:
-        """Android SystemUI package name.
-
-        Returns:
-            The package name of SystemUI.
-        """
-
-    @property
-    def apps_list_activity(self) -> str | None:
-        """Android all-apps activity component, if any.
-
-        Returns:
-            The activity component string for the all-apps list, or None.
-        """
-
-    @property
-    def apps_list_resource_id(self) -> str:
-        """Android all-apps list resource ID.
-
-        Returns:
-            The resource ID representing the all-apps list container.
-        """
-
-    @property
-    def standardize_screenshots(self) -> bool:
-        """Whether screenshots should be standardized.
-
-        Returns:
-            True if screenshots should be converted to RGBA, False otherwise.
-        """
-
-    @property
-    def enable_black_screen_mitigation(self) -> bool:
-        """Whether black screen mitigation is enabled during idle wait.
-
-        Returns:
-            True if black screen mitigation is enabled, False otherwise.
-        """
+    launcher_package: str
+    idle_screen_resource_id: str
+    adb_auth_activity: str
+    sysui_package: str
+    apps_list_activity: str | None
+    apps_list_resource_id: str
+    standardize_screenshots: bool
+    enable_black_screen_mitigation: bool
 
     def dismiss_blocking_dialogs(self) -> Any:
         """Dismisses blocking dialogs.
