@@ -265,12 +265,20 @@ class Tracing(affordance.Affordance):
         if not verify_trace:
             cmd.append("--no-verify-trace")
 
+        succeeded = False
         try:
             self._ffx.run(cmd)
+            succeeded = True
         except FfxCommandError as err:
             raise TracingError(
                 f"Failed to stop FFX trace on {self._name}: {err}"
             ) from err
+        finally:
+            if not succeeded and os.path.exists(temp_file_path):
+                try:
+                    os.remove(temp_file_path)
+                except OSError:
+                    pass
 
         self._temp_trace_file = temp_file_path
         self._session_started = False
@@ -285,23 +293,22 @@ class Tracing(affordance.Affordance):
         Raises:
             TracingError: On `ffx trace stop --abort` command failure.
         """
-        if self._session_started:
-            try:
+        try:
+            if self._session_started:
                 self._ffx.run(["trace", "stop", "--abort"])
-            except FfxCommandError as err:
-                raise TracingError(
-                    f"Failed to abort FFX trace on {self._name}: {err}"
-                ) from err
+        except FfxCommandError as err:
+            raise TracingError(
+                f"Failed to abort FFX trace on {self._name}: {err}"
+            ) from err
+        finally:
             self._session_started = False
-
-        if self._temp_trace_file and os.path.exists(self._temp_trace_file):
-            try:
-                os.remove(self._temp_trace_file)
-            except OSError:
-                pass
+            if self._temp_trace_file and os.path.exists(self._temp_trace_file):
+                try:
+                    os.remove(self._temp_trace_file)
+                except OSError:
+                    pass
             self._temp_trace_file = None
-
-        self._session_initialized = False
+            self._session_initialized = False
 
     async def terminate_and_download(
         self, directory: str, trace_file: str | None = None
@@ -423,7 +430,20 @@ class Tracing(affordance.Affordance):
             await self.start()
             yield
         finally:
-            await self.stop(verify_trace=verify_trace)
+            try:
+                await self.stop(verify_trace=verify_trace)
+            except Exception:
+                try:
+                    await self.terminate()
+                except (
+                    Exception
+                ) as err:  # pylint: disable=broad-exception-caught
+                    _LOGGER.warning(
+                        "Failed to terminate trace session after stop() failure on %s: %s",
+                        self._name,
+                        err,
+                    )
+                raise
             if download:
                 if directory is None or not os.path.isabs(directory):
                     raise ValueError(

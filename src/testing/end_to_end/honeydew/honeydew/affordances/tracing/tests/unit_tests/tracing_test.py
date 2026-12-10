@@ -484,6 +484,47 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tracing_obj.is_active())
         self.assertFalse(self.tracing_obj.is_session_initialized())
 
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "ffx_command_error",
+                    "side_effect": FfxCommandError("ffx error"),
+                    "expected_error": TracingError,
+                },
+            ),
+            (
+                {
+                    "label": "timeout_error",
+                    "side_effect": subprocess.TimeoutExpired("ffx", 1),
+                    "expected_error": subprocess.TimeoutExpired,
+                },
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    async def test_terminate_error_resets_state(
+        self,
+        parameterized_dict: dict[str, Any],
+    ) -> None:
+        """Test that terminate() resets state even when ffx trace stop --abort fails."""
+        self.tracing_obj.initialize()
+        await self.tracing_obj.start()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_file_path = os.path.join(tmpdir, "trace.fxt")
+            with open(temp_file_path, "w", encoding="utf-8"):
+                pass
+            self.tracing_obj._temp_trace_file = temp_file_path
+
+            self.ffx_obj.run.side_effect = parameterized_dict["side_effect"]
+            with self.assertRaises(parameterized_dict["expected_error"]):
+                await self.tracing_obj.terminate()
+
+            self.assertFalse(self.tracing_obj.is_active())
+            self.assertFalse(self.tracing_obj.is_session_initialized())
+            self.assertIsNone(self.tracing_obj._temp_trace_file)
+            self.assertFalse(os.path.exists(temp_file_path))
+
     async def test_reboot_handler(self) -> None:
         """Test that reboot_handler resets active tracing state and cleans up temp file."""
         self.tracing_obj.initialize(
@@ -772,6 +813,86 @@ class TracingTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Simulated test failure")
 
         self.assertFalse(self.tracing_obj.is_active())
+
+    @parameterized.expand(
+        [
+            (
+                {
+                    "label": "ffx_command_error",
+                    "stop_error": FfxCommandError("stop error"),
+                    "abort_error": FfxCommandError("abort error"),
+                    "expected_error": TracingError,
+                },
+            ),
+            (
+                {
+                    "label": "timeout_error",
+                    "stop_error": subprocess.TimeoutExpired("ffx", 1),
+                    "abort_error": subprocess.TimeoutExpired("ffx", 1),
+                    "expected_error": subprocess.TimeoutExpired,
+                },
+            ),
+        ],
+        name_func=_custom_test_name_func,
+    )
+    @mock.patch.object(os, "close", autospec=True)
+    @mock.patch.object(
+        tempfile,
+        "mkstemp",
+        return_value=(10, "/tmp/mock_trace.fxt"),
+        autospec=True,
+    )
+    async def test_trace_session_resets_state_when_stop_fails(
+        self,
+        parameterized_dict: dict[str, Any],
+        unused_mock_mkstemp: mock.MagicMock,
+        unused_mock_close: mock.MagicMock,
+    ) -> None:
+        """Verify trace_session resets state and re-raises stop() error when stop() fails."""
+        self.ffx_obj.run.side_effect = [
+            None,
+            parameterized_dict["stop_error"],
+            parameterized_dict["abort_error"],
+        ]
+
+        with self.assertRaises(parameterized_dict["expected_error"]) as cm:
+            async with self.tracing_obj.trace_session():
+                self.assertTrue(self.tracing_obj.is_active())
+
+        stop_error = parameterized_dict["stop_error"]
+        if isinstance(stop_error, FfxCommandError):
+            self.assertIs(cm.exception.__cause__, stop_error)
+        else:
+            self.assertIs(cm.exception, stop_error)
+
+        self.assertFalse(self.tracing_obj.is_active())
+        self.assertFalse(self.tracing_obj.is_session_initialized())
+        self.assertIsNone(self.tracing_obj._temp_trace_file)
+        self.ffx_obj.run.assert_any_call(["trace", "stop", "--abort"])
+
+    async def test_stop_error_removes_temp_file(self) -> None:
+        """Verify stop() removes its temporary trace file when ffx fails."""
+        self.tracing_obj.initialize()
+        await self.tracing_obj.start()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            temp_file_path = os.path.join(tmpdir, "trace.fxt.zst")
+            with open(temp_file_path, "w", encoding="utf-8"):
+                pass
+            self.ffx_obj.run.side_effect = FfxCommandError("stop error")
+            with (
+                mock.patch.object(os, "close", autospec=True),
+                mock.patch.object(
+                    tempfile,
+                    "mkstemp",
+                    return_value=(10, temp_file_path),
+                    autospec=True,
+                ),
+                self.assertRaises(TracingError),
+            ):
+                await self.tracing_obj.stop()
+
+            self.assertIsNone(self.tracing_obj._temp_trace_file)
+            self.assertFalse(os.path.exists(temp_file_path))
 
 
 if __name__ == "__main__":
