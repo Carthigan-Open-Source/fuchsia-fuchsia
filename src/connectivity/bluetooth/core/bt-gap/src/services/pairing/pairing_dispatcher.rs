@@ -209,14 +209,14 @@ impl PairingDispatcher {
             },
             event = self.upstream_events.next() => {
                 match event {
-                     // TODO(https://fxbug.dev/42156004): Handle OnLocalKeypress event.
-                     Some(Ok(PairingDelegateEvent::OnLocalKeypress {id: _, keypress: _})) => {
-                         warn!("Ignoring pairing delegate local keypress (unimplemented)");
-                         false
-                     },
-                     // If the pairing delegate event stream closes or errors, terminate the dispatcher.
-                     _ => true,
-
+                    // Local keypress notifications are deprecated and unsupported; ignore them
+                    // rather than closing the dispatcher so older clients remain wire-compatible.
+                    Some(Ok(PairingDelegateEvent::OnLocalKeypress { .. })) => {
+                        warn!("Ignoring deprecated pairing delegate local keypress");
+                        false
+                    }
+                    // If the pairing delegate event stream closes or errors, terminate the dispatcher.
+                    _ => true,
                 }
             },
         }
@@ -325,6 +325,7 @@ mod test {
     use super::*;
     use assert_matches::assert_matches;
     use diagnostics_assertions::assert_data_tree;
+    use fidl::endpoints::{RequestStream as _, Responder as _};
     use fidl_fuchsia_bluetooth::Appearance;
     use fidl_fuchsia_bluetooth_sys as sys;
     use fuchsia_bluetooth::types::Address;
@@ -559,5 +560,57 @@ mod test {
         dispatcher.run().await;
 
         assert_data_tree!(inspector, root: {});
+    }
+
+    #[fuchsia::test]
+    async fn test_on_local_keypress_ignored() -> Result<(), Error> {
+        let (proxy, requests) =
+            fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+        let (upstream, mut upstream_requests) =
+            fidl::endpoints::create_proxy_and_stream::<sys::PairingDelegateMarker>();
+
+        let (mut dispatcher, handle) =
+            PairingDispatcher::new(upstream, InputCapability::Keyboard, OutputCapability::None);
+        let _ =
+            dispatcher.hosts.insert(HostId(0), requests.tagged(HostId(0)).with_epitaph(HostId(0)));
+
+        let peer = simple_test_peer(PeerId(1));
+        let passkey = 123456;
+
+        // Sending a local keypress before a pairing request is ignored and keeps the dispatcher alive.
+        upstream_requests
+            .control_handle()
+            .send_on_local_keypress(&peer.id.into(), sys::PairingKeypress::DigitEntered)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        // Start a PasskeyEntry pairing request and send another local keypress while it is in flight.
+        let result_fut =
+            proxy.on_pairing_request(&(&peer).into(), sys::PairingMethod::PasskeyEntry, 0);
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        let req = upstream_requests
+            .try_next()
+            .await?
+            .expect("expected OnPairingRequest forwarded to upstream");
+        let OnPairingRequest { peer: _, method, displayed_passkey: _, responder } = req else {
+            panic!("unexpected PairingDelegateRequest");
+        };
+        assert_eq!(method, sys::PairingMethod::PasskeyEntry);
+
+        responder
+            .control_handle()
+            .send_on_local_keypress(&peer.id.into(), sys::PairingKeypress::PasskeyEntered)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        // Responding to the pairing request still succeeds after ignoring local keypresses.
+        responder.send(true, passkey)?;
+        assert_eq!(dispatcher.handle_next().await, false);
+
+        let result = result_fut.await;
+        assert_matches!(result, Ok((true, p)) if p == passkey);
+
+        std::mem::drop(handle);
+        dispatcher.run().await;
+        Ok(())
     }
 }

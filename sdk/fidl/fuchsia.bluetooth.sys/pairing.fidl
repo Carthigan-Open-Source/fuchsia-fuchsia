@@ -213,6 +213,12 @@ closed protocol PairingDelegate {
     ///
     /// * request `id` id of a peer with a pairing request active
     /// * request `keypress` the type of notification which should be sent
+    ///
+    /// # Deprecation
+    ///
+    /// Local keypress notifications are optional under the Bluetooth Core
+    /// Specification, are not supported by Fuchsia, and will be ignored.
+    @available(deprecated=NEXT, note="Local keypress notifications are not supported.")
     strict -> OnLocalKeypress(struct {
         id bt.PeerId;
         keypress PairingKeypress;
@@ -246,8 +252,6 @@ type PairingProperties = flexible union {
 /// completes early without success:
 ///  - ZX_ERR_UNAVAILABLE - Bluetooth peer has disconnected
 ///  - ZX_ERR_NOT_SUPPORTED - a passkey was provided when it was not expected
-///  - ZX_ERR_BAD_STATE - a keypress was sent when not using
-///                       PairingProperties.passkey_entry
 ///  - ZX_ERR_TIMED_OUT - no activity was detected, and the pairing was stopped
 @available(added=HEAD)
 closed protocol PairingRequest {
@@ -261,16 +265,6 @@ closed protocol PairingRequest {
     /// Reject the pairing request.
     /// Closing this protocol will also reject the pairing request.
     strict Reject();
-
-    /// Used to communicate local keypresses to update the remote peer on
-    /// the progress of the pairing. The responses to this method should
-    /// be used for flow control.
-    ///
-    /// Note: local keypresses are not guaranteed to be propagated to the peer.
-    strict Keypress(struct {
-        keypress PairingKeypress;
-    }) -> ();
-
 
     /// Sent when the pairing method is passkey_display.  Can be used to
     /// update the UI to indicate reception of keypresses.
