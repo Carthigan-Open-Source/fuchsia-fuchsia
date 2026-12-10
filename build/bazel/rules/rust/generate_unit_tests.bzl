@@ -55,7 +55,6 @@ _ALLOWED_PACKAGES = {
     "src/developer/ffx/lib/compat_info": True,
     "src/developer/ffx/lib/diagnostics": True,
     "src/developer/ffx/lib/doctor_utils": True,
-    "src/developer/ffx/lib/emulator_instance": True,
     "src/developer/ffx/lib/errors": True,
     "src/developer/ffx/lib/executor": True,
     "src/developer/ffx/lib/fastboot/interface": True,
