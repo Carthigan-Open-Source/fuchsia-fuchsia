@@ -86,7 +86,9 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_create_touch_device(self, register_touch_screen) -> None:  # type: ignore[no-untyped-def]
+    async def test_create_touch_device(
+        self, register_touch_screen: mock.AsyncMock
+    ) -> None:
         """Test for UserInput.create_touch_device() method."""
 
         touch_device = self.user_input().create_touch_device()
@@ -113,7 +115,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_tap_only_required(self, unused_register_touch_screen, simulate_touch_event) -> None:  # type: ignore[no-untyped-def]
+    async def test_tap_only_required(
+        self,
+        unused_register_touch_screen: mock.AsyncMock,
+        simulate_touch_event: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.tap() method with only required params."""
 
         touch_device = self.user_input().create_touch_device()
@@ -150,7 +156,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_tap_all_params(self, unused_register_touch_screen, simulate_touch_event) -> None:  # type: ignore[no-untyped-def]
+    async def test_tap_all_params(
+        self,
+        unused_register_touch_screen: mock.AsyncMock,
+        simulate_touch_event: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.tap() method with all params."""
 
         touch_device = self.user_input().create_touch_device(
@@ -226,7 +236,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_swipe(self, unused_register_touch_screen, simulate_swipe) -> None:  # type: ignore[no-untyped-def]
+    async def test_swipe(
+        self,
+        unused_register_touch_screen: mock.AsyncMock,
+        simulate_swipe: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.swipe() method."""
 
         touch_device = self.user_input().create_touch_device(
@@ -259,7 +273,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_swipe_with_duration(self, unused_register_touch_screen, simulate_swipe) -> None:  # type: ignore[no-untyped-def]
+    async def test_swipe_with_duration(
+        self,
+        unused_register_touch_screen: mock.AsyncMock,
+        simulate_swipe: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.swipe() method with duration."""
 
         touch_device = self.user_input().create_touch_device(
@@ -288,7 +306,9 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_create_keyboard_device(self, register_keyboard) -> None:  # type: ignore[no-untyped-def]
+    async def test_create_keyboard_device(
+        self, register_keyboard: mock.AsyncMock
+    ) -> None:
         """Test for UserInput.create_keyboard_device() method."""
 
         keyboard_device = self.user_input().create_keyboard_device()
@@ -314,7 +334,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_key_press(self, unused_register_keyboard, simulate_key_press) -> None:  # type: ignore[no-untyped-def]
+    async def test_key_press(
+        self,
+        unused_register_keyboard: mock.AsyncMock,
+        simulate_key_press: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.key_press() method."""
 
         keyboard_device = self.user_input().create_keyboard_device()
@@ -335,7 +359,9 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_create_mouse_device(self, register_mouse) -> None:  # type: ignore[no-untyped-def]
+    async def test_create_mouse_device(
+        self, register_mouse: mock.AsyncMock
+    ) -> None:
         """Test for UserInput.create_mouse_device() method."""
 
         mouse_device = self.user_input().create_mouse_device()
@@ -361,7 +387,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_scroll(self, unused_register_mouse, simulate_mouse_event) -> None:  # type: ignore[no-untyped-def]
+    async def test_scroll(
+        self,
+        unused_register_mouse: mock.AsyncMock,
+        simulate_mouse_event: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.scroll() method."""
 
         mouse_device = self.user_input().create_mouse_device()
@@ -389,7 +419,11 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_click(self, unused_register_mouse, simulate_mouse_event) -> None:  # type: ignore[no-untyped-def]
+    async def test_click(
+        self,
+        unused_register_mouse: mock.AsyncMock,
+        simulate_mouse_event: mock.AsyncMock,
+    ) -> None:
         """Test for UserInput.click() method."""
 
         mouse_device = self.user_input().create_mouse_device()
@@ -444,7 +478,9 @@ class UserInputTests(unittest.IsolatedAsyncioTestCase):
         new_callable=mock.AsyncMock,
         return_value=None,
     )
-    async def test_click_invalid_button_raises_error(self, unused_register_mouse) -> None:  # type: ignore[no-untyped-def]
+    async def test_click_invalid_button_raises_error(
+        self, unused_register_mouse: mock.AsyncMock
+    ) -> None:
         """Test for UserInput.click() method with invalid button index."""
         mouse_device = self.user_input().create_mouse_device()
         with self.assertRaisesRegex(
