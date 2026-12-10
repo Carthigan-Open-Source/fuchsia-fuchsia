@@ -23,6 +23,7 @@ fx_cc_library(
         "//sdk/lib/component/incoming/cpp",
         "//zircon/system/ulib/sync:sync-cpp",
     ],
+    includes = ["../../../.."],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//:__subpackages__"],
     deps = [
@@ -36,5 +37,6 @@ fx_cc_library(
         "//sdk/lib/sys/component/cpp/testing:cpp",
         "//sdk/lib/sys/component/cpp/testing:cpp_library",
     ],
+    alwayslink = True,
 )
 # LINT.ThenChange(BUILD.gn)
