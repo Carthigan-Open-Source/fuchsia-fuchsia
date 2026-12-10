@@ -1249,7 +1249,7 @@ fn send_disconnect_event<C: ClientIface>(
     wifi_state.rssi_monitor_cmd_id = None;
 
     // Let iface know about disconnect so it clears any intermediate state
-    iface.on_disconnect(source);
+    iface.on_disconnect(ctx.original_bss_desc.bssid, source);
 }
 
 fn send_state_changed_event(
@@ -1382,6 +1382,13 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                                 })
                             }
                         };
+                        let connected_duration =
+                            fasync::BootInstant::now() - ctx.most_recent_connect_time;
+                        iface.report_disconnect(
+                            ctx.original_bss_desc.bssid,
+                            &source,
+                            connected_duration,
+                        );
                         send_disconnect_event(
                             &source,
                             &ctx,
@@ -1414,6 +1421,11 @@ async fn handle_client_connect_transactions<C: ClientIface + 'static, P: PowerMa
                         current_channel: ctx.current_channel,
                     },
                 });
+                iface.report_disconnect(
+                    ctx.original_bss_desc.bssid,
+                    &info.disconnect_source,
+                    connected_duration,
+                );
                 if info.is_sme_reconnecting {
                     info!("Connection interrupted, awaiting reconnect: {:?}", info);
                     disconnect_with_ongoing_reconnect = Some(info.disconnect_source);
@@ -6065,11 +6077,25 @@ mod tests {
         assert!(test.power_manager.is_lease_dropped("wlanix-process-disconnect"));
 
         let iface_calls = test.iface_manager.get_iface_call_history();
-        let disconnect_info = assert_matches!(
-            iface_calls.lock().pop().expect("iface call history should not be empty"),
-            ClientIfaceCall::OnDisconnect { info } => info
+        let mut iface_calls = iface_calls.lock();
+        let (disconnect_bssid, disconnect_info) = assert_matches!(
+            iface_calls.pop().expect("iface call history should not be empty"),
+            ClientIfaceCall::OnDisconnect { bssid, info } => (bssid, info)
         );
+        assert_eq!(disconnect_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
         assert_eq!(disconnect_info, mocked_disconnect_source);
+        let (reported_bssid, reported_source, connected_duration) = assert_matches!(
+            iface_calls.pop().expect("iface call history should include ReportDisconnect"),
+            ClientIfaceCall::ReportDisconnect { bssid, source, connected_duration } => {
+                (bssid, source, connected_duration)
+            }
+        );
+        assert_eq!(reported_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
+        assert_eq!(reported_source, mocked_disconnect_source);
+        assert_eq!(
+            connected_duration,
+            zx::BootDuration::from_nanos(connection_length_nanos.into())
+        );
 
         assert_matches!(
             test.telemetry_receiver.try_recv(),
@@ -6158,6 +6184,23 @@ mod tests {
             }
         );
 
+        // We should also report the disconnect to the scorer immediately, even while reconnecting.
+        {
+            let iface_calls = test.iface_manager.get_iface_call_history();
+            let (reported_bssid, reported_source, connected_duration) = assert_matches!(
+                iface_calls.lock().pop().expect("iface call history should include ReportDisconnect"),
+                ClientIfaceCall::ReportDisconnect { bssid, source, connected_duration } => {
+                    (bssid, source, connected_duration)
+                }
+            );
+            assert_eq!(reported_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
+            assert_eq!(reported_source, mocked_disconnect_source);
+            assert_eq!(
+                connected_duration,
+                zx::BootDuration::from_nanos(connection_length_nanos.into())
+            );
+        }
+
         // Send and process the reconnect result.
         {
             let client_iface = test.iface_manager.get_client_iface();
@@ -6195,11 +6238,19 @@ mod tests {
             assert_eq!(mcast_msg.payload.cmd, Nl80211Cmd::Disconnect);
 
             let iface_calls = test.iface_manager.get_iface_call_history();
-            let disconnect_info = assert_matches!(
-                iface_calls.lock().pop().expect("iface call history should not be empty"),
-                ClientIfaceCall::OnDisconnect { info } => info
+            let mut iface_calls = iface_calls.lock();
+            let (disconnect_bssid, disconnect_info) = assert_matches!(
+                iface_calls.pop().expect("iface call history should not be empty"),
+                ClientIfaceCall::OnDisconnect { bssid, info } => (bssid, info)
             );
+            assert_eq!(disconnect_bssid, Bssid::from([42, 42, 42, 42, 42, 42]));
             assert_eq!(disconnect_info, mocked_disconnect_source);
+            assert!(
+                !iface_calls
+                    .iter()
+                    .any(|call| matches!(call, ClientIfaceCall::ReportDisconnect { .. })),
+                "ReportDisconnect should not be called twice when SME reconnect fails"
+            );
         } else {
             // Still no messages, since the reconnect was successful.
             assert_matches!(exec.run_until_stalled(&mut next_callback_fut), Poll::Pending);

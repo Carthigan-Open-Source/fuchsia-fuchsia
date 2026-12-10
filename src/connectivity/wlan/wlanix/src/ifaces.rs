@@ -386,7 +386,13 @@ pub(crate) trait ClientIface: Sync + Send {
     async fn disconnect(&self) -> Result<(), Error>;
     fn get_connected_network(&self) -> Option<ConnectedNetwork>;
 
-    fn on_disconnect(&self, info: &fidl_sme::DisconnectSource);
+    fn on_disconnect(&self, bssid: Bssid, info: &fidl_sme::DisconnectSource);
+    fn report_disconnect(
+        &self,
+        bssid: Bssid,
+        source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    );
     fn on_rssi_threshold_breached(&self, rssi_dbm: i8);
     async fn set_bt_coexistence_mode(
         &self,
@@ -931,8 +937,17 @@ impl ClientIface for SmeClientIface {
         self.connected_network.lock().clone()
     }
 
-    fn on_disconnect(&self, _info: &fidl_sme::DisconnectSource) {
-        *self.connected_network.lock() = None;
+    fn on_disconnect(&self, bssid: Bssid, _info: &fidl_sme::DisconnectSource) {
+        let _ = self.connected_network.lock().take_if(|n| n.bssid == bssid);
+    }
+
+    fn report_disconnect(
+        &self,
+        bssid: Bssid,
+        source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    ) {
+        self.bss_scorer.report_disconnect(bssid, source, connected_duration);
     }
 
     fn on_rssi_threshold_breached(&self, rssi_dbm: i8) {
@@ -1360,7 +1375,13 @@ pub mod test_utils {
         Disconnect,
         GetConnectedNetwork,
         OnDisconnect {
+            bssid: Bssid,
             info: fidl_sme::DisconnectSource,
+        },
+        ReportDisconnect {
+            bssid: Bssid,
+            source: fidl_sme::DisconnectSource,
+            connected_duration: zx::BootDuration,
         },
         OnRssiThresholdBreached {
             rssi_dbm: i8,
@@ -1544,8 +1565,21 @@ pub mod test_utils {
             self.connected_network.lock().clone()
         }
 
-        fn on_disconnect(&self, info: &fidl_sme::DisconnectSource) {
-            self.calls.lock().push(ClientIfaceCall::OnDisconnect { info: *info });
+        fn on_disconnect(&self, bssid: Bssid, info: &fidl_sme::DisconnectSource) {
+            self.calls.lock().push(ClientIfaceCall::OnDisconnect { bssid, info: *info });
+        }
+
+        fn report_disconnect(
+            &self,
+            bssid: Bssid,
+            source: &fidl_sme::DisconnectSource,
+            connected_duration: zx::BootDuration,
+        ) {
+            self.calls.lock().push(ClientIfaceCall::ReportDisconnect {
+                bssid,
+                source: *source,
+                connected_duration,
+            });
         }
 
         fn on_rssi_threshold_breached(&self, rssi_dbm: i8) {
@@ -1946,7 +1980,7 @@ mod tests {
     use wlan_common::channel::{Bandwidth, Channel};
     use wlan_common::test_utils::ExpectWithin;
     use wlan_common::test_utils::fake_stas::FakeProtectionCfg;
-    use wlan_common::{fake_fidl_bss_description, ie};
+    use wlan_common::{fake_bss_description, fake_fidl_bss_description, ie};
     #[allow(
         clippy::single_component_path_imports,
         reason = "mass allow for https://fxbug.dev/381896734"
@@ -3684,16 +3718,72 @@ mod tests {
         );
     }
 
-    #[test]
+    #[fuchsia::test]
     fn test_on_disconnect() {
         let test_values = setup_test_manager_with_iface();
 
-        *test_values.iface.connected_network.lock() = Some(test_utils::fake_connected_network());
+        let connected_network = test_utils::fake_connected_network();
+        let connected_bssid = connected_network.bssid;
+        let other_bssid = Bssid::from([9, 9, 9, 9, 9, 9]);
+        *test_values.iface.connected_network.lock() = Some(connected_network);
         assert_matches!(test_values.iface.get_connected_network(), Some(_));
-        test_values.iface.on_disconnect(&fidl_sme::DisconnectSource::User(
-            fidl_sme::UserDisconnectReason::Unknown,
-        ));
+
+        // A stale disconnect for a different BSSID should not clear the current connection.
+        test_values.iface.on_disconnect(
+            other_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+        );
+        assert_eq!(
+            test_values.iface.get_connected_network().map(|n| n.bssid),
+            Some(connected_bssid)
+        );
+
+        // A disconnect matching the current BSSID clears the connected network.
+        test_values.iface.on_disconnect(
+            connected_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+        );
         assert_matches!(test_values.iface.get_connected_network(), None);
+    }
+
+    #[fuchsia::test]
+    fn test_report_disconnect() {
+        let test_values = setup_test_manager_with_iface();
+
+        let disconnected_bssid = Bssid::from([1, 2, 3, 4, 5, 6]);
+        let active_bssid = Bssid::from([7, 8, 9, 10, 11, 12]);
+        let disconnected_bss = fake_bss_description!(
+            Open,
+            bssid: disconnected_bssid.to_array(),
+            rssi_dbm: -50,
+        );
+        let active_bss = fake_bss_description!(
+            Open,
+            bssid: active_bssid.to_array(),
+            rssi_dbm: -50,
+        );
+        // Even if connected_network has already moved on to another BSSID, the penalty must be
+        // attributed to the explicitly passed disconnecting BSSID.
+        *test_values.iface.connected_network.lock() =
+            Some(ConnectedNetwork { bssid: active_bssid, ..test_utils::fake_connected_network() });
+
+        test_values.iface.report_disconnect(
+            disconnected_bssid,
+            &fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert_eq!(test_values.iface.bss_scorer.score_bss(&disconnected_bss), -50);
+
+        test_values.iface.report_disconnect(
+            disconnected_bssid,
+            &fidl_sme::DisconnectSource::Ap(fidl_sme::DisconnectCause {
+                mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
+                reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+            }),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert!(test_values.iface.bss_scorer.score_bss(&disconnected_bss) < -50);
+        assert_eq!(test_values.iface.bss_scorer.score_bss(&active_bss), -50);
     }
 
     #[test]

@@ -14,6 +14,12 @@ use wlan_common::bss::BssDescription;
 /// contribute to score penalty.
 const RECENT_CONNECT_FAILURE_WINDOW: zx::BootDuration = zx::BootDuration::from_minutes(5);
 
+/// Only short disconnects that occurred within RECENT_DISCONNECT_WINDOW from now would
+/// contribute to score penalty.
+const RECENT_DISCONNECT_WINDOW: zx::BootDuration = zx::BootDuration::from_minutes(15);
+/// Connections that last less than SHORT_CONNECT_DURATION before disconnecting are penalized.
+const SHORT_CONNECT_DURATION: zx::BootDuration = zx::BootDuration::from_minutes(7);
+
 /// The amount to decrease the score by for each failed connection attempt.
 const SCORE_PENALTY_FOR_RECENT_CONNECT_FAILURE: i16 = 5;
 /// Excessive recent connect failures warrant a higher penalty.
@@ -22,6 +28,8 @@ const SCORE_PENALTY_FOR_EXCESSIVE_RECENT_CONNECT_FAILURES: i16 = 10;
 /// This penalty is much higher than for a general failure because we are not likely to succeed
 /// on a retry.
 const SCORE_PENALTY_FOR_RECENT_CREDENTIAL_REJECTED: i16 = 30;
+/// The amount to decrease the score by for each recent short connection.
+const SCORE_PENALTY_FOR_SHORT_CONNECTION: i16 = 20;
 
 #[derive(Debug)]
 struct RecentConnectFailure {
@@ -37,13 +45,20 @@ pub(crate) struct BssScorer {
 
 impl BssScorer {
     pub fn new() -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(BssScorerInner { recent_connect_failures: HashMap::new() })),
-        }
+        Self { inner: Arc::new(Mutex::new(BssScorerInner::default())) }
     }
 
     pub fn report_connect_failure(&self, bssid: Bssid, connect_result: &fidl_sme::ConnectResult) {
         self.inner.lock().report_connect_failure(bssid, connect_result)
+    }
+
+    pub fn report_disconnect(
+        &self,
+        bssid: Bssid,
+        disconnect_source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    ) {
+        self.inner.lock().report_disconnect(bssid, disconnect_source, connected_duration)
     }
 
     pub fn score_bss(&self, bss_description: &BssDescription) -> i16 {
@@ -54,6 +69,7 @@ impl BssScorer {
 #[derive(Debug, Default)]
 struct BssScorerInner {
     recent_connect_failures: HashMap<Bssid, VecDeque<RecentConnectFailure>>,
+    recent_short_disconnects: HashMap<Bssid, VecDeque<fasync::BootInstant>>,
 }
 
 impl BssScorerInner {
@@ -70,9 +86,37 @@ impl BssScorerInner {
         self.recent_connect_failures.entry(bssid).or_default().push_back(failure);
     }
 
+    pub fn report_disconnect(
+        &mut self,
+        bssid: Bssid,
+        disconnect_source: &fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+    ) {
+        if matches!(disconnect_source, fidl_sme::DisconnectSource::User(_)) {
+            return;
+        }
+        if connected_duration < SHORT_CONNECT_DURATION {
+            let now = fasync::BootInstant::now();
+            self.prune_expired_short_disconnects(now);
+            self.recent_short_disconnects.entry(bssid).or_default().push_back(now);
+        }
+    }
+
+    fn prune_expired_short_disconnects(&mut self, now: fasync::BootInstant) {
+        let cutoff = now - RECENT_DISCONNECT_WINDOW;
+        self.recent_short_disconnects.retain(|_, timestamps| {
+            while timestamps.front().is_some_and(|&timestamp| timestamp < cutoff) {
+                let _ = timestamps.pop_front();
+            }
+            !timestamps.is_empty()
+        });
+    }
+
     pub fn score_bss(&mut self, bss_description: &BssDescription) -> i16 {
-        let penalty = self.compute_connect_failure_penalty(bss_description.bssid);
-        (bss_description.rssi_dbm as i16).saturating_sub(penalty)
+        let mut score = bss_description.rssi_dbm as i16;
+        score = score.saturating_sub(self.compute_connect_failure_penalty(bss_description.bssid));
+        score = score.saturating_sub(self.compute_short_disconnect_penalty(bss_description.bssid));
+        score
     }
 
     fn compute_connect_failure_penalty(&mut self, bssid: Bssid) -> i16 {
@@ -104,12 +148,26 @@ impl BssScorerInner {
         }
         penalty
     }
+
+    fn compute_short_disconnect_penalty(&mut self, bssid: Bssid) -> i16 {
+        if self.recent_short_disconnects.is_empty() {
+            return 0;
+        }
+        self.prune_expired_short_disconnects(fasync::BootInstant::now());
+        let Some(recent_short_disconnects) = self.recent_short_disconnects.get(&bssid) else {
+            return 0;
+        };
+        i16::try_from(recent_short_disconnects.len())
+            .unwrap_or(i16::MAX)
+            .saturating_mul(SCORE_PENALTY_FOR_SHORT_CONNECTION)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fidl_fuchsia_wlan_ieee80211 as fidl_ieee80211;
+    use test_case::test_case;
     use wlan_common::fake_bss_description;
 
     const BSSID: [u8; 6] = [1, 3, 3, 7, 4, 2];
@@ -137,6 +195,12 @@ mod tests {
         let (_exec, bss_scorer) = setup_test();
         let score = bss_scorer.score_bss(&fake_bss(-50));
         assert_eq!(score, -50);
+    }
+
+    #[test]
+    fn test_score_without_executor_or_penalties() {
+        let bss_scorer = BssScorer::new();
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -50);
     }
 
     #[fuchsia::test]
@@ -215,5 +279,158 @@ mod tests {
             );
         }
         assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), i16::MIN);
+    }
+
+    fn ap_disconnect() -> fidl_sme::DisconnectSource {
+        fidl_sme::DisconnectSource::Ap(fidl_sme::DisconnectCause {
+            mlme_event_name: fidl_sme::DisconnectMlmeEventName::DeauthenticateIndication,
+            reason_code: fidl_ieee80211::ReasonCode::UnspecifiedReason,
+        })
+    }
+
+    fn mlme_disconnect() -> fidl_sme::DisconnectSource {
+        fidl_sme::DisconnectSource::Mlme(fidl_sme::DisconnectCause {
+            mlme_event_name: fidl_sme::DisconnectMlmeEventName::DisassociateIndication,
+            reason_code: fidl_ieee80211::ReasonCode::LeavingNetworkDeauth,
+        })
+    }
+
+    #[test_case(ap_disconnect(), zx::BootDuration::from_seconds(10), -70; "ap short disconnect")]
+    #[test_case(
+        mlme_disconnect(),
+        SHORT_CONNECT_DURATION - zx::BootDuration::from_seconds(1),
+        -70;
+        "mlme short disconnect just below threshold"
+    )]
+    #[test_case(
+        fidl_sme::DisconnectSource::User(fidl_sme::UserDisconnectReason::Unknown),
+        zx::BootDuration::from_seconds(10),
+        -50;
+        "user short disconnect ignored"
+    )]
+    #[test_case(ap_disconnect(), SHORT_CONNECT_DURATION, -50; "disconnect at threshold ignored")]
+    #[test_case(
+        ap_disconnect(),
+        SHORT_CONNECT_DURATION + zx::BootDuration::from_seconds(60),
+        -50;
+        "long disconnect ignored"
+    )]
+    #[fuchsia::test(add_test_attr = false)]
+    fn test_score_with_single_disconnect(
+        disconnect_source: fidl_sme::DisconnectSource,
+        connected_duration: zx::BootDuration,
+        expected_score: i16,
+    ) {
+        let (_exec, bss_scorer) = setup_test();
+        bss_scorer.report_disconnect(Bssid::from(BSSID), &disconnect_source, connected_duration);
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), expected_score);
+    }
+
+    #[fuchsia::test]
+    fn test_score_with_multiple_short_disconnects() {
+        let (_exec, bss_scorer) = setup_test();
+        for _ in 0..3 {
+            bss_scorer.report_disconnect(
+                Bssid::from(BSSID),
+                &ap_disconnect(),
+                zx::BootDuration::from_seconds(10),
+            );
+        }
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -110);
+    }
+
+    #[fuchsia::test]
+    fn test_short_disconnect_eviction() {
+        let (exec, bss_scorer) = setup_test();
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+        exec.set_fake_time(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_minutes(
+            15,
+        )));
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -70);
+
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -90);
+
+        exec.set_fake_time(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_seconds(1)));
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -70);
+    }
+
+    #[fuchsia::test]
+    fn test_short_disconnect_eviction_across_suspend() {
+        let (exec, bss_scorer) = setup_test();
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+
+        exec.set_fake_boot_to_mono_offset(RECENT_DISCONNECT_WINDOW);
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -70);
+
+        exec.set_fake_boot_to_mono_offset(
+            RECENT_DISCONNECT_WINDOW + zx::BootDuration::from_seconds(1),
+        );
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -50);
+        assert!(bss_scorer.inner.lock().recent_short_disconnects.is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_short_disconnect_pruned_on_report_without_scoring() {
+        let (exec, bss_scorer) = setup_test();
+        let old_bssid = Bssid::from([9, 8, 7, 6, 5, 4]);
+        bss_scorer.report_disconnect(
+            old_bssid,
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+
+        exec.set_fake_boot_to_mono_offset(
+            RECENT_DISCONNECT_WINDOW + zx::BootDuration::from_seconds(1),
+        );
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+
+        let inner = bss_scorer.inner.lock();
+        assert!(!inner.recent_short_disconnects.contains_key(&old_bssid));
+        assert_eq!(
+            inner.recent_short_disconnects.get(&Bssid::from(BSSID)).map(VecDeque::len),
+            Some(1)
+        );
+    }
+
+    #[fuchsia::test]
+    fn test_short_disconnect_penalty_overflow() {
+        let (_exec, bss_scorer) = setup_test();
+        for _ in 0..2000 {
+            bss_scorer.report_disconnect(
+                Bssid::from(BSSID),
+                &ap_disconnect(),
+                zx::BootDuration::from_seconds(10),
+            );
+        }
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), i16::MIN);
+    }
+
+    #[fuchsia::test]
+    fn test_combined_connect_failure_and_short_disconnect_penalty() {
+        let (_exec, bss_scorer) = setup_test();
+        bss_scorer.report_connect_failure(Bssid::from(BSSID), &connect_failure());
+        bss_scorer.report_disconnect(
+            Bssid::from(BSSID),
+            &ap_disconnect(),
+            zx::BootDuration::from_seconds(10),
+        );
+        assert_eq!(bss_scorer.score_bss(&fake_bss(-50)), -75);
     }
 }
