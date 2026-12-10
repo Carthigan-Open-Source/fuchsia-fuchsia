@@ -10,9 +10,8 @@
 //! - [`FakeTopology`] and [`FakeElement`]: serve `Topology::AddElement` and `Topology::Lease` with
 //!   explicit test-driven power level transitions, plus optional manual `LeaseToken` satisfaction
 //!   and drop waiting (see [`FakeTopology::with_auto_satisfy_leases`]).
-//! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` and `ElementRunner`.
-//! - [`FakeElementInfoProvider`] and [`FakeStatus`]: serve `ElementInfoProviderService` and
-//!   hanging-get / FIFO-queued `Status` channels.
+//! - [`FakeElementControl`] and [`BasicElementRunner`]: serve `ElementControl` (including opened
+//!   `Status` channels) and `ElementRunner`.
 //!
 //! # Example
 //!
@@ -45,7 +44,6 @@
 #![deny(clippy::await_holding_lock)]
 
 mod element_control;
-mod element_info_provider;
 mod runner;
 mod status;
 mod topology;
@@ -54,7 +52,5 @@ pub use element_control::{
     DependencyError, DependencyFilter, DependencyTokenError, FakeElementControl,
     RecordedLevelDependency,
 };
-pub use element_info_provider::FakeElementInfoProvider;
 pub use runner::BasicElementRunner;
-pub use status::FakeStatus;
 pub use topology::{DirectLeaseRecord, FakeElement, FakeTopology, RecordedLeaseDependency};
