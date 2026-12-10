@@ -123,11 +123,16 @@ impl LibContext {
         guard.insert(thread_id, ErrorPayload::String(self.err_to_string(err)));
     }
 
+    /// Enqueues `cmd` for execution on the command thread.
+    ///
+    /// If the command thread has already exited (for example, on `SIGTERM` or
+    /// during library shutdown), `cmd` and its responder are dropped
+    /// synchronously so FFI callers waiting on `rx.recv()` observe `RecvError`
+    /// and report `FcTransportStatus::INTERRUPTED`.
     pub(crate) fn run(&self, cmd: LibraryCommand) {
-        // Should not fail as this is an unbounded channel. In the future, when
-        // updating to more recent versions of the async_channel library, this
-        // can be handled using send_blocking instead.
-        self.cmd_sender.try_send(cmd).expect("Sending to command channel");
+        if self.cmd_sender.send_blocking(cmd).is_err() {
+            log::debug!("Command thread already exited; dropping command");
+        }
     }
 
     pub(crate) async fn notifier_descriptor(&self) -> Result<RawFd> {
@@ -216,6 +221,11 @@ fn new_command_thread(
             )
             .await
             {}
+            // Close and drain any commands queued before or during exit so
+            // their responders drop instead of deadlocking FFI callers or
+            // retaining `Arc<LibContext>` cycles while `cmd_sender` is alive.
+            receiver.close();
+            while receiver.try_recv().is_ok() {}
             // Dropping the notifier will cause spawned tasks to be dropped.
             *notifier.lock().await = None;
             pool.into_inner().cancel().await;
@@ -285,5 +295,63 @@ mod test {
         } else {
             panic!("Expected string error payload");
         }
+    }
+
+    #[test]
+    fn test_run_after_command_thread_exit_drops_command_without_panic() {
+        let ctx = Arc::new(testing_lib_context());
+        // Exit the command thread before `shutdown_cmd_thread()` runs so both
+        // subsequent `run()` calls and `shutdown_cmd_thread()` itself hit the
+        // closed command channel.
+        ctx.run(LibraryCommand::ShutdownLib);
+        futures_lite::future::block_on(ctx.cmd_sender.closed());
+
+        let (responder, rx) = std::sync::mpsc::sync_channel(1);
+        ctx.run(LibraryCommand::HandleClose { lib: Arc::clone(&ctx), handle: 1, responder });
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "expected responder to drop synchronously when command thread has exited"
+        );
+        ctx.shutdown_cmd_thread();
+    }
+
+    #[test]
+    fn test_command_thread_drains_queued_commands_on_exit() {
+        let ctx = Arc::new(testing_lib_context());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (_sig_tx, sig_rx) = async_channel::unbounded();
+        let notifier = Arc::new(async_lock::Mutex::new(None));
+
+        // Enqueue ShutdownLib followed by a HandleClose holding `Arc<LibContext>`
+        // before starting the thread so HandleClose remains buffered when the
+        // loop exits while `cmd_tx` is still alive.
+        cmd_tx.send_blocking(LibraryCommand::ShutdownLib).unwrap();
+        let (responder, rx) = std::sync::mpsc::sync_channel(1);
+        cmd_tx
+            .send_blocking(LibraryCommand::HandleClose {
+                lib: Arc::clone(&ctx),
+                handle: 1,
+                responder,
+            })
+            .unwrap();
+
+        let thread = new_command_thread(cmd_rx, sig_rx, notifier);
+        thread.join().expect("command thread should exit cleanly");
+
+        // Keep `cmd_tx` alive across assertions to prove draining released the
+        // queued command without waiting for all senders to drop.
+        assert_eq!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "expected queued command responder to drop when command thread exits"
+        );
+        assert_eq!(
+            Arc::strong_count(&ctx),
+            1,
+            "expected drained command to release its Arc<LibContext>"
+        );
+        drop(cmd_tx);
+        ctx.shutdown_cmd_thread();
     }
 }
