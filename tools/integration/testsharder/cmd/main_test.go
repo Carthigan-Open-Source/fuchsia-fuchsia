@@ -1345,6 +1345,172 @@ func TestGCEStaticBootloaderDeps(t *testing.T) {
 	}
 }
 
+func TestRandomShardPartitioning(t *testing.T) {
+	runWithSeed := func(seed uint64, jitterPercent int) [][]string {
+		tc := testCase{
+			flags: testsharderFlags{
+				randomShardPartitioningSeed:          seed,
+				randomShardPartitioningJitterPercent: jitterPercent,
+			},
+			params: &proto.Params{
+				TargetDuration: &durationpb.Duration{Seconds: 60},
+			},
+			testSpecs: []build.TestSpec{
+				fuchsiaTestSpec("test0"),
+				fuchsiaTestSpec("test1"),
+				fuchsiaTestSpec("test2"),
+				fuchsiaTestSpec("test3"),
+				fuchsiaTestSpec("test4"),
+				fuchsiaTestSpec("test5"),
+				fuchsiaTestSpec("test6"),
+				fuchsiaTestSpec("test7"),
+			},
+			testDurations: []build.TestDuration{
+				{Name: packageURL("test0"), MedianDuration: 30 * time.Second},
+				{Name: packageURL("test1"), MedianDuration: 28 * time.Second},
+				{Name: packageURL("test2"), MedianDuration: 26 * time.Second},
+				{Name: packageURL("test3"), MedianDuration: 24 * time.Second},
+				{Name: packageURL("test4"), MedianDuration: 22 * time.Second},
+				{Name: packageURL("test5"), MedianDuration: 20 * time.Second},
+				{Name: packageURL("test6"), MedianDuration: 18 * time.Second},
+				{Name: packageURL("test7"), MedianDuration: 16 * time.Second},
+			},
+		}
+		shards, _ := runTestsharder(t, tc)
+		var shardTestNames [][]string
+		for _, s := range shards {
+			var names []string
+			for _, test := range s.Tests {
+				names = append(names, test.Name)
+			}
+			sort.Strings(names)
+			shardTestNames = append(shardTestNames, names)
+		}
+		sort.Slice(shardTestNames, func(i, j int) bool {
+			return shardTestNames[i][0] < shardTestNames[j][0]
+		})
+		return shardTestNames
+	}
+
+	const seed1 = 12345
+	const seed2 = 54321
+
+	expectedUnrandomized := [][]string{
+		{packageURL("test0"), packageURL("test7")},
+		{packageURL("test1"), packageURL("test6")},
+		{packageURL("test2"), packageURL("test5")},
+		{packageURL("test3"), packageURL("test4")},
+	}
+
+	testCases := []struct {
+		name          string
+		seed          uint64
+		jitterPercent int
+		want          [][]string
+	}{
+		{
+			name:          "seed 0 and jitter 0 is unrandomized",
+			seed:          0,
+			jitterPercent: 0,
+			want:          expectedUnrandomized,
+		},
+		{
+			name:          "seed 0 ignores non-zero jitter",
+			seed:          0,
+			jitterPercent: 20,
+			want:          expectedUnrandomized,
+		},
+		{
+			name:          "jitter 0 ignores non-zero seed",
+			seed:          seed2,
+			jitterPercent: 0,
+			want:          expectedUnrandomized,
+		},
+		{
+			// Smaller jitter only partly perturbs the partitioning: two shards
+			// stay unchanged while test4 and test5 swap shards.
+			name:          "seed2 with 10% jitter partly perturbs partitioning",
+			seed:          seed2,
+			jitterPercent: 10,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test6")},
+				{packageURL("test2"), packageURL("test4")},
+				{packageURL("test3"), packageURL("test5")},
+			},
+		},
+		{
+			// Increasing jitter to 20% moves more tests across shards.
+			name:          "seed2 with 20% jitter",
+			seed:          seed2,
+			jitterPercent: 20,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test4")},
+				{packageURL("test2"), packageURL("test6")},
+				{packageURL("test3"), packageURL("test5")},
+			},
+		},
+		{
+			// Larger jitter of 50% changes all four shards.
+			name:          "seed2 with 50% jitter",
+			seed:          seed2,
+			jitterPercent: 50,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test4")},
+				{packageURL("test1"), packageURL("test2")},
+				{packageURL("test3"), packageURL("test6")},
+				{packageURL("test5"), packageURL("test7")},
+			},
+		},
+		{
+			name:          "seed1 with 20% jitter",
+			seed:          seed1,
+			jitterPercent: 20,
+			want: [][]string{
+				{packageURL("test0"), packageURL("test7")},
+				{packageURL("test1"), packageURL("test2")},
+				{packageURL("test3"), packageURL("test6")},
+				{packageURL("test4"), packageURL("test5")},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runWithSeed(tc.seed, tc.jitterPercent)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("partitioning mismatch for seed=%d jitter=%d (-want +got):\n%s", tc.seed, tc.jitterPercent, diff)
+			}
+		})
+	}
+
+	t.Run("flag validation", func(t *testing.T) {
+		for _, jitterPercent := range []int{-1, 101} {
+			tc := testCase{
+				flags: testsharderFlags{
+					randomShardPartitioningJitterPercent: jitterPercent,
+				},
+			}
+			if _, err := executeTestCase(t, tc); err == nil {
+				t.Errorf("expected error for jitterPercent=%d, got nil", jitterPercent)
+			}
+		}
+
+		for _, jitterPercent := range []int{0, 100} {
+			tc := testCase{
+				flags: testsharderFlags{
+					randomShardPartitioningSeed:          12345,
+					randomShardPartitioningJitterPercent: jitterPercent,
+				},
+			}
+			if _, err := executeTestCase(t, tc); err != nil {
+				t.Errorf("unexpected error for jitterPercent=%d: %v", jitterPercent, err)
+			}
+		}
+	})
+}
+
 type fakeModules struct {
 	testSpecs           []build.TestSpec
 	testList            string
