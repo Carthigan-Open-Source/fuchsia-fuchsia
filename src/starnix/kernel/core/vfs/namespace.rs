@@ -2351,21 +2351,51 @@ impl Hash for ActiveNamespaceNode {
 }
 
 /// Mapping of a file into memory, holding a reference to the [`FileHandle`] and an optional
-/// write guard on the underlying node.
-#[derive(Debug, Clone)]
+/// write guard on the underlying node (and any backing passthrough nodes).
+#[derive(Debug)]
 #[must_use]
 pub struct FileMapping {
     file: FileHandle,
     mode: Option<FileWriteGuardMode>,
+    backing_guarded_nodes: SmallVec<[FsNodeHandle; 1]>,
 }
 
 impl FileMapping {
-    /// Creates a new [`FileMapping`], acquiring the specified write guard mode on the node if any.
+    /// Creates a new [`FileMapping`], acquiring the specified write guard mode on the node (and
+    /// any backing passthrough nodes) if any.
     pub fn new(file: FileHandle, mode: Option<FileWriteGuardMode>) -> Result<Arc<Self>, Errno> {
-        if let Some(mode) = mode {
-            file.name.entry.node.write_guard_state.lock().acquire(mode)?;
+        let backing_files = if mode.is_some() { file.backing_files() } else { SmallVec::new() };
+        Self::new_with_backing_files(file, &backing_files, mode)
+    }
+
+    /// Creates a new [`FileMapping`] using a pre-resolved slice of backing files so weak backing
+    /// references stay alive between permission/seal validation and guard acquisition.
+    pub(crate) fn new_with_backing_files(
+        file: FileHandle,
+        backing_files: &[FileHandle],
+        mode: Option<FileWriteGuardMode>,
+    ) -> Result<Arc<Self>, Errno> {
+        let Some(mode) = mode else {
+            return Ok(Arc::new(Self { file, mode: None, backing_guarded_nodes: SmallVec::new() }));
+        };
+        if mode == FileWriteGuardMode::WriteMapping
+            && (!file.can_write() || backing_files.iter().any(|b| !b.can_write()))
+        {
+            return error!(EACCES);
         }
-        Ok(Arc::new(Self { file, mode }))
+        file.name.entry.node.write_guard_state.lock().acquire(mode)?;
+        let mut mapping = Self { file, mode: Some(mode), backing_guarded_nodes: SmallVec::new() };
+        for backing in backing_files {
+            let node = backing.node();
+            if Arc::ptr_eq(node, mapping.file.node())
+                || mapping.backing_guarded_nodes.iter().any(|n| Arc::ptr_eq(n, node))
+            {
+                continue;
+            }
+            node.write_guard_state.lock().acquire(mode)?;
+            mapping.backing_guarded_nodes.push(node.clone());
+        }
+        Ok(Arc::new(mapping))
     }
 
     /// File backing this mapping.
@@ -2386,7 +2416,14 @@ impl FileMapping {
 
 impl PartialEq for FileMapping {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.file, &other.file) && self.mode == other.mode
+        Arc::ptr_eq(&self.file, &other.file)
+            && self.mode == other.mode
+            && self.backing_guarded_nodes.len() == other.backing_guarded_nodes.len()
+            && self
+                .backing_guarded_nodes
+                .iter()
+                .zip(other.backing_guarded_nodes.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 }
 
@@ -2395,6 +2432,9 @@ impl Eq for FileMapping {}
 impl Drop for FileMapping {
     fn drop(&mut self) {
         if let Some(mode) = self.mode {
+            for node in self.backing_guarded_nodes.iter().rev() {
+                node.write_guard_state.lock().release(mode);
+            }
             self.file.name.entry.node.write_guard_state.lock().release(mode);
         }
     }
@@ -2619,26 +2659,32 @@ impl Drop for Submount {
 mod test {
     use super::fstorage_cache;
     use crate::fs::tmpfs::TmpFs;
+    use crate::mm::PAGE_SIZE;
     use crate::task::CurrentTask;
     use crate::testing::spawn_kernel_and_run;
+    use crate::vfs::memory_regular::MemoryRegularFile;
     use crate::vfs::namespace::DeviceId;
     use crate::vfs::{
-        CacheConfig, CacheMode, CallbackSymlinkNode, DirEntry, DirectoryMode, FileOps, FileSystem,
-        FileSystemOps, FileSystemOptions, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr,
-        LookupContext, MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags,
-        SymlinkMode, SymlinkTarget, UnlinkKind, WhatToMount, fs_node_impl_dir_readonly,
+        CacheConfig, CacheMode, CallbackSymlinkNode, CloseFreeSafe, DirEntry, DirectoryMode,
+        FileHandle, FileMapping, FileObject, FileOps, FileSystem, FileSystemOps, FileSystemOptions,
+        FileWriteGuardMode, FsNode, FsNodeHandle, FsNodeInfo, FsNodeOps, FsStr, LookupContext,
+        MemoryDirectoryFile, MountInfo, Namespace, NamespaceNode, RenameFlags, SymlinkMode,
+        SymlinkTarget, UnlinkKind, WeakFileHandle, WhatToMount, fileops_impl_noop_sync,
+        fs_node_impl_dir_readonly, new_memfd,
     };
     use futures::TryStreamExt as _;
+    use starnix_sync::Mutex;
     use starnix_types::vfs::default_statfs;
     use starnix_uapi::arc_key::PtrKey;
     use starnix_uapi::auth::FsCred;
     use starnix_uapi::errors::Errno;
     use starnix_uapi::mount_flags::{FileSystemFlags, MountFlags, MountpointFlags};
     use starnix_uapi::open_flags::OpenFlags;
+    use starnix_uapi::seal_flags::SealFlags;
     use starnix_uapi::unmount_flags::UnmountFlags;
     use starnix_uapi::{errno, error, mode, statfs};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Weak};
 
     #[::fuchsia::test]
     async fn test_namespace() {
@@ -3580,6 +3626,427 @@ mod test {
             tmp_rw.root().update_atime();
             assert!(tmp_rw.root().entry.node.info().time_access > old_atime);
             assert!(tmp_rw.root().entry.node.info().pending_time_access_update);
+        })
+        .await;
+    }
+
+    struct BackingFileOps(WeakFileHandle);
+    impl CloseFreeSafe for BackingFileOps {}
+    impl FileOps for BackingFileOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.0.upgrade()
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.0.strong_count() > 0
+        }
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            self.0.strong_count() > 0
+        }
+    }
+
+    struct SwappableBackingOps(Arc<Mutex<WeakFileHandle>>);
+    impl CloseFreeSafe for SwappableBackingOps {}
+    impl FileOps for SwappableBackingOps {
+        crate::fileops_impl_dataless!();
+        crate::fileops_impl_nonseekable!();
+        fileops_impl_noop_sync!();
+
+        fn backing_file(&self) -> Option<FileHandle> {
+            self.0.lock().upgrade()
+        }
+
+        fn can_map_executable(&self) -> bool {
+            self.0.lock().strong_count() > 0
+        }
+
+        fn supports_shared_mmap_write_upgrade(&self) -> bool {
+            self.0.lock().strong_count() > 0
+        }
+    }
+
+    fn new_rdonly_memfd(current_task: &CurrentTask, name: &str) -> FileHandle {
+        let ro = {
+            let rw =
+                new_memfd(current_task, name.into(), SealFlags::empty(), OpenFlags::RDWR).unwrap();
+            rw.ftruncate(current_task, *PAGE_SIZE).unwrap();
+            rw.name.open(current_task, OpenFlags::RDONLY).unwrap()
+        };
+        current_task.trigger_delayed_releaser();
+        ro
+    }
+
+    fn wrap_backing_ops(
+        current_task: &CurrentTask,
+        ops: Box<dyn FileOps>,
+        flags: OpenFlags,
+        name: &'static str,
+    ) -> FileHandle {
+        MemoryRegularFile::new_private_file_with_ops(
+            current_task,
+            ops,
+            *PAGE_SIZE as usize,
+            flags,
+            name,
+        )
+    }
+
+    fn wrap_backing(
+        current_task: &CurrentTask,
+        backing: &FileHandle,
+        flags: OpenFlags,
+        name: &'static str,
+    ) -> FileHandle {
+        wrap_backing_ops(
+            current_task,
+            Box::new(BackingFileOps(Arc::downgrade(backing))),
+            flags,
+            name,
+        )
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_write_mapping_rejects_unwritable_file_or_backing() {
+        spawn_kernel_and_run(async |current_task| {
+            let ro_backing = new_rdonly_memfd(current_task, "fm_ro_back");
+            let rw_over_ro = wrap_backing(current_task, &ro_backing, OpenFlags::RDWR, "fm_rw_ro");
+            assert_eq!(
+                FileMapping::new(rw_over_ro.clone(), Some(FileWriteGuardMode::WriteMapping))
+                    .unwrap_err(),
+                errno!(EACCES)
+            );
+            assert_eq!(
+                rw_over_ro.to_mapping(Some(FileWriteGuardMode::WriteMapping)).unwrap_err(),
+                errno!(EACCES)
+            );
+
+            let rw_backing =
+                new_memfd(current_task, "fm_rw_back".into(), SealFlags::empty(), OpenFlags::RDWR)
+                    .unwrap();
+            let ro_over_rw = wrap_backing(current_task, &rw_backing, OpenFlags::RDONLY, "fm_ro_rw");
+            assert_eq!(
+                FileMapping::new(ro_over_rw, Some(FileWriteGuardMode::WriteMapping)).unwrap_err(),
+                errno!(EACCES)
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_multihop_exec_mapping_rollback_and_eq() {
+        spawn_kernel_and_run(async |current_task| {
+            // `FileMapping::new(..., Some(ExecMapping))` acquires `ExecMapping` across multi-hop
+            // backing chains (`outer -> mid -> backing`), rolling back both outer and intermediate
+            // node guards when a deeper node returns `ETXTBSY`, and blocking writers on every node
+            // in the chain until the mapping drops.
+            let exec_backing_rw = new_memfd(
+                current_task,
+                "pt_exec_guard".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            let exec_backing_ro =
+                exec_backing_rw.name.open(current_task, OpenFlags::RDONLY).expect("open RDONLY");
+            let exec_mid =
+                wrap_backing(current_task, &exec_backing_ro, OpenFlags::RDONLY, "pt_exec_mid");
+            let exec_outer =
+                wrap_backing(current_task, &exec_mid, OpenFlags::RDONLY, "pt_exec_outer");
+            assert_eq!(exec_outer.backing_files().len(), 2);
+            assert!(exec_outer.can_map_executable());
+            assert!(!exec_outer.supports_shared_mmap_write_upgrade());
+
+            assert_eq!(
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            // Both outer and intermediate guards must have been rolled back on deeper failure.
+            drop(
+                exec_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("outer WriteFile after failed 2-hop ExecMapping"),
+            );
+            drop(
+                exec_mid
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("intermediate WriteFile after failed 2-hop ExecMapping"),
+            );
+
+            // Closing the writer allows `ExecMapping`, which then blocks writers on all 3 nodes
+            // even after the backing `FileHandle` is dropped.
+            drop(exec_backing_rw);
+            current_task.trigger_delayed_releaser();
+            let exec_backing_node = exec_backing_ro.node().clone();
+            let exec_mapping =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("2-hop ExecMapping succeeds once backing writer is closed");
+            let exec_mapping_same =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("second 2-hop ExecMapping");
+            let exec_mapping_none = FileMapping::new(exec_outer.clone(), None).expect("None mode");
+            assert_eq!(exec_mapping, exec_mapping_same);
+            assert_ne!(exec_mapping, exec_mapping_none);
+            drop((exec_mapping_same, exec_mapping_none));
+
+            // Drop the backing `FileHandle` while `exec_mapping` is still held.
+            drop(exec_backing_ro);
+            current_task.trigger_delayed_releaser();
+            // A newly created `ExecMapping` now only guards `[mid]`, so `PartialEq` distinguishes
+            // it from `exec_mapping` which still guards `[mid, backing]`.
+            let exec_mapping_shorter =
+                FileMapping::new(exec_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("1-hop ExecMapping after deepest backing expired");
+            assert_ne!(exec_mapping, exec_mapping_shorter);
+            drop(exec_mapping_shorter);
+
+            let chain_nodes = [
+                ("outer", exec_outer.node()),
+                ("mid", exec_mid.node()),
+                ("backing", &exec_backing_node),
+            ];
+            for (label, node) in chain_nodes {
+                assert_eq!(
+                    node.create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                    errno!(ETXTBSY),
+                    "{label} node must reject WriteFile while 2-hop ExecMapping is held"
+                );
+            }
+            drop(exec_mapping);
+            for (label, node) in chain_nodes {
+                let _after_drop =
+                    node.create_write_guard(FileWriteGuardMode::WriteFile).unwrap_or_else(|e| {
+                        panic!("{label} WriteFile should succeed after drop: {e:?}")
+                    });
+            }
+
+            // `FileMapping::eq` also compares backing guarded nodes element-wise when lengths
+            // match.
+            let backing_a = new_rdonly_memfd(current_task, "pt_eq_a");
+            let backing_b = new_rdonly_memfd(current_task, "pt_eq_b");
+            let swappable_slot = Arc::new(Mutex::new(Arc::downgrade(&backing_a)));
+            let swappable = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&swappable_slot))),
+                OpenFlags::RDONLY,
+                "pt_swappable",
+            );
+            let map_a1 = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("ExecMapping on backing_a");
+            let map_a2 = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("second ExecMapping on backing_a");
+            assert_eq!(map_a1, map_a2);
+            *swappable_slot.lock() = Arc::downgrade(&backing_b);
+            let map_b = FileMapping::new(swappable.clone(), Some(FileWriteGuardMode::ExecMapping))
+                .expect("ExecMapping on backing_b");
+            assert_ne!(map_a1, map_b);
+            drop((map_a1, map_a2, map_b));
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_cyclic_backing_chains() {
+        spawn_kernel_and_run(async |current_task| {
+            // Cyclic backing chains (`a -> b -> a`, `entry -> a -> b -> a`, and
+            // `self_loop -> self_loop`) terminate cleanly in `backing_files()`, capability
+            // helpers, and `FileMapping` guard acquisition/release without infinite recursion or
+            // double-locking.
+            let slot_a = Arc::new(Mutex::new(Weak::new()));
+            let slot_b = Arc::new(Mutex::new(Weak::new()));
+            let cycle_a = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_a))),
+                OpenFlags::RDONLY,
+                "pt_cycle_a",
+            );
+            let cycle_b = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_b))),
+                OpenFlags::RDONLY,
+                "pt_cycle_b",
+            );
+            *slot_a.lock() = Arc::downgrade(&cycle_b);
+            *slot_b.lock() = Arc::downgrade(&cycle_a);
+
+            let cycle_chain = cycle_a.backing_files();
+            assert_eq!(cycle_chain.len(), 1);
+            assert!(Arc::ptr_eq(&cycle_chain[0], &cycle_b));
+            assert!(cycle_a.can_map_executable());
+            assert!(!cycle_a.supports_shared_mmap_write_upgrade());
+
+            // A lasso (`entry -> cycle_a -> cycle_b -> cycle_a`) loops back to an interior entry
+            // rather than `self`, exercising `backing_files.iter().any(...)` cycle detection.
+            let lasso_entry =
+                wrap_backing(current_task, &cycle_a, OpenFlags::RDONLY, "pt_cycle_entry");
+            let lasso_chain = lasso_entry.backing_files();
+            assert_eq!(lasso_chain.len(), 2);
+            assert!(Arc::ptr_eq(&lasso_chain[0], &cycle_a));
+            assert!(Arc::ptr_eq(&lasso_chain[1], &cycle_b));
+            assert!(lasso_entry.can_map_executable());
+            assert!(!lasso_entry.supports_shared_mmap_write_upgrade());
+
+            let cycle_mapping =
+                FileMapping::new(cycle_a.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("cyclic ExecMapping terminates");
+            assert_eq!(
+                cycle_a.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert_eq!(
+                cycle_b.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(cycle_mapping);
+            drop(
+                cycle_a
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("cycle_a guard released"),
+            );
+            drop(
+                cycle_b
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("cycle_b guard released"),
+            );
+
+            let slot_self = Arc::new(Mutex::new(Weak::new()));
+            let self_loop = wrap_backing_ops(
+                current_task,
+                Box::new(SwappableBackingOps(Arc::clone(&slot_self))),
+                OpenFlags::RDONLY,
+                "pt_cycle_self",
+            );
+            *slot_self.lock() = Arc::downgrade(&self_loop);
+            assert!(self_loop.backing_files().is_empty());
+            assert!(self_loop.can_map_executable());
+            let self_mapping =
+                FileMapping::new(self_loop.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("self-cyclic ExecMapping terminates");
+            drop(self_mapping);
+            drop(
+                self_loop
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("self_loop guard released"),
+            );
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_file_mapping_deduplicates_shared_nodes() {
+        spawn_kernel_and_run(async |current_task| {
+            // Two distinct `FileHandle`s sharing the same `FsNode`
+            // (`same_node_wrap -> backing_ro`), wrapped by a distinct-node outer wrapper
+            // (`distinct_outer -> same_node_wrap -> backing_ro`).
+            let backing_ro = new_rdonly_memfd(current_task, "pt_dedup_exec");
+            let same_node_wrap = FileObject::new(
+                current_task,
+                Box::new(BackingFileOps(Arc::downgrade(&backing_ro))),
+                backing_ro.name.to_passive(),
+                OpenFlags::RDONLY,
+            )
+            .expect("FileObject::new on shared FsNode");
+            assert!(!Arc::ptr_eq(&same_node_wrap, &backing_ro));
+            assert!(Arc::ptr_eq(same_node_wrap.node(), backing_ro.node()));
+            assert_eq!(same_node_wrap.backing_files().len(), 1);
+
+            // Exercises `Arc::ptr_eq(node, mapping.file.node())` deduplication.
+            let same_node_exec =
+                FileMapping::new(same_node_wrap.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("ExecMapping deduplicates backing node equal to outer node");
+            assert!(same_node_exec.backing_guarded_nodes.is_empty());
+            assert_eq!(
+                backing_ro.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(same_node_exec);
+            drop(
+                backing_ro
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("shared node guard released after same_node_exec drop"),
+            );
+
+            // Exercises `backing_guarded_nodes.iter().any(|n| Arc::ptr_eq(n, node))` deduplication
+            // across two distinct backing `FileHandle`s that share the same `FsNode`.
+            let distinct_outer =
+                wrap_backing(current_task, &same_node_wrap, OpenFlags::RDONLY, "pt_dedup_out");
+            assert!(!Arc::ptr_eq(distinct_outer.node(), backing_ro.node()));
+            assert_eq!(distinct_outer.backing_files().len(), 2);
+            let distinct_exec =
+                FileMapping::new(distinct_outer.clone(), Some(FileWriteGuardMode::ExecMapping))
+                    .expect("ExecMapping deduplicates repeated backing FsNode");
+            assert_eq!(distinct_exec.backing_guarded_nodes.len(), 1);
+            assert!(Arc::ptr_eq(&distinct_exec.backing_guarded_nodes[0], backing_ro.node()));
+            assert_eq!(
+                distinct_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            assert_eq!(
+                backing_ro.node().create_write_guard(FileWriteGuardMode::WriteFile).unwrap_err(),
+                errno!(ETXTBSY)
+            );
+            drop(distinct_exec);
+            drop(
+                distinct_outer
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("outer node guard released"),
+            );
+            drop(
+                backing_ro
+                    .node()
+                    .create_write_guard(FileWriteGuardMode::WriteFile)
+                    .expect("shared backing node guard released"),
+            );
+
+            // Also verify `WriteMapping` deduplication across distinct writable `FileHandle`s
+            // sharing the same `FsNode`.
+            let backing_rw = new_memfd(
+                current_task,
+                "pt_dedup_write".into(),
+                SealFlags::empty(),
+                OpenFlags::RDWR,
+            )
+            .expect("new_memfd");
+            backing_rw.ftruncate(current_task, *PAGE_SIZE).expect("ftruncate");
+            let same_node_rw = FileObject::new(
+                current_task,
+                Box::new(BackingFileOps(Arc::downgrade(&backing_rw))),
+                backing_rw.name.to_passive(),
+                OpenFlags::RDWR,
+            )
+            .expect("FileObject::new RDWR on shared FsNode");
+            let distinct_outer_rw =
+                wrap_backing(current_task, &same_node_rw, OpenFlags::RDWR, "pt_dedup_out_rw");
+            assert_eq!(distinct_outer_rw.backing_files().len(), 2);
+            let distinct_write =
+                FileMapping::new(distinct_outer_rw.clone(), Some(FileWriteGuardMode::WriteMapping))
+                    .expect("WriteMapping deduplicates repeated backing FsNode");
+            assert_eq!(distinct_write.backing_guarded_nodes.len(), 1);
+            assert!(Arc::ptr_eq(&distinct_write.backing_guarded_nodes[0], backing_rw.node()));
+            assert_eq!(
+                backing_rw.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                error!(EBUSY)
+            );
+            drop(distinct_write);
+            assert_eq!(
+                backing_rw.node().write_guard_state.lock().try_add_seal(SealFlags::WRITE),
+                Ok(())
+            );
         })
         .await;
     }

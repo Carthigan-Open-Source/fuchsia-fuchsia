@@ -10,7 +10,7 @@ use crate::mm::{
 use crate::security;
 use crate::task::CurrentTask;
 use crate::vdso::vdso_loader::ZX_TIME_VALUES_MEMORY;
-use crate::vfs::{FdNumber, FileHandle, FileMapping};
+use crate::vfs::{FdNumber, FileHandle, FileMapping, FileObject};
 use process_builder::elf_load;
 use starnix_logging::{log_error, log_warn};
 use starnix_task_command::TaskCommand;
@@ -24,7 +24,7 @@ use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     AT_BASE, AT_CLKTCK, AT_EGID, AT_ENTRY, AT_EUID, AT_EXECFN, AT_GID, AT_HWCAP, AT_HWCAP2,
     AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_RANDOM, AT_SECURE, AT_SYSINFO_EHDR, AT_UID,
-    ENODEV, errno, error, from_status_like_fdio,
+    ENODEV, EPERM, errno, error, from_status_like_fdio,
 };
 use std::ffi::{CStr, CString};
 use std::mem::size_of;
@@ -425,6 +425,34 @@ pub fn resolve_executable(
     )
 }
 
+/// Fetches executable memory for `execve(2)`, translating `ENODEV` to `ENOEXEC` and `EPERM` from
+/// an `MS_NOEXEC` mount (on `file` or a backing file) to `EACCES` per `man 2 execve`.
+fn get_executable_memory(
+    current_task: &CurrentTask,
+    file: &FileObject,
+) -> Result<Arc<MemoryObject>, Errno> {
+    // Keep backing files pinned across `get_memory()` so weak backing handles cannot expire
+    // between the `MS_NOEXEC` check and any `EPERM` fallback.
+    let backing_files = file.backing_files();
+    // Re-evaluate live mount flags in `map_err()` because a concurrent `MS_REMOUNT | MS_NOEXEC`
+    // during `get_memory()` can flip `can_exec()` from true to false.
+    let is_noexec = || !file.can_exec() || backing_files.iter().any(|b| !b.can_exec());
+    if is_noexec() {
+        return error!(EACCES);
+    }
+    file.get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC).map_err(
+        |e| {
+            if e.code.error_code() == ENODEV {
+                errno!(ENOEXEC)
+            } else if e.code.error_code() == EPERM && is_noexec() {
+                errno!(EACCES)
+            } else {
+                e
+            }
+        },
+    )
+}
+
 /// Recursive helper for [`resolve_executable()`].
 fn resolve_executable_impl(
     current_task: &CurrentTask,
@@ -436,9 +464,7 @@ fn resolve_executable_impl(
         return error!(ELOOP);
     }
     let file = resolved_program.file.file();
-    let memory = file
-        .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-        .map_err(|e| if e.code.error_code() == ENODEV { errno!(ENOEXEC) } else { e })?;
+    let memory = get_executable_memory(current_task, file)?;
     let header = match memory.read_to_array::<u8, HASH_BANG_SIZE>(0) {
         Ok(header) => Ok(header),
         Err(zx::Status::OUT_OF_RANGE) => {
@@ -583,10 +609,7 @@ pub fn resolve_elf_interpreter(
             interp_path.to_bytes().into(),
             OpenFlags::empty(),
         )?;
-        let interp_memory = interp_file
-            .file()
-            .get_memory(current_task, None, ProtectionFlags::READ | ProtectionFlags::EXEC)
-            .map_err(|e| if e.code.error_code() == ENODEV { errno!(ENOEXEC) } else { e })?;
+        let interp_memory = get_executable_memory(current_task, interp_file.file())?;
 
         // From <https://man7.org/linux/man-pages/man2/execve.2.html>:
         //

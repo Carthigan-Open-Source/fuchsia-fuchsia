@@ -956,7 +956,15 @@ impl CurrentTask {
         //
         //   EACCES The filesystem is mounted noexec.
         let file = name.open(self, OpenAccessCheck::for_exec())?;
-        FileMapping::new(file, Some(FileWriteGuardMode::ExecMapping))
+        let backing_files = file.backing_files();
+        if !file.can_exec() || backing_files.iter().any(|backing| !backing.can_exec()) {
+            return error!(EACCES);
+        }
+        FileMapping::new_with_backing_files(
+            file,
+            &backing_files,
+            Some(FileWriteGuardMode::ExecMapping),
+        )
     }
 
     /// Resolves a path for open.
