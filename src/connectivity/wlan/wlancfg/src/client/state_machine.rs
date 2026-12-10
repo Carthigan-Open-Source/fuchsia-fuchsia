@@ -44,6 +44,13 @@ const NUM_PAST_SCORES: usize = 91; // number of past periodic connection scores 
 const PENDING_ROAM_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(3);
 pub const SIGNAL_REPORT_INTERVAL: zx::MonotonicDuration = zx::MonotonicDuration::from_seconds(2);
 
+const DISCONNECTING_WAKE_LEASE: &str = "wlancfg-client-disconnecting";
+const RECONNECT_RETRY_WAKE_LEASE: &str = "wlancfg-client-reconnect-retry";
+const CONNECTING_WAKE_LEASE: &str = "wlancfg-client-connecting";
+const DISCONNECT_DETECTED_WAKE_LEASE: &str = "wlancfg-client-disconnect-detected";
+const RECONNECT_DETECTED_WAKE_LEASE: &str = "wlancfg-client-reconnect-detected";
+const ROAM_RESULT_WAKE_LEASE: &str = "wlancfg-client-roam-result";
+
 type State = state_machine::State<ExitReason>;
 type ReqStream = stream::Fuse<mpsc::Receiver<ManualRequest>>;
 pub type TrackedSignals = HistoricalList<types::TimestampedSignal, NUM_PAST_SCORES>;
@@ -201,7 +208,7 @@ pub async fn serve(
         power_manager,
     };
     let state_machine =
-        disconnecting_state(common_options, disconnect_options).into_state_machine();
+        disconnecting_state(common_options, disconnect_options, None).into_state_machine();
     let removal_watcher = sme_event_stream.map_ok(|_| ()).try_collect::<()>();
     select! {
         state_machine = state_machine.fuse() => {
@@ -277,14 +284,16 @@ fn handle_none_request() -> Result<State, ExitReason> {
 fn to_disconnecting_state(
     common_options: CommonStateOptions,
     disconnecting_options: DisconnectingOptions,
+    prior_wake_lease: Option<wlan_power_manager::WakeLease>,
 ) -> State {
-    disconnecting_state(common_options, disconnecting_options).into_state()
+    disconnecting_state(common_options, disconnecting_options, prior_wake_lease).into_state()
 }
 fn to_connecting_state(
     common_options: CommonStateOptions,
     connecting_options: ConnectingOptions,
+    prior_wake_lease: Option<wlan_power_manager::WakeLease>,
 ) -> State {
-    connecting_state(common_options, connecting_options).into_state()
+    connecting_state(common_options, connecting_options, prior_wake_lease).into_state()
 }
 
 struct DisconnectingOptions {
@@ -303,9 +312,10 @@ struct DisconnectingOptions {
 async fn disconnecting_state(
     common_options: CommonStateOptions,
     mut options: DisconnectingOptions,
+    prior_wake_lease: Option<wlan_power_manager::WakeLease>,
 ) -> Result<State, ExitReason> {
-    let _wake_lease =
-        common_options.power_manager.take_wake_lease("wlancfg-client-disconnecting").await;
+    let wake_lease = common_options.power_manager.take_wake_lease(DISCONNECTING_WAKE_LEASE).await;
+    drop(prior_wake_lease);
 
     // Log a message with the disconnect reason
     match options.reason {
@@ -334,7 +344,7 @@ async fn disconnecting_state(
 
     // Transition to next state
     match options.next_network {
-        Some(next_network) => Ok(to_connecting_state(common_options, next_network)),
+        Some(next_network) => Ok(to_connecting_state(common_options, next_network, wake_lease)),
         None => Err(ExitReason(Ok(()))),
     }
 }
@@ -378,9 +388,10 @@ struct ConnectingOptions {
 async fn handle_connecting_error_and_retry(
     common_options: CommonStateOptions,
     options: ConnectingOptions,
+    prior_wake_lease: Option<wlan_power_manager::WakeLease>,
 ) -> Result<State, ExitReason> {
-    let _wake_lease =
-        common_options.power_manager.take_wake_lease("wlancfg-client-reconnect-retry").await;
+    let wake_lease = common_options.power_manager.take_wake_lease(RECONNECT_RETRY_WAKE_LEASE).await;
+    drop(prior_wake_lease);
 
     // Check if the limit for connection attempts to this network has been
     // exceeded.
@@ -415,7 +426,7 @@ async fn handle_connecting_error_and_retry(
             next_network: Some(next_connecting_options),
             reason: types::DisconnectReason::FailedToConnect,
         };
-        Ok(to_disconnecting_state(common_options, disconnecting_options))
+        Ok(to_disconnecting_state(common_options, disconnecting_options, wake_lease))
     }
 }
 
@@ -432,9 +443,10 @@ async fn handle_connecting_error_and_retry(
 async fn connecting_state(
     mut common_options: CommonStateOptions,
     options: ConnectingOptions,
+    prior_wake_lease: Option<wlan_power_manager::WakeLease>,
 ) -> Result<State, ExitReason> {
-    let _wake_lease =
-        common_options.power_manager.take_wake_lease("wlancfg-client-connecting").await;
+    let wake_lease = common_options.power_manager.take_wake_lease(CONNECTING_WAKE_LEASE).await;
+    drop(prior_wake_lease);
     debug!("Entering connecting state");
     notify_on_connection_attempt(&common_options, &options);
 
@@ -459,11 +471,12 @@ async fn connecting_state(
         authentication: options.connect_selection.target.authenticator.clone().into(),
         deprecated_scan_type: fidl_fuchsia_wlan_common::ScanType::Active,
     };
-    let (sme_result, connect_txn_stream) = common_options
+    let (sme_result, sme_wake_lease, connect_txn_stream) = common_options
         .proxy
         .connect(&sme_connect_request)
         .await
         .map_err(|e| ExitReason(Err(format_err!("{:?}", e))))?;
+    drop(sme_wake_lease);
 
     notify_on_connection_result(&mut common_options, &options, ap_state.clone(), sme_result).await;
 
@@ -485,11 +498,11 @@ async fn connecting_state(
         }
         (code, true) => {
             info!("Failed to connect: {:?}. Will not retry because of credential error.", code);
-            return Err(ExitReason(Ok(())));
+            Err(ExitReason(Ok(())))
         }
         (code, _) => {
             info!("Failed to connect: {:?}", code);
-            handle_connecting_error_and_retry(common_options, options).await
+            handle_connecting_error_and_retry(common_options, options, wake_lease).await
         }
     }
 }
@@ -685,11 +698,16 @@ async fn connected_state(
         select! {
             event = options.connect_txn_stream.next() => match event {
                 Some(Ok(event)) => {
-                    let is_sme_idle = match event {
+                    let (is_sme_idle, wake_lease) = match event {
                         fidl_sme::ConnectTransactionEvent::OnDisconnect {
                             info: fidl_info,
-                            ..
+                            wake_lease: sme_wake_lease,
                         } => {
+                            let wake_lease = common_options
+                                .power_manager
+                                .take_wake_lease(DISCONNECT_DETECTED_WAKE_LEASE)
+                                .await;
+                            drop(sme_wake_lease);
                             if fidl_info.is_sme_reconnecting {
                                 options.pause_signal_report_polling();
                             }
@@ -699,9 +717,17 @@ async fn connected_state(
                                 fidl_info,
                             ).await;
 
-                            !fidl_info.is_sme_reconnecting
+                            (!fidl_info.is_sme_reconnecting, wake_lease)
                         }
-                        fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. } => {
+                        fidl_sme::ConnectTransactionEvent::OnConnectResult {
+                            result,
+                            wake_lease: sme_wake_lease,
+                        } => {
+                            let wake_lease = common_options
+                                .power_manager
+                                .take_wake_lease(RECONNECT_DETECTED_WAKE_LEASE)
+                                .await;
+                            drop(sme_wake_lease);
                             let connected = result.code == fidl_ieee80211::StatusCode::Success;
                             if connected {
                                 // This OnConnectResult should be for SME reconnecting to the same
@@ -712,19 +738,29 @@ async fn connected_state(
                                 options.restart_signal_report_polling();
                             }
                             notify_when_reconnect_detected(&common_options, &options, result);
-                            !connected
+                            (!connected, wake_lease)
                         }
-                        fidl_sme::ConnectTransactionEvent::OnRoamResult { result, .. } => {
+                        fidl_sme::ConnectTransactionEvent::OnRoamResult {
+                            result,
+                            wake_lease: sme_wake_lease,
+                        } => {
+                            let wake_lease = common_options
+                                .power_manager
+                                .take_wake_lease(ROAM_RESULT_WAKE_LEASE)
+                                .await;
+                            drop(sme_wake_lease);
                             if let Err(error) = handle_roam_result(&mut common_options, &mut options, &result).await {
                                 error!("Error handling roam result: {:?}. Cannot proceed with connection.", error);
-                                true
+                                (true, wake_lease)
                             } else {
                                 let connected = result.status_code == fidl_ieee80211::StatusCode::Success || result.original_association_maintained;
-                                !connected
+                                (!connected, wake_lease)
                             }
                         }
-                        fidl_sme::ConnectTransactionEvent::OnSignalReport { .. } => false,
-                        fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached { .. } => false,
+                        fidl_sme::ConnectTransactionEvent::OnSignalReport { .. } => (false, None),
+                        fidl_sme::ConnectTransactionEvent::OnRssiThresholdBreached { .. } => {
+                            (false, None)
+                        }
                         fidl_sme::ConnectTransactionEvent::OnChannelSwitched { info } => {
                             info!(
                                 "OnChannelSwitch received. Previous channel: {:?}, new channel: {:?}.",
@@ -758,7 +794,7 @@ async fn connected_state(
                                     sender
                                 );
                             notify_on_channel_switch(&common_options, &options, info);
-                            false
+                            (false, None)
                         }
                     };
 
@@ -773,7 +809,12 @@ async fn connected_state(
                             next_network: None,
                             reason: types::DisconnectReason::DisconnectDetectedFromSme,
                         };
-                        return Ok(disconnecting_state(common_options, options).into_state());
+                        return Ok(disconnecting_state(
+                            common_options,
+                            options,
+                            wake_lease,
+                        )
+                        .into_state());
                     }
                 }
                 _ => {
@@ -800,7 +841,7 @@ async fn connected_state(
                             next_network: None,
                             reason,
                         };
-                        return Ok(disconnecting_state(common_options, options).into_state());
+                        return Ok(disconnecting_state(common_options, options, None).into_state());
                     }
                     Some(ManualRequest::Connect(box_connect_selection)) => {
                         let new_connect_selection = *box_connect_selection;
@@ -836,7 +877,7 @@ async fn connected_state(
                             reason
                         };
                         info!("Connection to new network requested, disconnecting from current network");
-                        return Ok(disconnecting_state(common_options, options).into_state())
+                        return Ok(disconnecting_state(common_options, options, None).into_state())
                     }
                     None => return handle_none_request(),
                 };
@@ -875,7 +916,7 @@ async fn connected_state(
                     // TODO(b/405151253): Add a disconnect reason for errors attempting to roam.
                     reason: types::DisconnectReason::DisconnectDetectedFromSme,
                 };
-                return Ok(disconnecting_state(common_options, options).into_state());
+                return Ok(disconnecting_state(common_options, options, None).into_state());
             }
             roam_request = options.roam_request_receiver.select_next_some() => {
                 if let Some(pending_roam) = &options.pending_roam {
@@ -1454,7 +1495,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -1556,7 +1597,7 @@ mod tests {
         // Prepare state machine
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -1636,7 +1677,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
 
@@ -1783,7 +1824,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -1945,7 +1986,7 @@ mod tests {
             connect_selection: connect_selection.clone(),
             attempt_counter: MAX_CONNECTION_ATTEMPTS - 1,
         };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -2040,7 +2081,7 @@ mod tests {
             connect_selection: connect_selection.clone(),
             attempt_counter: MAX_CONNECTION_ATTEMPTS - 1,
         };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -2122,7 +2163,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -2216,7 +2257,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
 
@@ -2424,12 +2465,27 @@ mod tests {
             fasync::MonotonicInstant::after(zx::MonotonicDuration::from_hours(12));
         exec.set_fake_time(disconnect_time);
 
-        // SME notifies Policy of disconnection
+        // SME notifies Policy of disconnection with a wake lease baton
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        test_values.power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
         let fidl_disconnect_info = generate_disconnect_info(false);
         connect_txn_handle
-            .send_on_disconnect(&fidl_disconnect_info, None)
+            .send_on_disconnect(&fidl_disconnect_info, Some(sme_wake_lease))
             .expect("failed to send disconnection event");
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
+        assert!(
+            test_values
+                .power_manager
+                .was_driver_lease_alive_at_take(DISCONNECT_DETECTED_WAKE_LEASE)
+        );
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(!test_values.power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
 
         // The disconnect should have been recorded for the saved network config.
         let expected_recorded_connection = ConnectionRecord {
@@ -2601,7 +2657,7 @@ mod tests {
 
         let connecting_options =
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let state_fut = run_state_machine(initial_state);
         let mut state_fut = pin!(state_fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -4237,7 +4293,8 @@ mod tests {
             next_network: None,
             reason: types::DisconnectReason::RegulatoryRegionChange,
         };
-        let initial_state = disconnecting_state(test_values.common_options, disconnecting_options);
+        let initial_state =
+            disconnecting_state(test_values.common_options, disconnecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -4295,7 +4352,8 @@ mod tests {
             next_network: Some(connecting_options),
             reason: types::DisconnectReason::ProactiveNetworkSwitch,
         };
-        let initial_state = disconnecting_state(test_values.common_options, disconnecting_options);
+        let initial_state =
+            disconnecting_state(test_values.common_options, disconnecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         let sme_fut = test_values.sme_req_stream.into_future();
@@ -4362,7 +4420,8 @@ mod tests {
             next_network: None,
             reason: types::DisconnectReason::NetworkConfigUpdated,
         };
-        let initial_state = disconnecting_state(test_values.common_options, disconnecting_options);
+        let initial_state =
+            disconnecting_state(test_values.common_options, disconnecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
 
@@ -4638,7 +4697,8 @@ mod tests {
         };
 
         // Run the disconnecting state machine.
-        let initial_state = disconnecting_state(test_values.common_options, disconnecting_options);
+        let initial_state =
+            disconnecting_state(test_values.common_options, disconnecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
@@ -4660,7 +4720,7 @@ mod tests {
             ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
 
         // Run the connecting state
-        let initial_state = connecting_state(test_values.common_options, connecting_options);
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
         let fut = run_state_machine(initial_state);
         let mut fut = pin!(fut);
         assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
@@ -4779,9 +4839,63 @@ mod tests {
             next_network: None,
             reason: types::DisconnectReason::Startup,
         };
-        let mut fut = pin!(disconnecting_state(test_values.common_options, disconnecting_options));
+        let mut fut =
+            pin!(disconnecting_state(test_values.common_options, disconnecting_options, None));
         assert!(exec.run_until_stalled(&mut fut).is_pending());
         let calls = test_values.power_manager.calls.lock();
         assert!(calls.contains(&"wlancfg-client-disconnecting".to_string()));
+    }
+
+    #[fuchsia::test]
+    fn connecting_state_failure_hands_off_wake_lease_across_retry_and_disconnect() {
+        let mut exec = fasync::TestExecutor::new_with_fake_time();
+        exec.set_fake_time(fasync::MonotonicInstant::from_nanos(0));
+        let test_values = test_setup();
+
+        let connect_selection = generate_connect_selection();
+        let connecting_options =
+            ConnectingOptions { connect_selection: connect_selection.clone(), attempt_counter: 0 };
+        let initial_state = connecting_state(test_values.common_options, connecting_options, None);
+        let mut fut = pin!(run_state_machine(initial_state));
+        let mut sme_fut = pin!(test_values.sme_req_stream.into_future());
+
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
+        assert!(!test_values.power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        assert_matches!(
+            poll_sme_req(&mut exec, &mut sme_fut),
+            Poll::Ready(fidl_sme::ClientSmeRequest::Connect { txn, .. }) => {
+                let (_stream, ctrl) = txn.expect("connect txn unused").into_stream_and_control_handle();
+                ctrl.send_on_connect_result(
+                    &fidl_sme::ConnectResult {
+                        code: fidl_ieee80211::StatusCode::RefusedReasonUnspecified,
+                        is_credential_rejected: false,
+                        is_reconnect: false,
+                    },
+                    Some(sme_wake_lease),
+                )
+                .expect("failed to send connect failure");
+            }
+        );
+
+        // State machine drops the SME baton, hands off to RECONNECT_RETRY_WAKE_LEASE for the
+        // backoff timer, and releases CONNECTING_WAKE_LEASE.
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
+        assert!(test_values.power_manager.is_lease_dropped(CONNECTING_WAKE_LEASE));
+        assert!(!test_values.power_manager.is_lease_dropped(RECONNECT_RETRY_WAKE_LEASE));
+
+        // Advance past 400ms backoff so state machine hands off to DISCONNECTING_WAKE_LEASE.
+        exec.set_fake_time(fasync::MonotonicInstant::after(zx::MonotonicDuration::from_millis(
+            500,
+        )));
+        assert_matches!(exec.run_until_stalled(&mut fut), Poll::Pending);
+        assert!(test_values.power_manager.is_lease_dropped(RECONNECT_RETRY_WAKE_LEASE));
+        assert!(!test_values.power_manager.is_lease_dropped(DISCONNECTING_WAKE_LEASE));
     }
 }

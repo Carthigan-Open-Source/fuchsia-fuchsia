@@ -21,6 +21,8 @@ use wlan_telemetry::{TelemetryEvent, TelemetrySender};
 
 type IfaceId = u32;
 
+const PROCESS_SCHED_SCAN_WAKE_LEASE: &str = "wlanix-process-sched-scan";
+
 /// Events to be reported to the wlanix main loop, for netlink serialization.
 #[derive(Debug)]
 pub(crate) enum ScheduledScanEvent {
@@ -429,9 +431,10 @@ async fn handle_scheduled_scan_transactions(
         match event {
             Ok(fidl_sme::ScheduledScanTransactionEvent::OnScheduledScanMatchesAvailable {
                 scan_results,
-                ..
+                wake_lease: sme_wake_lease,
             }) => {
-                let wake_lease = power_manager.take_wake_lease("wlanix-process-sched-scan").await;
+                let wake_lease = power_manager.take_wake_lease(PROCESS_SCHED_SCAN_WAKE_LEASE).await;
+                drop(sme_wake_lease);
                 info!("Received scheduled scan results from SME for iface {}", iface_id);
                 let results = match wlan_common::scan::read_vmo(scan_results) {
                     Ok(res) => res,
@@ -950,13 +953,24 @@ mod test {
 
         assert_matches!(exec.run_until_stalled(&mut txn_fut), Poll::Pending);
 
-        // Send scheduled scan matches from SME
+        // Send scheduled scan matches from SME with a wake lease baton
+        let (sme_wake_lease, sme_wake_lease_peer) = zx::EventPair::create();
+        power_manager.watch_driver_lease(
+            sme_wake_lease_peer.duplicate_handle(zx::Rights::SAME_RIGHTS).unwrap(),
+        );
         let vmo = wlan_common::scan::write_vmo(vec![fake_scan_result()]).unwrap();
         control_handle
-            .send_on_scheduled_scan_matches_available(vmo, None)
+            .send_on_scheduled_scan_matches_available(vmo, Some(sme_wake_lease))
             .expect("failed to send event");
 
         assert_matches!(exec.run_until_stalled(&mut txn_fut), Poll::Pending);
+
+        assert!(power_manager.was_driver_lease_alive_at_take(PROCESS_SCHED_SCAN_WAKE_LEASE));
+        assert_eq!(
+            sme_wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
 
         // Receive the event from event_receiver.
         let event = event_receiver.try_recv().unwrap();
@@ -969,13 +983,13 @@ mod test {
 
         // Verify that wlanix-process-sched-scan lease was taken and is active while held.
         let calls = power_manager.calls.lock();
-        assert!(calls.contains(&"wlanix-process-sched-scan".to_string()));
+        assert!(calls.contains(&PROCESS_SCHED_SCAN_WAKE_LEASE.to_string()));
         drop(calls);
-        assert!(!power_manager.is_lease_dropped("wlanix-process-sched-scan"));
+        assert!(!power_manager.is_lease_dropped(PROCESS_SCHED_SCAN_WAKE_LEASE));
 
         // Dropping the wake lease releases it.
         drop(wake_lease);
-        assert!(power_manager.is_lease_dropped("wlanix-process-sched-scan"));
+        assert!(power_manager.is_lease_dropped(PROCESS_SCHED_SCAN_WAKE_LEASE));
     }
 
     // Verifies that when a firmware-offloaded scheduled scan is stopped by the driver/firmware

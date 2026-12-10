@@ -29,6 +29,7 @@ use strum_macros::{Display, EnumIter, EnumString};
 use wlan_common::bss::{self, BssDescription};
 use wlan_common::scan::{Compatibility, CompatibilityExt as _, Compatible};
 use wlan_common::security::SecurityDescriptor;
+use wlan_power_manager::WakeLease;
 use wlan_telemetry::{TelemetryEvent, TelemetrySender};
 
 /// A long amount of time that a scan should be able to finish within. If a scan takes longer than
@@ -308,15 +309,17 @@ pub(crate) struct ConnectSuccess {
     pub transaction_stream: fidl_sme::ConnectTransactionEventStream,
     /// If the connected network is OWE transition, include the SSID to report for the connection.
     pub ssid_if_owe_transition: Option<Ssid>,
+    pub wake_lease: Option<WakeLease>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct ConnectFail {
     pub bss: Box<BssDescription>,
     pub status_code: fidl_ieee80211::StatusCode,
     pub is_credential_rejected: bool,
     pub timed_out: bool,
     pub is_owe_transition: bool,
+    pub wake_lease: Option<WakeLease>,
 }
 
 #[derive(Debug)]
@@ -880,16 +883,21 @@ impl ClientIface for SmeClientIface {
                     source: wlan_telemetry::TimeoutSource::Connect,
                 });
                 (
-                    Ok(fidl_sme::ConnectResult {
-                        code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
-                        is_credential_rejected: false,
-                        is_reconnect: false,
-                    }),
+                    Ok((
+                        fidl_sme::ConnectResult {
+                            code: fidl_ieee80211::StatusCode::RejectedSequenceTimeout,
+                            is_credential_rejected: false,
+                            is_reconnect: false,
+                        },
+                        // No baton is received from SME on a connect timeout; the sole caller
+                        // (`SupplicantStaNetworkRequest::Select`) already holds its own wake lease.
+                        None,
+                    )),
                     true,
                 )
             })
             .await;
-        let sme_result = sme_result?;
+        let (sme_result, wake_lease) = sme_result?;
 
         info!("Received connect result from SME: {:?}", sme_result);
         if sme_result.code == fidl_ieee80211::StatusCode::Success {
@@ -902,6 +910,7 @@ impl ClientIface for SmeClientIface {
                 bss: Box::new(bss_description),
                 transaction_stream: stream,
                 ssid_if_owe_transition,
+                wake_lease,
             }))
         } else {
             let is_owe_transition = ssid_if_owe_transition.is_some();
@@ -912,6 +921,7 @@ impl ClientIface for SmeClientIface {
                 is_credential_rejected: sme_result.is_credential_rejected,
                 timed_out,
                 is_owe_transition,
+                wake_lease,
             }))
         }
     }
@@ -1246,15 +1256,15 @@ fn find_matching_network_in_scan(
 /// TODO(https://fxbug.dev/42084621): Function taken from wlancfg. Dedupe later.
 async fn wait_for_connect_result(
     stream: &mut fidl_sme::ConnectTransactionEventStream,
-) -> Result<fidl_sme::ConnectResult, Error> {
+) -> Result<(fidl_sme::ConnectResult, Option<WakeLease>), Error> {
     loop {
         let stream_fut = stream.try_next();
         match stream_fut
             .await
             .map_err(|e| format_err!("Failed to receive connect result from sme: {:?}", e))?
         {
-            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, .. }) => {
-                return Ok(result);
+            Some(fidl_sme::ConnectTransactionEvent::OnConnectResult { result, wake_lease }) => {
+                return Ok((result, wake_lease.map(WakeLease::from_token)));
             }
             Some(other) => {
                 info!(
@@ -1419,6 +1429,7 @@ pub mod test_utils {
         pub calls: Arc<Mutex<Vec<ClientIfaceCall>>>,
         pub connect_success: Mutex<bool>,
         pub connect_fail: Mutex<Option<ConnectFail>>,
+        pub connect_wake_lease: Mutex<Option<WakeLease>>,
         pub connected_network: Mutex<Option<ConnectedNetwork>>,
         pub scan_results: Mutex<Vec<fidl_sme::ScanResult>>,
         pub signal_report: Mutex<Option<fidl_stats::SignalReport>>,
@@ -1438,6 +1449,7 @@ pub mod test_utils {
                 calls: Arc::new(Mutex::new(vec![])),
                 connect_success: Mutex::new(true),
                 connect_fail: Mutex::new(None),
+                connect_wake_lease: Mutex::new(None),
                 connected_network: Mutex::new(None),
                 scan_results: Mutex::new(vec![fake_scan_result()]),
                 signal_report: Mutex::new(None),
@@ -1525,7 +1537,9 @@ pub mod test_utils {
                 let _ = rx.next().await;
                 *self.connect_yielding_rx.lock() = Some(rx);
             }
-            if let Some(fail) = self.connect_fail.lock().clone() {
+            let wake_lease = self.connect_wake_lease.lock().take();
+            if let Some(mut fail) = self.connect_fail.lock().take() {
+                fail.wake_lease = fail.wake_lease.or(wake_lease);
                 return Ok(ConnectResult::Fail(fail));
             }
             if *self.connect_success.lock() {
@@ -1540,6 +1554,7 @@ pub mod test_utils {
                     )),
                     transaction_stream: proxy.take_event_stream(),
                     ssid_if_owe_transition: None,
+                    wake_lease,
                 }))
             } else {
                 Ok(ConnectResult::Fail(ConnectFail {
@@ -1551,6 +1566,7 @@ pub mod test_utils {
                     is_credential_rejected: false,
                     timed_out: false,
                     is_owe_transition: false,
+                    wake_lease,
                 }))
             }
         }
@@ -5196,5 +5212,66 @@ mod tests {
         let t2 = t1 + SCAN_CACHE_AGE_LIMIT + zx::BootDuration::from_seconds(5);
         cache.update(t2, vec![]);
         assert!(cache.get_valid_results(t2).is_empty());
+    }
+
+    #[fuchsia::test]
+    fn test_connect_to_network_preserves_wake_lease() {
+        let mut test_values = setup_test_manager_with_iface();
+        let bss_description = fake_fidl_bss_description!(
+            Open,
+            ssid: Ssid::try_from("foo").unwrap(),
+            bssid: [1, 2, 3, 4, 5, 6],
+            rssi_dbm: -30,
+        );
+        test_values.iface.update_last_scan_results(vec![fidl_sme::ScanResult {
+            bss_description,
+            compatibility: fidl_sme::Compatibility::Compatible(fidl_sme::Compatible {
+                mutual_security_protocols: vec![fidl_security::Protocol::Open],
+            }),
+            timestamp_nanos: 1,
+        }]);
+
+        let mut connect_fut = test_values.iface.connect_to_network(
+            b"foo",
+            Credential::None,
+            None,
+            None,
+            Box::new(|_, _| {}),
+        );
+        assert_matches!(test_values.exec.run_until_stalled(&mut connect_fut), Poll::Pending);
+        let connect_txn = assert_matches!(
+            test_values.exec.run_until_stalled(&mut test_values.sme_stream.next()),
+            Poll::Ready(Some(Ok(fidl_sme::ClientSmeRequest::Connect { txn: Some(txn), .. }))) => txn
+        );
+
+        let (wake_lease, wake_lease_peer) = zx::EventPair::create();
+        let connect_txn_handle = connect_txn.into_stream_and_control_handle().1;
+        connect_txn_handle
+            .send_on_connect_result(
+                &fidl_sme::ConnectResult {
+                    code: fidl_ieee80211::StatusCode::Success,
+                    is_credential_rejected: false,
+                    is_reconnect: false,
+                },
+                Some(wake_lease),
+            )
+            .expect("failed to send connect result");
+
+        let connected_result = assert_matches!(
+            test_values.exec.run_until_stalled(&mut connect_fut),
+            Poll::Ready(Ok(ConnectResult::Success(r))) => r
+        );
+        assert!(connected_result.wake_lease.is_some());
+        assert_eq!(
+            wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::TimedOut(zx::Signals::empty())
+        );
+        drop(connected_result);
+        assert_eq!(
+            wake_lease_peer
+                .wait_one(zx::Signals::EVENTPAIR_PEER_CLOSED, zx::MonotonicInstant::INFINITE_PAST),
+            zx::WaitResult::Ok(zx::Signals::EVENTPAIR_PEER_CLOSED)
+        );
     }
 }
