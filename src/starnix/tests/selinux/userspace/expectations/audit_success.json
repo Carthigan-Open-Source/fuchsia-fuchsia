@@ -1764,6 +1764,18 @@
             ]
         },
         {
+            "name": "OpenPermsTmpfileTest.ReadWriteDenied",
+            "audit_expectations": [
+                "avc:  denied  { read write open } for path=2F746D702F74657374646972334557676A752F233135202864656C6574656429 dev=\"tmpfs\" ino=15 scontext=test_u:test_r:test_open_perms_deny_read_write_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
+            "name": "OpenPermsTmpfileTest.WriteDeniedWithoutOpen",
+            "audit_expectations": [
+                "avc:  denied  { open } for path=2F746D702F7465737464697243756C4B4E722F233133202864656C6574656429 dev=\"tmpfs\" ino=13 scontext=test_u:test_r:test_open_perms_allow_write_deny_open_t:s0 tcontext=test_u:object_r:test_open_perms_file_t:s0 tclass=file permissive=0"
+            ]
+        },
+        {
             "name": "OverlayFsTest.AuditChecksFileOpenAndRead",
             "audit_expectations": [
                 "avc:  denied  { read } for name=\"file\" dev=\"overlay\" ino=120 scontext=test_u:test_r:test_overlayfs_caller_t:s0 tcontext=test_u:object_r:test_overlayfs_no_access_file_t:s0 tclass=file permissive=1"

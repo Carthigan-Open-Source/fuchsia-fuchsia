@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <memory>
+#include <optional>
 #include <string_view>
 
 #include <fbl/unique_fd.h>
@@ -16,6 +18,7 @@
 #include "src/starnix/tests/selinux/userspace/util.h"
 #include "src/starnix/tests/syscalls/cpp/capabilities_helper.h"
 #include "src/starnix/tests/syscalls/cpp/syscall_matchers.h"
+#include "src/starnix/tests/syscalls/cpp/test_helper.h"
 
 extern std::string GetTestPolicyName() { return "open_perms_policy"; }
 
@@ -141,6 +144,68 @@ TEST(OpenPermsTest, FtruncateAllowedWithoutOpen) {
   struct stat st{};
   ASSERT_THAT(fstat(test_file.fd(), &st), SyscallSucceeds());
   EXPECT_EQ(st.st_size, 0);
+}
+
+class OpenPermsTmpfileTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(IsPolicyCapSupported(kOpenPermsPolicyCap));
+    test_dir_.emplace(ScopedTempDirWithLabel(kFileLabel));
+    ASSERT_FALSE(test_dir_->path().empty());
+    enforcing_.reset(new ScopedEnforcement(ScopedEnforcement::SetEnforcing()));
+  }
+
+  template <typename F>
+  ::testing::AssertionResult RunTmpfileOpenTest(std::string_view domain, F&& action) {
+    test_helper::ForkHelper helper;
+    helper.OnlyWaitForForkedChildren();
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([&]() {
+      // Drop DAC capabilities before transitioning; the restricted test domains lack `setcap`.
+      test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+      test_helper::UnsetCapability(CAP_DAC_READ_SEARCH);
+      ASSERT_THAT(WriteTaskAttr("current", domain), SyscallResultIsOk());
+      action(test_dir_->path());
+    });
+    if (auto wait_result = helper.WaitForChildren(); !wait_result) {
+      return ::testing::AssertionFailure()
+             << "Subprocess with label \"" << domain << "\" failed: " << wait_result.message();
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+ private:
+  std::optional<test_helper::ScopedTempDir> test_dir_;
+  std::unique_ptr<ScopedEnforcement> enforcing_;
+};
+
+// Verify that O_TMPFILE with mode 0000 succeeds without CAP_DAC_OVERRIDE when SELinux permits
+// directory write/search and file write/open.
+TEST_F(OpenPermsTmpfileTest, WriteAllowedWithZeroMode) {
+  EXPECT_TRUE(RunTmpfileOpenTest(
+      "test_u:test_r:test_open_perms_allow_write_open_t:s0", [](const std::string& dir_path) {
+        fbl::unique_fd fd(open(dir_path.c_str(), O_TMPFILE | O_WRONLY, 0000));
+        ASSERT_THAT(fd.get(), SyscallSucceeds());
+        ASSERT_NO_FATAL_FAILURE(WriteTestPayload(fd.get()));
+      }));
+}
+
+// Verify that O_TMPFILE with mode 0000 still enforces file { open } when open_perms is enabled.
+TEST_F(OpenPermsTmpfileTest, WriteDeniedWithoutOpen) {
+  EXPECT_TRUE(RunTmpfileOpenTest(
+      "test_u:test_r:test_open_perms_allow_write_deny_open_t:s0", [](const std::string& dir_path) {
+        fbl::unique_fd fd(open(dir_path.c_str(), O_TMPFILE | O_WRONLY, 0000));
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+      }));
+}
+
+// Verify that O_TMPFILE with mode 0000 enforces file { read write open } in a single open check.
+TEST_F(OpenPermsTmpfileTest, ReadWriteDenied) {
+  EXPECT_TRUE(RunTmpfileOpenTest(
+      "test_u:test_r:test_open_perms_deny_read_write_t:s0", [](const std::string& dir_path) {
+        fbl::unique_fd fd(open(dir_path.c_str(), O_TMPFILE | O_RDWR, 0000));
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+      }));
 }
 
 }  // namespace

@@ -2377,18 +2377,24 @@ TEST_F(OtmpfileTest, TmpFileFailWithRdOnlyAccessMode) {
 }
 
 TEST_F(OtmpfileTest, TmpFileWithOCreatShouldFail) {
-  tmpfile_fd_ = fbl::unique_fd(open(test_folder_.c_str(), O_RDWR | O_CREAT | O_TMPFILE));
+  tmpfile_fd_ = fbl::unique_fd(open(test_folder_.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
   int saved_errno = errno;
   ASSERT_FALSE(tmpfile_fd_.is_valid());
   EXPECT_EQ(saved_errno, EINVAL)
       << "open() with O_TMPFILE and O_CREAT are not compatible. Should fail with EINVAL:"
       << std::strerror(saved_errno);
+
+  std::string nonexistent = test_folder_ + "/nonexistent";
+  fbl::unique_fd nonexistent_fd(open(nonexistent.c_str(), O_RDWR | O_CREAT | O_TMPFILE, 0600));
+  EXPECT_THAT(nonexistent_fd.get(), SyscallFailsWithErrno(EINVAL));
 }
 
 class OtmpfileAccessTest : public ::testing::Test {
  protected:
   static constexpr uid_t kUnprivUid = 1;
   static constexpr gid_t kUnprivGid = 1;
+  static constexpr char kPayload[] = "starnix_tmpfile_payload";
+  static constexpr size_t kPayloadLen = sizeof(kPayload) - 1;
 
   void SetUp() override {
     if (!test_helper::IsStarnix() &&
@@ -2462,6 +2468,23 @@ class OtmpfileAccessTest : public ::testing::Test {
     EXPECT_TRUE(helper.WaitForChildren());
   }
 
+  static void VerifyTmpfileMetadata(int fd, mode_t expected_mode, uid_t expected_uid) {
+    struct stat st = {};
+    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+    EXPECT_TRUE(S_ISREG(st.st_mode));
+    EXPECT_EQ(st.st_mode & 0777, expected_mode);
+    EXPECT_EQ(st.st_uid, expected_uid);
+  }
+
+  static void VerifyReadWriteRoundTrip(int fd) {
+    ASSERT_THAT(write(fd, kPayload, kPayloadLen),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+    char buf[sizeof(kPayload)] = {};
+    ASSERT_THAT(pread(fd, buf, kPayloadLen, 0),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+    EXPECT_EQ(std::memcmp(buf, kPayload, kPayloadLen), 0);
+  }
+
   std::optional<test_helper::ScopedTempDir> parent_dir_;
   std::vector<std::string> subdirs_;
 };
@@ -2516,6 +2539,52 @@ TEST_F(OtmpfileAccessTest, CreateInWriteOnlyDirWithCapDacOverrideSucceeds) {
     EXPECT_THAT(fd.get(), SyscallSucceeds());
   });
 }
+
+struct OtmpfileCreateModeCase {
+  const char *name;
+  int flags;
+  mode_t mode;
+  mode_t mask = 0;
+};
+
+class OtmpfileCreateModeTest : public OtmpfileAccessTest,
+                               public ::testing::WithParamInterface<OtmpfileCreateModeCase> {};
+
+TEST_P(OtmpfileCreateModeTest, Succeeds) {
+  const auto &param = GetParam();
+  std::string target = MakeSubdir("rwx", 0700);
+  ASSERT_FALSE(target.empty());
+  RunUnprivileged([&] {
+    umask(param.mask);
+    fbl::unique_fd fd(open(target.c_str(), param.flags, param.mode));
+    ASSERT_THAT(fd.get(), SyscallSucceeds());
+    ASSERT_NO_FATAL_FAILURE(VerifyTmpfileMetadata(fd.get(), param.mode & ~param.mask, kUnprivUid));
+    if ((param.flags & O_ACCMODE) == O_WRONLY) {
+      EXPECT_THAT(write(fd.get(), kPayload, kPayloadLen),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(kPayloadLen)));
+      char byte = 0;
+      EXPECT_THAT(pread(fd.get(), &byte, 1, 0), SyscallFailsWithErrno(EBADF));
+    } else {
+      ASSERT_NO_FATAL_FAILURE(VerifyReadWriteRoundTrip(fd.get()));
+    }
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OtmpfileCreateModeTests, OtmpfileCreateModeTest,
+    ::testing::Values(
+        OtmpfileCreateModeCase{"WriteOnlyWithWriteOnlyMode", O_TMPFILE | O_WRONLY, 0200},
+        OtmpfileCreateModeCase{"ReadWriteWithReadOnlyMode", O_TMPFILE | O_RDWR, 0400},
+        OtmpfileCreateModeCase{"ReadWriteWithWriteOnlyMode", O_TMPFILE | O_RDWR, 0200},
+        OtmpfileCreateModeCase{"ReadWriteWithZeroMode", O_TMPFILE | O_RDWR, 0000},
+        OtmpfileCreateModeCase{"WriteOnlyWithZeroMode", O_TMPFILE | O_WRONLY, 0000},
+        OtmpfileCreateModeCase{"WriteOnlyWithReadOnlyMode", O_TMPFILE | O_WRONLY, 0400},
+        OtmpfileCreateModeCase{"ExclReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_EXCL, 0000},
+        OtmpfileCreateModeCase{"AppendReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_APPEND, 0000},
+        OtmpfileCreateModeCase{"TruncReadWriteWithZeroMode", O_TMPFILE | O_RDWR | O_TRUNC, 0000},
+        OtmpfileCreateModeCase{"ReadWriteWithUmask0222", O_TMPFILE | O_RDWR, 0600, 0222},
+        OtmpfileCreateModeCase{"ReadWriteWithUmask0777", O_TMPFILE | O_RDWR, 0600, 0777}),
+    [](const ::testing::TestParamInfo<OtmpfileCreateModeCase> &info) { return info.param.name; });
 
 TEST(LinkTest, FileLinkCount) {
   // Create a temporary directory, store its absolute path and chdir to it.

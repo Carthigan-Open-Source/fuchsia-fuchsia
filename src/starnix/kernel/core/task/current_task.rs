@@ -237,6 +237,13 @@ impl CurrentCreds {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenCreationMode {
+    None,
+    Create { must_create: bool },
+    Tmpfile,
+}
+
 impl Releasable for CurrentTask {
     type Context<'a> = ();
 
@@ -958,10 +965,10 @@ impl CurrentTask {
     /// the symlink traversal limit has not been reached).
     ///
     /// If the final path component (after following any symlinks, if enabled) does not exist,
-    /// and `flags` contains `OpenFlags::CREAT`, a new node is created at the location of the
-    /// final path component.
+    /// and `creation_mode` is `OpenCreationMode::Create`, a new node is created at the location
+    /// of the final path component.
     ///
-    /// This returns the resolved node, and a boolean indicating whether the node has been created.
+    /// This returns the resolved node and its [`CreationStatus`].
     fn resolve_open_path(
         &self,
         context: &mut LookupContext,
@@ -969,18 +976,20 @@ impl CurrentTask {
         path: &FsStr,
         mode: FileMode,
         flags: OpenFlags,
-    ) -> Result<(NamespaceNode, bool), Errno> {
+        creation_mode: OpenCreationMode,
+    ) -> Result<(NamespaceNode, CreationStatus), Errno> {
         context.update_for_path(path);
         let mut parent_content = context.with(SymlinkMode::Follow, context.directory_mode);
         let (parent, basename) = self.lookup_parent(&mut parent_content, dir, path)?;
         context.remaining_follows = parent_content.remaining_follows;
 
-        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
+        let is_create = matches!(creation_mode, OpenCreationMode::Create { .. });
+        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
 
         // Lookup the child, without following a symlink or expecting it to be a directory.
         let mut child_context = context.with(SymlinkMode::NoFollow, DirectoryMode::AllowAny);
 
-        let child = if flags.contains(OpenFlags::CREAT)
+        let child = if is_create
             && context.directory_mode != DirectoryMode::MustBeDirectory
             && !DirEntry::is_reserved_name(basename)
         {
@@ -995,7 +1004,7 @@ impl CurrentTask {
             ) {
                 Ok((child, CreationStatus::Created)) => {
                     confirm_fs_syscall_trace_if(|| child.entry.node.fs().is_storage_backed());
-                    return Ok((child, true));
+                    return Ok((child, CreationStatus::Created));
                 }
                 Ok((child, CreationStatus::Existed)) => {
                     // The child already exists. Resolve the node that was found rather than looking it
@@ -1032,7 +1041,7 @@ impl CurrentTask {
                             // descriptor referencing the symbolic link will be
                             // returned.
                             // See https://man7.org/linux/man-pages/man2/openat2.2.html
-                            return Ok((name, false));
+                            return Ok((name, CreationStatus::Existed));
                         }
                         if must_create {
                             // Since `must_create` is set, and a node was found, this returns EEXIST
@@ -1044,9 +1053,14 @@ impl CurrentTask {
                     }
 
                     match name.resolve_symlink(self, context)? {
-                        ResolvedSymlink::Path(dir, path) => {
-                            self.resolve_open_path(context, &dir, path.as_ref(), mode, flags)
-                        }
+                        ResolvedSymlink::Path(dir, path) => self.resolve_open_path(
+                            context,
+                            &dir,
+                            path.as_ref(),
+                            mode,
+                            flags,
+                            creation_mode,
+                        ),
                         ResolvedSymlink::Node(target) => {
                             confirm_fs_syscall_trace_if(|| {
                                 target.entry.node.fs().is_storage_backed()
@@ -1054,19 +1068,19 @@ impl CurrentTask {
                             if target.entry.node.is_lnk() {
                                 return error!(ELOOP);
                             }
-                            Ok((target, false))
+                            Ok((target, CreationStatus::Existed))
                         }
                     }
                 } else {
                     if must_create {
                         return error!(EEXIST);
                     }
-                    Ok((name, false))
+                    Ok((name, CreationStatus::Existed))
                 }
             }
             Err(e)
                 if e == errno!(ENOENT)
-                    && flags.contains(OpenFlags::CREAT)
+                    && is_create
                     && context.directory_mode == DirectoryMode::MustBeDirectory =>
             {
                 // A path that must be a directory is not created. Other children that did not
@@ -1126,12 +1140,19 @@ impl CurrentTask {
             flags &= ALLOWED_FLAGS;
         }
 
-        if flags.contains(OpenFlags::TMPFILE) && !flags.can_write() {
-            return error!(EINVAL);
-        }
+        let creation_mode =
+            match (flags.contains(OpenFlags::CREAT), flags.contains(OpenFlags::TMPFILE)) {
+                (true, true) => return error!(EINVAL),
+                (false, true) if !flags.can_write() => return error!(EINVAL),
+                (false, true) => OpenCreationMode::Tmpfile,
+                (true, false) => {
+                    OpenCreationMode::Create { must_create: flags.contains(OpenFlags::EXCL) }
+                }
+                (false, false) => OpenCreationMode::None,
+            };
 
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
-        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
+        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
 
         let symlink_mode =
             if nofollow || must_create { SymlinkMode::NoFollow } else { SymlinkMode::Follow };
@@ -1157,84 +1178,86 @@ impl CurrentTask {
             resolve_flags,
             resolve_base,
         };
-        let (name, created) = match self.resolve_open_path(&mut context, &dir, path, mode, flags) {
-            Ok((n, c)) => (n, c),
-            Err(e) => {
-                let mut abs_path = dir.path(&self.fs());
-                abs_path.extend(&**path);
-                track_file_not_found(abs_path);
-                return Err(e);
-            }
-        };
-
-        let (name, should_truncate) = if flags.contains(OpenFlags::TMPFILE) {
-            // `O_TMPFILE` is incompatible with `O_CREAT`
-            if flags.contains(OpenFlags::CREAT) {
-                return error!(EINVAL);
-            }
-            (name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?, false)
-        } else {
-            let mode = name.entry.node.info().mode;
-
-            // These checks are not needed in the `O_TMPFILE` case because `mode` refers to the
-            // file we are opening. With `O_TMPFILE`, that file is the regular file we just
-            // created rather than the node we found by resolving the path.
-            //
-            // For example, we do not need to produce `ENOTDIR` when `must_be_directory` is set
-            // because `must_be_directory` refers to the node we found by resolving the path.
-            // If that node was not a directory, then `create_tmpfile` will produce an error.
-            //
-            // Similarly, we never need to call `truncate` because `O_TMPFILE` is newly created
-            // and therefor already an empty file.
-
-            if !opath && nofollow && mode.is_lnk() {
-                return error!(ELOOP);
-            }
-
-            if mode.is_dir() {
-                if flags.can_write()
-                    || flags.contains(OpenFlags::CREAT)
-                    || flags.contains(OpenFlags::TRUNC)
+        let (name, creation_status) =
+            match self.resolve_open_path(&mut context, &dir, path, mode, flags, creation_mode) {
+                Ok((name, CreationStatus::Existed))
+                    if creation_mode == OpenCreationMode::Tmpfile =>
                 {
-                    return error!(EISDIR);
+                    (
+                        name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?,
+                        CreationStatus::Created,
+                    )
                 }
-                if flags.contains(OpenFlags::DIRECT) {
-                    return error!(EINVAL);
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    let mut abs_path = dir.path(&self.fs());
+                    abs_path.extend(&**path);
+                    track_file_not_found(abs_path);
+                    return Err(e);
                 }
-            } else if context.directory_mode == DirectoryMode::MustBeDirectory {
-                return error!(ENOTDIR);
-            }
+            };
 
-            let should_truncate = flags.contains(OpenFlags::TRUNC) && mode.is_reg() && !created;
-            (name, should_truncate)
-        };
-
-        // If the node has been created, the open operation should not verify access right:
-        // From <https://man7.org/linux/man-pages/man2/open.2.html>
-        //
-        // > Note that mode applies only to future accesses of the newly created file; the
-        // > open() call that creates a read-only file may well return a  read/write  file
-        // > descriptor.
         // Strip `O_TRUNC` before opening the node so filesystems (e.g. FUSE without
         // `FUSE_ATOMIC_O_TRUNC`, OverlayFS) do not truncate or perform metadata-only copy-up
         // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
         // explicitly below via `truncate_after_open()`.
         let open_flags = flags - OpenFlags::TRUNC;
-        let open_access_check = match open_check.access_check() {
-            Some(mut access_check) if !created => {
-                if should_truncate
-                    && !access_check.permission_flags().contains(security::PermissionFlags::WRITE)
-                {
-                    // Require write access during open-time permission checks even for non-writable
-                    // opens such as `O_RDONLY | O_TRUNC` (see `OpenTest.CanTruncateReadOnly`), while
-                    // preserving `APPEND` on `O_WRONLY | O_APPEND | O_TRUNC` so open-time `append`
-                    // checks still run before creating a file handle (with full `write` checked below
-                    // via `check_setattr_access()`).
-                    access_check = access_check.with_permissions(security::PermissionFlags::WRITE);
-                }
-                OpenAccessCheck::new(open_flags, access_check)
+        let (open_access_check, should_truncate) = match creation_status {
+            CreationStatus::Created => {
+                // Both `O_CREAT` (when a new node is created) and `O_TMPFILE` create a new empty
+                // regular file, so existing-node type/symlink checks, truncation, and open-time
+                // access checks do not apply:
+                // From <https://man7.org/linux/man-pages/man2/open.2.html>
+                //
+                // > Note that mode applies only to future accesses of the newly created file; the
+                // > open() call that creates a read-only file may well return a read/write file
+                // > descriptor.
+                (OpenAccessCheck::skip(open_flags), false)
             }
-            _ => OpenAccessCheck::skip(open_flags),
+            CreationStatus::Existed => {
+                let mode = name.entry.node.info().mode;
+
+                if !opath && nofollow && mode.is_lnk() {
+                    return error!(ELOOP);
+                }
+
+                if mode.is_dir() {
+                    if flags.can_write()
+                        || matches!(creation_mode, OpenCreationMode::Create { .. })
+                        || flags.contains(OpenFlags::TRUNC)
+                    {
+                        return error!(EISDIR);
+                    }
+                    if flags.contains(OpenFlags::DIRECT) {
+                        return error!(EINVAL);
+                    }
+                } else if context.directory_mode == DirectoryMode::MustBeDirectory {
+                    return error!(ENOTDIR);
+                }
+
+                let should_truncate = flags.contains(OpenFlags::TRUNC) && mode.is_reg();
+                let open_access_check = match open_check.access_check() {
+                    Some(mut access_check) => {
+                        if should_truncate
+                            && !access_check
+                                .permission_flags()
+                                .contains(security::PermissionFlags::WRITE)
+                        {
+                            // Require write access during open-time permission checks even for
+                            // non-writable opens such as `O_RDONLY | O_TRUNC` (see
+                            // `OpenTest.CanTruncateReadOnly`), while preserving `APPEND` on
+                            // `O_WRONLY | O_APPEND | O_TRUNC` so open-time `append` checks still
+                            // run before creating a file handle (with full `write` checked below
+                            // via `check_setattr_access()`).
+                            access_check =
+                                access_check.with_permissions(security::PermissionFlags::WRITE);
+                        }
+                        OpenAccessCheck::new(open_flags, access_check)
+                    }
+                    None => OpenAccessCheck::skip(open_flags),
+                };
+                (open_access_check, should_truncate)
+            }
         };
         let file = name.open(self, open_access_check)?;
 
