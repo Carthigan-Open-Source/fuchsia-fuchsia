@@ -1711,7 +1711,7 @@ mod tests {
     #[test_case(60, 50, 100
         => BudgetExceeded { component_budget: 100, remaining_budget: 40, schema_size: 50 };
         "schema larger than what is left")]
-    #[fuchsia::test]
+    #[fuchsia::test(add_test_attr = false)]
     fn maybe_update_budget_exceeded(used: usize, size: usize, limit: usize) -> BudgetExceeded {
         let moniker = ExtendedMoniker::parse_str("./c").unwrap();
         let mut budget_map = HashMap::from([(moniker.clone(), used)]);
