@@ -51,7 +51,7 @@ def extract_base_sh_prefix(test_id: str) -> str:
 
 
 def extract_board(test_id: str, builder: str = "") -> str:
-    """Extracts the target board (e.g., astro, iris, sorrel, nelson) from the test ID or builder."""
+    """Extracts the target board (e.g., astro, iris, nelson) from the test ID or builder."""
     if m := re.search(r"\.sh[^/]*\.([a-z0-9_]+)(?:/|$)", test_id):
         return m.group(1)
     if m := re.search(
@@ -208,8 +208,6 @@ def fetch_wlan_failures_for_build(
         if tid in suites_with_subtests:
             continue
         board = extract_board(tid, builder)
-        if board == "sorrel" and "adb" in tid.lower():
-            continue
         suite_id = extract_top_level_suite_id(tid)
         primary_err = (
             r.get("failureReason", {}).get("primaryErrorMessage") or ""

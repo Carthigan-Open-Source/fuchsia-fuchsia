@@ -256,28 +256,6 @@ fx_test_environment(
 )
 
 fx_test_environment(
-    name = "wlan_sorrel_ap_env",
-    dimensions = {
-        "access_points": "1",
-        "device_type": device_types.sorrel,
-        "pool": "fuchsia.tests.connectivity",
-    },
-    visibility = [
-        "//bundles/buildbot:__subpackages__",
-        "//vendor/google:__subpackages__",
-    ],
-)
-
-fx_test_environment(
-    name = "wlan_sorrel_ap_env_testbed_prototype",
-    dimensions = {
-        "access_points": "1",
-        "device_type": device_types.sorrel,
-        "pool": "fuchsia.dev.tests.connectivity.openwrt",
-    },
-)
-
-fx_test_environment(
     name = "wlan_iris_ap_env",
     dimensions = {
         "access_points": "1",
