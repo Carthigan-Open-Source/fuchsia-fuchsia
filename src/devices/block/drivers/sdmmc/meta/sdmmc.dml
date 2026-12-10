@@ -40,6 +40,7 @@
         },
         { service: "fuchsia.hardware.sdio.DriverService" },
         { service: "fuchsia.driver.compat.Service" },
+        { devfs_class: "sdio" },
     ],
     use: [
         {
