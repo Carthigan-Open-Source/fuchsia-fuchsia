@@ -1,0 +1,186 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@rules_license//rules:license.bzl", "license")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+license(
+    name = "sparse_format_license",
+    package_name = "sparse_format",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "SPARSE_FORMAT_LICENSE",
+)
+
+license(
+    name = "liblog_license",
+    package_name = "android_liblog",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+    ],
+    license_text = "logging/liblog/NOTICE",
+)
+
+license(
+    name = "libbase_license",
+    package_name = "android_libbase",
+    license_kinds = [
+        "@rules_license//licenses/spdx:Apache-2.0",
+        "@rules_license//licenses/spdx:BSD-3-Clause",
+    ],
+    license_text = "libbase/NOTICE",
+)
+
+# Keep BUILD.gn manual: sdk_source_set("sparse_format") uses
+# category = "firmware_sdk" (https://fxbug.dev/331991540), which bazel2gn does
+# not generate.
+fx_cc_library(
+    name = "sparse_format",
+    hdrs = [
+        "core/libsparse/sparse_defs.h",
+        "core/libsparse/sparse_format.h",
+    ],
+    includes = [
+        "core/libsparse",
+        "core/libsparse/include",
+    ],
+    package_metadata = [":sparse_format_license"],
+    visibility = [
+        "//src/firmware:__subpackages__",
+        "//src/storage/lib/sparse:__subpackages__",
+    ],
+)
+
+# Android liblog headers used by //src/lib/android/logging.
+# third_party/android/platform/system/logging is an external repository with no
+# BUILD.bazel file, so its headers are exposed here.
+fx_cc_library(
+    name = "android_liblog_headers",
+    hdrs = [
+        "logging/liblog/include/android/log.h",
+        "logging/liblog/include/android/log_macros.h",
+        "logging/liblog/include/log/event_tag_map.h",
+        "logging/liblog/include/log/log.h",
+        "logging/liblog/include/log/log_event_list.h",
+        "logging/liblog/include/log/log_id.h",
+        "logging/liblog/include/log/log_main.h",
+        "logging/liblog/include/log/log_properties.h",
+        "logging/liblog/include/log/log_radio.h",
+        "logging/liblog/include/log/log_read.h",
+        "logging/liblog/include/log/log_safetynet.h",
+        "logging/liblog/include/log/log_system.h",
+        "logging/liblog/include/log/log_time.h",
+        "logging/liblog/include/log/logprint.h",
+        "logging/liblog/include/private/android_logger.h",
+    ],
+    includes = [
+        "logging/liblog/include",
+    ],
+    package_metadata = [":liblog_license"],
+    visibility = ["//src/lib/android/logging:__pkg__"],
+)
+
+# Android libbase headers and sources used by //src/lib/android/libbase.
+# third_party/android/platform/system/libbase is an external repository with no
+# BUILD.bazel file, so these targets are exposed here (with slash-free filegroup
+# labels).
+fx_cc_library(
+    name = "android_libbase_headers",
+    hdrs = [
+        "libbase/include/android-base/chrono_utils.h",
+        "libbase/include/android-base/cmsg.h",
+        "libbase/include/android-base/collections.h",
+        "libbase/include/android-base/endian.h",
+        "libbase/include/android-base/errno_restorer.h",
+        "libbase/include/android-base/errors.h",
+        "libbase/include/android-base/expected.h",
+        "libbase/include/android-base/file.h",
+        "libbase/include/android-base/format.h",
+        "libbase/include/android-base/function_ref.h",
+        "libbase/include/android-base/hex.h",
+        "libbase/include/android-base/logging.h",
+        "libbase/include/android-base/macros.h",
+        "libbase/include/android-base/mapped_file.h",
+        "libbase/include/android-base/memory.h",
+        "libbase/include/android-base/no_destructor.h",
+        "libbase/include/android-base/off64_t.h",
+        "libbase/include/android-base/parsebool.h",
+        "libbase/include/android-base/parsedouble.h",
+        "libbase/include/android-base/parseint.h",
+        "libbase/include/android-base/parsenetaddress.h",
+        "libbase/include/android-base/process.h",
+        "libbase/include/android-base/properties.h",
+        "libbase/include/android-base/result-gmock.h",
+        "libbase/include/android-base/result.h",
+        "libbase/include/android-base/scopeguard.h",
+        "libbase/include/android-base/silent_death_test.h",
+        "libbase/include/android-base/stringprintf.h",
+        "libbase/include/android-base/strings.h",
+        "libbase/include/android-base/test_utils.h",
+        "libbase/include/android-base/thread_annotations.h",
+        "libbase/include/android-base/threads.h",
+        "libbase/include/android-base/unique_fd.h",
+        "libbase/include/android-base/utf8.h",
+    ],
+    includes = [
+        "libbase/include",
+    ],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_abi_compatibility_cpp",
+    srcs = ["libbase/abi_compatibility.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_file_cpp",
+    srcs = ["libbase/file.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_hex_cpp",
+    srcs = ["libbase/hex.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_logging_srcs",
+    srcs = [
+        "libbase/logging.cpp",
+        "libbase/logging_splitters.h",
+    ],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_stringprintf_cpp",
+    srcs = ["libbase/stringprintf.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_strings_cpp",
+    srcs = ["libbase/strings.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)
+
+filegroup(
+    name = "android_libbase_threads_cpp",
+    srcs = ["libbase/threads.cpp"],
+    package_metadata = [":libbase_license"],
+    visibility = ["//src/lib/android/libbase:__pkg__"],
+)

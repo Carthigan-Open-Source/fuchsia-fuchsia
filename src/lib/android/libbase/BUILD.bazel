@@ -11,17 +11,18 @@ fx_cc_library(
     srcs = [
         "override/properties.cc",
         # TODO(https://fxbug.dev/560343570): third_party/android/platform/system/libbase
-        # has no BUILD.bazel, so Bazel uses root filegroups while GN uses file paths.
-        "//:android_libbase_abi_compatibility_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/abi_compatibility.cpp
-        "//:android_libbase_file_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/file.cpp
-        "//:android_libbase_hex_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/hex.cpp
-        "//:android_libbase_logging_srcs",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/logging.cpp
-        "//:android_libbase_stringprintf_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/stringprintf.cpp
-        "//:android_libbase_strings_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/strings.cpp
+        # has no BUILD.bazel, so Bazel uses filegroups in
+        # //third_party/android/platform/system while GN uses file paths.
+        "//third_party/android/platform/system:android_libbase_abi_compatibility_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/abi_compatibility.cpp
+        "//third_party/android/platform/system:android_libbase_file_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/file.cpp
+        "//third_party/android/platform/system:android_libbase_hex_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/hex.cpp
+        "//third_party/android/platform/system:android_libbase_logging_srcs",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/logging.cpp
+        "//third_party/android/platform/system:android_libbase_stringprintf_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/stringprintf.cpp
+        "//third_party/android/platform/system:android_libbase_strings_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/strings.cpp
     ] + select({
         "@platforms//os:fuchsia": ["override/threads.cc"],
         "//conditions:default": [
-            "//:android_libbase_threads_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/threads.cpp
+            "//third_party/android/platform/system:android_libbase_threads_cpp",  # @bazel2gn:path_overwrite://third_party/android/platform/system/libbase/threads.cpp
         ],
     }),
     build_flags = ["//src/lib/android:android_config"],
@@ -45,7 +46,7 @@ fx_cc_library(
         # Android libbase headers are provided to GN consumers via
         # `libbase_config` in `public_configs`.
         # @bazel2gn:skip
-        "//:android_libbase_headers",
+        "//third_party/android/platform/system:android_libbase_headers",
         "//third_party/fmtlib",
     ] + select({
         "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],

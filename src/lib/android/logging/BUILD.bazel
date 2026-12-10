@@ -20,7 +20,7 @@ fx_cc_library(
         # Android liblog headers are provided to GN consumers via
         # `logging_config` in `public_configs`.
         # @bazel2gn:skip
-        "//:android_liblog_headers",
+        "//third_party/android/platform/system:android_liblog_headers",
     ] + select({
         "@platforms//os:fuchsia": ["//src/lib/android/bionic_compat"],
         "//conditions:default": [],
