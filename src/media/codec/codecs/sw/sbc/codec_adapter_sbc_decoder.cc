@@ -321,31 +321,17 @@ CodecAdapterSbcDecoder::InputLoopStatus CodecAdapterSbcDecoder::DecodeInput(
     const uint8_t* const prev_input_data = input_data;
     OI_STATUS status = OI_CODEC_SBC_DecodeFrame(&context_->context, &input_data, &bytes_left,
                                                 reinterpret_cast<int16_t*>(output), &output_bytes);
-    // TODO(https://fxbug.dev/521639788): Fix the underlying mSBC `*frameBytes` decrement in
-    // third_party `OI_CODEC_SBC_DecodeFrame()`.
-    //
-    // In mSBC mode, `OI_CODEC_SBC_DecodeFrame()` advances `input_data` by the 57-byte frame
-    // length, but unconditionally subtracts an extra 1 from `bytes_left` (even if `DecodeBody()`
-    // fails) for Bluetooth HFP SCO padding without checking `bytes_left > 0` or advancing
-    // `input_data`. Recompute `bytes_left` from `input_end - input_data` to prevent
-    // `0 -> UINT32_MAX` underflow on unpadded 57-byte frames, keep `input_data` and `bytes_left`
-    // synchronized across multi-frame packets, and log exact `bytes_left` on decode failure.
+    // Defense-in-depth invariant checks: `OI_CODEC_SBC_DecodeFrame()` must never move `input_data`
+    // backward or past `input_end`, must keep `bytes_left` synchronized with `input_end -
+    // input_data`, and must make strict forward progress whenever a frame is decoded.
     ZX_ASSERT(input_data >= prev_input_data && input_data <= input_end);
-    bytes_left = static_cast<uint32_t>(input_end - input_data);
+    ZX_ASSERT(std::cmp_equal(bytes_left, input_end - input_data));
     if (!OI_SUCCESS(status)) {
       FX_LOGS(WARNING) << "decode failure " << status << " bytes left " << bytes_left;
       decode_failed = true;
       break;
     }
     ZX_ASSERT(input_data > prev_input_data);
-
-    // While `FindSyncword()` skips non-syncword bytes between frames on the next iteration,
-    // consuming a trailing SCO padding byte here brings `bytes_left` to 0 when a packet ends on
-    // the padding byte so the loop exits cleanly without logging the trailing-bytes warning below.
-    if (context_->context.mSbcEnabled && bytes_left > 0 && *input_data != OI_SBC_MSBC_SYNCWORD) {
-      ++input_data;
-      --bytes_left;
-    }
 
     // Must be called for each frame to send when output_buffer is low
     // output_bytes is the same on every call for a given stream (set from DecodeFrame)
