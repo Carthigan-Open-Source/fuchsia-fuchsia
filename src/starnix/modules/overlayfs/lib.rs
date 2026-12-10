@@ -1821,6 +1821,10 @@ impl FileSystemOps for OverlayFs {
         "overlay".into()
     }
 
+    fn manages_timestamps(&self) -> bool {
+        self.stack.upper_fs.manages_timestamps()
+    }
+
     fn is_storage_backed(&self) -> bool {
         self.stack.lower_fs.is_storage_backed() || self.stack.upper_fs.is_storage_backed()
     }
@@ -1965,10 +1969,11 @@ mod test {
     use starnix_core::fs::fuchsia::RemoteFs;
     use starnix_core::task::KernelFeatures;
     use starnix_core::testing::{spawn_kernel_and_run, spawn_kernel_with_features_and_run};
+    use starnix_core::vfs::pseudo::simple_directory::SimpleDirectory;
     use starnix_core::vfs::{
-        FdFlags, LookupContext, Namespace, NamespaceNode, WhatToMount, fileops_impl_dataless,
-        fileops_impl_noop_sync, fileops_impl_seekless, fileops_impl_unbounded_seek,
-        fs_node_impl_dir_readonly, fs_node_impl_not_dir,
+        FdFlags, FsNodeAttributesUpdate, LookupContext, Namespace, NamespaceNode, TimeUpdateType,
+        WhatToMount, fileops_impl_dataless, fileops_impl_noop_sync, fileops_impl_seekless,
+        fileops_impl_unbounded_seek, fs_node_impl_dir_readonly, fs_node_impl_not_dir,
     };
     use starnix_uapi::auth::{CAP_FSETID, CAP_NET_RAW, CAP_SETFCAP, Capabilities};
     use starnix_uapi::mount_flags::MountpointFlags;
@@ -3257,5 +3262,430 @@ mod test {
             assert_eq!(counts.data_sync_count.load(Ordering::SeqCst), 5);
         })
         .await;
+    }
+
+    struct ManagedTimestampsFs;
+    impl FileSystemOps for ManagedTimestampsFs {
+        fn statfs(&self, _fs: &FileSystem, _current_task: &CurrentTask) -> Result<statfs, Errno> {
+            Ok(Default::default())
+        }
+
+        fn name(&self) -> &'static FsStr {
+            "managed_timestamps".into()
+        }
+
+        fn manages_timestamps(&self) -> bool {
+            true
+        }
+    }
+
+    struct RecordingUpperNode {
+        recorded: Arc<starnix_sync::Mutex<Vec<FsNodeAttrFlags>>>,
+    }
+    impl FsNodeOps for RecordingUpperNode {
+        fs_node_impl_not_dir!();
+
+        fn create_file_ops(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _flags: OpenFlags,
+        ) -> Result<Box<dyn FileOps>, Errno> {
+            error!(EIO)
+        }
+
+        fn update_attributes(
+            &self,
+            _node: &FsNode,
+            _current_task: &CurrentTask,
+            _info: &FsNodeInfo,
+            has: FsNodeAttrFlags,
+            _info_write_proof: WriteProofToken<'_, FsNodeInfo>,
+        ) -> Result<(), Errno> {
+            self.recorded.lock().push(has);
+            Ok(())
+        }
+    }
+
+    fn mount_managed_upper_overlay(
+        current_task: &CurrentTask,
+        initial_info: FsNodeInfo,
+    ) -> (
+        FileSystemHandle,
+        NamespaceNode,
+        FsNodeHandle,
+        Arc<starnix_sync::Mutex<Vec<FsNodeAttrFlags>>>,
+    ) {
+        let kernel = current_task.kernel();
+        let upper_fs = FileSystem::new(
+            kernel,
+            CacheMode::Uncached,
+            ManagedTimestampsFs,
+            FileSystemOptions::default(),
+        )
+        .expect("create managed upper fs");
+        let recorded = Arc::new(starnix_sync::Mutex::new(Vec::new()));
+        let upper_node = upper_fs.create_node_and_allocate_node_id(
+            RecordingUpperNode { recorded: recorded.clone() },
+            initial_info,
+        );
+        let upper_root_dir = SimpleDirectory::new();
+        upper_root_dir.edit(&upper_fs, |dir| {
+            dir.node("file".into(), upper_node.clone());
+        });
+        upper_fs.create_root(upper_fs.allocate_ino(), upper_root_dir);
+
+        let lower_fs = TmpFs::new_fs(kernel);
+        let lower_root = Namespace::new(lower_fs).root();
+        let upper_active =
+            ActiveEntry { entry: upper_fs.root().clone(), mount: MountInfo::detached() };
+        let overlay_fs = OverlayStack::build_fs(
+            kernel,
+            ActiveEntry { entry: lower_root.entry, mount: lower_root.mount },
+            upper_active.clone(),
+            || Ok(upper_active),
+            Credentials::root(),
+            FileSystemOptions::default(),
+        )
+        .expect("build_fs with managed upper");
+        let overlay_root = Namespace::new(overlay_fs.clone()).root();
+        let overlay_file = overlay_root
+            .lookup_child(current_task, &mut LookupContext::default(), "file".into())
+            .expect("lookup file");
+        (overlay_fs, overlay_file, upper_node, recorded)
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_manages_timestamps_delegates_to_upper() {
+        spawn_kernel_and_run(async move |current_task| {
+            let kernel = current_task.kernel();
+            let (_, _, tmpfs_overlay) = mount_tmpfs_overlay(current_task);
+            assert!(!tmpfs_overlay.manages_timestamps());
+
+            // `OverlayFs::manages_timestamps()` follows `upper_fs`, not `lower_fs`: when
+            // `lower_fs` manages timestamps but `upper_fs` is `TmpFs`, it remains `false`.
+            let managed_lower_fs = FileSystem::new(
+                kernel,
+                CacheMode::Uncached,
+                ManagedTimestampsFs,
+                FileSystemOptions::default(),
+            )
+            .expect("create managed lower fs");
+            managed_lower_fs.create_root(managed_lower_fs.allocate_ino(), SimpleDirectory::new());
+            let managed_lower_overlay_fs =
+                OverlayStack::wrap_fs_in_writable_layer(current_task, managed_lower_fs)
+                    .expect("wrap managed lower fs");
+            assert!(!managed_lower_overlay_fs.manages_timestamps());
+
+            // When `upper_fs` manages timestamps, `OverlayFs::manages_timestamps()` returns `true`
+            // and `overlay_node` skips local `ctime`/`mtime` updates, leaving sentinel timestamps
+            // untouched.
+            let (overlay_fs, overlay_file, _upper_node, _recorded) = mount_managed_upper_overlay(
+                current_task,
+                FsNodeInfo::new(mode!(IFREG, 0o644), FsCred { uid: 1000, gid: 1000 }),
+            );
+            assert!(overlay_fs.manages_timestamps());
+            let overlay_node = &overlay_file.entry.node;
+
+            let sentinel_mtime = zx::Instant::from_nanos(11);
+            let sentinel_ctime = zx::Instant::from_nanos(22);
+            overlay_node.update_info(|info| {
+                info.time_modify = sentinel_mtime;
+                info.time_status_change = sentinel_ctime;
+            });
+            overlay_node.update_ctime_mtime();
+            assert_eq!(overlay_node.info().time_modify, sentinel_mtime);
+            assert_eq!(overlay_node.info().time_status_change, sentinel_ctime);
+            overlay_node.update_ctime();
+            assert_eq!(overlay_node.info().time_status_change, sentinel_ctime);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_update_attributes_forwards_flags_to_upper() {
+        spawn_kernel_and_run(async move |current_task| {
+            let target_atime = zx::Instant::from_nanos(200);
+            let target_mtime = zx::Instant::from_nanos(300);
+            let mut initial_info =
+                FsNodeInfo::new(mode!(IFREG, 0o4755), FsCred { uid: 1000, gid: 1000 });
+            initial_info.time_access = target_atime;
+            initial_info.time_modify = target_mtime;
+            let (_overlay_fs, overlay_file, upper_node, recorded) =
+                mount_managed_upper_overlay(current_task, initial_info);
+            let overlay_node = &overlay_file.entry.node;
+
+            // Forwarding `uid` + matching SUID `mode` preserves `FsNodeAttrFlags::MODE` on upper.
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        owner: Some(2000),
+                        mode: Some(FileMode::from_bits(0o4755)),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay uid + same mode update");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::UID | FsNodeAttrFlags::MODE]);
+            assert_eq!(upper_node.info().uid, 2000);
+            assert_eq!(upper_node.info().mode, mode!(IFREG, 0o4755));
+
+            // Timestamp updates matching the cached timestamps on both `overlay_node` and
+            // `upper_node` still reach `upper_node.ops().update_attributes` end-to-end.
+            recorded.lock().clear();
+            assert_eq!(overlay_node.info().time_access, target_atime);
+            assert_eq!(overlay_node.info().time_modify, target_mtime);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(target_atime),
+                        mtime: Some(target_mtime),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed cached timestamp update");
+            assert_eq!(
+                *recorded.lock(),
+                vec![FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY]
+            );
+
+            // An `mtime`-only `set_attributes` leaves `pending_time_access_update` intact on both
+            // `overlay_node` and `upper_node`.
+            let mtime_after_set_attrs = zx::Instant::from_nanos(350);
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        mtime: Some(mtime_after_set_attrs),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed mtime-only set_attributes");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_MODIFY]);
+            assert_eq!(upper_node.info().time_modify, mtime_after_set_attrs);
+            assert!(overlay_node.info().pending_time_access_update);
+            assert!(upper_node.info().pending_time_access_update);
+
+            // Explicit `atime` forwarded through overlayfs clears `pending_time_access_update` on
+            // both `overlay_node` and `upper_node`.
+            let atime_after_set_attrs = zx::Instant::from_nanos(400);
+            recorded.lock().clear();
+            overlay_node
+                .set_attributes(
+                    current_task,
+                    &overlay_file.mount,
+                    FsNodeAttributesUpdate {
+                        atime: Some(atime_after_set_attrs),
+                        ..Default::default()
+                    },
+                )
+                .expect("overlay managed atime clears pending flag");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_ACCESS]);
+            assert_eq!(upper_node.info().time_access, atime_after_set_attrs);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+
+            // `utimensat(2)` (`update_atime_mtime`) with `Omit` for `atime` forwards only
+            // `TIME_MODIFY` and leaves `pending_time_access_update` intact.
+            let mtime_only_utimens = zx::Instant::from_nanos(450);
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(mtime_only_utimens),
+                )
+                .expect("overlay update_atime_mtime mtime only");
+            assert_eq!(*recorded.lock(), vec![FsNodeAttrFlags::TIME_MODIFY]);
+            assert_eq!(upper_node.info().time_modify, mtime_only_utimens);
+            assert!(overlay_node.info().pending_time_access_update);
+            assert!(upper_node.info().pending_time_access_update);
+
+            // `utimensat(2)` (`update_atime_mtime`) with distinct explicit timestamps forwards both
+            // flags, updates `upper_node`'s timestamps, and clears `pending_time_access_update`.
+            let updated_atime = zx::Instant::from_nanos(500);
+            let updated_mtime = zx::Instant::from_nanos(600);
+            recorded.lock().clear();
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Time(updated_atime),
+                    TimeUpdateType::Time(updated_mtime),
+                )
+                .expect("overlay update_atime_mtime explicit");
+            assert_eq!(
+                *recorded.lock(),
+                vec![FsNodeAttrFlags::TIME_ACCESS | FsNodeAttrFlags::TIME_MODIFY]
+            );
+            assert_eq!(upper_node.info().time_access, updated_atime);
+            assert_eq!(upper_node.info().time_modify, updated_mtime);
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+
+            // Current-time `update_atime_mtime` preserves `TIMES_NOW` and clears
+            // `pending_time_access_update` on both `overlay_node` and `upper_node`.
+            recorded.lock().clear();
+            overlay_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &overlay_file.mount,
+                    TimeUpdateType::Now,
+                    TimeUpdateType::Now,
+                )
+                .expect("overlay update_atime_mtime now");
+            assert_eq!(
+                *recorded.lock(),
+                vec![
+                    FsNodeAttrFlags::TIME_ACCESS
+                        | FsNodeAttrFlags::TIME_MODIFY
+                        | FsNodeAttrFlags::TIMES_NOW,
+                ]
+            );
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+        })
+        .await;
+    }
+
+    #[::fuchsia::test]
+    async fn test_overlay_fxfs_write_and_truncate_timestamps() {
+        let (fixture, remote, _commits, _hooks) = new_fxfs().await;
+        spawn_kernel_and_run(async move |current_task| {
+            let overlay = new_overlay(current_task, remote);
+            assert!(overlay.manages_timestamps());
+            let overlay_root = Namespace::new(overlay.clone()).root();
+
+            let file_entry = overlay_root
+                .create_node(current_task, "file".into(), mode!(IFREG, 0o666), DeviceId::NONE)
+                .expect("create file");
+            let overlay_node = &file_entry.entry.node;
+            let upper_node = OverlayNode::from_fs_node(overlay_node)
+                .expect("overlay")
+                .upper
+                .get()
+                .expect("upper")
+                .entry()
+                .node
+                .clone();
+            let file = file_entry.open(current_task, OpenFlags::RDWR).expect("open file");
+            file.write(current_task, &mut VecInputBuffer::new(b"hello")).expect("initial write");
+
+            // Writes and truncates surface Fxfs timestamps across `fetch_and_refresh_info()`.
+            let old_atime = zx::Instant::from_nanos(1_000_000_000);
+            let old_mtime = zx::Instant::from_nanos(2_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(old_atime),
+                    TimeUpdateType::Time(old_mtime),
+                )
+                .expect("set old timestamps");
+            let ctime_before_write = {
+                let info = overlay_node.fetch_and_refresh_info(current_task).expect("refresh");
+                assert_eq!(info.time_access, old_atime);
+                assert_eq!(info.time_modify, old_mtime);
+                info.time_status_change
+            };
+
+            file.write(current_task, &mut VecInputBuffer::new(b"world")).expect("second write");
+            assert_eq!(overlay_node.info().time_modify, old_mtime);
+            assert_eq!(overlay_node.info().time_status_change, ctime_before_write);
+            {
+                let info =
+                    overlay_node.fetch_and_refresh_info(current_task).expect("refresh after write");
+                let upper_info =
+                    upper_node.fetch_and_refresh_info(current_task).expect("upper refresh");
+                assert!(info.time_modify > old_mtime);
+                assert_eq!(info.time_modify, upper_info.time_modify);
+                assert_eq!(info.time_status_change, upper_info.time_status_change);
+            }
+
+            let old_mtime_2 = zx::Instant::from_nanos(3_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Omit,
+                    TimeUpdateType::Time(old_mtime_2),
+                )
+                .expect("set old mtime before truncate");
+            let ctime_before_truncate = {
+                let info = overlay_node.fetch_and_refresh_info(current_task).expect("refresh");
+                assert_eq!(info.time_modify, old_mtime_2);
+                info.time_status_change
+            };
+            overlay_node.truncate(current_task, &file_entry.mount, 2).expect("truncate");
+            assert_eq!(overlay_node.info().time_modify, old_mtime_2);
+            assert_eq!(overlay_node.info().time_status_change, ctime_before_truncate);
+            {
+                let info = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after truncate");
+                let upper_info =
+                    upper_node.fetch_and_refresh_info(current_task).expect("upper refresh");
+                assert!(info.time_modify > old_mtime_2);
+                assert_eq!(info.time_modify, upper_info.time_modify);
+                assert_eq!(info.time_status_change, upper_info.time_status_change);
+            }
+
+            // Explicit `atime` update clears `pending_time_access_update` on both layers so a
+            // subsequent refresh preserves the explicit `atime` instead of flushing
+            // `PENDING_ACCESS_TIME_UPDATE` on Fxfs.
+            file.read_at(current_task, 0, &mut VecOutputBuffer::new(16)).expect("read");
+            assert!(overlay_node.info().pending_time_access_update);
+            upper_node.update_info(|info| {
+                info.pending_time_access_update = true;
+            });
+            assert!(upper_node.info().pending_time_access_update);
+
+            let explicit_atime = zx::Instant::from_nanos(4_000_000_000);
+            overlay_node
+                .update_atime_mtime(
+                    current_task,
+                    &file_entry.mount,
+                    TimeUpdateType::Time(explicit_atime),
+                    TimeUpdateType::Omit,
+                )
+                .expect("set explicit atime");
+            assert!(!overlay_node.info().pending_time_access_update);
+            assert!(!upper_node.info().pending_time_access_update);
+            {
+                let info = overlay_node
+                    .fetch_and_refresh_info(current_task)
+                    .expect("refresh after explicit atime");
+                assert_eq!(info.time_access, explicit_atime);
+                assert!(!info.pending_time_access_update);
+            }
+        })
+        .await;
+        fixture.close().await;
     }
 }
