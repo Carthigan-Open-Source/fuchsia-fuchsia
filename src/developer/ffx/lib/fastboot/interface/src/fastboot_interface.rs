@@ -50,6 +50,12 @@ pub trait Fastboot: Send {
         listener: Sender<RebootEvent>,
     ) -> BoxFuture<'_, Result<(), FastbootError>>;
 
+    /// Reboots into userspace fastboot and reconnects.
+    fn reboot_fastboot(
+        &mut self,
+        listener: Sender<RebootEvent>,
+    ) -> BoxFuture<'_, Result<(), FastbootError>>;
+
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>>;
 
     fn get_staged<'a>(&'a mut self, path: &'a str) -> BoxFuture<'a, Result<(), FastbootError>>;
@@ -146,6 +152,13 @@ impl<F: Fastboot + ?Sized> Fastboot for Box<F> {
         listener: Sender<RebootEvent>,
     ) -> BoxFuture<'_, Result<(), FastbootError>> {
         (**self).reboot_bootloader(listener)
+    }
+
+    fn reboot_fastboot(
+        &mut self,
+        listener: Sender<RebootEvent>,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        (**self).reboot_fastboot(listener)
     }
 
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>> {
@@ -250,6 +263,13 @@ impl<F: Fastboot + ?Sized> Fastboot for &mut F {
         listener: Sender<RebootEvent>,
     ) -> BoxFuture<'_, Result<(), FastbootError>> {
         (**self).reboot_bootloader(listener)
+    }
+
+    fn reboot_fastboot(
+        &mut self,
+        listener: Sender<RebootEvent>,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        (**self).reboot_fastboot(listener)
     }
 
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>> {
@@ -421,6 +441,9 @@ pub enum FastbootError {
     #[error("Failed to reboot to bootloader: {}", TermSafe::from_str_escaped(message))]
     RebootBootloaderFailed { message: String },
 
+    #[error("Failed to reboot to userspace fastboot: {}", TermSafe::from_str_escaped(message))]
+    RebootFastbootFailed { message: String },
+
     #[error("Failed to get all variables: {}", TermSafe::from_str_escaped(.0))]
     GetAllVarsFailed(String),
 
@@ -564,6 +587,10 @@ mod tests {
         assert_eq!(
             FastbootError::RebootBootloaderFailed { message: "m\u{009b}H".into() }.to_string(),
             "Failed to reboot to bootloader: m\\u{9b}H"
+        );
+        assert_eq!(
+            FastbootError::RebootFastbootFailed { message: "m\x1b[31m\n".into() }.to_string(),
+            "Failed to reboot to userspace fastboot: m\\u{1b}[31m\\n"
         );
         assert_eq!(
             FastbootError::GetAllVarsFailed("v\x1b[31m".into()).to_string(),

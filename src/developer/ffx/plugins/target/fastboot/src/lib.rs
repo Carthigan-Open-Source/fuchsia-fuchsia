@@ -412,6 +412,12 @@ mod test {
         ) -> BoxFuture<'_, Result<(), FastbootError>> {
             unimplemented!()
         }
+        fn reboot_fastboot(
+            &mut self,
+            _sender: mpsc::Sender<RebootEvent>,
+        ) -> BoxFuture<'_, Result<(), FastbootError>> {
+            unimplemented!()
+        }
         fn get_var<'a>(
             &'a mut self,
             _name: &'a str,

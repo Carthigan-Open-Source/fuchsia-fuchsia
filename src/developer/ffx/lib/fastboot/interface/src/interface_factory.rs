@@ -13,6 +13,13 @@ use thiserror::Error;
 // Factory
 //
 
+fn format_reconnect_timeout(last_error: &Option<Box<InterfaceFactoryError>>) -> String {
+    match last_error {
+        Some(err) => format!("Timed out reconnecting after reboot-fastboot (last error: {err})"),
+        None => "Timed out reconnecting after reboot-fastboot".to_string(),
+    }
+}
+
 /// Errors produced while opening or rediscovering a Fastboot transport interface.
 ///
 /// [`std::fmt::Display`] escapes terminal control characters in target- and transport-derived
@@ -47,6 +54,8 @@ pub enum InterfaceFactoryError {
         .2
     )]
     ConnectionError(String, SocketAddr, u64),
+    #[error("{}", format_reconnect_timeout(.last_error))]
+    ReconnectTimeout { last_error: Option<Box<InterfaceFactoryError>> },
 }
 
 impl From<anyhow::Error> for InterfaceFactoryError {
@@ -127,6 +136,20 @@ mod tests {
         assert!(
             std::error::Error::source(&open_err).is_none(),
             "InterfaceOpenError must not expose unescaped inner source"
+        );
+
+        let reconnect_err = InterfaceFactoryError::ReconnectTimeout {
+            last_error: Some(Box::new(InterfaceFactoryError::RediscoverTargetError(
+                "boot\x1b[31m\nforged".into(),
+            ))),
+        };
+        assert_eq!(
+            reconnect_err.to_string(),
+            "Timed out reconnecting after reboot-fastboot (last error: boot\\u{1b}[31m\\nforged)"
+        );
+        assert!(
+            std::error::Error::source(&reconnect_err).is_none(),
+            "ReconnectTimeout must not expose unescaped inner source"
         );
     }
 }

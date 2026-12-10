@@ -151,6 +151,18 @@ impl<T: Fastboot + Send> Fastboot for CachingFastboot<T> {
         })
     }
 
+    fn reboot_fastboot(
+        &mut self,
+        listener: Sender<RebootEvent>,
+    ) -> BoxFuture<'_, Result<(), FastbootError>> {
+        Box::pin(async move {
+            // `is-userspace`, `max-download-size`, and `stream-segment-size` differ
+            // between the bootloader and userspace fastboot.
+            self.var_cache.clear();
+            self.inner.reboot_fastboot(listener).await
+        })
+    }
+
     fn continue_boot(&mut self) -> BoxFuture<'_, Result<(), FastbootError>> {
         self.inner.continue_boot()
     }
@@ -267,6 +279,32 @@ mod test {
         // Next read queries underlying interface again
         assert_eq!(caching.get_var("version").await.unwrap(), "0.4");
         assert_eq!(state.lock().unwrap().get_var_call_count("version"), (true, 2));
+    }
+
+    #[fuchsia::test]
+    async fn test_cache_cleared_on_reboot_fastboot() {
+        let (state, interface) = setup();
+        {
+            let mut s = state.lock().unwrap();
+            s.set_var("is-userspace".to_string(), "no".to_string());
+            s.set_var("max-download-size".to_string(), "0x1000".to_string());
+        }
+
+        let mut caching = CachingFastboot::new(interface);
+
+        assert_eq!(caching.get_var("is-userspace").await.unwrap(), "no");
+        assert_eq!(caching.get_var("max-download-size").await.unwrap(), "0x1000");
+        assert_eq!(state.lock().unwrap().get_var_call_count("max-download-size"), (true, 1));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        caching.reboot_fastboot(tx).await.unwrap();
+        assert_eq!(rx.recv().await, Some(RebootEvent::OnReboot));
+
+        // Update cached-eligible var after reboot to confirm the next lookup hits inner.
+        state.lock().unwrap().set_var("max-download-size".to_string(), "0x2000".to_string());
+        assert_eq!(caching.get_var("is-userspace").await.unwrap(), "yes");
+        assert_eq!(caching.get_var("max-download-size").await.unwrap(), "0x2000");
+        assert_eq!(state.lock().unwrap().get_var_call_count("max-download-size"), (true, 2));
     }
 
     #[fuchsia::test]

@@ -944,6 +944,7 @@ fn can_sync_gbl_tasks_after_error(err: &FfxFastbootError) -> bool {
                 | FastbootError::RebootFailed(_)
                 | FastbootError::ContinueBootFailed(_)
                 | FastbootError::RebootBootloaderFailed { .. }
+                | FastbootError::RebootFastbootFailed { .. }
                 | FastbootError::GetAllVarsFailed(_)
                 | FastbootError::StageError(
                     StageError::UploadFailed { .. } | StageError::InvalidFileSize(_)
@@ -1135,32 +1136,57 @@ pub async fn verify_variable_value(
     Ok(fastboot_interface.get_var(var).await.map(|res| res == value)?)
 }
 
+enum RebootTarget {
+    Bootloader,
+    UserspaceFastboot,
+}
+
+async fn reboot_target<F: FastbootInterface>(
+    messenger: &Sender<Event>,
+    fastboot_interface: &mut F,
+    target: RebootTarget,
+) -> Result<()> {
+    let started_event = match target {
+        RebootTarget::Bootloader => Event::RebootStarted,
+        RebootTarget::UserspaceFastboot => Event::RebootFastbootStarted,
+    };
+    messenger.send(started_event).await?;
+    let (reboot_client, mut reboot_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
+        mpsc::channel(1);
+    let start_time = Utc::now();
+    let reboot_fut = match target {
+        RebootTarget::Bootloader => fastboot_interface.reboot_bootloader(reboot_client),
+        RebootTarget::UserspaceFastboot => fastboot_interface.reboot_fastboot(reboot_client),
+    };
+    try_join!(reboot_fut.map_err(FfxFastbootError::Interface), async move {
+        match reboot_server.recv().await {
+            Some(RebootEvent::OnReboot) => Ok(()),
+            None => Err(FfxFastbootError::RebootSignalMissing),
+        }
+    })?;
+
+    let d = Utc::now().signed_duration_since(start_time);
+    log::debug!("Reboot duration: {:.2}s", (d.num_milliseconds() / 1000));
+    let finished_event = match target {
+        RebootTarget::Bootloader => Event::Rebooted(d),
+        RebootTarget::UserspaceFastboot => Event::RebootFastbootFinished(d),
+    };
+    messenger.send(finished_event).await?;
+    Ok(())
+}
+
 pub async fn reboot_bootloader<F: FastbootInterface>(
     messenger: &Sender<Event>,
     fastboot_interface: &mut F,
 ) -> Result<()> {
-    messenger.send(Event::RebootStarted).await?;
-    let (reboot_client, mut reboot_server): (Sender<RebootEvent>, Receiver<RebootEvent>) =
-        mpsc::channel(1);
-    let start_time = Utc::now();
-    try_join!(
-        fastboot_interface.reboot_bootloader(reboot_client).map_err(FfxFastbootError::Interface),
-        async move {
-            match reboot_server.recv().await {
-                Some(RebootEvent::OnReboot) => {
-                    return Ok(());
-                }
-                None => {
-                    return Err(FfxFastbootError::RebootSignalMissing);
-                }
-            };
-        }
-    )?;
+    reboot_target(messenger, fastboot_interface, RebootTarget::Bootloader).await
+}
 
-    let d = Utc::now().signed_duration_since(start_time);
-    log::debug!("Reboot duration: {:.2}s", (d.num_milliseconds() / 1000));
-    messenger.send(Event::Rebooted(d)).await?;
-    Ok(())
+pub async fn reboot_fastboot<F: FastbootInterface>(
+    messenger: &Sender<Event>,
+    fastboot_interface: &mut F,
+) -> Result<()> {
+    reboot_target(messenger, fastboot_interface, RebootTarget::UserspaceFastboot).await
 }
 
 /// Uploads a file using the given [UploadMethod].
@@ -4008,5 +4034,22 @@ mod test {
             err.to_string(),
             "Hardware mismatch! Trying to flash images built for 'hw-revision rev-2.0 / product [\"sherlock\"]' but found 'hw-revision rev-1.0 / product Some(\"astro\")'"
         );
+    }
+
+    #[fuchsia::test]
+    async fn test_reboot_fastboot_emits_events_and_reboots() -> Result<()> {
+        let (state, mut mock) = setup();
+        let (messenger, mut rx) = mpsc::channel(4);
+
+        reboot_fastboot(&messenger, &mut mock).await?;
+        drop(messenger);
+
+        assert_eq!(rx.recv().await, Some(Event::RebootFastbootStarted));
+        assert!(matches!(rx.recv().await, Some(Event::RebootFastbootFinished(_))));
+        assert!(rx.recv().await.is_none());
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.fastboot_reboots, 1);
+        Ok(())
     }
 }

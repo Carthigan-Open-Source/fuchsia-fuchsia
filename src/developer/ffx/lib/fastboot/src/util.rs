@@ -11,10 +11,12 @@ pub enum Event {
     Upload(UploadProgress),
     Locked,
     RebootStarted,
+    RebootFastbootStarted,
     FlashProduct { product_name: String, partition_count: usize },
     FlashPartition { partition_name: String },
     FlashPartitionFinished { partition_name: String, duration: TimeDelta },
     Rebooted(TimeDelta),
+    RebootFastbootFinished(TimeDelta),
     Variable(Variable),
     Oem { oem_command: String },
 }

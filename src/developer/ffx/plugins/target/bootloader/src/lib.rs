@@ -285,7 +285,10 @@ async fn handle_events(
             Some(Event::RebootStarted) => {
                 writeln!(writer, "Reboot started")?;
             }
-            Some(Event::Rebooted(_)) => {
+            Some(Event::RebootFastbootStarted) => {
+                writeln!(writer, "Rebooting to userspace fastboot")?;
+            }
+            Some(Event::Rebooted(_)) | Some(Event::RebootFastbootFinished(_)) => {
                 writeln!(writer, "Rebooted")?;
             }
             Some(Event::Oem { oem_command }) => {
