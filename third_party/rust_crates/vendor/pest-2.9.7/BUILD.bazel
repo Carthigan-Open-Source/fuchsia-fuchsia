@@ -20,9 +20,9 @@ package(
 
 package_info(
     name = "package_info",
-    package_name = "pest_meta",
+    package_name = "pest",
     package_url = "https://github.com/pest-parser/pest",
-    package_version = "2.9.6",
+    package_version = "2.9.7",
 )
 
 license(
@@ -35,7 +35,7 @@ license(
 )
 
 rust_library(
-    name = "pest_meta",
+    name = "pest",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = False,
@@ -54,6 +54,8 @@ rust_library(
     ),
     crate_features = [
         "default",
+        "memchr",
+        "std",
     ],
     crate_root = "src/lib.rs",
     edition = "2024",
@@ -62,7 +64,7 @@ rust_library(
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=pest_meta",
+        "crate-name=pest",
         "manual",
         "noclippy",
         "norustfmt",
@@ -75,8 +77,10 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "2.9.6",
+    version = "2.9.7",
     deps = [
-        "//third_party/rust_crates/vendor/pest-2.9.6:pest",
+        "//third_party/rust_crates/ask2patch/memchr",
+        "//third_party/rust_crates/vendor/pest_stack_guard-1.0.1:pest_stack_guard",
+        "//third_party/rust_crates/vendor/ucd-trie-0.1.8:ucd_trie",
     ],
 )

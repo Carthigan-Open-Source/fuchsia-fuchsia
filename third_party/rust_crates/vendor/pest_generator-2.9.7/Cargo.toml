@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "pest_generator"
-version = "2.9.6"
+version = "2.9.7"
 authors = ["Dragoș Tiselice <dragostiselice@gmail.com>"]
 build = false
 autolib = false
@@ -44,11 +44,11 @@ name = "pest_generator"
 path = "src/lib.rs"
 
 [dependencies.pest]
-version = "2.9.6"
+version = "2.9.7"
 default-features = false
 
 [dependencies.pest_meta]
-version = "2.9.6"
+version = "2.9.7"
 
 [dependencies.proc-macro2]
 version = "1.0"

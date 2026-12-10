@@ -8,7 +8,7 @@
 
 load("@rules_license//rules:license.bzl", "license")
 load("@rules_license//rules:package_info.bzl", "package_info")
-load("@rules_rust//rust:defs.bzl", "rust_library")
+load("@rules_rust//rust:defs.bzl", "rust_proc_macro")
 
 package(
     default_package_metadata = [
@@ -20,9 +20,9 @@ package(
 
 package_info(
     name = "package_info",
-    package_name = "pest_generator",
+    package_name = "pest_derive",
     package_url = "https://github.com/pest-parser/pest",
-    package_version = "2.9.6",
+    package_version = "2.9.7",
 )
 
 license(
@@ -34,8 +34,8 @@ license(
     license_text = "LICENSE-APACHE",
 )
 
-rust_library(
-    name = "pest_generator",
+rust_proc_macro(
+    name = "pest_derive",
     srcs = glob(
         include = ["**/*.rs"],
         allow_empty = False,
@@ -53,6 +53,7 @@ rust_library(
         ],
     ),
     crate_features = [
+        "default",
         "std",
     ],
     crate_root = "src/lib.rs",
@@ -62,7 +63,7 @@ rust_library(
     ],
     tags = [
         "cargo-bazel",
-        "crate-name=pest_generator",
+        "crate-name=pest_derive",
         "manual",
         "noclippy",
         "norustfmt",
@@ -75,12 +76,9 @@ rust_library(
         "@rules_rust//rust/platform:x86_64-unknown-linux-gnu": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
-    version = "2.9.6",
+    version = "2.9.7",
     deps = [
-        "//third_party/rust_crates/vendor/pest-2.9.6:pest",
-        "//third_party/rust_crates/vendor/pest_meta-2.9.6:pest_meta",
-        "//third_party/rust_crates/vendor/proc-macro2-1.0.107:proc_macro2",
-        "//third_party/rust_crates/vendor/quote-1.0.47:quote",
-        "//third_party/rust_crates/vendor/syn-3.0.10:syn",
+        "//third_party/rust_crates/vendor/pest-2.9.7:pest",
+        "//third_party/rust_crates/vendor/pest_generator-2.9.7:pest_generator",
     ],
 )

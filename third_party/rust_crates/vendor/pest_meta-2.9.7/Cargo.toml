@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "pest_meta"
-version = "2.9.6"
+version = "2.9.7"
 authors = ["Dragoș Tiselice <dragostiselice@gmail.com>"]
 build = false
 exclude = ["src/grammar.pest"]
@@ -51,4 +51,4 @@ name = "pest_meta"
 path = "src/lib.rs"
 
 [dependencies.pest]
-version = "2.9.6"
+version = "2.9.7"
