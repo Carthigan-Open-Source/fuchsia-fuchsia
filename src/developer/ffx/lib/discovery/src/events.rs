@@ -5,6 +5,7 @@
 use crate::error::{Error, Result};
 use addr::{TargetAddr, TargetIpAddr};
 use manual_targets::watcher::{ManualTargetEvent, ManualTargetState};
+use safe_string::TermSafe;
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display};
 use usb_fastboot_discovery::FastbootEvent;
@@ -28,6 +29,10 @@ impl Display for FastbootConnectionState {
     }
 }
 
+/// Discovered state of a target currently in Fastboot mode.
+///
+/// `serial_number` retains the raw discovered value; [`Display`] escapes terminal control
+/// characters via [`TermSafe::from_str_escaped`].
 #[allow(dead_code)]
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Serialize, Deserialize)]
 pub struct FastbootTargetState {
@@ -37,7 +42,16 @@ pub struct FastbootTargetState {
 
 impl Display for FastbootTargetState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.serial_number, self.connection_state)
+        if safe_string::contains_control_characters(&self.serial_number) {
+            write!(
+                f,
+                "{}: {}",
+                TermSafe::from_str_escaped(&self.serial_number),
+                self.connection_state
+            )
+        } else {
+            write!(f, "{}: {}", self.serial_number, self.connection_state)
+        }
     }
 }
 
@@ -701,5 +715,32 @@ mod test {
             }
             _ => panic!("Expected Product state"),
         }
+    }
+
+    #[fuchsia::test]
+    fn test_fastboot_target_state_display_escapes_serial() {
+        let escaped = FastbootTargetState {
+            serial_number: "ser\x1b[31m\nfake\r\u{009b}2J\x7f".to_string(),
+            connection_state: FastbootConnectionState::Usb,
+        };
+        assert_eq!(escaped.to_string(), "ser\\u{1b}[31m\\nfake\\r\\u{9b}2J\\u{7f}: Usb");
+
+        let clean = FastbootTargetState {
+            serial_number: "ABC-123".to_string(),
+            connection_state: FastbootConnectionState::Usb,
+        };
+        assert_eq!(clean.to_string(), "ABC-123: Usb");
+
+        let utf8 = FastbootTargetState {
+            serial_number: "serial-日本語".to_string(),
+            connection_state: FastbootConnectionState::Usb,
+        };
+        assert_eq!(utf8.to_string(), "serial-日本語: Usb");
+
+        let empty = FastbootTargetState {
+            serial_number: String::new(),
+            connection_state: FastbootConnectionState::Usb,
+        };
+        assert_eq!(empty.to_string(), ": Usb");
     }
 }

@@ -43,6 +43,7 @@ rustc_library(
         "//src/developer/ffx/lib/manual_targets:lib",
         "//src/developer/ffx/lib/mdns_discovery:lib",
         "//src/developer/ffx/lib/process:lib",
+        "//src/developer/ffx/lib/safe_string:lib",
         "//src/developer/ffx/lib/uart_driver_api:lib",
         "//src/developer/ffx/lib/usb_driver_api:lib",
         "//src/developer/ffx/lib/usb_fastboot_discovery:lib",
