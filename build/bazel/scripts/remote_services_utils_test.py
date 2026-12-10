@@ -93,6 +93,9 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "rbe_instance": "projects/test_project_name/instances/test_instance_name",
                 "rbe_auth_type": "google",
                 "container_image": "docker://gcr.io/fake/image",
+                "rs_bes_backend": "grpcs://buildeventservice.googleapis.com:443",
+                "rs_tls_ca_cert": "",
+                "rs_google_auth_scopes": "https://www.googleapis.com/auth/cloud-platform",
                 "rs_instance": "projects/test_rs_project/instances/test_rs_instance",
                 "rs_project": "test_rs_project",
                 "rs_auth_type": "google",
@@ -141,6 +144,9 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                 "rbe_instance": "main",
                 "rbe_auth_type": "none",
                 "container_image": "docker://gcr.io/fake/image",
+                "rs_bes_backend": "grpcs://buildeventservice.googleapis.com:443",
+                "rs_tls_ca_cert": "",
+                "rs_google_auth_scopes": "https://www.googleapis.com/auth/cloud-platform",
                 "rs_instance": "projects/env-project/instances/env-rs",
                 "rs_project": "env-project",
                 "rs_auth_type": "google",
@@ -198,11 +204,17 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "rbe_remote_cache_override_config": "",
                     "rbe_tls_ca_cert_config": "",
                     "rbe_google_default_credentials_config": "build:_remote_common --google_default_credentials=true\n",
+                    "rs_bes_backend": "grpcs://buildeventservice.googleapis.com:443",
+                    "bes_common_extra_config": (
+                        "build:_bes_common --google_auth_scopes=https://www.googleapis.com/auth/cloud-platform\n"
+                        "build:_bes_common --google_default_credentials=true\n"
+                        "build:_bes_common --bes_instance_name=test_rs_project\n"
+                        "build:_bes_common --bes_header=X-Goog-User-Project=test_rs_project\n"
+                    ),
+                    "rs_bes_results_url_config": "build:_resultstore --bes_results_url=http://fake-results-url/\n",
+                    "rs_remote_instance_name_config": "build:_resultstore --remote_instance_name=projects/test_rs_project/instances/1\n",
                     "rs_instance": "projects/test_rs_project/instances/1",
-                    "rs_project": "test_rs_project",
-                    "rs_google_default_credentials_config": "build:_bes_common --google_default_credentials=true\n",
                     "cas_instance": "projects/test_cas_project/instances/1",
-                    "results_url": "http://fake-results-url",
                     "container_image": "docker://something/else",
                 },
             },
@@ -227,11 +239,12 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "rbe_remote_cache_override_config": "",
                     "rbe_tls_ca_cert_config": "",
                     "rbe_google_default_credentials_config": "",
+                    "rs_bes_backend": "grpcs://buildeventservice.googleapis.com:443",
+                    "bes_common_extra_config": "",
+                    "rs_bes_results_url_config": "build:_resultstore --bes_results_url=http://local-results/\n",
+                    "rs_remote_instance_name_config": "",
                     "rs_instance": "",
-                    "rs_project": "",
-                    "rs_google_default_credentials_config": "",
                     "cas_instance": "",
-                    "results_url": "http://local-results",
                     "container_image": "",
                 },
             },
@@ -243,11 +256,13 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "rbe_tls_ca_cert": "/etc/ssl/certs/my-ca.pem",
                     "rbe_instance": "main",
                     "rbe_auth_type": "none",
+                    "rs_bes_backend": "grpcs://bes.example.com:8982",
+                    "rs_tls_ca_cert": "/etc/ssl/certs/bes-ca.pem",
                     "rs_instance": "",
                     "rs_project": "",
                     "rs_auth_type": "none",
                     "cas_instance": "",
-                    "results_url": "http://local-results",
+                    "results_url": "",
                 },
                 "remote_download_outputs": "minimal",
                 "expected": {
@@ -258,11 +273,12 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "rbe_remote_cache_override_config": "build:remote --remote_cache=grpcs://my-cas.example.com:8981\n",
                     "rbe_tls_ca_cert_config": "build:_remote_common --tls_certificate=/etc/ssl/certs/my-ca.pem\n",
                     "rbe_google_default_credentials_config": "",
+                    "rs_bes_backend": "grpcs://bes.example.com:8982",
+                    "bes_common_extra_config": "build:_bes_common --tls_certificate=/etc/ssl/certs/bes-ca.pem\n",
+                    "rs_bes_results_url_config": "",
+                    "rs_remote_instance_name_config": "",
                     "rs_instance": "",
-                    "rs_project": "",
-                    "rs_google_default_credentials_config": "",
                     "cas_instance": "",
-                    "results_url": "http://local-results",
                     "container_image": "",
                 },
             },
@@ -273,6 +289,8 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                     "rbe_tls_ca_cert": r'/tmp/my certs/a"b\c#d.pem',
                     "rbe_instance": "main",
                     "rbe_auth_type": "none",
+                    "rs_bes_backend": "grpcs://bes.example.com:8982",
+                    "rs_tls_ca_cert": r'/tmp/bes certs/x"y\z#w.pem',
                     "rs_instance": "",
                     "rs_project": "",
                     "rs_auth_type": "none",
@@ -290,11 +308,14 @@ class RemoteServicesUtilsTest(unittest.TestCase):
                         'build:_remote_common "--tls_certificate=/tmp/my certs/a\\"b\\\\c#d.pem"\n'
                     ),
                     "rbe_google_default_credentials_config": "",
+                    "rs_bes_backend": "grpcs://bes.example.com:8982",
+                    "bes_common_extra_config": (
+                        'build:_bes_common "--tls_certificate=/tmp/bes certs/x\\"y\\\\z#w.pem"\n'
+                    ),
+                    "rs_bes_results_url_config": "build:_resultstore --bes_results_url=http://local-results/\n",
+                    "rs_remote_instance_name_config": "",
                     "rs_instance": "",
-                    "rs_project": "",
-                    "rs_google_default_credentials_config": "",
                     "cas_instance": "",
-                    "results_url": "http://local-results",
                     "container_image": "",
                 },
             },
@@ -334,10 +355,9 @@ my_download_outputs={remote_download_outputs}
 my_remote_executor={remote_executor}
 {rbe_remote_cache_override_config}my_remote_cache={remote_cache}
 {rbe_google_default_credentials_config}my_rs_instance={rs_instance}
-my_rs_project={rs_project}
-{rs_google_default_credentials_config}my_cas_instance={cas_instance}
-my_results_url={results_url}
-my_container_image={container_image}
+my_rs_bes_backend={rs_bes_backend}
+{bes_common_extra_config}my_cas_instance={cas_instance}
+{rs_bes_results_url_config}{rs_remote_instance_name_config}my_container_image={container_image}
 """
         )
 
@@ -360,10 +380,14 @@ my_remote_executor=grpcs://remotebuildexecution.googleapis.com:443
 my_remote_cache=grpcs://remotebuildexecution.googleapis.com:443
 build:_remote_common --google_default_credentials=true
 my_rs_instance=projects/test_rs_project/instances/test_rs_instance
-my_rs_project=test_rs_project
+my_rs_bes_backend=grpcs://buildeventservice.googleapis.com:443
+build:_bes_common --google_auth_scopes=https://www.googleapis.com/auth/cloud-platform
 build:_bes_common --google_default_credentials=true
+build:_bes_common --bes_instance_name=test_rs_project
+build:_bes_common --bes_header=X-Goog-User-Project=test_rs_project
 my_cas_instance=projects/test_cas_project/instances/test_cas_instance
-my_results_url=http://fake-results-url
+build:_resultstore --bes_results_url=http://fake-results-url/
+build:_resultstore --remote_instance_name=projects/test_rs_project/instances/test_rs_instance
 my_container_image=docker://gcr.io/fake/image
 """,
         )
@@ -433,7 +457,7 @@ my_container_image=docker://gcr.io/fake/image
             self.source_dir / remote_services_utils.RBE_TEMPLATE_FILE
         )
         template_file.parent.mkdir(parents=True, exist_ok=True)
-        template_file.write_text("my_results_url={results_url}\n")
+        template_file.write_text("{rs_bes_results_url_config}")
 
         # Create distinct custom profile files for RBE and ResultStore disambiguation
         custom_rbe_json = self.source_dir / "build/rbe/profiles/custom_rbe.json"
@@ -507,8 +531,7 @@ my_container_image=docker://gcr.io/fake/image
         template_file.parent.mkdir(parents=True, exist_ok=True)
         template_file.write_text(
             r"""# AUTO-GENERATED
-my_results_url={results_url}
-"""
+{rs_bes_results_url_config}"""
         )
 
         fake_settings = rbe_settings.fake(
@@ -573,7 +596,7 @@ my_results_url={results_url}
             self.source_dir / remote_services_utils.RBE_TEMPLATE_FILE
         )
         template_file.parent.mkdir(parents=True, exist_ok=True)
-        template_file.write_text("my_results_url={results_url}\n")
+        template_file.write_text("{rs_bes_results_url_config}")
 
         # Call with settings=None to exercise rbe_settings.load(build_dir)
         input_files = remote_services_utils.generate_remote_services_bazelrc(

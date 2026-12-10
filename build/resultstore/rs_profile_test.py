@@ -127,10 +127,19 @@ class RsProfileTest(unittest.TestCase):
                 rs_profile._ENV_RS_INSTANCE: "projects/test-rs/instances/default",
                 rs_profile._ENV_CAS_INSTANCE: "projects/test-cas/instances/default",
                 rs_profile._ENV_RESULTS_URL: "http://fake-results-url",
+                rs_profile._ENV_RSPROXY_RS_SERVICE: "resultstore.googleapis.com:443",
+                rs_profile._ENV_RSPROXY_CAS_SERVICE: "remotebuildexecution.googleapis.com:443",
+                rs_profile._ENV_RSPROXY_SERVICE_NO_SECURITY: "false",
+                rs_profile._ENV_RS_SERVICE_URI: rs_profile.DEFAULT_RS_SERVICE,
+                rs_profile._ENV_CAS_SERVICE_URI: rs_profile.DEFAULT_CAS_SERVICE,
+                rs_profile._ENV_BES_BACKEND_URI: rs_profile.DEFAULT_BES_BACKEND,
+                rs_profile._ENV_GOOGLE_AUTH_SCOPES: rs_profile.DEFAULT_GOOGLE_AUTH_SCOPES,
                 rs_profile._ENV_AUTH_TYPE: "fake-auth",
                 rs_profile._ENV_INTERNAL_PROFILE_NAME: "default",
             },
         )
+        self.assertNotIn(rs_profile._ENV_TLS_CA_CERT, env_dict)
+        self.assertNotIn(rs_profile._ENV_RSPROXY_TLS_CA_CERT, env_dict)
         self.assertNotIn(rs_profile.ENV_PROFILE_NAME, env_dict)
 
         # Test direct from_env_dict deserialization
@@ -232,11 +241,27 @@ class RsProfileTest(unittest.TestCase):
         self.assertIn("nonexistent_key", str(ctx.exception))
 
     def test_serialized_env_vars_and_profile_override_helpers(self) -> None:
-        ambient_env = rs_profile.fake().to_env_dict() | {"KEEP": "1"}
+        full_profile = rs_profile.fake(
+            rs_service="grpcs://rs.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            bes_backend="grpcs://bes.example.com:8982",
+            rs_tls_server_name="rs.internal.example.com",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+        )
+        ambient_env = full_profile.to_env_dict(
+            fuchsia_dir=Path("/fake/fuchsia")
+        ) | {"KEEP": "1"}
+        self.assertEqual(
+            ambient_env[rs_profile._ENV_RSPROXY_TLS_CA_CERT],
+            "/fake/fuchsia/certs/bes-ca.pem",
+        )
         self.assertTrue(
-            set(rs_profile.fake().to_env_dict().keys()).issubset(
-                rs_profile._SERIALIZED_ENV_VARS
-            )
+            set(
+                full_profile.to_env_dict(
+                    fuchsia_dir=Path("/fake/fuchsia")
+                ).keys()
+            ).issubset(rs_profile._SERIALIZED_ENV_VARS)
         )
         self.assertEqual(rs_profile.strip_env(ambient_env), {"KEEP": "1"})
         overridden = rs_profile.apply_profile_override(ambient_env, "custom")
@@ -260,7 +285,7 @@ class RsProfileTest(unittest.TestCase):
                 )
             self.assertEqual(
                 rs_profile.load_if_present(fuchsia_dir, ambient_env),
-                rs_profile.fake(),
+                full_profile,
             )
             with self.assertRaises(AttributeError):
                 setattr(rs_profile.fake(), "rs_instance", "mutated")
@@ -304,6 +329,112 @@ class RsProfileTest(unittest.TestCase):
                 }
             )
         )
+
+    def test_custom_endpoints_tls_and_validation(self) -> None:
+        fuchsia_dir = Path("/fake/fuchsia")
+        custom = rs_profile.RsProfile.from_dict(
+            {
+                "rs_instance": "",
+                "cas_instance": "",
+                "results_url": "",
+                "profile_name": "custom-bes",
+                "auth_type": "none",
+                "rs_service": "GRPCS://RS.Example.com:8980/",
+                "cas_service": "grpcs://cas.example.com:8981",
+                "bes_backend": "grpcs://bes.example.com:8982",
+                "rs_tls_server_name": "rs.internal.example.com",
+                "cas_tls_server_name": "cas.internal.example.com",
+                "tls_ca_cert": "certs/bes-ca.pem",
+                "google_auth_scopes": "",
+            }
+        )
+        self.assertEqual(custom.rs_service, "grpcs://rs.example.com:8980")
+        self.assertEqual(custom.rs_endpoint.host_port, "rs.example.com:8980")
+        self.assertEqual(custom.cas_service, "grpcs://cas.example.com:8981")
+        self.assertEqual(custom.cas_endpoint.host_port, "cas.example.com:8981")
+        self.assertEqual(custom.bes_backend, "grpcs://bes.example.com:8982")
+        self.assertFalse(custom.rs_endpoint.no_security)
+        self.assertFalse(custom.bes_endpoint.no_security)
+        self.assertEqual(
+            custom.rs_endpoint.effective_tls_server_name,
+            "rs.internal.example.com",
+        )
+        self.assertEqual(
+            custom.cas_endpoint.effective_tls_server_name,
+            "cas.internal.example.com",
+        )
+        self.assertEqual(
+            custom.resolve_tls_ca_cert(fuchsia_dir),
+            Path("/fake/fuchsia/certs/bes-ca.pem"),
+        )
+
+        # Round-trip through env_dict (including empty rs/cas/results_url).
+        custom_env = custom.to_env_dict(fuchsia_dir=fuchsia_dir)
+        self.assertEqual(
+            custom_env[rs_profile._ENV_RSPROXY_TLS_CA_CERT],
+            "/fake/fuchsia/certs/bes-ca.pem",
+        )
+        self.assertEqual(rs_profile.RsProfile.from_env_dict(custom_env), custom)
+
+        # Plaintext grpc:// endpoints work with auth_type="none".
+        plaintext = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            bes_backend="grpc://localhost:1985",
+            auth_type="none",
+        )
+        self.assertTrue(plaintext.rs_endpoint.no_security)
+        self.assertTrue(plaintext.bes_endpoint.no_security)
+        self.assertEqual(
+            plaintext.to_env_dict()[
+                rs_profile._ENV_RSPROXY_SERVICE_NO_SECURITY
+            ],
+            "true",
+        )
+        self.assertEqual(
+            rs_profile.RsProfile.from_env_dict(plaintext.to_env_dict()),
+            plaintext,
+        )
+
+        # Empty userinfo is rejected by shared gRPC URI validation.
+        with self.assertRaises(ValueError):
+            rs_profile.fake(rs_service="grpcs://@rs.example.com:443")
+
+        # Plaintext endpoints rejected with auth_type="google".
+        with self.assertRaises(ValueError) as ctx:
+            rs_profile.fake(
+                rs_service="grpc://localhost:1985",
+                cas_service="grpc://localhost:50051",
+                auth_type="google",
+            )
+        self.assertIn("Plaintext 'grpc://'", str(ctx.exception))
+
+        # Scheme mismatch between rs_service and cas_service rejected.
+        with self.assertRaises(ValueError) as ctx:
+            rs_profile.fake(
+                rs_service="grpcs://rs.example.com:443",
+                cas_service="grpc://localhost:50051",
+                auth_type="none",
+            )
+        self.assertIn("same scheme", str(ctx.exception))
+
+        # TLS-only options rejected with plaintext endpoints.
+        with self.assertRaises(ValueError):
+            rs_profile.fake(
+                rs_service="grpc://localhost:1985",
+                cas_service="grpc://localhost:50051",
+                tls_ca_cert="/etc/ssl/ca.pem",
+                auth_type="none",
+            )
+        with self.assertRaises(ValueError):
+            rs_profile.fake(
+                rs_service="grpc://localhost:1985",
+                cas_service="grpc://localhost:50051",
+                rs_tls_server_name="rs.example.com",
+                auth_type="none",
+            )
+        with self.assertRaises(ValueError):
+            rs_profile.fake(google_auth_scopes="bad scope")
 
 
 if __name__ == "__main__":

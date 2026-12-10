@@ -12,13 +12,13 @@ import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
+from build.auth import auth_env
+from build.resultstore import related_invocations, rs_profile, rsclient
+
 _SCRIPT_PATH = Path(__file__).resolve()
 _SCRIPT_NAME = _SCRIPT_PATH.name
 _SCRIPT_DIR = _SCRIPT_PATH.parent
 _DEFAULT_FUCHSIA_DIR = _SCRIPT_DIR.parent.parent
-
-from build.auth import auth_env
-from build.resultstore import related_invocations, rs_profile, rsclient
 
 LOGS_SUBDIR: str = "rsproxy_logs"
 INFO_LOG_NAME: str = "rsproxy.INFO"
@@ -28,12 +28,19 @@ WARNING_LOG_NAME: str = "rsproxy.WARNING"
 # These names are defined by the upstream rsclient project and directly
 # configure rsproxy daemon behavior and endpoints.
 _ENV_LOG_DIR = "RS_log_dir"
+_ENV_RS_INSTANCE = "RS_rs_instance"
+_ENV_CAS_INSTANCE = "RS_cas_instance"
+_ENV_RESULTS_URL = "RS_results_url"
 _ENV_RS_SERVICE = "RS_rs_service"
 _ENV_CAS_SERVICE = "RS_cas_service"
+_ENV_SERVICE_NO_AUTH = "RS_service_no_auth"
+_ENV_SERVICE_NO_SECURITY = "RS_service_no_security"
+_ENV_TLS_CA_CERT = "RS_tls_ca_cert"
 _ENV_USE_APPLICATION_DEFAULT_CREDENTIALS = (
     "RS_use_application_default_credentials"
 )
 _ENV_USE_GCE_CREDENTIALS = "RS_use_gce_credentials"
+_ENV_CREDENTIALS_HELPER = "RS_credentials_helper"
 _ENV_EXPERIMENTAL_CREDENTIALS_HELPER = "RS_experimental_credentials_helper"
 
 _GCERTAUTH_CFG = _SCRIPT_DIR / "fuchsia-resultstore-gcertauth.cfg"
@@ -66,9 +73,9 @@ def _get_host_tag() -> str:
 
 def _is_resultstore_enabled(env: Mapping[str, str]) -> bool:
     """Determines whether ResultStore (rsproxy) is enabled for Ninja builds."""
-    return env.get(rs_profile.ENV_RESULTSTORE_NINJA, "0") == "1" or bool(
-        env.get(_ENV_RS_SERVICE)
-    )
+    if rs_profile.ENV_RESULTSTORE_NINJA in env:
+        return env[rs_profile.ENV_RESULTSTORE_NINJA] == "1"
+    return bool(env.get(_ENV_RS_SERVICE))
 
 
 def _extract_subbuild_base(command: Sequence[str]) -> str:
@@ -102,14 +109,24 @@ def _resolve_auth_type(
     use_machine_credentials: bool,
     env: Mapping[str, str],
     fuchsia_dir: Path,
+    *,
+    profile: rs_profile.RsProfile | None = None,
 ) -> auth_env.AuthType:
     """Resolves the effective auth type for rsproxy."""
+    active_profile = (
+        profile
+        if profile is not None
+        else rs_profile.load_if_present(fuchsia_dir, env)
+    )
     return auth_env.resolve_build_auth_type(
         auth_type=auth_type,
         use_machine_credentials=use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
         service_env_var=auth_env.ENV_RS_AUTH_TYPE,
+        profile_auth_type=(
+            active_profile.auth_type if active_profile is not None else None
+        ),
     )
 
 
@@ -124,6 +141,7 @@ def generate_rsproxy_prefix(
     post_build_uploads: Sequence[Path | str] = (),
     host_tag: str | None = None,
     verbose: bool = False,
+    profile: rs_profile.RsProfile | None = None,
 ) -> Iterable[str]:
     """Yields command tokens for the rsproxy wrapper prefix up to and including '--'."""
     tag = host_tag or _get_host_tag()
@@ -131,11 +149,17 @@ def generate_rsproxy_prefix(
     proxy_wrap = bin_dir / rsclient.RSPROXY_WRAP_SH
     rsproxy_bin = bin_dir / rsclient.RSPROXY_BIN
 
+    active_profile = (
+        profile
+        if profile is not None
+        else rs_profile.load_if_present(fuchsia_dir, env)
+    )
     resolved_auth = _resolve_auth_type(
         auth_type=auth_type,
         use_machine_credentials=use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
+        profile=active_profile,
     )
 
     yield str(proxy_wrap)
@@ -159,17 +183,37 @@ def generate_rsproxy_prefix(
     elif resolved_auth == auth_env.AuthType.OAUTH:
         rsproxy_options.append(f"--cfg={_DEFAULT_CFG}")
 
-    # When service endpoints point to unix sockets, TLS assumes "localhost", which certs reject.
-    rs_service = env.get(_ENV_RS_SERVICE, "")
-    if rs_service.startswith("unix://"):
-        rsproxy_options.append(
-            "--rs_tls_server_name=resultstore.googleapis.com"
+    service_no_security = (
+        active_profile.rs_endpoint.no_security
+        if active_profile is not None
+        else env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
+    )
+    if not service_no_security:
+        # Pass explicit SNI overrides or target hostnames for unix:// proxies
+        # so certificate verification matches the remote service.
+        sni_targets = (
+            (
+                _ENV_RS_SERVICE,
+                "--rs_tls_server_name",
+                active_profile.rs_endpoint
+                if active_profile is not None
+                else rs_profile.DEFAULT_RS_ENDPOINT,
+            ),
+            (
+                _ENV_CAS_SERVICE,
+                "--cas_tls_server_name",
+                active_profile.cas_endpoint
+                if active_profile is not None
+                else rs_profile.DEFAULT_CAS_ENDPOINT,
+            ),
         )
-    cas_service = env.get(_ENV_CAS_SERVICE, "")
-    if cas_service.startswith("unix://"):
-        rsproxy_options.append(
-            "--cas_tls_server_name=remotebuildexecution.googleapis.com"
-        )
+        for env_key, flag, endpoint in sni_targets:
+            if endpoint.tls_server_name is not None or env.get(
+                env_key, ""
+            ).startswith("unix://"):
+                rsproxy_options.append(
+                    f"{flag}={endpoint.effective_tls_server_name}"
+                )
 
     for upload in pre_build_uploads:
         rsproxy_options.extend(["--pre_build_uploads", str(upload)])
@@ -192,14 +236,61 @@ def _rsproxy_env(
     auth_type: auth_env.AuthType = auth_env.AuthType.AUTO,
     use_machine_credentials: bool = False,
     python_dir: Path | None = None,
+    *,
+    profile: rs_profile.RsProfile | None = None,
+    fuchsia_dir: Path | None = None,
 ) -> dict[str, str]:
     """Curates environment variables needed for rsproxy execution."""
     env = dict(base_env)
 
-    if use_machine_credentials or auth_type == auth_env.AuthType.MACHINE:
+    if profile is not None:
+        env.setdefault(_ENV_RS_INSTANCE, profile.rs_instance)
+        env.setdefault(_ENV_CAS_INSTANCE, profile.cas_instance)
+        env.setdefault(_ENV_RESULTS_URL, profile.results_url)
+        env.setdefault(_ENV_RS_SERVICE, profile.rs_endpoint.host_port)
+        env.setdefault(_ENV_CAS_SERVICE, profile.cas_endpoint.host_port)
+
+    if auth_type == auth_env.AuthType.NONE:
+        # service_no_auth=true is required for TLS (grpcs://) backends with no
+        # authentication; plaintext grpc:// implies it via service_no_security.
+        env[_ENV_SERVICE_NO_AUTH] = "true"
+        env[_ENV_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
+        env[_ENV_USE_GCE_CREDENTIALS] = "false"
+        env[_ENV_CREDENTIALS_HELPER] = ""
+        env[_ENV_EXPERIMENTAL_CREDENTIALS_HELPER] = ""
+    elif use_machine_credentials or auth_type == auth_env.AuthType.MACHINE:
+        env.pop(_ENV_SERVICE_NO_AUTH, None)
         env[_ENV_USE_APPLICATION_DEFAULT_CREDENTIALS] = "false"
         env[_ENV_USE_GCE_CREDENTIALS] = "true"
+        env[_ENV_CREDENTIALS_HELPER] = ""
         env[_ENV_EXPERIMENTAL_CREDENTIALS_HELPER] = ""
+    else:
+        env.pop(_ENV_SERVICE_NO_AUTH, None)
+        env.pop(_ENV_USE_APPLICATION_DEFAULT_CREDENTIALS, None)
+        env.pop(_ENV_USE_GCE_CREDENTIALS, None)
+        env.pop(_ENV_CREDENTIALS_HELPER, None)
+        env.pop(_ENV_EXPERIMENTAL_CREDENTIALS_HELPER, None)
+
+    service_no_security = (
+        profile.rs_endpoint.no_security
+        if profile is not None
+        else env.get(_ENV_SERVICE_NO_SECURITY, "").lower() == "true"
+    )
+    if service_no_security:
+        env[_ENV_SERVICE_NO_SECURITY] = "true"
+        env.pop(_ENV_TLS_CA_CERT, None)
+    else:
+        # Clear any stale RS_service_no_security=true from the caller's
+        # environment so a TLS-enabled profile enforces TLS.
+        env.pop(_ENV_SERVICE_NO_SECURITY, None)
+        if (
+            profile is not None
+            and fuchsia_dir is not None
+            and _ENV_TLS_CA_CERT not in env
+        ):
+            resolved_ca_cert = profile.resolve_tls_ca_cert(fuchsia_dir)
+            if resolved_ca_cert is not None:
+                env[_ENV_TLS_CA_CERT] = str(resolved_ca_cert)
 
     if log_dir is not None:
         env[_ENV_LOG_DIR] = str(log_dir)
@@ -238,11 +329,13 @@ def _compose_rsproxy_command(
     if not _is_resultstore_enabled(env):
         return _WrappedCommand(command=list(command), env=child_env)
 
+    profile = rs_profile.load_if_present(fuchsia_dir, env)
     resolved_auth = _resolve_auth_type(
         auth_type=auth_type,
         use_machine_credentials=use_machine_credentials,
         env=env,
         fuchsia_dir=fuchsia_dir,
+        profile=profile,
     )
 
     # Setup log dir and subbuild nesting if needed.
@@ -265,6 +358,7 @@ def _compose_rsproxy_command(
             post_build_uploads=post_build_uploads,
             env=env,
             host_tag=host_tag,
+            profile=profile,
         )
     )
 
@@ -273,6 +367,8 @@ def _compose_rsproxy_command(
         log_dir=effective_log_dir,
         auth_type=resolved_auth,
         use_machine_credentials=use_machine_credentials,
+        profile=profile,
+        fuchsia_dir=fuchsia_dir,
     )
 
     return _WrappedCommand(command=prefix + list(command), env=curated_env)

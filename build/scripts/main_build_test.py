@@ -1631,12 +1631,19 @@ class BuildInvocationTest(MainBuildTestBase):
         self.mock_rbe_load.return_value = rbe_profile.fake(
             tls_ca_cert="certs/ca.pem"
         )
+        self.mock_rs_load.return_value = rs_profile.fake(
+            tls_ca_cert="certs/rs-ca.pem"
+        )
         tls_context = self.create_context(
-            source_dir=pathlib.Path("/fake/src"), rbe=True
+            source_dir=pathlib.Path("/fake/src"), rbe=True, resultstore="all"
         )
         self.assertEqual(
             tls_context.build_service_env["RBE_tls_ca_cert"],
             "/fake/src/certs/ca.pem",
+        )
+        self.assertEqual(
+            tls_context.build_service_env["RS_tls_ca_cert"],
+            "/fake/src/certs/rs-ca.pem",
         )
 
     def test_configured_env_rbe_profile_matches_caller(self) -> None:

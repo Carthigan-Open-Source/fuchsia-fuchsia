@@ -38,6 +38,18 @@ class IsResultstoreEnabledTest(unittest.TestCase):
             )
         )
 
+    def test_explicit_zero_overrides_rs_service(self) -> None:
+        # When ResultStore is enabled only for Bazel, main_build.py exports
+        # RS_rs_service from RsProfile alongside FX_INTERNAL_RESULTSTORE_NINJA=0.
+        self.assertFalse(
+            rsproxy_wrap._is_resultstore_enabled(
+                {
+                    rs_profile.ENV_RESULTSTORE_NINJA: "0",
+                    "RS_rs_service": "resultstore.googleapis.com:443",
+                }
+            )
+        )
+
 
 class ExtractSubbuildBaseTest(unittest.TestCase):
     def test_default_returns_top(self) -> None:
@@ -130,6 +142,20 @@ class ResolveAuthTypeTest(unittest.TestCase):
                 env={auth_env.ENV_RS_AUTH_TYPE: "invalid_type"},
                 fuchsia_dir=self.fuchsia_dir,
             )
+
+    def test_auto_uses_none_when_rs_profile_disables_auth(self) -> None:
+        profile = rs_profile.fake(auth_type="none")
+        with mock.patch.object(
+            select_auth_method, "select_auth_method", autospec=True
+        ) as mock_select:
+            auth = rsproxy_wrap._resolve_auth_type(
+                auth_type=auth_env.AuthType.AUTO,
+                use_machine_credentials=False,
+                env=profile.to_env_dict(),
+                fuchsia_dir=self.fuchsia_dir,
+            )
+        self.assertEqual(auth, auth_env.AuthType.NONE)
+        mock_select.assert_not_called()
 
 
 class ComposeRsproxyCommandTest(unittest.TestCase):
@@ -247,6 +273,85 @@ class ComposeRsproxyCommandTest(unittest.TestCase):
         )
         self.assertIn("/tmp/args.gn", wrapped.command)
         self.assertIn("/tmp/metrics.json", wrapped.command)
+
+    def test_custom_unauthenticated_tls_profile(self) -> None:
+        profile = rs_profile.fake(
+            rs_service="grpcs://bes.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            rs_tls_server_name="rs.internal.example.com",
+            cas_tls_server_name="cas.internal.example.com",
+            tls_ca_cert="certs/bes-ca.pem",
+            auth_type="none",
+        )
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "1",
+            **profile.to_env_dict(),
+        }
+        wrapped = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+            host_tag="test-platform",
+        )
+        self.assertIn(
+            "--rs_tls_server_name=rs.internal.example.com", wrapped.command
+        )
+        self.assertIn(
+            "--cas_tls_server_name=cas.internal.example.com", wrapped.command
+        )
+        self.assertEqual(wrapped.env["RS_service_no_auth"], "true")
+        self.assertEqual(
+            wrapped.env["RS_use_application_default_credentials"], "false"
+        )
+        self.assertEqual(wrapped.env["RS_use_gce_credentials"], "false")
+        self.assertEqual(wrapped.env["RS_credentials_helper"], "")
+        self.assertNotIn("RS_service_no_security", wrapped.env)
+        self.assertEqual(
+            wrapped.env["RS_tls_ca_cert"],
+            str(self.fuchsia_dir.absolute() / "certs/bes-ca.pem"),
+        )
+
+    def test_custom_plaintext_profile_skips_sni_even_on_unix_socket(
+        self,
+    ) -> None:
+        profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            auth_type="none",
+        )
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "1",
+            **profile.to_env_dict(),
+            "RS_rs_service": "unix:///tmp/rs.sock",
+            "RS_cas_service": "unix:///tmp/cas.sock",
+        }
+        wrapped = rsproxy_wrap._compose_rsproxy_command(
+            ["ninja", "default"],
+            fuchsia_dir=self.fuchsia_dir,
+            env=env,
+            host_tag="test-platform",
+        )
+        self.assertEqual(wrapped.env["RS_service_no_security"], "true")
+        self.assertEqual(wrapped.env["RS_service_no_auth"], "true")
+        self.assertFalse(
+            any("--rs_tls_server_name=" in x for x in wrapped.command)
+        )
+        self.assertFalse(
+            any("--cas_tls_server_name=" in x for x in wrapped.command)
+        )
+
+    def test_invalid_profile_override_propagates_value_error(self) -> None:
+        env = {
+            rs_profile.ENV_RESULTSTORE_NINJA: "1",
+            rs_profile.ENV_PROFILE_NAME: "nonexistent",
+        }
+        with self.assertRaises(ValueError):
+            rsproxy_wrap._compose_rsproxy_command(
+                ["ninja", "default"],
+                fuchsia_dir=self.fuchsia_dir,
+                env=env,
+                host_tag="test-platform",
+            )
 
 
 class GenerateRsproxyPrefixTest(unittest.TestCase):
@@ -377,6 +482,79 @@ class RsproxyEnvTest(unittest.TestCase):
             python_dir=py_dir,
         )
         self.assertEqual(env.get("PATH"), "/custom/python/bin:/usr/bin")
+
+    def test_profile_populates_instances_results_url_and_clears_stale_vars(
+        self,
+    ) -> None:
+        tls_profile = rs_profile.fake(
+            rs_instance="projects/p/instances/rs",
+            cas_instance="projects/p/instances/cas",
+            results_url="http://results.example.com",
+            rs_service="grpcs://rs.example.com:8980",
+            cas_service="grpcs://cas.example.com:8981",
+            tls_ca_cert="certs/rs-ca.pem",
+            auth_type="google",
+        )
+        stale_env = {
+            "RS_service_no_auth": "true",
+            "RS_use_application_default_credentials": "false",
+            "RS_use_gce_credentials": "false",
+            "RS_credentials_helper": "",
+            "RS_experimental_credentials_helper": "",
+            "RS_service_no_security": "true",
+        }
+        env = rsproxy_wrap._rsproxy_env(
+            base_env=stale_env,
+            auth_type=auth_env.AuthType.LOAS,
+            profile=tls_profile,
+            fuchsia_dir=pathlib.Path("/fake/fuchsia"),
+        )
+        self.assertEqual(env["RS_rs_instance"], "projects/p/instances/rs")
+        self.assertEqual(env["RS_cas_instance"], "projects/p/instances/cas")
+        self.assertEqual(env["RS_results_url"], "http://results.example.com")
+        self.assertEqual(env["RS_rs_service"], "rs.example.com:8980")
+        self.assertEqual(env["RS_cas_service"], "cas.example.com:8981")
+        self.assertEqual(env["RS_tls_ca_cert"], "/fake/fuchsia/certs/rs-ca.pem")
+        for key in stale_env:
+            self.assertNotIn(key, env)
+
+        plaintext_profile = rs_profile.fake(
+            rs_service="grpc://localhost:1985",
+            cas_service="grpc://localhost:50051",
+            auth_type="none",
+        )
+        plaintext_env = rsproxy_wrap._rsproxy_env(
+            base_env={"RS_tls_ca_cert": "/stale/ca.pem"},
+            auth_type=auth_env.AuthType.NONE,
+            profile=plaintext_profile,
+            fuchsia_dir=pathlib.Path("/fake/fuchsia"),
+        )
+        self.assertEqual(plaintext_env["RS_service_no_security"], "true")
+        self.assertNotIn("RS_tls_ca_cert", plaintext_env)
+
+    def test_auth_none_overrides_use_machine_credentials(self) -> None:
+        env = rsproxy_wrap._rsproxy_env(
+            base_env={},
+            auth_type=auth_env.AuthType.NONE,
+            use_machine_credentials=True,
+        )
+        self.assertEqual(env.get("RS_service_no_auth"), "true")
+        self.assertEqual(
+            env.get("RS_use_application_default_credentials"), "false"
+        )
+        self.assertEqual(env.get("RS_use_gce_credentials"), "false")
+
+    def test_standalone_plaintext_env_preserved_without_profile(self) -> None:
+        env = rsproxy_wrap._rsproxy_env(
+            base_env={
+                "RS_service_no_security": "true",
+                "RS_tls_ca_cert": "/stale/ca.pem",
+            },
+            auth_type=auth_env.AuthType.NONE,
+            profile=None,
+        )
+        self.assertEqual(env.get("RS_service_no_security"), "true")
+        self.assertNotIn("RS_tls_ca_cert", env)
 
 
 class ParseArgsTest(unittest.TestCase):

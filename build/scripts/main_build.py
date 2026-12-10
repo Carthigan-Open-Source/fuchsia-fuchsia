@@ -879,7 +879,11 @@ class FuchsiaBuildContext(object):
         # CLI overrides), which directly drive/influence the reproxy and
         # rsproxy daemons.
         if self.config.resultstore != "none":
-            env.update(self.resultstore_profile.to_env_dict())
+            env.update(
+                self.resultstore_profile.to_env_dict(
+                    fuchsia_dir=self.source_dir
+                )
+            )
 
         if self.rbe_enabled:
             env.update(

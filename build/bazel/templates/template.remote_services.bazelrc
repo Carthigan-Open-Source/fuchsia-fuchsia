@@ -60,10 +60,7 @@ build:nocache --config=remote
 build:nocache --noremote_accept_cached
 
 # Build event protocol (BEP) streaming
-build:_bes_common --google_auth_scopes=https://www.googleapis.com/auth/cloud-platform
-{rs_google_default_credentials_config}build:_bes_common --bes_instance_name={rs_project}
-build:_bes_common --bes_header=X-Goog-User-Project={rs_project}
-build:_bes_common --bes_keywords=fuchsia
+{bes_common_extra_config}build:_bes_common --bes_keywords=fuchsia
 
 # Start with a long retry delay to tolerate usage spikes that run into the (per-minute) quota.
 build:_bes_infra --experimental_build_event_upload_retry_minimum_delay=30s
@@ -88,10 +85,8 @@ build:sponge_infra --config=_sponge --config=_bes_infra
 
 # Setup ResultStore
 build:_resultstore --config=_bes_common
-build:_resultstore --bes_backend=buildeventservice.googleapis.com
-build:_resultstore --bes_results_url={results_url}/
-build:_resultstore --remote_instance_name={rs_instance}
-
+build:_resultstore --bes_backend={rs_bes_backend}
+{rs_bes_results_url_config}{rs_remote_instance_name_config}
 # This variant is suitable for developers.
 build:resultstore --config=_resultstore --config=_bes_user
 # This variant is suitable for infra.

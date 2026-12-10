@@ -116,6 +116,30 @@ class PrepareNinjaInvocationTest(unittest.TestCase):
         linkage = rel_inv.resolve(environ, results_url="http://go/profile-rs")
         self.assertLessEqual(linkage.child_env.items(), child_env.items())
 
+    @mock.patch.object(rs_profile, "load", autospec=True)
+    def test_empty_results_url_from_headless_profile_succeeds(
+        self, mock_load: mock.MagicMock
+    ) -> None:
+        mock_load.return_value = rs_profile.fake(
+            results_url="",
+            auth_type="none",
+        )
+        environ = {
+            "RSPROXY_FIFO": "/tmp/fake-fifo",
+            "FX_BUILD_UUID": "fake-fx-uuid-3",
+        }
+        cmd, child_env = rsninja.prepare_ninja_invocation(
+            wrapper="/path/to/rs-ninja.sh",
+            ninja_bin="/path/to/ninja",
+            ninja_args=["target"],
+            environ=environ,
+            fuchsia_dir=Path("/fake/fuchsia"),
+        )
+        self.assertEqual(child_env["RS_results_url"], "")
+        self.assertEqual(child_env["NINJA_BUILD_ID"], "fake-fx-uuid-3")
+        self.assertIn("--bes_metadata=FX_BUILD_UUID=fake-fx-uuid-3", cmd)
+        self.assertFalse(any("SIBLING_BUILDS_LINK" in arg for arg in cmd))
+
     @mock.patch.object(rs_profile, "load")
     def test_missing_results_url_with_rsproxy_fifo_raises(
         self, mock_load: mock.MagicMock

@@ -6,6 +6,7 @@
 """ResultStore profile dataclass, loaders, and subcommand CLI."""
 
 import dataclasses
+import functools
 import os
 import sys
 from collections.abc import Mapping
@@ -15,13 +16,40 @@ from typing import Any
 from build.python.modules.serialization import serialization
 from build.scripts import service_profile
 
+DEFAULT_RS_SERVICE = "grpcs://resultstore.googleapis.com:443"
+DEFAULT_CAS_SERVICE = "grpcs://remotebuildexecution.googleapis.com:443"
+DEFAULT_BES_BACKEND = "grpcs://buildeventservice.googleapis.com:443"
+DEFAULT_RS_ENDPOINT = service_profile.parse_grpc_uri(
+    DEFAULT_RS_SERVICE, field_name="rs_service"
+)
+DEFAULT_CAS_ENDPOINT = service_profile.parse_grpc_uri(
+    DEFAULT_CAS_SERVICE, field_name="cas_service"
+)
+DEFAULT_BES_ENDPOINT = service_profile.parse_grpc_uri(
+    DEFAULT_BES_BACKEND, field_name="bes_backend"
+)
+DEFAULT_GOOGLE_AUTH_SCOPES = "https://www.googleapis.com/auth/cloud-platform"
+
 # Environment variables used for serialization and child process communication.
 # RS_* variables directly influence rsclient's rsproxy tool (names cannot be changed).
 _ENV_RS_INSTANCE = "RS_rs_instance"
 _ENV_CAS_INSTANCE = "RS_cas_instance"
 _ENV_RESULTS_URL = "RS_results_url"
+_ENV_RSPROXY_RS_SERVICE = "RS_rs_service"
+_ENV_RSPROXY_CAS_SERVICE = "RS_cas_service"
+_ENV_RSPROXY_SERVICE_NO_SECURITY = "RS_service_no_security"
+_ENV_RSPROXY_TLS_CA_CERT = "RS_tls_ca_cert"
 
 # FX_BUILD_INTERNAL_* variables are internal to Fuchsia build orchestration scripts.
+# Preserves the profile's logical gRPC URIs even when RS_rs_service /
+# RS_cas_service are overridden to local unix:// proxy sockets by main_build.py.
+_ENV_RS_SERVICE_URI = "FX_BUILD_INTERNAL_RS_SERVICE"
+_ENV_CAS_SERVICE_URI = "FX_BUILD_INTERNAL_RS_CAS_SERVICE"
+_ENV_BES_BACKEND_URI = "FX_BUILD_INTERNAL_RS_BES_BACKEND"
+_ENV_RS_TLS_SERVER_NAME = "FX_BUILD_INTERNAL_RS_TLS_SERVER_NAME"
+_ENV_CAS_TLS_SERVER_NAME = "FX_BUILD_INTERNAL_RS_CAS_TLS_SERVER_NAME"
+_ENV_TLS_CA_CERT = "FX_BUILD_INTERNAL_RS_TLS_CA_CERT"
+_ENV_GOOGLE_AUTH_SCOPES = "FX_BUILD_INTERNAL_RS_GOOGLE_AUTH_SCOPES"
 _ENV_AUTH_TYPE = "FX_BUILD_INTERNAL_RS_AUTH_TYPE"
 # Internal serialization key for passing the resolved profile name to child
 # processes without setting the user override variable ENV_PROFILE_NAME.
@@ -47,6 +75,17 @@ _SERIALIZED_ENV_VARS = frozenset(
         _ENV_RS_INSTANCE,
         _ENV_CAS_INSTANCE,
         _ENV_RESULTS_URL,
+        _ENV_RSPROXY_RS_SERVICE,
+        _ENV_RSPROXY_CAS_SERVICE,
+        _ENV_RSPROXY_SERVICE_NO_SECURITY,
+        _ENV_RSPROXY_TLS_CA_CERT,
+        _ENV_RS_SERVICE_URI,
+        _ENV_CAS_SERVICE_URI,
+        _ENV_BES_BACKEND_URI,
+        _ENV_RS_TLS_SERVER_NAME,
+        _ENV_CAS_TLS_SERVER_NAME,
+        _ENV_TLS_CA_CERT,
+        _ENV_GOOGLE_AUTH_SCOPES,
         _ENV_AUTH_TYPE,
         _ENV_INTERNAL_PROFILE_NAME,
     }
@@ -70,19 +109,129 @@ JSONValue = _JSONPrimitive | dict[str, Any] | list[Any]
 JSONObject = dict[str, JSONValue]
 
 
+def _optional_nonempty(environ: Mapping[str, str], key: str) -> str | None:
+    value = environ.get(key)
+    return value if value else None
+
+
 @dataclasses.dataclass(frozen=True)
 class RsProfile:
-    """Represents a validated ResultStore profile configuration."""
+    """Represents a validated ResultStore/BES profile configuration."""
 
     rs_instance: str
     cas_instance: str
     results_url: str
     profile_name: str
     auth_type: str = "google"
+    rs_service: str = DEFAULT_RS_SERVICE
+    cas_service: str = DEFAULT_CAS_SERVICE
+    bes_backend: str = DEFAULT_BES_BACKEND
+    rs_tls_server_name: str | None = None
+    cas_tls_server_name: str | None = None
+    tls_ca_cert: str | None = None
+    google_auth_scopes: str = DEFAULT_GOOGLE_AUTH_SCOPES
 
     def __post_init__(self) -> None:
         # object.__setattr__ is required to normalize fields on a frozen dataclass.
         object.__setattr__(self, "results_url", self.results_url.rstrip("/"))
+
+        rs_endpoint = service_profile.parse_grpc_uri(
+            self.rs_service,
+            field_name="rs_service",
+            tls_server_name=self.rs_tls_server_name,
+            tls_server_name_field="rs_tls_server_name",
+        )
+        cas_endpoint = service_profile.parse_grpc_uri(
+            self.cas_service,
+            field_name="cas_service",
+            tls_server_name=self.cas_tls_server_name,
+            tls_server_name_field="cas_tls_server_name",
+        )
+        bes_endpoint = service_profile.parse_grpc_uri(
+            self.bes_backend,
+            field_name="bes_backend",
+        )
+        object.__setattr__(self, "rs_service", rs_endpoint.uri)
+        object.__setattr__(self, "cas_service", cas_endpoint.uri)
+        object.__setattr__(self, "bes_backend", bes_endpoint.uri)
+        object.__setattr__(
+            self, "rs_tls_server_name", rs_endpoint.tls_server_name
+        )
+        object.__setattr__(
+            self, "cas_tls_server_name", cas_endpoint.tls_server_name
+        )
+        # Pre-populate the cached_property slots so serialization.py does not
+        # see annotated fields while repeated accesses avoid re-parsing URIs.
+        object.__setattr__(self, "rs_endpoint", rs_endpoint)
+        object.__setattr__(self, "cas_endpoint", cas_endpoint)
+        object.__setattr__(self, "bes_endpoint", bes_endpoint)
+
+        if cas_endpoint.no_security != rs_endpoint.no_security:
+            raise ValueError(
+                "cas_service and rs_service must use the same scheme "
+                "('grpcs://' or 'grpc://'), got "
+                f"cas_service='{self.cas_service}' and "
+                f"rs_service='{self.rs_service}'"
+            )
+        if (
+            rs_endpoint.no_security
+            or cas_endpoint.no_security
+            or bes_endpoint.no_security
+        ) and self.auth_type == "google":
+            raise ValueError(
+                "Plaintext 'grpc://' ResultStore/BES endpoints cannot be used "
+                "when auth_type is 'google'; use 'grpcs://' or set auth_type "
+                "to 'none'"
+            )
+
+        object.__setattr__(
+            self,
+            "tls_ca_cert",
+            service_profile.validate_tls_ca_cert(
+                self.tls_ca_cert,
+                allow_tls=rs_endpoint.use_tls and bes_endpoint.use_tls,
+            ),
+        )
+
+        if any(c.isspace() for c in self.google_auth_scopes):
+            raise ValueError(
+                "google_auth_scopes must not contain whitespace, "
+                f"got '{self.google_auth_scopes}'"
+            )
+
+    @functools.cached_property
+    def rs_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the normalized gRPC endpoint metadata for `rs_service`."""
+        return service_profile.parse_grpc_uri(
+            self.rs_service,
+            field_name="rs_service",
+            tls_server_name=self.rs_tls_server_name,
+            tls_server_name_field="rs_tls_server_name",
+        )
+
+    @functools.cached_property
+    def cas_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the normalized gRPC endpoint metadata for `cas_service`."""
+        return service_profile.parse_grpc_uri(
+            self.cas_service,
+            field_name="cas_service",
+            tls_server_name=self.cas_tls_server_name,
+            tls_server_name_field="cas_tls_server_name",
+        )
+
+    @functools.cached_property
+    def bes_endpoint(self) -> service_profile.GrpcEndpoint:
+        """Returns the normalized gRPC endpoint metadata for `bes_backend`."""
+        return service_profile.parse_grpc_uri(
+            self.bes_backend,
+            field_name="bes_backend",
+        )
+
+    def resolve_tls_ca_cert(self, fuchsia_dir: Path) -> Path | None:
+        """Resolves `tls_ca_cert` against `~` and `fuchsia_dir` if configured."""
+        return service_profile.resolve_tls_ca_cert(
+            self.tls_ca_cert, fuchsia_dir
+        )
 
     @property
     def rs_project(self) -> str:
@@ -100,14 +249,33 @@ class RsProfile:
 
     def to_env_dict(self, *, fuchsia_dir: Path | None = None) -> dict[str, str]:
         """Serializes properties to standard environment variables for subprocesses."""
-        _ = fuchsia_dir
-        return {
+        env_dict = {
             _ENV_RS_INSTANCE: self.rs_instance,
             _ENV_CAS_INSTANCE: self.cas_instance,
             _ENV_RESULTS_URL: self.results_url,
+            _ENV_RSPROXY_RS_SERVICE: self.rs_endpoint.host_port,
+            _ENV_RSPROXY_CAS_SERVICE: self.cas_endpoint.host_port,
+            _ENV_RSPROXY_SERVICE_NO_SECURITY: (
+                "true" if self.rs_endpoint.no_security else "false"
+            ),
+            _ENV_RS_SERVICE_URI: self.rs_service,
+            _ENV_CAS_SERVICE_URI: self.cas_service,
+            _ENV_BES_BACKEND_URI: self.bes_backend,
+            _ENV_GOOGLE_AUTH_SCOPES: self.google_auth_scopes,
             _ENV_AUTH_TYPE: self.auth_type,
             _ENV_INTERNAL_PROFILE_NAME: self.profile_name,
         }
+        if self.tls_ca_cert is not None:
+            env_dict[_ENV_TLS_CA_CERT] = self.tls_ca_cert
+            if fuchsia_dir is not None:
+                resolved_ca_cert = self.resolve_tls_ca_cert(fuchsia_dir)
+                if resolved_ca_cert is not None:
+                    env_dict[_ENV_RSPROXY_TLS_CA_CERT] = str(resolved_ca_cert)
+        if self.rs_tls_server_name is not None:
+            env_dict[_ENV_RS_TLS_SERVER_NAME] = self.rs_tls_server_name
+        if self.cas_tls_server_name is not None:
+            env_dict[_ENV_CAS_TLS_SERVER_NAME] = self.cas_tls_server_name
+        return env_dict
 
     @classmethod
     def from_dict(cls, data: JSONObject) -> "RsProfile":
@@ -124,25 +292,45 @@ class RsProfile:
             raise ValueError(
                 f"{_ENV_RS_INSTANCE} must be present in environment"
             )
-        rs_instance = environ[_ENV_RS_INSTANCE]
-        cas_instance = environ.get(_ENV_CAS_INSTANCE, "")
-        results_url = environ.get(_ENV_RESULTS_URL, "")
-        if not cas_instance:
+        if _ENV_CAS_INSTANCE not in environ:
             raise ValueError(
                 f"{_ENV_CAS_INSTANCE} must be present in environment"
             )
-        if not results_url:
+        if _ENV_RESULTS_URL not in environ:
             raise ValueError(
                 f"{_ENV_RESULTS_URL} must be present in environment"
             )
+        rs_instance = environ[_ENV_RS_INSTANCE]
+        cas_instance = environ[_ENV_CAS_INSTANCE]
+        results_url = environ[_ENV_RESULTS_URL]
         auth_type = environ.get(_ENV_AUTH_TYPE, "google")
         profile_name = environ.get(_ENV_INTERNAL_PROFILE_NAME, "default")
+        rs_service = environ.get(_ENV_RS_SERVICE_URI, DEFAULT_RS_SERVICE)
+        cas_service = environ.get(_ENV_CAS_SERVICE_URI, DEFAULT_CAS_SERVICE)
+        bes_backend = environ.get(_ENV_BES_BACKEND_URI, DEFAULT_BES_BACKEND)
+        rs_tls_server_name = _optional_nonempty(
+            environ, _ENV_RS_TLS_SERVER_NAME
+        )
+        cas_tls_server_name = _optional_nonempty(
+            environ, _ENV_CAS_TLS_SERVER_NAME
+        )
+        tls_ca_cert = _optional_nonempty(environ, _ENV_TLS_CA_CERT)
+        google_auth_scopes = environ.get(
+            _ENV_GOOGLE_AUTH_SCOPES, DEFAULT_GOOGLE_AUTH_SCOPES
+        )
         return cls(
             rs_instance=rs_instance,
             cas_instance=cas_instance,
             results_url=results_url,
             profile_name=profile_name,
             auth_type=auth_type,
+            rs_service=rs_service,
+            cas_service=cas_service,
+            bes_backend=bes_backend,
+            rs_tls_server_name=rs_tls_server_name,
+            cas_tls_server_name=cas_tls_server_name,
+            tls_ca_cert=tls_ca_cert,
+            google_auth_scopes=google_auth_scopes,
         )
 
 
@@ -201,6 +389,13 @@ def fake(**overrides: Any) -> RsProfile:
         "results_url": "http://fake-results-url",
         "profile_name": "fake-profile",
         "auth_type": "fake-auth",
+        "rs_service": DEFAULT_RS_SERVICE,
+        "cas_service": DEFAULT_CAS_SERVICE,
+        "bes_backend": DEFAULT_BES_BACKEND,
+        "rs_tls_server_name": None,
+        "cas_tls_server_name": None,
+        "tls_ca_cert": None,
+        "google_auth_scopes": DEFAULT_GOOGLE_AUTH_SCOPES,
     }
     valid_keys = frozenset(defaults.keys())
     for k in overrides:

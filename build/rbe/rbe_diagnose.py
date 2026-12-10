@@ -229,7 +229,10 @@ def _diagnose_endpoint(
     Returns:
         True if all checks pass, False otherwise.
     """
-    print(f"\nChecking connection to {_colorize(f'{host}:{port}', BOLD)}...")
+    sni_suffix = f" (SNI: {tls_server_name})" if tls_server_name else ""
+    print(
+        f"\nChecking connection to {_colorize(f'{host}:{port}', BOLD)}{sni_suffix}..."
+    )
 
     dns_result = _diagnose_dns(host)
     if not dns_result:
@@ -389,10 +392,16 @@ def _check_loas_cert() -> bool:
         return False
 
 
-def _uses_google_resultstore(fuchsia_dir: Path, env: Mapping[str, str]) -> bool:
+def _load_active_rs_profile(
+    fuchsia_dir: Path, env: Mapping[str, str]
+) -> rs_profile.RsProfile | None:
     if not rs_profile.is_fx_resultstore_enabled(env):
-        return False
-    rs_prof = rs_profile.load_if_present(fuchsia_dir, env)
+        return None
+    return rs_profile.load_if_present(fuchsia_dir, env)
+
+
+def _uses_google_resultstore(fuchsia_dir: Path, env: Mapping[str, str]) -> bool:
+    rs_prof = _load_active_rs_profile(fuchsia_dir, env)
     return rs_prof is not None and rs_prof.auth_type == "google"
 
 
@@ -419,11 +428,32 @@ def _resolve_endpoints(
                 host=ep.host,
                 port=ep.port,
                 use_tls=ep.use_tls,
-                ca_cert=resolved_ca_cert,
+                ca_cert=resolved_ca_cert if ep.use_tls else None,
                 tls_server_name=ep.tls_server_name,
             )
         )
-    if prof.auth_type == "google" or _uses_google_resultstore(fuchsia_dir, env):
+
+    rs_prof = _load_active_rs_profile(fuchsia_dir, env)
+    if rs_prof is not None:
+        rs_ca_cert = rs_prof.resolve_tls_ca_cert(fuchsia_dir)
+        for ep in (
+            rs_prof.bes_endpoint,
+            rs_prof.rs_endpoint,
+            rs_prof.cas_endpoint,
+        ):
+            _add_endpoint(
+                _EndpointSpec(
+                    host=ep.host,
+                    port=ep.port,
+                    use_tls=ep.use_tls,
+                    ca_cert=rs_ca_cert if ep.use_tls else None,
+                    tls_server_name=ep.tls_server_name,
+                )
+            )
+
+    if prof.auth_type == "google" or (
+        rs_prof is not None and rs_prof.auth_type == "google"
+    ):
         covered_host_ports = {(ep.host, ep.port) for ep in endpoints}
         for host in _GOOGLE_BES_ENDPOINTS:
             if (host, 443) not in covered_host_ports:

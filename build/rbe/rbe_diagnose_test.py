@@ -171,6 +171,40 @@ class DiagnoseTlsTests(unittest.TestCase):
         mock_tls.assert_not_called()
         self.assertIn("Plaintext gRPC configured", output.getvalue())
 
+    @mock.patch.object(
+        rbe_diagnose, "_diagnose_tls", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        rbe_diagnose, "_diagnose_tcp", autospec=True, spec_set=True
+    )
+    @mock.patch.object(
+        rbe_diagnose, "_diagnose_dns", autospec=True, spec_set=True
+    )
+    def test_diagnose_endpoint_prints_sni_override(
+        self,
+        mock_dns: mock.Mock,
+        mock_tcp: mock.Mock,
+        mock_tls: mock.Mock,
+    ) -> None:
+        mock_dns.return_value = rbe_diagnose.DnsResult(
+            ip="127.0.0.1", family=socket.AF_INET
+        )
+        mock_sock = mock.create_autospec(
+            socket.socket, instance=True, spec_set=True
+        )
+        mock_tcp.return_value = mock_sock
+        mock_tls.return_value = True
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ok = rbe_diagnose._diagnose_endpoint(
+                "127.0.0.1",
+                8980,
+                use_tls=True,
+                tls_server_name="rs.internal.example.com",
+            )
+        self.assertTrue(ok)
+        self.assertIn("(SNI: rs.internal.example.com)", output.getvalue())
+
     @mock.patch.object(ssl, "create_default_context")
     def test_tls_failed(self, mock_ssl: mock.Mock) -> None:
         mock_ctx = mock_ssl.return_value
@@ -437,6 +471,112 @@ class MainTests(unittest.TestCase):
                     ),
                 ),
             )
+
+            # Custom unauthenticated RsProfile endpoints are included when
+            # ResultStore is enabled, without pulling in Google BES hosts.
+            custom_rs = rs_profile.fake(
+                rs_service="grpc://localhost:1985",
+                cas_service="grpc://localhost:50051",
+                bes_backend="grpc://localhost:1986",
+                auth_type="none",
+            )
+            rs_env = (
+                custom_prof.to_env_dict()
+                | custom_rs.to_env_dict()
+                | {"FX_BUILD_RESULTSTORE_OVERRIDE": "all"}
+            )
+            rs_specs = rbe_diagnose._resolve_endpoints(fuchsia_dir, rs_env)
+            self.assertSequenceEqual(
+                rs_specs,
+                (
+                    rbe_diagnose._EndpointSpec(
+                        host="localhost",
+                        port=50051,
+                        use_tls=False,
+                        ca_cert=None,
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="localhost",
+                        port=1986,
+                        use_tls=False,
+                        ca_cert=None,
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="localhost",
+                        port=1985,
+                        use_tls=False,
+                        ca_cert=None,
+                    ),
+                ),
+            )
+
+            # Shared host/port with distinct TLS SNI overrides and CA cert are
+            # all preserved rather than deduplicated by (host, port) alone.
+            tls_shared_rs = rs_profile.fake(
+                rs_service="grpcs://proxy.example.com:8443",
+                cas_service="grpcs://proxy.example.com:8443",
+                bes_backend="grpcs://proxy.example.com:8443",
+                rs_tls_server_name="rs.internal.example.com",
+                cas_tls_server_name="cas.internal.example.com",
+                tls_ca_cert="certs/rs-ca.pem",
+                auth_type="none",
+            )
+            tls_rs_env = (
+                custom_prof.to_env_dict()
+                | tls_shared_rs.to_env_dict()
+                | {"FX_BUILD_RESULTSTORE_OVERRIDE": "all"}
+            )
+            expected_rs_ca = fuchsia_dir.absolute() / "certs/rs-ca.pem"
+            self.assertSequenceEqual(
+                rbe_diagnose._resolve_endpoints(fuchsia_dir, tls_rs_env),
+                (
+                    rbe_diagnose._EndpointSpec(
+                        host="localhost",
+                        port=50051,
+                        use_tls=False,
+                        ca_cert=None,
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="proxy.example.com",
+                        port=8443,
+                        use_tls=True,
+                        ca_cert=expected_rs_ca,
+                        tls_server_name=None,
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="proxy.example.com",
+                        port=8443,
+                        use_tls=True,
+                        ca_cert=expected_rs_ca,
+                        tls_server_name="rs.internal.example.com",
+                    ),
+                    rbe_diagnose._EndpointSpec(
+                        host="proxy.example.com",
+                        port=8443,
+                        use_tls=True,
+                        ca_cert=expected_rs_ca,
+                        tls_server_name="cas.internal.example.com",
+                    ),
+                ),
+            )
+
+            # Invalid FX_BUILD_RS_PROFILE surfaces as an error instead of
+            # silently falling back when ResultStore is enabled.
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = rbe_diagnose.main(
+                    ["--fuchsia-dir", str(fuchsia_dir)],
+                    env=custom_prof.to_env_dict()
+                    | {
+                        "FX_BUILD_RESULTSTORE_OVERRIDE": "all",
+                        rs_profile.ENV_PROFILE_NAME: "nonexistent",
+                    },
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("nonexistent", err.getvalue())
 
     @mock.patch.object(rbe_diagnose, "_diagnose_credentials", autospec=True)
     @mock.patch.object(
