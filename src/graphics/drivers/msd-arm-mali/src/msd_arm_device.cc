@@ -25,6 +25,7 @@
 #include <thread>
 
 #include "src/graphics/drivers/msd-arm-mali/include/magma_vendor_queries.h"
+#include "src/graphics/drivers/msd-arm-mali/src/config.h"
 #include "src/graphics/drivers/msd-arm-mali/src/job_scheduler.h"
 #include "src/graphics/drivers/msd-arm-mali/src/registers.h"
 #include "src/graphics/drivers/msd-arm-mali/src/timeout_source.h"
@@ -233,13 +234,13 @@ bool MsdArmDevice::Init(ParentDevice* platform_device,
   gpu_features_.InitializeInspect(&inspect_);
   MAGMA_LOG(INFO, "ARM mali ID %x", gpu_features_.gpu_id.reg_value());
 
-#if defined(MSD_ARM_ENABLE_CACHE_COHERENCY)
-  if (gpu_features_.coherency_features.ace()) {
-    cache_coherency_status_ = kArmMaliCacheCoherencyAce;
-  } else {
-    MAGMA_LOG(INFO, "Cache coherency unsupported");
+  if constexpr (kEnableCacheCoherency) {
+    if (gpu_features_.coherency_features.ace()) {
+      cache_coherency_status_ = kArmMaliCacheCoherencyAce;
+    } else {
+      MAGMA_LOG(INFO, "Cache coherency unsupported");
+    }
   }
-#endif
 
   {
     auto result = parent_device_->ConnectToMaliRuntimeProtocol();
@@ -274,9 +275,9 @@ bool MsdArmDevice::Init(ParentDevice* platform_device,
   device_port_ = magma::PlatformPort::Create();
 
   uint64_t default_enabled_cores = 1;
-#if defined(MSD_ARM_ENABLE_ALL_CORES)
-  default_enabled_cores = gpu_features_.shader_present;
-#endif
+  if constexpr (kEnableAllCores) {
+    default_enabled_cores = gpu_features_.shader_present;
+  }
 
   power_manager_ = std::make_unique<PowerManager>(this, default_enabled_cores);
   perf_counters_ = std::make_unique<PerformanceCounters>(this);
@@ -1390,10 +1391,10 @@ void MsdArmDevice::ExecuteAtomOnDevice(MsdArmAtom* atom, mali::RegisterIo* regis
   // Atoms are in unprotected memory, so don't attempt to write to them when
   // executing in protected mode.
   bool disable_descriptor_write_back = atom->is_protected();
-#if defined(ENABLE_PROTECTED_DEBUG_SWAP_MODE)
-  // In this case, nonprotected-mode atoms also need to abide by protected mode restrictions.
-  disable_descriptor_write_back = true;
-#endif
+  if constexpr (kEnableProtectedDebugSwapMode) {
+    // In this case, nonprotected-mode atoms also need to abide by protected mode restrictions.
+    disable_descriptor_write_back = true;
+  }
   config.set_disable_descriptor_write_back(disable_descriptor_write_back);
   config.WriteTo(register_io);
 
