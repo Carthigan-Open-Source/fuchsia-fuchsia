@@ -36,6 +36,7 @@ use runtime_capabilities::Routable;
 #[cfg(feature = "tracing")]
 use cm_config::TraceProvider;
 
+mod blocking_executor;
 mod bootfs;
 mod builtin;
 mod builtin_environment;

@@ -163,6 +163,7 @@ rustc_binary("bin_with_tracing_and_heapdump") {
   ]
 
   sources = [
+    "src/blocking_executor.rs",
     "src/bootfs.rs",
     "src/builtin/boot_controller.rs",
     "src/builtin/builtin_resolver.rs",
@@ -476,6 +477,7 @@ measure_tape("measure_tape_for_instance_info") {
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
 _COMPONENT_MANAGER_SRCS = [
+  "src/blocking_executor.rs",
   "src/bootfs.rs",
   "src/builtin/boot_controller.rs",
   "src/builtin/builtin_resolver.rs",

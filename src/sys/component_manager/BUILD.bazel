@@ -63,6 +63,7 @@ build_flags(
 # LINT.ThenChange(BUILD.gn:optimize-for-size)
 
 _COMPONENT_MANAGER_SRCS = [
+    "src/blocking_executor.rs",
     "src/bootfs.rs",
     "src/builtin/boot_controller.rs",
     "src/builtin/builtin_resolver.rs",
