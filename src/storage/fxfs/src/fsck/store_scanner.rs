@@ -549,8 +549,9 @@ impl<'a> ScannedStore<'a> {
                     }
                 }
             }
-            ObjectKeyData::Keys => {
-                if let ObjectValue::Keys(keys) = value {
+            ObjectKeyData::Keys => match value {
+                ObjectValue::None => {}
+                ObjectValue::Keys(keys) => {
                     if let Some(current_file) = &mut self.current_object {
                         // Duplicates items should have already been checked, but not
                         // duplicate key IDs.
@@ -619,14 +620,15 @@ impl<'a> ScannedStore<'a> {
                         self.fsck
                             .warning(FsckWarning::OrphanedKeys(self.store_id, key.object_id))?;
                     }
-                } else {
+                }
+                _ => {
                     self.fsck.error(FsckError::MalformedObjectRecord(
                         self.store_id,
                         key.into(),
                         value.into(),
                     ))?;
                 }
-            }
+            },
             ObjectKeyData::Attribute(attribute_id, AttributeKey::Attribute) => {
                 match value {
                     ObjectValue::Attribute { size, has_overwrite_extents } => {

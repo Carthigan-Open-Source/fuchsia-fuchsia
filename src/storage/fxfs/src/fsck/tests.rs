@@ -6625,3 +6625,193 @@ async fn test_blob_metadata_attribute_malformed() {
     test.run(TestOptions::default()).await.expect_err("fsck should fail");
     assert_matches!(&test.errors()[..], [FsckIssue::Error(FsckError::MalformedObjectRecord(..))]);
 }
+
+#[fuchsia::test]
+async fn test_repair_orphaned_keys_locked_encrypted_volume() {
+    let crypt: Arc<dyn Crypt> = Arc::new(new_insecure_crypt());
+    let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+    let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+    let (store_id, orphaned_oid, live_oid) = {
+        let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+        let store = root_volume
+            .new_volume(
+                "enc_vol",
+                NewChildStoreOptions {
+                    options: StoreOptions { crypt: Some(crypt.clone()) },
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("new_volume failed");
+        let store_id = store.store_object_id();
+        let root_dir = Directory::open(&store, store.root_directory_object_id())
+            .await
+            .expect("open root_dir failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, root_dir.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let orphaned_oid = store
+            .get_next_object_id(&transaction)
+            .await
+            .expect("get_next_object_id failed")
+            .release()
+            .get();
+        let live_file =
+            root_dir.create_child_file(&mut transaction, "live").await.expect("create live failed");
+        let live_oid = live_file.object_id();
+        transaction.commit().await.expect("commit failed");
+
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store_id, orphaned_oid)],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            store_id,
+            Mutation::insert_object(
+                ObjectKey::keys(orphaned_oid),
+                ObjectValue::Keys(EncryptionKeys::default()),
+            ),
+        );
+        transaction.commit().await.expect("commit orphaned keys failed");
+        store.flush().await.expect("flush failed");
+
+        (store_id, orphaned_oid, live_oid)
+    };
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+
+    device.reopen(false);
+    let writable_fs = FxFilesystem::open(device).await.expect("open writable_fs");
+    let store = writable_fs.object_manager().store(store_id).unwrap();
+    assert!(store.is_locked());
+
+    let fail_on_warning = FsckOptions { fail_on_warning: true, ..Default::default() };
+    fsck_volume_with_options(writable_fs.as_ref(), &fail_on_warning, store_id, Some(crypt.clone()))
+        .await
+        .expect_err("expected OrphanedKeys warning before repair");
+
+    let result = fsck_volume_with_options(
+        writable_fs.as_ref(),
+        &FsckOptions::default(),
+        store_id,
+        Some(crypt.clone()),
+    )
+    .await
+    .expect("fsck_volume failed");
+    assert_eq!(result.warnings, vec![FsckWarning::OrphanedKeys(store_id, orphaned_oid)]);
+
+    // Also include spurious warnings for `live_oid` (matching and non-matching store IDs) to
+    // verify repair skips live objects and warnings for other stores.
+    let mut warnings = result.warnings;
+    warnings.push(FsckWarning::OrphanedKeys(store_id, live_oid));
+    warnings.push(FsckWarning::OrphanedKeys(store_id + 1, live_oid));
+    repair_warnings(&store, Some(crypt.clone()), &warnings).await;
+    assert!(store.is_locked());
+
+    drop(store);
+    writable_fs.close().await.expect("close writable_fs failed");
+    let device = writable_fs.take_device().await;
+
+    // Reopen read-only and verify strict fsck passes and `live_oid`'s keys are preserved.
+    device.reopen(true);
+    let replay_fs =
+        FxFilesystemBuilder::new().read_only(true).open(device).await.expect("open replay_fs");
+    fsck_volume_with_options(replay_fs.as_ref(), &fail_on_warning, store_id, Some(crypt.clone()))
+        .await
+        .expect("expected fsck to pass after OrphanedKeys repair");
+
+    let replay_store = replay_fs.object_manager().store(store_id).unwrap();
+    replay_store.unlock_read_only(crypt.clone()).await.expect("unlock_read_only failed");
+    assert!(
+        replay_store.tree().find(&ObjectKey::keys(live_oid)).await.unwrap().is_some(),
+        "live object keys must not be removed"
+    );
+    drop(replay_store);
+    replay_fs.close().await.expect("close replay_fs failed");
+}
+
+#[fuchsia::test]
+async fn test_repair_orphaned_keys_in_root_store_on_open() {
+    let device = DeviceHolder::new(FakeDevice::new(8192, 512));
+    let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+    {
+        let root_store = fs.root_store();
+        let store_id = root_store.store_object_id();
+
+        // Inject two orphaned Keys records so boot-time repair commits multiple transactions.
+        for _ in 0..2 {
+            let transaction = root_store
+                .new_transaction(lock_keys![], Options::default())
+                .await
+                .expect("new_transaction failed");
+            let orphaned_oid = root_store
+                .get_next_object_id(&transaction)
+                .await
+                .expect("get_next_object_id failed")
+                .release()
+                .get();
+            drop(transaction);
+
+            let mut transaction = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(store_id, orphaned_oid)],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            transaction.add(
+                store_id,
+                Mutation::insert_object(
+                    ObjectKey::keys(orphaned_oid),
+                    ObjectValue::Keys(EncryptionKeys::default()),
+                ),
+            );
+            transaction.commit().await.expect("commit orphaned keys failed");
+        }
+        root_store.flush().await.expect("flush failed");
+    }
+    fs.close().await.expect("close failed");
+    let device = fs.take_device().await;
+
+    // First verify read-only fsck fails with OrphanedKeys before boot-time repair.
+    device.reopen(true);
+    {
+        let check_fs =
+            FxFilesystemBuilder::new().read_only(true).open(device).await.expect("open check_fs");
+        let fail_on_warning = FsckOptions { fail_on_warning: true, ..Default::default() };
+        fsck_with_options(check_fs.clone(), &fail_on_warning)
+            .await
+            .expect_err("expected OrphanedKeys warnings in root_store before repair");
+        check_fs.close().await.expect("close check_fs failed");
+        let device = check_fs.take_device().await;
+
+        // Opening with both `fsck_before_open` and `fsck_after_every_transaction` should repair
+        // all root_store warnings without triggering `fsck_after_every_transaction` mid-repair.
+        device.reopen(false);
+        let repaired_fs = FxFilesystemBuilder::new()
+            .fsck_before_open(true)
+            .fsck_after_every_transaction(true)
+            .open(device)
+            .await
+            .expect("open with fsck_before_open failed");
+        repaired_fs.close().await.expect("close repaired_fs failed");
+        let device = repaired_fs.take_device().await;
+
+        // Reopen read-only and verify strict fsck passes after boot-time repair.
+        device.reopen(true);
+        let replay_fs =
+            FxFilesystemBuilder::new().read_only(true).open(device).await.expect("open replay_fs");
+        fsck_with_options(replay_fs.clone(), &fail_on_warning)
+            .await
+            .expect("expected root_store fsck to pass after boot-time repair");
+        replay_fs.close().await.expect("close replay_fs failed");
+    }
+}

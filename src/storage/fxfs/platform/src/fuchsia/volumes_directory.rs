@@ -1455,7 +1455,7 @@ impl VolumesDirectory {
     ) -> Result<(), Error> {
         // Hold the volumes lock across fsck and repair to prevent concurrent Mount/Check races
         // (fsck already takes commit locks).
-        let _guard = self.lock().await;
+        let guard = self.lock().await;
         let fs = self.root_volume.filesystem();
         let crypt = if let Some(crypt) = options.crypt {
             Some(Arc::new(RemoteCrypt::new_with_device(crypt, fs.device())) as Arc<dyn Crypt>)
@@ -1473,6 +1473,8 @@ impl VolumesDirectory {
         if options.repair_warnings.unwrap_or(false) && !result.warnings.is_empty() {
             if fs.options().read_only {
                 warn!(store_id; "Skipping warning repair on read-only filesystem");
+            } else if guard.has_mount(store_id) {
+                warn!(store_id; "Skipping warning repair on mounted volume");
             } else if let Some(store) = fs.object_manager().store(store_id) {
                 fsck::repair_warnings(&store, crypt, &result.warnings).await;
             } else {

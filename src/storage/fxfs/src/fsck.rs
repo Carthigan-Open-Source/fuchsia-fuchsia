@@ -14,7 +14,7 @@ use crate::lsm_tree::types::{
 use crate::object_handle::INVALID_OBJECT_ID;
 use crate::object_store::allocator::{AllocatorKey, AllocatorValue};
 use crate::object_store::journal::super_block::SuperBlockInstance;
-use crate::object_store::transaction::{Options, lock_keys};
+use crate::object_store::transaction::{LockKey, Mutation, Options, lock_keys};
 use crate::object_store::volume::root_volume;
 use crate::object_store::{
     AttributeId, AttributeKey, BytesAndNodes, Extent, ExtentValue, ObjectKey, ObjectKeyData,
@@ -373,6 +373,28 @@ async fn repair_quota_usage(
     Ok(if partial { RepairOutcome::PartiallyRepaired } else { RepairOutcome::Repaired })
 }
 
+async fn repair_orphaned_keys(store: &ObjectStore, object_id: u64) -> Result<RepairOutcome, Error> {
+    let store_id = store.store_object_id();
+    let mut transaction = store
+        .new_transaction(lock_keys![LockKey::object(store_id, object_id)], Options::default())
+        .await?;
+
+    // Re-verify under the object lock that no live Object record exists and that an orphaned Keys
+    // record is still present before tombstoning only the Keys key (which preserves object_count).
+    if store.tree().exists(&ObjectKey::object(object_id)).await?
+        || !store.tree().exists(&ObjectKey::keys(object_id)).await?
+    {
+        return Ok(RepairOutcome::NoAction);
+    }
+
+    transaction.add(
+        store_id,
+        Mutation::replace_or_insert_object(ObjectKey::keys(object_id), ObjectValue::None),
+    );
+    transaction.commit().await?;
+    Ok(RepairOutcome::Repaired)
+}
+
 async fn repair_warning(
     store: &ObjectStore,
     warning: &FsckWarning,
@@ -385,11 +407,15 @@ async fn repair_warning(
             repair_quota_usage(store, ObjectKeyData::project_usage(*project_id), *stored, *used)
                 .await
         }
+        FsckWarning::OrphanedKeys(warn_store_id, object_id) if *warn_store_id == store_id => {
+            repair_orphaned_keys(store, *object_id).await
+        }
         _ => Ok(RepairOutcome::NoAction),
     }
 }
 
 /// Best-effort repair of repairable `FsckWarning`s on `store` (when mounted writable).
+/// Callers must ensure exclusive access (no concurrent writers) to `store` while repairing.
 /// Unrecognized warnings are ignored; individual repair failures (e.g. `NoSpace`) are logged and
 /// stop further repairs. Re-lock failures are also logged rather than failing the check.
 pub async fn repair_warnings(
