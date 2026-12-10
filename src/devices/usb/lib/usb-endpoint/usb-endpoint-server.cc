@@ -84,16 +84,16 @@ void SendCompletionsBatch(const Target& target, std::vector<fendpoint::Completio
 
 class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoint> {
  public:
-  explicit BindingProxy(EndpointServer* server) : server_(server) {}
+  BindingProxy(EndpointServer* server, uint64_t generation)
+      : server_(server), generation_(generation) {}
 
   // Permanently disables both FIDL request forwarding and OnUnbound() callback invocation.
   void Invalidate(zx_status_t close_epitaph) {
     close_epitaph_.store(close_epitaph, std::memory_order_relaxed);
-    active_->store(false, std::memory_order_release);
+    active_.store(false, std::memory_order_release);
   }
 
-  bool IsActive() const { return active_->load(std::memory_order_acquire); }
-  const std::shared_ptr<std::atomic<bool>>& active_token() const { return active_; }
+  bool IsActive() const { return active_.load(std::memory_order_acquire); }
 
   void GetInfo(GetInfoCompleter::Sync& completer) override {
     if (RejectIfInactive(completer)) {
@@ -129,7 +129,7 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
     if (RejectIfInactive(completer)) {
       return;
     }
-    usb::internal::ScopedOrigin origin_scope(active_);
+    usb::internal::ScopedOrigin origin_scope(generation_);
     server_->QueueRequests(request, completer);
   }
 
@@ -143,7 +143,7 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
  private:
   template <typename Completer>
   bool RejectIfInactive(Completer& completer) {
-    if (!active_->load(std::memory_order_acquire)) {
+    if (!active_.load(std::memory_order_acquire)) {
       completer.Close(close_epitaph_.load(std::memory_order_relaxed));
       return true;
     }
@@ -151,7 +151,8 @@ class EndpointServer::BindingProxy final : public fidl::Server<fendpoint::Endpoi
   }
 
   EndpointServer* const server_;
-  std::shared_ptr<std::atomic<bool>> active_ = std::make_shared<std::atomic<bool>>(true);
+  const uint64_t generation_;
+  std::atomic<bool> active_{true};
   std::atomic<zx_status_t> close_epitaph_{ZX_ERR_CANCELED};
 };
 
@@ -205,10 +206,12 @@ zx::result<std::vector<io_buffer::PhysIter>> EndpointServer::get_iter(RequestVar
   } else {
     auto& fidl_request = std::get<usb::FidlRequest>(req);
     std::scoped_lock lock(lock_);
-    if (!IsOriginActiveLocked(fidl_request.origin_active())) {
+    if (!IsOriginActiveLocked(fidl_request.origin_generation())) {
       return zx::error(ZX_ERR_CANCELED);
     }
-    TagRequestLocked(fidl_request);
+    if (fidl_request.origin_generation() == 0) {
+      fidl_request.set_origin_generation(binding_generation_);
+    }
     if (!fidl_request->data().has_value()) {
       return zx::ok(std::move(iters));
     }
@@ -282,7 +285,6 @@ void EndpointServer::PruneExpiredInFlightVmosLocked() const {
 }
 
 void EndpointServer::RetireActiveBindingLocked() {
-  binding_replaced_ = true;
   binding_ref_.reset();
   if (active_proxy_) {
     active_proxy_->Invalidate(ZX_ERR_PEER_CLOSED);
@@ -294,7 +296,6 @@ std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> EndpointServer::TakeA
     zx_status_t close_epitaph) {
   std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> binding;
   if (binding_ref_.has_value()) {
-    binding_replaced_ = true;
     binding.emplace(std::move(*binding_ref_));
     binding_ref_.reset();
   }
@@ -307,7 +308,12 @@ std::optional<fidl::ServerBindingRef<fendpoint::Endpoint>> EndpointServer::TakeA
 
 void EndpointServer::BindServerLocked(async_dispatcher_t* dispatcher,
                                       fidl::ServerEnd<fendpoint::Endpoint> server_end) {
-  auto proxy = std::make_shared<BindingProxy>(this);
+  static std::atomic<uint64_t> next_generation{1};
+  binding_generation_ = next_generation.fetch_add(1, std::memory_order_relaxed);
+  if (initial_generation_ == 0) {
+    initial_generation_ = binding_generation_;
+  }
+  auto proxy = std::make_shared<BindingProxy>(this, binding_generation_);
   active_proxy_ = proxy;
   binding_ref_.emplace(fidl::BindServer(dispatcher, std::move(server_end), std::move(proxy),
                                         [this](BindingProxy* binding_proxy, fidl::UnbindInfo info,
@@ -659,7 +665,7 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
   auto& req = std::get<usb::FidlRequest>(request);
 
   const bool defer_completion = req->defer_completion().value_or(false);
-  auto origin_active = req.origin_active();
+  const uint64_t origin_generation = req.origin_generation();
   auto fidl_req = req.take_request();
 
   std::vector<fendpoint::Completion> completions;
@@ -667,7 +673,7 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
 
   {
     std::lock_guard<std::mutex> lock(lock_);
-    if (!binding_ref_ || !IsOriginActiveLocked(origin_active)) {
+    if (!binding_ref_ || !IsOriginActiveLocked(origin_generation)) {
       return;
     }
     completions_.emplace_back(std::move(fendpoint::Completion()
@@ -686,29 +692,15 @@ void EndpointServer::RequestComplete(zx_status_t status, size_t actual, RequestV
   SendCompletionsBatch(*binding, std::move(completions));
 }
 
-bool EndpointServer::IsOriginActiveLocked(
-    const std::shared_ptr<const std::atomic<bool>>& origin_active) const {
-  if (!origin_active) {
-    if (!binding_replaced_) {
-      return true;
-    }
-    const auto& scoped_origin = usb::internal::ScopedOrigin::Current();
-    return scoped_origin && active_proxy_ &&
-           scoped_origin.get() == active_proxy_->active_token().get();
+bool EndpointServer::IsOriginActiveLocked(uint64_t origin_generation) const {
+  if (!binding_ref_.has_value()) {
+    return false;
   }
-  return origin_active->load(std::memory_order_acquire) && active_proxy_ &&
-         origin_active.get() == active_proxy_->active_token().get();
-}
-
-void EndpointServer::TagRequest(usb::FidlRequest& request) const {
-  std::scoped_lock lock(lock_);
-  TagRequestLocked(request);
-}
-
-void EndpointServer::TagRequestLocked(usb::FidlRequest& request) const {
-  if (!request.origin_active() && active_proxy_ && IsOriginActiveLocked(nullptr)) {
-    request.set_origin_active(active_proxy_->active_token());
+  if (origin_generation == 0) {
+    return binding_generation_ == initial_generation_ ||
+           usb::internal::ScopedOrigin::Current() == binding_generation_;
   }
+  return origin_generation == binding_generation_;
 }
 
 EndpointServer::~EndpointServer() {

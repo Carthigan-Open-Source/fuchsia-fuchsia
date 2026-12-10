@@ -11,7 +11,6 @@
 #include <zircon/compiler.h>
 #include <zircon/types.h>
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -133,15 +132,6 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   virtual void OnUnbound(fidl::UnbindInfo info,
                          fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server_end);
 
-  // Tags |request| with the currently active binding proxy (if untagged) so delayed
-  // RequestComplete() calls from superseded or unbound bindings are dropped, and deferred
-  // get_iter() calls after binding retirement return ZX_ERR_CANCELED instead of resolving
-  // replacement-client VMOs. Newly constructed FidlRequests inside QueueRequests() are tagged
-  // automatically via ScopedOrigin; subclasses reusing pre-allocated pooled FidlRequests must
-  // call this synchronously from QueueRequests(). Once any prior binding has been retired or
-  // replaced, untagged requests are rejected outside active QueueRequests() dispatch.
-  void TagRequest(usb::FidlRequest& request) const;
-
   // Returns true if the controller still has in-flight hardware transfers that may access
   // registered VMOs. Invoked without |lock_| held on the synchronized dispatcher during
   // UnregisterVmos() and OnUnbound().
@@ -157,14 +147,13 @@ class EndpointServer : public fidl::Server<fuchsia_hardware_usb_endpoint::Endpoi
   void RetireActiveBindingLocked() __TA_REQUIRES(lock_);
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>>
   TakeActiveBindingLocked(zx_status_t close_epitaph) __TA_REQUIRES(lock_);
-  bool IsOriginActiveLocked(const std::shared_ptr<const std::atomic<bool>>& origin_active) const
-      __TA_REQUIRES(lock_);
-  void TagRequestLocked(usb::FidlRequest& request) const __TA_REQUIRES(lock_);
+  bool IsOriginActiveLocked(uint64_t origin_generation) const __TA_REQUIRES(lock_);
   void PruneExpiredInFlightVmosLocked() const __TA_REQUIRES(lock_);
   std::optional<fidl::ServerBindingRef<fuchsia_hardware_usb_endpoint::Endpoint>> binding_ref_
       __TA_GUARDED(lock_);
   std::shared_ptr<BindingProxy> active_proxy_ __TA_GUARDED(lock_);
-  bool binding_replaced_ __TA_GUARDED(lock_) = false;
+  uint64_t binding_generation_ __TA_GUARDED(lock_) = 0;
+  uint64_t initial_generation_ __TA_GUARDED(lock_) = 0;
   const zx::bti& bti_;
   uint8_t ep_addr_;
   ScatterGatherSupport sg_support_;

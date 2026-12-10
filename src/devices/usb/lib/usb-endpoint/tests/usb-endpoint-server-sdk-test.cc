@@ -271,6 +271,18 @@ TEST_F(UsbEndpointServerSdkTest, RetiredRequestsCannotAliasNewClientVmosOrDelive
   // resolving client2's VMO ID 1.
   EXPECT_STATUS(ep->get_iter(old_reqs[1], page_size).status_value(), ZX_ERR_CANCELED);
 
+  // Untagged off-RPC orphan requests after rebind must be rejected by get_iter() (leaving
+  // origin_generation == 0) and dropped by RequestComplete() rather than resolving client2's VMO 1.
+  {
+    usb::FidlRequest orphan;
+    orphan->defer_completion(false);
+    orphan.add_vmo_id(1, 64, 0);
+    usb::RequestVariant orphan_var(std::move(orphan));
+    EXPECT_STATUS(ep->get_iter(orphan_var, page_size).status_value(), ZX_ERR_CANCELED);
+    EXPECT_EQ(std::get<usb::FidlRequest>(orphan_var).origin_generation(), 0u);
+    ep->RequestComplete(ZX_OK, 55, std::move(orphan_var));
+  }
+
   // Completing client1's previously mapped request must drop the completion rather than delivering
   // it to client2.
   ep->RequestComplete(ZX_OK, 64, std::move(old_reqs[0]));
@@ -540,6 +552,17 @@ TEST_F(UsbEndpointServerSdkTest, RegisterClientProvidedVmoSharedAcrossEndpointsT
   EXPECT_TRUE(unreg2->errors().empty());
   EXPECT_EQ(GetPinnedVmoCount(), 0u);
   EXPECT_EQ(ep2->GetTotalPinnedBytes(), 0u);
+}
+
+TEST_F(UsbEndpointServerSdkTest, NeverBoundServerRejectsGetIter) {
+  auto shutdown_loop = fit::defer([&] { server_loop_.Shutdown(); });
+  auto ep = std::make_unique<FakeSdkEndpoint>(fake_bti_, 2, server_loop_.dispatcher(),
+                                              fidl::ServerEnd<fendpoint::Endpoint>{});
+  usb::FidlRequest req;
+  req.add_vmo_id(1, 64, 0);
+  usb::RequestVariant req_var(std::move(req));
+  EXPECT_STATUS(ep->get_iter(req_var, zx_system_get_page_size()).status_value(), ZX_ERR_CANCELED);
+  EXPECT_EQ(std::get<usb::FidlRequest>(req_var).origin_generation(), 0u);
 }
 
 }  // namespace

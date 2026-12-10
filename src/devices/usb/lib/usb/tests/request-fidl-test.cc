@@ -827,4 +827,36 @@ TEST(RequestFidlTest, VmoIdOffsetExceedsMappedSizeTest) {
   }
 }
 
+// Verifies nested ScopedOrigin save/restore, FidlRequest constructor tagging, and take_request()
+// generation reset.
+TEST(RequestFidlTest, ScopedOriginGenerationTest) {
+  EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 0u);
+  usb::FidlRequest outside;
+  EXPECT_EQ(outside.origin_generation(), 0u);
+
+  {
+    usb::internal::ScopedOrigin outer(11u);
+    EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 11u);
+    usb::FidlRequest outer_req;
+    EXPECT_EQ(outer_req.origin_generation(), 11u);
+
+    {
+      usb::internal::ScopedOrigin inner(22u);
+      EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 22u);
+      usb::FidlRequest inner_req;
+      EXPECT_EQ(inner_req.origin_generation(), 22u);
+      (void)inner_req.take_request();
+      EXPECT_EQ(inner_req.origin_generation(), 0u);
+    }
+
+    EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 11u);
+    usb::FidlRequest after_inner;
+    EXPECT_EQ(after_inner.origin_generation(), 11u);
+  }
+
+  EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 0u);
+  usb::FidlRequest after_outer;
+  EXPECT_EQ(after_outer.origin_generation(), 0u);
+}
+
 }  // namespace

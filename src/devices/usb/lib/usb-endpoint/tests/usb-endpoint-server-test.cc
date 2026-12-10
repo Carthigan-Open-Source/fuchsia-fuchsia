@@ -130,11 +130,9 @@ usb::FidlRequest SendAndPopRequest(ClientT& client, EndpointT* ep, bool defer_co
 template <typename EndpointT>
 void ExpectRequestRejectedAndUnadopted(EndpointT* ep, usb::FidlRequest req,
                                        uint64_t transfer_size) {
-  ep->TriggerTagRequest(req);
-  EXPECT_EQ(req.origin_active(), nullptr);
-
   usb::RequestVariant req_var(std::move(req));
   EXPECT_STATUS(ep->get_iter(req_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
+  EXPECT_EQ(std::get<usb::FidlRequest>(req_var).origin_generation(), 0u);
 
   zx::eventpair wake_local, wake_remote;
   ASSERT_OK(zx::eventpair::create(0, &wake_local, &wake_remote));
@@ -243,8 +241,6 @@ class FakeEndpoint : public usb::EndpointServer {
   }
 
   void Shutdown() { loop_.Shutdown(); }
-
-  void TriggerTagRequest(usb::FidlRequest& req) { TagRequest(req); }
 
   void SetSkipBaseOnUnbound(bool skip) {
     skip_base_on_unbound_.store(skip, std::memory_order_release);
@@ -1208,7 +1204,7 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   // base OnUnbound() until UnpinDeferredVmos() runs.
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {6}));
   VerifyRegisteredVmos(1);
-  // After normal OnUnbound() + Connect(), RetireActiveBindingLocked() latched binding_replaced_ so
+  // After normal OnUnbound() + Connect(), binding_generation_ advanced past initial_generation_ so
   // untagged off-RPC orphan requests cannot be adopted onto client2.
   ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(ep_.get(), 6, 44));
   ep_->RequestComplete(ZX_OK, 33, SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/true));
@@ -1216,21 +1212,18 @@ TEST_F(UsbEndpointServerTest, OnUnboundDropsDelayedCompletionAndRetiresBindingBe
   usb::RequestVariant req2_var(
       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false, 6, 64));
   ASSERT_OK(ep_->get_iter(req2_var, zx_system_get_page_size()));
-  auto req2_origin = std::get<usb::FidlRequest>(req2_var).origin_active();
-  ASSERT_NE(req2_origin, nullptr);
+  const uint64_t req2_gen = std::get<usb::FidlRequest>(req2_var).origin_generation();
+  ASSERT_NE(req2_gen, 0u);
 
   usb::RequestVariant post_reconnect_var(
       SendAndPopRequest(client2, ep_.get(), /*defer_completion=*/false));
   ASSERT_OK(ep_->get_iter(post_reconnect_var, zx_system_get_page_size()));
-  auto post_reconnect_origin = std::get<usb::FidlRequest>(post_reconnect_var).origin_active();
-  ASSERT_NE(post_reconnect_origin, nullptr);
+  EXPECT_EQ(std::get<usb::FidlRequest>(post_reconnect_var).origin_generation(), req2_gen);
 
   ep_->SetSkipBaseOnUnbound(true);
   client2 = {};
-  ASSERT_OK(sync_completion_wait(&ep_->unbound_, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&ep_->unbound_, ZX_TIME_INFINITE));
   sync_completion_reset(&ep_->unbound_);
-  EXPECT_FALSE(req2_origin->load(std::memory_order_acquire));
-  EXPECT_FALSE(post_reconnect_origin->load(std::memory_order_acquire));
   VerifyRegisteredVmos(1);
 
   ep_->RequestComplete(ZX_OK, 42, std::move(req2_var));
@@ -1289,8 +1282,6 @@ class TaggedEndpoint final : public usb::EndpointServer {
             fidl::ServerEnd<fuchsia_hardware_usb_endpoint::Endpoint> server) {
     Connect(dispatcher, std::move(server));
   }
-
-  void Tag(usb::FidlRequest& req) { TagRequest(req); }
 
   void GetInfo(GetInfoCompleter::Sync& completer) override {
     completer.Reply(fit::as_error(ZX_ERR_NOT_SUPPORTED));
@@ -1487,17 +1478,11 @@ TEST_F(UsbEndpointServerTest, DestroyServerWhileBoundInvalidatesActiveProxy) {
   auto endpoints = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   active_ep->Bind(server_loop.dispatcher(), std::move(endpoints.server));
 
-  // Tag a zero-length request synchronously via TagRequest() and verify re-tagging via get_iter()
-  // preserves the original token both while bound and after destruction/unbind.
+  // Verify get_iter() stamps a non-zero generation on an untagged request for the initial binding.
   usb::FidlRequest tagged_req;
-  active_ep->Tag(tagged_req);
-  auto initial_token = tagged_req.origin_active();
-  ASSERT_NE(initial_token, nullptr);
-  EXPECT_TRUE(initial_token->load(std::memory_order_acquire));
-
   usb::RequestVariant tagged_var(std::move(tagged_req));
   ASSERT_OK(active_ep->get_iter(tagged_var, zx_system_get_page_size()));
-  EXPECT_EQ(std::get<usb::FidlRequest>(tagged_var).origin_active(), initial_token);
+  EXPECT_NE(std::get<usb::FidlRequest>(tagged_var).origin_generation(), 0u);
 
   // Destroy active_ep on server_loop while its binding is still open; ~EndpointServer() must
   // invalidate active_proxy_ and unbind binding_ref_ without UAF on subsequent teardown/FIDL work.
@@ -1505,17 +1490,24 @@ TEST_F(UsbEndpointServerTest, DestroyServerWhileBoundInvalidatesActiveProxy) {
     active_ep.reset();
     sync_completion_signal(&destroyed);
   }));
-  ASSERT_OK(sync_completion_wait(&destroyed, zx::sec(30).get()));
+  ASSERT_OK(sync_completion_wait(&destroyed, ZX_TIME_INFINITE));
   ASSERT_NO_FATAL_FAILURE(DrainServerDispatcher(server_loop.dispatcher()));
-  EXPECT_FALSE(initial_token->load(std::memory_order_acquire));
 
   zx_signals_t observed = 0;
-  ASSERT_OK(endpoints.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED,
-                                                zx::deadline_after(zx::sec(30)), &observed));
+  ASSERT_OK(
+      endpoints.client.channel().wait_one(ZX_CHANNEL_PEER_CLOSED, zx::time::infinite(), &observed));
   EXPECT_NE(observed & ZX_CHANNEL_PEER_CLOSED, 0u);
 }
 
-TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterDisconnectAndReconnect) {
+TEST_F(UsbEndpointServerTest, NeverBoundServerRejectsGetIterAndRequestComplete) {
+  auto never_bound = std::make_unique<TaggedEndpoint>(fake_bti_);
+  usb::FidlRequest req;
+  req->defer_completion(false);
+  req.add_vmo_id(10, 64, 0);
+  ASSERT_NO_FATAL_FAILURE(ExpectRequestRejectedAndUnadopted(never_bound.get(), std::move(req), 42));
+}
+
+TEST_F(UsbEndpointServerTest, DeferredGetIterRejectedAfterDisconnectAndReconnect) {
   async::Loop server_loop(&kAsyncLoopConfigNeverAttachToThread);
   server_loop.StartThread("tagged-disconnect-ep-loop");
   auto tagged_ep = std::make_unique<TaggedEndpoint>(fake_bti_);
@@ -1533,13 +1525,10 @@ TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterDisconnectAn
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_a(std::move(ep_a.client));
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_a, {10}));
 
-  usb::FidlRequest deferred_req;
-  deferred_req->defer_completion(false);
-  deferred_req.add_vmo_id(10, 64, 0);
-  tagged_ep->Tag(deferred_req);
-  auto token_a = deferred_req.origin_active();
-  ASSERT_NE(token_a, nullptr);
-  EXPECT_TRUE(token_a->load(std::memory_order_acquire));
+  usb::FidlRequest deferred_req =
+      SendAndPopRequest(client_a, tagged_ep.get(), /*defer_completion=*/false, 10, 64);
+  const uint64_t gen_a = deferred_req.origin_generation();
+  ASSERT_NE(gen_a, 0u);
 
   // Disconnect binding A and reconnect binding B via TryConnect() on the dispatcher thread, then
   // register colliding vmo_id 10 on binding B.
@@ -1551,23 +1540,15 @@ TEST_F(UsbEndpointServerTest, TagRequestDeferredGetIterRejectedAfterDisconnectAn
       }));
   ASSERT_OK(sync_completion_wait(&reconnected, ZX_TIME_INFINITE));
   ASSERT_OK(reconnect_status);
-  EXPECT_FALSE(token_a->load(std::memory_order_acquire));
-
-  // Calling TagRequest() again after Disconnect() + TryConnect() must keep token_a rather than
-  // overwriting it.
-  tagged_ep->Tag(deferred_req);
-  EXPECT_EQ(deferred_req.origin_active(), token_a);
-  EXPECT_FALSE(token_a->load(std::memory_order_acquire));
 
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client_b(std::move(ep_b.client));
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client_b, {10}));
 
   // Deferred get_iter() must reject the disconnected tagged request with ZX_ERR_CANCELED rather
-  // than overwriting origin_active_ or resolving client B's colliding VMO 10.
+  // than overwriting origin_generation_ or resolving client B's colliding VMO 10.
   usb::RequestVariant deferred_var(std::move(deferred_req));
   EXPECT_STATUS(tagged_ep->get_iter(deferred_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
-  EXPECT_EQ(std::get<usb::FidlRequest>(deferred_var).origin_active(), token_a);
-  EXPECT_FALSE(token_a->load(std::memory_order_acquire));
+  EXPECT_EQ(std::get<usb::FidlRequest>(deferred_var).origin_generation(), gen_a);
 
   // Completing the rejected request must not deliver a completion to client B.
   tagged_ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(deferred_var));
@@ -1583,15 +1564,12 @@ TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndTakeRequestC
 
   auto shared_a = std::make_shared<int>(1);
   auto shared_b = std::make_shared<int>(2);
-  std::atomic<bool> active{true};
-  auto active_ptr =
-      std::shared_ptr<const std::atomic<bool>>(&active, [](const std::atomic<bool>*) {});
 
   usb::FidlRequest req;
   req->defer_completion(false);
   req.add_vmo_id(1, 64, 0);
   req.add_vmo_id(2, 64, 0);
-  req.set_origin_active(active_ptr);
+  req.set_origin_generation(7);
   // Pre-seed vmo_id 1 with a non-zero mapping, then overwrite with addr == 0 to verify stale
   // entries are erased so ResolveMapped() falls back to get_mapped.
   req.add_shared_vmo_context(
@@ -1641,11 +1619,11 @@ TEST_F(UsbEndpointServerTest, FidlRequestSharedVmoContextFallbackAndTakeRequestC
   EXPECT_EQ(fallback_lookups, 3u);
 
   // take_request() must release shared contexts, clear shared_mapped_vmos_, and reset
-  // origin_active_.
+  // origin_generation_.
   auto taken = req.take_request();
   EXPECT_EQ(shared_a.use_count(), 1);
   EXPECT_EQ(shared_b.use_count(), 1);
-  EXPECT_EQ(req.origin_active(), nullptr);
+  EXPECT_EQ(req.origin_generation(), 0u);
 
   *req.operator->() = std::move(taken);
   auto copied_after_take = req.CopyFrom(0, out, sizeof(out), get_mapped);
@@ -1702,79 +1680,77 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconn
       fidl::ShareUntilTeardown(eh1));
   ASSERT_NO_FATAL_FAILURE(RegisterSharedClientVmos(client1, {10}));
 
-  // 1. Newly constructed FidlRequest in QueueRequests() is automatically stamped via ScopedOrigin
-  // even when the subclass never calls TagRequest().
+  // 1. Newly constructed FidlRequest in QueueRequests() is automatically stamped via ScopedOrigin.
   usb::FidlRequest deferred_a =
       SendAndPopRequest(client1, ep.get(), /*defer_completion=*/false, 10, 64);
-  auto token_a = deferred_a.origin_active();
-  ASSERT_NE(token_a, nullptr);
-  EXPECT_TRUE(token_a->load(std::memory_order_acquire));
+  const uint64_t gen_a = deferred_a.origin_generation();
+  ASSERT_NE(gen_a, 0u);
 
   auto ep2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   ASSERT_NO_FATAL_FAILURE(
       ep->TriggerDisconnectAndTryConnect(std::move(ep2.server), ZX_ERR_CANCELED));
   ASSERT_OK(sync_completion_wait(&eh1->fidl_error_, ZX_TIME_INFINITE));
-  EXPECT_FALSE(token_a->load(std::memory_order_acquire));
 
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> client2(std::move(ep2.client));
   ASSERT_NO_FATAL_FAILURE(RegisterClientVmos(client2, {10}));
 
   usb::RequestVariant deferred_a_var(std::move(deferred_a));
   EXPECT_STATUS(ep->get_iter(deferred_a_var, zx_system_get_page_size()), ZX_ERR_CANCELED);
+  EXPECT_EQ(std::get<usb::FidlRequest>(deferred_a_var).origin_generation(), gen_a);
   ep->RequestComplete(ZX_ERR_CANCELED, 0, std::move(deferred_a_var));
 
-  // 2. Once binding_replaced_ is set, untagged off-RPC requests cannot be adopted by TagRequest(),
-  // resolved by get_iter(), or completed onto the active replacement binding.
+  // 2. Once binding_generation_ advances past 1, untagged off-RPC requests cannot be resolved by
+  // get_iter() or completed onto the active replacement binding.
   ASSERT_NO_FATAL_FAILURE(ExpectOffRpcOrphanRejected(ep.get(), 10, 55));
 
-  // 3. Reusing a pre-allocated untagged FidlRequest synchronously inside client2's QueueRequests()
-  // succeeds via TagRequest() because ScopedOrigin identifies the active replacement binding.
-  struct TaggedHookState {
+  // 3. A previously tagged request from client1 cannot be resolved or adopted even synchronously
+  // inside client2's QueueRequests().
+  struct StaleHookState {
     sync_completion_t done;
-    usb::FidlRequest req;
+    std::atomic<zx_status_t> iter_status{ZX_ERR_INTERNAL};
+    std::atomic<uint64_t> post_gen{0};
     usb::FidlRequest stale_req;
   };
-  auto tagged_state = std::make_shared<TaggedHookState>();
-  tagged_state->req->defer_completion(false);
-  tagged_state->req.add_vmo_id(10, 64, 0);
-  tagged_state->stale_req.set_origin_active(token_a);
-  EXPECT_EQ(tagged_state->req.origin_active(), nullptr);
-  ep->SetQueueHook([ep_ptr = ep.get(), tagged_state] {
-    ep_ptr->TriggerTagRequest(tagged_state->req);
-    // Re-tagging a previously tagged request even during an active replacement QueueRequests()
-    // call must preserve its original token rather than overwriting it.
-    ep_ptr->TriggerTagRequest(tagged_state->stale_req);
-    sync_completion_signal(&tagged_state->done);
+  auto stale_state = std::make_shared<StaleHookState>();
+  stale_state->stale_req->defer_completion(false);
+  stale_state->stale_req.add_vmo_id(10, 64, 0);
+  stale_state->stale_req.set_origin_generation(gen_a);
+  ep->SetQueueHook([ep_ptr = ep.get(), stale_state] {
+    usb::RequestVariant stale_var(std::move(stale_state->stale_req));
+    stale_state->iter_status.store(
+        ep_ptr->get_iter(stale_var, zx_system_get_page_size()).status_value(),
+        std::memory_order_release);
+    stale_state->post_gen.store(std::get<usb::FidlRequest>(stale_var).origin_generation(),
+                                std::memory_order_release);
+    ep_ptr->RequestComplete(ZX_ERR_CANCELED, 0, std::move(stale_var));
+    sync_completion_signal(&stale_state->done);
   });
   ASSERT_TRUE(client2->QueueRequests(fuchsia_hardware_usb_endpoint::EndpointQueueRequestsRequest{})
                   .is_ok());
-  ASSERT_OK(sync_completion_wait(&tagged_state->done, ZX_TIME_INFINITE));
-  ASSERT_NE(tagged_state->req.origin_active(), nullptr);
-  EXPECT_TRUE(tagged_state->req.origin_active()->load(std::memory_order_acquire));
-  EXPECT_EQ(tagged_state->stale_req.origin_active(), token_a);
-  EXPECT_FALSE(token_a->load(std::memory_order_acquire));
-
-  usb::RequestVariant pooled_var(std::move(tagged_state->req));
-  ASSERT_OK(ep->get_iter(pooled_var, zx_system_get_page_size()));
-  ep->RequestComplete(ZX_OK, 77, std::move(pooled_var));
+  ASSERT_OK(sync_completion_wait(&stale_state->done, ZX_TIME_INFINITE));
+  EXPECT_STATUS(stale_state->iter_status.load(std::memory_order_acquire), ZX_ERR_CANCELED);
+  EXPECT_EQ(stale_state->post_gen.load(std::memory_order_acquire), gen_a);
 
   // 4. Reusing a pre-allocated untagged FidlRequest directly via get_iter() and RequestComplete()
-  // inside client2's QueueRequests() (without calling TagRequest() first) also succeeds because
-  // IsOriginActiveLocked() recognizes active ScopedOrigin.
+  // inside client2's QueueRequests() succeeds because IsOriginActiveLocked() recognizes active
+  // ScopedOrigin and stamps the replacement generation.
   struct DirectHookState {
     sync_completion_t done;
     std::atomic<zx_status_t> iter_status{ZX_ERR_INTERNAL};
+    std::atomic<uint64_t> stamped_gen{0};
     usb::FidlRequest req;
   };
   auto direct_state = std::make_shared<DirectHookState>();
   direct_state->req->defer_completion(false);
   direct_state->req.add_vmo_id(10, 64, 0);
-  EXPECT_EQ(direct_state->req.origin_active(), nullptr);
+  EXPECT_EQ(direct_state->req.origin_generation(), 0u);
   ep->SetQueueHook([ep_ptr = ep.get(), direct_state] {
     usb::RequestVariant direct_var(std::move(direct_state->req));
     direct_state->iter_status.store(
         ep_ptr->get_iter(direct_var, zx_system_get_page_size()).status_value(),
         std::memory_order_release);
+    direct_state->stamped_gen.store(std::get<usb::FidlRequest>(direct_var).origin_generation(),
+                                    std::memory_order_release);
     ep_ptr->RequestComplete(ZX_OK, 89, std::move(direct_var));
     sync_completion_signal(&direct_state->done);
   });
@@ -1782,18 +1758,20 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconn
                   .is_ok());
   ASSERT_OK(sync_completion_wait(&direct_state->done, ZX_TIME_INFINITE));
   EXPECT_OK(direct_state->iter_status.load(std::memory_order_acquire));
+  const uint64_t gen_b = direct_state->stamped_gen.load(std::memory_order_acquire);
+  EXPECT_NE(gen_b, 0u);
+  EXPECT_NE(gen_b, gen_a);
 
   SyncCompletionHandler handler2;
   zx_signals_t observed = 0;
-  while (handler2.transfer_sizes.size() < 2u) {
+  while (handler2.transfer_sizes.size() < 1u) {
     ASSERT_OK(client2.client_end().channel().wait_one(ZX_CHANNEL_READABLE | ZX_CHANNEL_PEER_CLOSED,
                                                       zx::time::infinite(), &observed));
     ASSERT_NE(observed & ZX_CHANNEL_READABLE, 0u);
     ASSERT_TRUE(client2.HandleOneEvent(handler2).ok());
   }
-  ASSERT_EQ(handler2.transfer_sizes.size(), 2u);
-  EXPECT_EQ(handler2.transfer_sizes[0], 77u);
-  EXPECT_EQ(handler2.transfer_sizes[1], 89u);
+  ASSERT_EQ(handler2.transfer_sizes.size(), 1u);
+  EXPECT_EQ(handler2.transfer_sizes[0], 89u);
 
   // 5. After QueueRequests() returns, ~ScopedOrigin() must clear thread_local storage so
   // subsequent dispatcher tasks construct untagged requests, and nested ScopedOrigin restores its
@@ -1805,31 +1783,33 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconn
   auto post_task_state = std::make_shared<PostTaskOriginState>();
   ASSERT_OK(async::PostTask(ep->dispatcher(), [post_task_state] {
     usb::FidlRequest after_rpc;
-    post_task_state->has_origin = (after_rpc.origin_active() != nullptr);
+    post_task_state->has_origin = (after_rpc.origin_generation() != 0u);
     sync_completion_signal(&post_task_state->done);
   }));
   ASSERT_OK(sync_completion_wait(&post_task_state->done, ZX_TIME_INFINITE));
   EXPECT_FALSE(post_task_state->has_origin);
   {
-    auto outer = std::make_shared<std::atomic<bool>>(true);
-    auto inner = std::make_shared<std::atomic<bool>>(true);
-    usb::internal::ScopedOrigin outer_scope(outer);
-    EXPECT_EQ(usb::internal::ScopedOrigin::Current().get(), outer.get());
+    usb::internal::ScopedOrigin outer_scope(101u);
+    EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 101u);
     {
-      usb::internal::ScopedOrigin inner_scope(inner);
-      EXPECT_EQ(usb::internal::ScopedOrigin::Current().get(), inner.get());
+      usb::internal::ScopedOrigin inner_scope(202u);
+      EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 202u);
     }
-    EXPECT_EQ(usb::internal::ScopedOrigin::Current().get(), outer.get());
+    EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 101u);
   }
-  EXPECT_EQ(usb::internal::ScopedOrigin::Current(), nullptr);
+  EXPECT_EQ(usb::internal::ScopedOrigin::Current(), 0u);
 
   // 6. A foreign EndpointServer's active ScopedOrigin must not authorize untagged requests on
-  // another EndpointServer once binding_replaced_ is set -- both while bound and while unbound.
+  // another EndpointServer once binding_generation_ advances past initial_generation_ (even when
+  // the foreign server has also rebound) -- both while bound and while unbound.
   auto foreign_ep_ends = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
   auto foreign_ep =
       std::make_unique<HookFakeEndpoint>(fake_bti_, 1, std::move(foreign_ep_ends.server));
+  auto foreign_ep_ends2 = fidl::Endpoints<fuchsia_hardware_usb_endpoint::Endpoint>::Create();
+  ASSERT_NO_FATAL_FAILURE(foreign_ep->TriggerDisconnectAndTryConnect(
+      std::move(foreign_ep_ends2.server), ZX_ERR_CANCELED));
   fidl::SyncClient<fuchsia_hardware_usb_endpoint::Endpoint> foreign_client(
-      std::move(foreign_ep_ends.client));
+      std::move(foreign_ep_ends2.client));
 
   auto check_foreign_mismatch = [&](bool check_constructed) {
     struct ForeignState {
@@ -1839,7 +1819,7 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconn
     auto foreign_state = std::make_shared<ForeignState>();
     foreign_state->prebuilt_untagged->defer_completion(false);
     foreign_state->prebuilt_untagged.add_vmo_id(10, 64, 0);
-    ASSERT_EQ(foreign_state->prebuilt_untagged.origin_active(), nullptr);
+    ASSERT_EQ(foreign_state->prebuilt_untagged.origin_generation(), 0u);
 
     foreign_ep->SetQueueHook([target_ep = ep.get(), foreign_state, check_constructed] {
       auto signal_done =
@@ -1850,7 +1830,7 @@ TEST_F(UsbEndpointServerTest, ProvenanceEnforcedAcrossBindingLifecycleAndDisconn
         usb::FidlRequest constructed_foreign;
         constructed_foreign->defer_completion(false);
         constructed_foreign.add_vmo_id(10, 64, 0);
-        EXPECT_NE(constructed_foreign.origin_active(), nullptr);
+        EXPECT_NE(constructed_foreign.origin_generation(), 0u);
         usb::RequestVariant constructed_var(std::move(constructed_foreign));
         EXPECT_STATUS(target_ep->get_iter(constructed_var, zx_system_get_page_size()),
                       ZX_ERR_CANCELED);

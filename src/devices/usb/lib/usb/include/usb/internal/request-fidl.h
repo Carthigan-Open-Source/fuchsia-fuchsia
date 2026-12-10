@@ -61,7 +61,6 @@ inline std::string FormatSyslogPrintf(const char* fmt, ...) {
 #include <lib/zx/result.h>
 #include <zircon/status.h>
 
-#include <atomic>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -102,28 +101,28 @@ struct MappedVmo {
   std::shared_ptr<void> owner = nullptr;
 };
 
-// Captures the active BindingProxy liveness token on the current thread during incoming
-// FIDL QueueRequests dispatch so newly constructed FidlRequests retain their origin binding.
+// Captures the active EndpointServer binding generation on the current thread during incoming
+// FIDL QueueRequests dispatch so newly constructed FidlRequests retain their origin binding
+// without heap allocation or atomic refcounting.
 class ScopedOrigin {
  public:
-  explicit ScopedOrigin(std::shared_ptr<const std::atomic<bool>> origin)
-      : previous_(std::exchange(Slot(), std::move(origin))) {}
-  ~ScopedOrigin() { Slot() = std::move(previous_); }
+  explicit ScopedOrigin(uint64_t generation) : previous_(std::exchange(Slot(), generation)) {}
+  ~ScopedOrigin() { Slot() = previous_; }
 
   ScopedOrigin(const ScopedOrigin&) = delete;
   ScopedOrigin& operator=(const ScopedOrigin&) = delete;
   ScopedOrigin(ScopedOrigin&&) = delete;
   ScopedOrigin& operator=(ScopedOrigin&&) = delete;
 
-  static const std::shared_ptr<const std::atomic<bool>>& Current() { return Slot(); }
+  static uint64_t Current() { return Slot(); }
 
  private:
-  static std::shared_ptr<const std::atomic<bool>>& Slot() {
-    thread_local std::shared_ptr<const std::atomic<bool>> slot;
+  static uint64_t& Slot() {
+    thread_local uint64_t slot = 0;
     return slot;
   }
 
-  std::shared_ptr<const std::atomic<bool>> previous_;
+  uint64_t previous_;
 };
 
 // FidlRequest is a wrapper around a fuchsia_hardware_usb_request::Request implementing common
@@ -600,11 +599,9 @@ class FidlRequest {
     shared_mapped_vmos_.push_back({vmo_id, mapped});
   }
 
-  void set_origin_active(std::shared_ptr<const std::atomic<bool>> origin_active) {
-    origin_active_ = std::move(origin_active);
-  }
+  void set_origin_generation(uint64_t generation) { origin_generation_ = generation; }
 
-  const std::shared_ptr<const std::atomic<bool>>& origin_active() const { return origin_active_; }
+  uint64_t origin_generation() const { return origin_generation_; }
   fuchsia_hardware_usb_request::Request* operator->() {
     _length.reset();
     return &request_;
@@ -615,7 +612,7 @@ class FidlRequest {
   fuchsia_hardware_usb_request::Request take_request() {
     shared_contexts_.clear();
     shared_mapped_vmos_.clear();
-    origin_active_.reset();
+    origin_generation_ = 0;
     _length.reset();
     return std::move(request_);
   }
@@ -726,9 +723,10 @@ class FidlRequest {
   // RegisteredVmos so concurrent or replacement clients reusing a VmoId cannot alias this request.
   std::vector<SharedMappedVmo> shared_mapped_vmos_;
 
-  // origin_active_: Tracks whether the EndpointServer binding that processed this request is still
-  // active, so delayed completions for superseded or unbound bindings are dropped.
-  std::shared_ptr<const std::atomic<bool>> origin_active_ = ScopedOrigin::Current();
+  // origin_generation_: Monotonic EndpointServer binding generation that accepted this request
+  // (0 if constructed outside QueueRequests), so delayed completions or get_iter calls from a
+  // retired binding are dropped after Disconnect/OnUnbound + TryConnect.
+  uint64_t origin_generation_ = ScopedOrigin::Current();
 };
 
 // FidlRequestPool: pool of FidlRequests.
