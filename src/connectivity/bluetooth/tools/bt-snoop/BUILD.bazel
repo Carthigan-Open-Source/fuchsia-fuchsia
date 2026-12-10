@@ -7,6 +7,7 @@ load(
     "fx_component",
     "fx_component_manifest",
 )
+load("//build/bazel/rules/components:structured_config.bzl", "fuchsia_structured_config_rust_lib")
 load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
@@ -40,7 +41,9 @@ rustc_binary(
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate_name = "bt_snoop",
     edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
+        ":bt_snoop_config",
         "//sdk/fidl/fuchsia.bluetooth.snoop:fuchsia.bluetooth.snoop_rust",
         "//sdk/fidl/fuchsia.feedback:fuchsia.feedback_rust",
         "//sdk/fidl/fuchsia.firmware.crash:fuchsia.firmware.crash_rust",
@@ -57,7 +60,6 @@ rustc_binary(
         "//src/lib/fuchsia-sync",
         "//src/lib/trace/rust:trace",
         "//third_party/rust_crates/vendor:anyhow",
-        "//third_party/rust_crates/vendor:argh",
         "//third_party/rust_crates/vendor:byteorder",
         "//third_party/rust_crates/vendor:futures",
         "//third_party/rust_crates/vendor:itertools",
@@ -80,6 +82,11 @@ fx_component_manifest(
         "//sdk/lib/trace:use.shard",
     ],
     manifest = "meta/bt-snoop.cml",
+)
+
+fuchsia_structured_config_rust_lib(
+    name = "bt_snoop_config",
+    cm_label = ":manifest",
 )
 
 fx_component(
