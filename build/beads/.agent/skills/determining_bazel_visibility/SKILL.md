@@ -296,25 +296,3 @@ into concise, idiomatic Bazel visibility expressions using these heuristics:
 | Foundational library used tree-wide | `["//:__subpackages__"]` |
 | Same long list repeated across packages | A shared `package_group` |
 | SDK atom | Same as any other target (the `_idk` atom target gets the visibility it needs automatically) |
-
----
-
-## Verification
-
-After applying visibility to your migrated target in `BUILD.bazel`:
-
-1.  **Format Code First:** Run buildifier / code format to ensure formatting is
-    clean:
-
-    ```bash
-    fx format-code
-    ```
-
-2.  **Verify Target and All Dependents in One Build Command:** Build the
-    migrated target and all known dependent targets together in a single `fx
-    build` command to ensure visibility is accepted across all consumers while
-    minimizing build time:
-
-    ```bash
-    fx build @//path/to/package:target_name @//path/to/consumer1:target1 @//path/to/consumer2:target2
-    ```
