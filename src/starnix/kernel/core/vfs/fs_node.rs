@@ -1863,8 +1863,8 @@ impl FsNode {
     }
 
     /// Creates an unlinked regular file child for a kernel-internal operation without checking
-    /// directory write access or applying `current_task.fs().umask()`, while still initializing
-    /// the new node's security label.
+    /// directory write or search access or applying `current_task.fs().umask()`, while still
+    /// initializing the new node's security label.
     pub(super) fn create_tmpfile_internal(
         &self,
         current_task: &CurrentTask,
@@ -1890,7 +1890,7 @@ impl FsNode {
         self.check_access(
             current_task,
             mount,
-            Access::WRITE,
+            Access::WRITE | Access::EXEC,
             CheckAccessReason::InternalPermissionChecks,
             security::Auditable::Location(std::panic::Location::caller()),
         )?;
@@ -3420,10 +3420,6 @@ fn check_access(
         return Ok(());
     }
 
-    // Callers with CAP_DAC_READ_SEARCH override can read files & directories, and traverse
-    // directories to which they lack permission.
-    let mut requested = access & !granted;
-
     // If this check was triggered by `access()`, or a variant, then check for a `dontaudit`
     // statement for the `audit_access` permission for this caller & file.
     let have_dont_audit = OnceBool::new();
@@ -3439,19 +3435,17 @@ fn check_access(
         }
     };
 
-    // CAP_DAC_READ_SEARCH allows bypass of read checks, and directory traverse (eXecute) checks.
+    // CAP_DAC_READ_SEARCH bypasses file read checks and directory read/search (execute) checks,
+    // but only when the entire requested access mask is limited to those permissions (not when
+    // write access, or non-directory execute access, is also requested).
     let dac_read_search_access =
         if mode.is_dir() { Access::READ | Access::EXEC } else { Access::READ };
-    if dac_read_search_access.intersects(requested)
-        && has_capability(current_task, CAP_DAC_READ_SEARCH)
+    if dac_read_search_access.contains(access) && has_capability(current_task, CAP_DAC_READ_SEARCH)
     {
-        requested.remove(dac_read_search_access);
-    }
-    if requested.is_empty() {
         return Ok(());
     }
 
-    // CAP_DAC_OVERRIDE allows bypass of all checks (though see the comment for file-execute).
+    // CAP_DAC_OVERRIDE bypasses all checks (except file execute when no execute bit is set).
     let mut dac_override_access = Access::READ | Access::WRITE;
     dac_override_access |= if mode.is_dir() {
         Access::EXEC
@@ -3459,10 +3453,7 @@ fn check_access(
         // File execute access checks may not be bypassed unless at least one executable bit is set.
         (mode.user_access() | mode.group_access() | mode.other_access()) & Access::EXEC
     };
-    if dac_override_access.intersects(requested) && has_capability(current_task, CAP_DAC_OVERRIDE) {
-        requested.remove(dac_override_access);
-    }
-    if requested.is_empty() {
+    if dac_override_access.contains(access) && has_capability(current_task, CAP_DAC_OVERRIDE) {
         return Ok(());
     }
 

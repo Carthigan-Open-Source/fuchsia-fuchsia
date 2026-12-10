@@ -32,6 +32,7 @@
 #include <atomic>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <thread>
@@ -780,6 +781,54 @@ TEST_F(CapDacTest, NonOwnerCanWriteFileWithDacOverride) {
     ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_OVERRIDE));
     fbl::unique_fd fd(open(test_file_.c_str(), O_WRONLY));
     EXPECT_TRUE(fd.is_valid()) << "open(O_WRONLY): " << std::strerror(errno);
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+}
+
+TEST_F(CapDacTest, CapDacReadSearchDoesNotPartiallySatisfyCombinedFileAccess) {
+  // Write-only file for non-owner: granted is WRITE, missing READ.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0002), SyscallSucceeds());
+
+  test_helper::ForkHelper helper;
+  helper.KillChildrenOnDestroy();
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    fbl::unique_fd rd_fd(open(test_file_.c_str(), O_RDONLY));
+    EXPECT_THAT(rd_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd wr_fd(open(test_file_.c_str(), O_WRONLY));
+    EXPECT_THAT(wr_fd.get(), SyscallSucceeds());
+
+    fbl::unique_fd rw_fd(open(test_file_.c_str(), O_RDWR));
+    EXPECT_THAT(rw_fd.get(), SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Execute-only file for non-owner: granted is EXEC, missing READ.
+  ASSERT_THAT(chmod(test_file_.c_str(), 0001), SyscallSucceeds());
+
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), X_OK, AT_EACCESS), SyscallSucceeds());
+    EXPECT_THAT(faccessat(AT_FDCWD, test_file_.c_str(), R_OK | X_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
+  });
+  EXPECT_TRUE(helper.WaitForChildren());
+
+  // Write-only directory for non-owner: granted is WRITE, missing READ.
+  ASSERT_THAT(chmod(test_folder_.c_str(), 0002), SyscallSucceeds());
+
+  helper.RunInForkedProcess([this] {
+    test_helper::UnsetCapability(CAP_DAC_OVERRIDE);
+    ASSERT_TRUE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+
+    EXPECT_THAT(faccessat(AT_FDCWD, test_folder_.c_str(), R_OK | W_OK, AT_EACCESS),
+                SyscallFailsWithErrno(EACCES));
   });
   EXPECT_TRUE(helper.WaitForChildren());
 }
@@ -2334,6 +2383,138 @@ TEST_F(OtmpfileTest, TmpFileWithOCreatShouldFail) {
   EXPECT_EQ(saved_errno, EINVAL)
       << "open() with O_TMPFILE and O_CREAT are not compatible. Should fail with EINVAL:"
       << std::strerror(saved_errno);
+}
+
+class OtmpfileAccessTest : public ::testing::Test {
+ protected:
+  static constexpr uid_t kUnprivUid = 1;
+  static constexpr gid_t kUnprivGid = 1;
+
+  void SetUp() override {
+    if (!test_helper::IsStarnix() &&
+        (!test_helper::HasCapability(CAP_SETUID) || !test_helper::HasCapability(CAP_SETGID) ||
+         !test_helper::HasCapability(CAP_CHOWN))) {
+      GTEST_SKIP() << "Need CAP_SETUID, CAP_SETGID, and CAP_CHOWN";
+    }
+    const char *dir = getenv("MUTABLE_STORAGE");
+    std::string base = dir == nullptr ? "/tmp" : std::string(dir);
+    parent_dir_.emplace(base);
+    ASSERT_FALSE(parent_dir_->path().empty());
+    // Ensure the unprivileged child can traverse the parent temp directory.
+    ASSERT_THAT(chmod(parent_dir_->path().c_str(), 0755), SyscallSucceeds());
+  }
+
+  void TearDown() override {
+    for (const std::string &dir : subdirs_) {
+      chown(dir.c_str(), geteuid(), getegid());
+      chmod(dir.c_str(), 0700);
+    }
+    parent_dir_.reset();
+  }
+
+  std::string MakeSubdir(const std::string &name, mode_t mode) {
+    std::string path = parent_dir_->path() + "/" + name;
+    if (mkdir(path.c_str(), 0700) == 0) {
+      subdirs_.push_back(path);
+    } else {
+      ADD_FAILURE() << "mkdir(" << path << ") failed: " << std::strerror(errno);
+      return {};
+    }
+    EXPECT_THAT(chmod(path.c_str(), mode), SyscallSucceeds());
+    EXPECT_THAT(chown(path.c_str(), kUnprivUid, kUnprivGid), SyscallSucceeds());
+    return path;
+  }
+
+  static void DropToUnprivileged() {
+    ASSERT_TRUE(test_helper::SwitchToUnprivilegedUser(kUnprivUid, kUnprivGid));
+    test_helper::DropAllCapabilities();
+    ASSERT_FALSE(test_helper::HasCapability(CAP_DAC_OVERRIDE));
+    ASSERT_FALSE(test_helper::HasCapability(CAP_DAC_READ_SEARCH));
+    ASSERT_FALSE(test_helper::HasCapability(CAP_FOWNER));
+  }
+
+  template <typename F>
+  static void RunUnprivileged(F &&body) {
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([body = std::forward<F>(body)] {
+      ASSERT_NO_FATAL_FAILURE(DropToUnprivileged());
+      umask(0);
+      body();
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+
+  template <typename F>
+  static void RunUnprivilegedWithCap(int keep_cap, int drop_cap, F &&body) {
+    test_helper::ForkHelper helper;
+    helper.KillChildrenOnDestroy();
+    helper.RunInForkedProcess([keep_cap, drop_cap, body = std::forward<F>(body)] {
+      ASSERT_TRUE(
+          test_helper::SwitchToUnprivilegedUser(kUnprivUid, kUnprivGid, /*keep_caps=*/true));
+      test_helper::UnsetCapability(drop_cap);
+      test_helper::SetCapabilityEffective(keep_cap);
+      ASSERT_FALSE(test_helper::HasCapability(drop_cap));
+      ASSERT_TRUE(test_helper::HasCapability(keep_cap));
+      umask(0);
+      body();
+    });
+    EXPECT_TRUE(helper.WaitForChildren());
+  }
+
+  std::optional<test_helper::ScopedTempDir> parent_dir_;
+  std::vector<std::string> subdirs_;
+};
+
+TEST_F(OtmpfileAccessTest, CreateRequiresWriteAndSearch) {
+  struct TestCase {
+    const char *name;
+    mode_t mode;
+    int expected_errno;
+  };
+  constexpr TestCase kCases[] = {
+      {"wx", 0300, 0},
+      {"rx", 0500, EACCES},
+      {"wonly", 0200, EACCES},
+  };
+
+  for (const TestCase &tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    std::string target = MakeSubdir(tc.name, tc.mode);
+    ASSERT_FALSE(target.empty());
+    RunUnprivileged([&] {
+      fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+      if (tc.expected_errno == 0) {
+        EXPECT_THAT(fd.get(), SyscallSucceeds());
+      } else {
+        EXPECT_THAT(fd.get(), SyscallFailsWithErrno(tc.expected_errno));
+      }
+    });
+  }
+}
+
+TEST_F(OtmpfileAccessTest, CreateInWriteOnlyDirWithCapDacReadSearchFailsWithEacces) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapability(CAP_DAC_READ_SEARCH)) {
+    GTEST_SKIP() << "Need CAP_DAC_READ_SEARCH";
+  }
+  std::string target = MakeSubdir("wonly_cap_read_search", 0200);
+  ASSERT_FALSE(target.empty());
+  RunUnprivilegedWithCap(CAP_DAC_READ_SEARCH, CAP_DAC_OVERRIDE, [&] {
+    fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallFailsWithErrno(EACCES));
+  });
+}
+
+TEST_F(OtmpfileAccessTest, CreateInWriteOnlyDirWithCapDacOverrideSucceeds) {
+  if (!test_helper::IsStarnix() && !test_helper::HasCapability(CAP_DAC_OVERRIDE)) {
+    GTEST_SKIP() << "Need CAP_DAC_OVERRIDE";
+  }
+  std::string target = MakeSubdir("wonly_cap_override", 0200);
+  ASSERT_FALSE(target.empty());
+  RunUnprivilegedWithCap(CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, [&] {
+    fbl::unique_fd fd(open(target.c_str(), O_TMPFILE | O_RDWR, 0600));
+    EXPECT_THAT(fd.get(), SyscallSucceeds());
+  });
 }
 
 TEST(LinkTest, FileLinkCount) {
