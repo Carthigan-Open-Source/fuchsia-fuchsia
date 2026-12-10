@@ -190,7 +190,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
         self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "localhost", "8080", "foo", "/foo.key"
+                environment.NetworkAddress("localhost", 8080), "foo", "/foo.key"
             )
         )
 
@@ -5871,7 +5871,7 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
 
         mock_get_dev_env = self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "localhost", "8080", "foo", "/foo.key"
+                environment.NetworkAddress("localhost", 8080), "foo", "/foo.key"
             )
         )
 
@@ -5919,7 +5919,9 @@ class TestMainIntegration(unittest.IsolatedAsyncioTestCase):
         self._mock_has_tests_in_base([])
         self._mock_get_device_environment(
             environment.DeviceEnvironment(
-                "127.0.0.1", "8022", "fuchsia-target", "/foo.key"
+                environment.NetworkAddress("127.0.0.1", 8022),
+                "fuchsia-target",
+                "/foo.key",
             )
         )
 

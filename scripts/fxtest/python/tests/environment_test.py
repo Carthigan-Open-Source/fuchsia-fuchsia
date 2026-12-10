@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from collections.abc import Mapping
-from typing import Callable
+from typing import Callable, Literal
 from unittest import mock
 
 import args
@@ -740,7 +740,6 @@ class TestExecutionEnvironment(unittest.TestCase):
                     rel_env.fx_cmd_line("dldist", "--needle", "foo"),
                     [dldist_bin, "--needle", "foo"],
                 )
-
                 # Malformed, non-list, or invalid-UTF-8 ffx_tools.json falls back cleanly to fx.
                 for bad_payload in (b"null", b"{invalid", b"\xff\xfe\x00\x00"):
                     pathlib.Path(ffx_tools_path).write_bytes(bad_payload)
@@ -758,14 +757,17 @@ class TestExecutionEnvironment(unittest.TestCase):
 
     def test_device_environment_is_frozen(self) -> None:
         dev_env = environment.DeviceEnvironment(
-            address="::1",
-            port="8022",
+            target_address=environment.NetworkAddress("::1", 8022),
             name="fuchsia-emulator",
             private_key_path="/keys/id_ed25519",
         )
         self.assertEqual(vars(dev_env)["name"], "fuchsia-emulator")
         with self.assertRaises(dataclasses.FrozenInstanceError):
-            setattr(dev_env, "port", "22")
+            setattr(
+                dev_env,
+                "target_address",
+                environment.NetworkAddress("::1", 22),
+            )
 
     def test_fx_cmd_line_gce_subtool_direct_and_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -818,3 +820,106 @@ class TestExecutionEnvironment(unittest.TestCase):
                     env.fx_cmd_line(*gce_args),
                     [ffx_bin, *gce_args[1:]],
                 )
+
+
+class TestTargetAddress(unittest.TestCase):
+    @parameterized.expand(
+        (
+            ("ipv4", "127.0.0.1", 39259, "127.0.0.1:39259"),
+            (
+                "bracketed_ipv6_with_scope",
+                "[fe80::1%eth0]",
+                8022,
+                "[fe80::1%eth0]:8022",
+            ),
+            ("unbracketed_ipv6", "fe80::1", 8022, "[fe80::1]:8022"),
+            (
+                "unbracketed_ipv6_with_scope",
+                "fe80::1%eth0",
+                8022,
+                "[fe80::1%eth0]:8022",
+            ),
+            ("hostname", "localhost", 8022, "localhost:8022"),
+        )
+    )
+    def test_network_address_ffx_target(
+        self,
+        _name: str,
+        address: str,
+        port: int,
+        expected: str,
+    ) -> None:
+        self.assertEqual(
+            environment.NetworkAddress(address=address, port=port).ffx_target(),
+            expected,
+        )
+
+    @parameterized.expand(
+        (
+            ("empty", ""),
+            ("whitespace", "   "),
+            ("leading_whitespace", " 127.0.0.1"),
+            ("trailing_whitespace", "127.0.0.1 "),
+        )
+    )
+    def test_network_address_rejects_invalid_address(
+        self,
+        _name: str,
+        address: str,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            environment.NetworkAddress(address=address, port=22)
+
+    @parameterized.expand(
+        (
+            ("port_zero", 0),
+            ("port_negative", -1),
+            ("port_too_large", 65536),
+            ("port_bool_true", True),
+            ("port_bool_false", False),
+        )
+    )
+    def test_network_address_rejects_invalid_port(
+        self,
+        _name: str,
+        port: int,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            environment.NetworkAddress(address="127.0.0.1", port=port)
+
+    @parameterized.expand(
+        (
+            ("usb_cid", "usb", 3, "usb:cid:3"),
+            ("usb_cid_zero", "usb", 0, "usb:cid:0"),
+            ("vsock_cid", "vsock", 4, "vsock:cid:4"),
+        )
+    )
+    def test_cid_address_ffx_target(
+        self,
+        _name: str,
+        transport: Literal["usb", "vsock"],
+        cid: int,
+        expected: str,
+    ) -> None:
+        self.assertEqual(
+            environment.CidAddress(
+                transport=transport,
+                cid=cid,
+            ).ffx_target(),
+            expected,
+        )
+
+    @parameterized.expand(
+        (
+            ("negative_cid", -1),
+            ("bool_true", True),
+            ("bool_false", False),
+        )
+    )
+    def test_cid_address_rejects_invalid_cid(
+        self,
+        _name: str,
+        cid: int,
+    ) -> None:
+        with self.assertRaises(ValueError):
+            environment.CidAddress(transport="usb", cid=cid)

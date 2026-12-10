@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 from collections.abc import Sequence
-from typing import Self
+from typing import Literal, Self
 
 import args
 from dataparse import dataparse
@@ -420,14 +420,58 @@ class ExecutionEnvironment:
 
 
 @dataclasses.dataclass(frozen=True)
+class NetworkAddress:
+    """IP/hostname target address with SSH port."""
+
+    address: str
+    port: int
+
+    def __post_init__(self) -> None:
+        if not self.address or self.address != self.address.strip():
+            raise ValueError(
+                f"Invalid network address: {self.address!r}. "
+                "Expected trimmed non-empty address."
+            )
+        if isinstance(self.port, bool) or not (1 <= self.port <= 65535):
+            raise ValueError(
+                f"Invalid SSH port: {self.port!r}. Expected 1..65535."
+            )
+
+    def ffx_target(self) -> str:
+        """Format as an `ffx --target` specifier string."""
+        # Bracket unbracketed IPv6 addresses (which contain at least two colons).
+        if not self.address.startswith("[") and self.address.count(":") > 1:
+            return f"[{self.address}]:{self.port}"
+        return f"{self.address}:{self.port}"
+
+
+@dataclasses.dataclass(frozen=True)
+class CidAddress:
+    """USB or VSOCK context-ID target specifier (`usb:cid:<N>` / `vsock:cid:<N>`)."""
+
+    transport: Literal["usb", "vsock"]
+    cid: int
+
+    def __post_init__(self) -> None:
+        if isinstance(self.cid, bool) or self.cid < 0:
+            raise ValueError(
+                f"Invalid CID: {self.cid!r}. Expected non-negative integer."
+            )
+
+    def ffx_target(self) -> str:
+        """Format as an `ffx --target` specifier string."""
+        return f"{self.transport}:cid:{self.cid}"
+
+
+TargetAddress = NetworkAddress | CidAddress
+
+
+@dataclasses.dataclass(frozen=True)
 class DeviceEnvironment:
     """Environment for connecting to a Fuchsia Device"""
 
-    # IP address of the device
-    address: str
-
-    # SSH port for the device
-    port: str
+    # Parsed target address (IP/hostname + SSH port, or USB/VSOCK CID).
+    target_address: TargetAddress
 
     # Name of the device
     name: str

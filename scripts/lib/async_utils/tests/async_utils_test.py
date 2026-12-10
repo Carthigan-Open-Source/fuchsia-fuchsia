@@ -3,12 +3,16 @@
 # found in the LICENSE file.
 
 import asyncio
+import json
 import multiprocessing
 import os
 import signal
 import stat
+import sys
 import tempfile
 import unittest
+from collections.abc import Mapping
+from unittest import mock
 
 import async_utils.signals
 from async_utils import command
@@ -322,6 +326,79 @@ class TestCommand(unittest.IsolatedAsyncioTestCase):
             cmd = await command.AsyncCommand.create("ls", ".", env=passed_env)
             await cmd.run_to_completion()
             self.assertEqual(passed_env, original_env)
+
+    async def test_env_none_removes_inherited_vars(self) -> None:
+        """Test that mapping env keys to None removes inherited vars cleanly."""
+        probe_script = "import json, os; print(json.dumps(dict(os.environ)))"
+
+        async def run_probe(env: Mapping[str, str | None]) -> dict[str, str]:
+            cmd = await command.AsyncCommand.create(
+                sys.executable, "-c", probe_script, env=env
+            )
+            out = await cmd.run_to_completion()
+            self.assertEqual(out.return_code, 0)
+            parsed = json.loads(out.stdout)
+            self.assertIsInstance(parsed, dict)
+            return {str(k): str(v) for k, v in parsed.items()}
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "TEST_UNSET_VAR": "inherited",
+                "TEST_KEEP_VAR": "kept",
+                "CWD": "/nonexistent/cwd/path",
+            },
+            clear=False,
+        ):
+            os.environ.pop("TEST_ABSENT_VAR", None)
+            caller_env = {
+                "TEST_UNSET_VAR": None,
+                "TEST_ABSENT_VAR": None,
+                "TEST_SET_VAR": "val",
+            }
+            caller_snapshot = dict(caller_env)
+            child_env = await run_probe(caller_env)
+            self.assertEqual(caller_env, caller_snapshot)
+            self.assertNotIn("TEST_UNSET_VAR", child_env)
+            self.assertNotIn("TEST_ABSENT_VAR", child_env)
+            self.assertEqual(child_env.get("TEST_SET_VAR"), "val")
+            self.assertEqual(child_env.get("TEST_KEEP_VAR"), "kept")
+
+            unset_only_env = await run_probe({"TEST_UNSET_VAR": None})
+            self.assertNotIn("TEST_UNSET_VAR", unset_only_env)
+            self.assertEqual(unset_only_env.get("TEST_KEEP_VAR"), "kept")
+
+            absent_only_env = await run_probe({"TEST_ABSENT_VAR": None})
+            self.assertNotIn("TEST_ABSENT_VAR", absent_only_env)
+            self.assertEqual(absent_only_env.get("TEST_KEEP_VAR"), "kept")
+
+            cwd_none_env = await run_probe({"CWD": None})
+            self.assertNotIn("CWD", cwd_none_env)
+            self.assertEqual(cwd_none_env.get("TEST_KEEP_VAR"), "kept")
+
+            cwd_empty_env = await run_probe({"CWD": ""})
+            self.assertNotIn("CWD", cwd_empty_env)
+            self.assertEqual(cwd_empty_env.get("TEST_KEEP_VAR"), "kept")
+
+            with tempfile.TemporaryDirectory() as td:
+                cwd_only_cmd = await command.AsyncCommand.create(
+                    sys.executable,
+                    "-c",
+                    "import json, os; print(json.dumps({'cwd': os.getcwd(), 'has_cwd': 'CWD' in os.environ}))",
+                    env={"CWD": td},
+                )
+                cwd_only_out = await cwd_only_cmd.run_to_completion()
+                self.assertEqual(cwd_only_out.return_code, 0)
+                cwd_only_info = json.loads(cwd_only_out.stdout)
+                self.assertEqual(cwd_only_info["cwd"], os.path.realpath(td))
+                self.assertFalse(cwd_only_info["has_cwd"])
+
+                cwd_and_unset_env = await run_probe(
+                    {"CWD": td, "TEST_UNSET_VAR": None}
+                )
+                self.assertNotIn("CWD", cwd_and_unset_env)
+                self.assertNotIn("TEST_UNSET_VAR", cwd_and_unset_env)
+                self.assertEqual(cwd_and_unset_env.get("TEST_KEEP_VAR"), "kept")
 
     async def test_signal_on_already_exited_process(self) -> None:
         """Test that sending signals to an already-exited process does not raise."""
