@@ -1729,6 +1729,33 @@ class FuchsiaDeviceTests(unittest.IsolatedAsyncioTestCase):
         mock_ffx_run.assert_called_with(
             mock.ANY,
             cmd=expected_cmd,
+            timeout=None,
+            log_output=False,
+        )
+
+    @mock.patch.object(
+        ffx_impl.FfxImpl,
+        "run",
+        autospec=True,
+    )
+    def test_get_inspect_data_with_timeout(
+        self,
+        mock_ffx_run: mock.Mock,
+    ) -> None:
+        """Test case for get_inspect_data() forwarding an explicit timeout."""
+        # Callers need explicit timeouts to reach ffx.run so hung inspect
+        # queries fail instead of inheriting the default unbounded wait.
+        mock_ffx_run.return_value = _MOCK_ARGS["INSPECT_DATA_JSON_TEXT"]
+
+        self.fd_fc_obj.get_inspect_data(
+            selectors=["selector1"],
+            timeout=15.0,
+        )
+
+        mock_ffx_run.assert_called_once_with(
+            mock.ANY,
+            cmd=["--machine", "json", "inspect", "show", "selector1"],
+            timeout=15.0,
             log_output=False,
         )
 

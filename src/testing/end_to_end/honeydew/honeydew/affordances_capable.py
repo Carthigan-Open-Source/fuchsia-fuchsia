@@ -164,6 +164,7 @@ class InspectCapableDevice(abc.ABC):
         self,
         selectors: list[str] | None = None,
         monikers: list[str] | None = None,
+        timeout: float | None = None,
     ) -> fuchsia_inspect.InspectDataCollection:
         """Return the inspect data associated with the given selectors and
         monikers.
@@ -171,6 +172,10 @@ class InspectCapableDevice(abc.ABC):
         Args:
             selectors: selectors to be queried.
             monikers: component monikers.
+            timeout: Maximum time in seconds to wait for the inspect command to
+                finish. If None (default), waits indefinitely. On failure or
+                timeout, diagnostic status triage may add up to
+                `DEFAULT_TARGET_STATUS_TIMEOUT_SECS`.
 
         Note: If both `selectors` and `monikers` lists are empty, inspect data
         for the whole system will be returned.
@@ -180,4 +185,5 @@ class InspectCapableDevice(abc.ABC):
 
         Raises:
             InspectError: Failed to return inspect data.
+            errors.HoneydewTimeoutError: Timed out waiting for inspect data.
         """

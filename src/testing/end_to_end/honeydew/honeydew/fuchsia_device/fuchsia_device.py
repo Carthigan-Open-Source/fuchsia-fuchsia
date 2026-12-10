@@ -1018,6 +1018,7 @@ class FuchsiaDevice(
         self,
         selectors: list[str] | None = None,
         monikers: list[str] | None = None,
+        timeout: float | None = None,
     ) -> fuchsia_inspect.InspectDataCollection:
         """Return the inspect data associated with the given selectors and
         monikers.
@@ -1025,6 +1026,11 @@ class FuchsiaDevice(
         Args:
             selectors: selectors to be queried.
             monikers: component monikers.
+            timeout: Maximum time in seconds to wait for the `ffx.run` inspect
+                command to finish. If None (default), waits indefinitely. Keeps
+                the default `log_status_on_failure=True` diagnostic triage
+                consistent with other `FFX` wrappers (which may add up to
+                `DEFAULT_TARGET_STATUS_TIMEOUT_SECS` on failure).
 
         Note: If both `selectors` and `monikers` lists are empty, inspect data
         for the whole system will be returned.
@@ -1034,6 +1040,7 @@ class FuchsiaDevice(
 
         Raises:
             InspectError: Failed to return inspect data.
+            ffx_errors.FfxTimeoutError: Timed out waiting for inspect data.
         """
         selectors_and_monikers: list[str] = []
         if selectors:
@@ -1060,6 +1067,7 @@ class FuchsiaDevice(
             _LOGGER.info(message)
             inspect_data_json_str: str = self.ffx.run(
                 cmd=cmd,
+                timeout=timeout,
                 log_output=False,
             )
             _LOGGER.info(

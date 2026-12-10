@@ -51,20 +51,28 @@ class SagSuspendStats:
 
 async def get_sag_suspend_stats(
     device: FuchsiaDevice,
+    timeout: float | None = None,
 ) -> SagSuspendStats:
     """Returns the aggregate stats about suspend, exposed by SAG via inspect.
 
     Args:
         device: Async Fuchsia device object.
+        timeout: Maximum time in seconds to wait for inspect data. If None
+            (default), waits indefinitely.
 
     Returns:
         SagSuspendStats: Aggregate stats about suspend.
 
     Raises:
         errors.InspectError: If SAG inspect data is missing.
+        errors.HoneydewTimeoutError: If reading SAG inspect data times out
+            (propagated `FfxTimeoutError`).
     """
     selectors = ["bootstrap/system-activity-governor:root"]
-    inspect_data_collection = device.get_inspect_data(selectors=selectors)
+    inspect_data_collection = device.get_inspect_data(
+        selectors=selectors,
+        timeout=timeout,
+    )
 
     if not inspect_data_collection.data:
         raise errors.InspectError(
