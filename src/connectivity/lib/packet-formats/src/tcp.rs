@@ -34,7 +34,7 @@ use crate::ip::IpProto;
 use crate::transport::{
     TransportChecksumAction, compute_transport_checksum_parts,
     compute_transport_checksum_serialize, compute_transport_pseudo_header_partial_checksum,
-    remove_transport_pseudo_header_checksum,
+    recover_transport_payload_partial_sum,
 };
 
 use self::data_offset_reserved_flags::DataOffsetReservedFlags;
@@ -594,18 +594,14 @@ impl<B: SplitByteSlice> TcpSegment<B> {
         src_ip: I::Addr,
         dst_ip: I::Addr,
     ) -> Result<[u8; 2], TryFromIntError> {
-        let tcp_checksum = self.checksum();
-        let csum = remove_transport_pseudo_header_checksum::<I>(
-            tcp_checksum,
+        recover_transport_payload_partial_sum::<I>(
+            self.checksum(),
             src_ip,
             dst_ip,
             IpProto::Tcp.into(),
             self.total_segment_len(),
-        )?;
-        let csum = internet_checksum::remove(csum, Ref::bytes(&self.hdr_prefix));
-        let csum = internet_checksum::remove(csum, self.options.bytes());
-        let csum = internet_checksum::add(csum, &tcp_checksum);
-        Ok([!csum[0], !csum[1]])
+            &[Ref::bytes(&self.hdr_prefix), self.options.bytes()],
+        )
     }
 
     /// Constructs a builder with the same contents as this packet.

@@ -11,10 +11,10 @@
 use core::fmt::Debug;
 #[cfg(test)]
 use core::fmt::{self, Formatter};
-use core::num::NonZeroU16;
+use core::num::{NonZeroU16, TryFromIntError};
 use core::ops::Range;
 
-use net_types::ip::{Ip, IpAddress, IpVersionMarker};
+use net_types::ip::{Ip, IpAddress, IpVersionMarker, Ipv4Addr};
 use packet::{
     BufferView, BufferViewMut, ByteSliceInnerPacketBuilder, EmptyBuf, FragmentedBytesMut, FromRaw,
     InnerPacketBuilder, MaybeParsed, NestablePacketBuilder, NoOpParsingContext,
@@ -31,6 +31,7 @@ use crate::ip::IpProto;
 use crate::transport::{
     TransportChecksumAction, compute_transport_checksum_parts,
     compute_transport_checksum_serialize, compute_transport_pseudo_header_partial_checksum,
+    recover_transport_payload_partial_sum,
 };
 
 /// The size of a UDP header in bytes.
@@ -94,6 +95,26 @@ impl Header {
             self.checksum = internet_checksum::update(self.checksum, old.bytes(), new.bytes());
             sanitize_checksum(&mut self.checksum);
         }
+    }
+
+    pub fn set_length(&mut self, new: u16) {
+        let old = self.length;
+        let new = U16::from(new);
+        if old == new {
+            return; // Short-circuit to skip checksum work.
+        }
+
+        self.length = new;
+        if self.checksummed() {
+            self.checksum =
+                internet_checksum::update(self.checksum, old.as_bytes(), new.as_bytes());
+            sanitize_checksum(&mut self.checksum);
+        }
+    }
+
+    pub fn set_checksum(&mut self, mut checksum: [u8; 2]) {
+        sanitize_checksum(&mut checksum);
+        self.checksum = checksum;
     }
 }
 
@@ -267,6 +288,51 @@ impl<B: SplitByteSlice> UdpPacket<B> {
         self.header.checksummed()
     }
 
+    /// The packet's checksum field.
+    pub fn checksum(&self) -> [u8; 2] {
+        self.header.checksum
+    }
+
+    /// The total length of the packet (header and body).
+    pub fn total_packet_len(&self) -> usize {
+        Ref::bytes(&self.header).len() + self.body.len()
+    }
+
+    /// Recovers the 1's complement partial sum of the UDP packet body
+    /// (payload) without hashing the payload bytes.
+    ///
+    /// The sender computes `udp_checksum = ~(sum(pseudo_hdr) +
+    /// sum(udp_hdr_csum_zero) + sum(payload))`. In 1's complement arithmetic
+    /// (RFC 1624), subtracting a sum `S` is equivalent to adding `~S`.
+    ///
+    /// Removing the pseudo header and the wire header subtracts
+    /// `sum(pseudo_hdr) + sum(udp_hdr_csum_zero) + sum(udp_checksum)`. Adding
+    /// `udp_checksum` back cancels out the checksum field subtraction and
+    /// leaves exactly `~sum(payload)`. Inverting that produces the partial sum
+    /// `sum(payload)`.
+    ///
+    /// Returns `Ok(None)` if the packet does not carry a checksum
+    /// (`!self.checksummed()`), or an error if the UDP packet exceeds the
+    /// maximum length representable by the IP pseudo-header.
+    pub fn recover_payload_partial_sum<I: Ip>(
+        &self,
+        src_ip: I::Addr,
+        dst_ip: I::Addr,
+    ) -> Result<Option<[u8; 2]>, TryFromIntError> {
+        if !self.checksummed() {
+            return Ok(None);
+        }
+        recover_transport_payload_partial_sum::<I>(
+            self.checksum(),
+            src_ip,
+            dst_ip,
+            IpProto::Udp.into(),
+            self.total_packet_len(),
+            &[Ref::bytes(&self.header)],
+        )
+        .map(Some)
+    }
+
     /// Constructs a builder with the same contents as this packet.
     pub fn builder<A: IpAddress>(&self, src_ip: A, dst_ip: A) -> UdpPacketBuilder<A> {
         UdpPacketBuilder {
@@ -274,6 +340,7 @@ impl<B: SplitByteSlice> UdpPacket<B> {
             dst_ip,
             src_port: self.src_port(),
             dst_port: Some(self.dst_port()),
+            checksummed: true,
         }
     }
 
@@ -490,7 +557,13 @@ impl<B: SplitByteSlice> UdpPacketRaw<B> {
     /// describes an invalid UDP packet. In particular, it's possible that its
     /// destination port will be zero, which is illegal.
     pub fn builder<A: IpAddress>(&self, src_ip: A, dst_ip: A) -> UdpPacketBuilder<A> {
-        UdpPacketBuilder { src_ip, dst_ip, src_port: self.src_port(), dst_port: self.dst_port() }
+        UdpPacketBuilder {
+            src_ip,
+            dst_ip,
+            src_port: self.src_port(),
+            dst_port: self.dst_port(),
+            checksummed: true,
+        }
     }
 
     /// Consumes this packet and constructs a [`Serializer`] with the same
@@ -561,6 +634,32 @@ impl<B: SplitByteSliceMut> UdpPacketRaw<B> {
             }
         }
     }
+
+    /// Sets the length field of the UDP header and updates the checksum for the
+    /// header length field change.
+    ///
+    /// Note that this does not update the checksum for the IP pseudo-header's
+    /// length field.
+    pub fn set_length(&mut self, new: u16) {
+        match &mut self.header {
+            MaybeParsed::Complete(h) => h.set_length(new),
+            MaybeParsed::Incomplete(_) => {
+                // We don't have the full header, so there's nothing to update.
+            }
+        }
+    }
+
+    /// Sets the checksum field of the UDP header.
+    ///
+    /// A checksum of `[0, 0]` is converted to `[0xFF, 0xFF]` per RFC 768.
+    pub fn set_checksum(&mut self, checksum: [u8; 2]) {
+        match &mut self.header {
+            MaybeParsed::Complete(h) => h.set_checksum(checksum),
+            MaybeParsed::Incomplete(_) => {
+                // We don't have the checksum, so there's nothing to update.
+            }
+        }
+    }
 }
 
 /// UDP packet context relevant to serialization.
@@ -592,6 +691,7 @@ pub struct UdpPacketBuilder<A: IpAddress> {
     dst_ip: A,
     src_port: Option<NonZeroU16>,
     dst_port: Option<NonZeroU16>,
+    checksummed: bool,
 }
 
 impl<A: IpAddress> UdpPacketBuilder<A> {
@@ -602,7 +702,7 @@ impl<A: IpAddress> UdpPacketBuilder<A> {
         src_port: Option<NonZeroU16>,
         dst_port: NonZeroU16,
     ) -> UdpPacketBuilder<A> {
-        UdpPacketBuilder { src_ip, dst_ip, src_port, dst_port: Some(dst_port) }
+        UdpPacketBuilder { src_ip, dst_ip, src_port, dst_port: Some(dst_port), checksummed: true }
     }
 
     /// Returns the source port for the builder.
@@ -661,10 +761,25 @@ impl<A: IpAddress> UdpPacketBuilder<A> {
                     }
                 })),
                 // Initialize the checksum to 0 so that we will get the correct
-                // value when we compute it below.
+                // value when we compute it below (or leave it 0 if unchecksummed).
                 checksum: [0, 0],
             })
             .expect("too few bytes for UDP header");
+    }
+}
+
+impl UdpPacketBuilder<Ipv4Addr> {
+    /// Constructs a new `UdpPacketBuilder` that omits the UDP checksum.
+    ///
+    /// Per RFC 768, omitting the UDP checksum (setting the checksum field to
+    /// zero) is permitted for IPv4 only.
+    pub fn new_unchecksummed(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: Option<NonZeroU16>,
+        dst_port: NonZeroU16,
+    ) -> UdpPacketBuilder<Ipv4Addr> {
+        UdpPacketBuilder { src_ip, dst_ip, src_port, dst_port: Some(dst_port), checksummed: false }
     }
 }
 
@@ -700,6 +815,11 @@ impl<A: IpAddress, C: UdpSerializationContext> PacketBuilder<C> for UdpPacketBui
         body: FragmentedBytesMut<'_, '_>,
     ) {
         self.serialize_header(body.len(), target.header);
+
+        if !self.checksummed {
+            debug_assert!(A::Version::VERSION.is_v4(), "only IPv4 allows omitting UDP checksum");
+            return;
+        }
 
         let checksum = match context.checksum_action() {
             TransportChecksumAction::ComputeFull => compute_transport_checksum_serialize(
@@ -757,7 +877,7 @@ impl<B> Debug for UdpPacket<B> {
 mod tests {
     use assert_matches::assert_matches;
     use byteorder::{ByteOrder, NetworkEndian};
-    use net_types::ip::{Ipv4, Ipv4Addr, Ipv6, Ipv6Addr};
+    use net_types::ip::{Ipv4, Ipv6, Ipv6Addr};
     use packet::{
         Buf, NestableSerializer as _, ParseBuffer, ParseBufferMut, PartialSerializeResult,
         PartialSerializer as _, SerializeError, new_buf_vec,
@@ -1225,5 +1345,176 @@ mod tests {
             assert_eq!(NetworkEndian::read_u16(&header.as_ref()[4..6]), u16::MAX);
             assert_eq!(total_size, usize::from(u16::MAX));
         }
+    }
+
+    #[test_case(TEST_SRC_IPV4, TEST_DST_IPV4, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; "ipv4_even")]
+    #[test_case(TEST_SRC_IPV4, TEST_DST_IPV4, &[1, 2, 3, 4, 5, 6, 7, 8, 9]; "ipv4_odd")]
+    #[test_case(TEST_SRC_IPV6, TEST_DST_IPV6, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]; "ipv6_even")]
+    #[test_case(TEST_SRC_IPV6, TEST_DST_IPV6, &[1, 2, 3, 4, 5, 6, 7, 8, 9]; "ipv6_odd")]
+    fn test_recover_payload_partial_sum<A: IpAddress>(src: A, dst: A, payload: &[u8]) {
+        let buf = UdpPacketBuilder::new(src, dst, NonZeroU16::new(1), NonZeroU16::new(2).unwrap())
+            .wrap_body(payload.into_serializer())
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+
+        let mut slice = buf.as_ref();
+        let packet = UdpPacket::parse(&mut slice, UdpParseArgs::new(src, dst)).unwrap();
+
+        let recovered = packet.recover_payload_partial_sum::<A::Version>(src, dst).unwrap();
+        let expected_csum = internet_checksum::checksum(payload);
+        assert_eq!(recovered, Some([!expected_csum[0], !expected_csum[1]]));
+    }
+
+    #[test]
+    fn test_recover_payload_partial_sum_unchecksummed() {
+        let buf = UdpPacketBuilder::new_unchecksummed(
+            TEST_SRC_IPV4,
+            TEST_DST_IPV4,
+            NonZeroU16::new(1),
+            NonZeroU16::new(2).unwrap(),
+        )
+        .wrap_body((&[1, 2, 3, 4]).into_serializer())
+        .serialize_vec_outer(&mut NoOpSerializationContext)
+        .unwrap()
+        .unwrap_b();
+
+        let mut slice = buf.as_ref();
+        let packet =
+            UdpPacket::parse(&mut slice, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4)).unwrap();
+        assert_eq!(
+            packet.recover_payload_partial_sum::<Ipv4>(TEST_SRC_IPV4, TEST_DST_IPV4),
+            Ok(None)
+        );
+    }
+
+    #[test_case(TransportChecksumAction::ComputeFull; "compute_full")]
+    #[test_case(TransportChecksumAction::ComputePartial; "compute_partial")]
+    fn test_udp_builder_new_unchecksummed(action: TransportChecksumAction) {
+        let buf = UdpPacketBuilder::new_unchecksummed(
+            TEST_SRC_IPV4,
+            TEST_DST_IPV4,
+            NonZeroU16::new(1),
+            NonZeroU16::new(2).unwrap(),
+        )
+        .wrap_body((&[1, 2, 3, 4]).into_serializer())
+        .serialize_vec_outer(&mut ForceChecksumAction(action))
+        .unwrap()
+        .unwrap_b();
+
+        let mut slice = buf.as_ref();
+        let packet =
+            UdpPacket::parse(&mut slice, UdpParseArgs::new(TEST_SRC_IPV4, TEST_DST_IPV4)).unwrap();
+        assert!(!packet.checksummed());
+        assert_eq!(packet.checksum(), [0, 0]);
+        assert_eq!(packet.body(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_udp_raw_set_length() {
+        // Checksummed packet: updates length and incrementally updates checksum.
+        let mut buf = new_test_udp_builder()
+            .wrap_body(Buf::new(vec![1, 2, 3, 4], ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+        let orig_len = u16::try_from(buf.as_ref().len()).unwrap();
+        let orig_csum = [buf.as_ref()[CHECKSUM_OFFSET], buf.as_ref()[CHECKSUM_OFFSET + 1]];
+        let new_len = orig_len + 10;
+
+        {
+            let mut slice = buf.as_mut();
+            let mut raw =
+                UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+            // Setting the same length is a no-op.
+            raw.set_length(orig_len);
+            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), orig_len);
+            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, orig_csum);
+
+            // Setting a new length updates both the length and checksum.
+            raw.set_length(new_len);
+            let expected_csum = internet_checksum::update(
+                orig_csum,
+                &orig_len.to_be_bytes(),
+                &new_len.to_be_bytes(),
+            );
+            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), new_len);
+            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, expected_csum);
+        }
+
+        // Unchecksummed IPv4 packet: updates length while keeping checksum 0.
+        let mut unchecksummed = UdpPacketBuilder::new_unchecksummed(
+            TEST_SRC_IPV4,
+            TEST_DST_IPV4,
+            NonZeroU16::new(1),
+            NonZeroU16::new(2).unwrap(),
+        )
+        .wrap_body(Buf::new(vec![1, 2, 3, 4], ..))
+        .serialize_vec_outer(&mut NoOpSerializationContext)
+        .unwrap()
+        .unwrap_b();
+        {
+            let mut slice = unchecksummed.as_mut();
+            let mut raw =
+                UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+            raw.set_length(new_len + 4);
+            assert_eq!(raw.header.as_ref().complete().unwrap().length.get(), new_len + 4);
+            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0, 0]);
+        }
+
+        // Verify 0x0000 checksum is sanitized to 0xFFFF when updating length.
+        const DST_PORT: NonZeroU16 = NonZeroU16::new(1).unwrap();
+        const ADDR: Ipv4Addr = Ipv4::UNSPECIFIED_ADDRESS;
+        let mut buf = UdpPacketBuilder::new(ADDR, ADDR, None, DST_PORT)
+            .wrap_body((&[0xff, 0xd9]).into_serializer())
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+        let orig_len = u16::try_from(buf.as_ref().len()).unwrap();
+        let mut slice = buf.as_mut();
+        let mut raw =
+            UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+        assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
+        raw.set_length(orig_len + 8);
+        assert_ne!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
+        raw.set_length(orig_len);
+        assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
+
+        // Incomplete header is a safe no-op.
+        let mut short = [0u8, 1, 0, 2];
+        let mut slice = &mut short[..];
+        let mut raw =
+            UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+        raw.set_length(42);
+        assert_eq!(short, [0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn test_udp_raw_set_checksum() {
+        let mut buf = new_test_udp_builder()
+            .wrap_body(Buf::new(vec![1, 2, 3, 4], ..))
+            .serialize_vec_outer(&mut NoOpSerializationContext)
+            .unwrap()
+            .unwrap_b();
+
+        {
+            let mut slice = buf.as_mut();
+            let mut raw =
+                UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+            raw.set_checksum([0x12, 0x34]);
+            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0x12, 0x34]);
+
+            // RFC 768: computed checksum of 0x0000 is transmitted as 0xFFFF.
+            raw.set_checksum([0, 0]);
+            assert_eq!(raw.header.as_ref().complete().unwrap().checksum, [0xFF, 0xFF]);
+        }
+
+        // Incomplete header is a safe no-op.
+        let mut short = [0u8, 1, 0, 2];
+        let mut slice = &mut short[..];
+        let mut raw =
+            UdpPacketRaw::parse_mut(&mut slice, IpVersionMarker::<Ipv4>::default()).unwrap();
+        raw.set_checksum([0x12, 0x34]);
+        assert_eq!(short, [0, 1, 0, 2]);
     }
 }

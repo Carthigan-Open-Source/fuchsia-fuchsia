@@ -94,6 +94,35 @@ pub fn remove_transport_pseudo_header_checksum<I: Ip>(
     })
 }
 
+/// Recovers the 1's complement partial sum of a TCP or UDP payload without
+/// hashing the payload bytes.
+///
+/// Each slice in `header_slices` must be even-length (both TCP and UDP wire
+/// headers are multiples of 4 bytes) and together they must cover the wire
+/// transport header containing `checksum`.
+pub(crate) fn recover_transport_payload_partial_sum<I: Ip>(
+    checksum: [u8; 2],
+    src_ip: I::Addr,
+    dst_ip: I::Addr,
+    proto: u8,
+    transport_len: usize,
+    header_slices: &[&[u8]],
+) -> Result<[u8; 2], TryFromIntError> {
+    let mut csum = remove_transport_pseudo_header_checksum::<I>(
+        checksum,
+        src_ip,
+        dst_ip,
+        proto,
+        transport_len,
+    )?;
+    for slice in header_slices {
+        debug_assert_eq!(slice.len() % 2, 0, "transport header slices must be even-length");
+        csum = internet_checksum::remove(csum, slice);
+    }
+    let csum = internet_checksum::add(csum, &checksum);
+    Ok([!csum[0], !csum[1]])
+}
+
 /// Compute the checksum used by TCP and UDP.
 ///
 /// `compute_transport_checksum` computes the checksum used by TCP and UDP. For
