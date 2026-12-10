@@ -226,6 +226,7 @@ filegroup(
         "//tools/fidl/fidlgen_rust_next/benchmark:bin",
 
         # FIDL golden file verification and host binding compile checks.
+        "//src/devices/tools/fidlgen_banjo/tests/parser:tests",
         "//tools/fidl/fidldoc:fidldoc_golden_tests",
         "//tools/fidl/fidlgen_cpp:fidlgen_cpp_golden_tests",
         "//tools/fidl/fidlgen_cpp:goldens",

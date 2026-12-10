@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load(":parsing_tests.bzl", "fidlgen_banjo_parsing_tests")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -17,4 +18,10 @@ rustc_binary(
         "//third_party/rust_crates/vendor:clap",
         "//third_party/rust_crates/vendor:serde_json",
     ],
+)
+
+# @bazel2gn:skip
+fidlgen_banjo_parsing_tests(
+    name = "tests",
+    visibility = ["//build/bazel/rules/tests:__pkg__"],
 )
