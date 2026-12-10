@@ -55,7 +55,6 @@ rustc_library("starnix_rcu") {
     "//src/lib/fuchsia-sync",
     "//src/starnix/lib/starnix_sync",
     "//src/starnix/lib/starnix_types",
-    "//third_party/rust_crates:rapidhash",
   ]
 }
 

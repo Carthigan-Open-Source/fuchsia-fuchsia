@@ -80,7 +80,7 @@ pub trait StorageStrategy<
     /// Computes a hash of `key`.
     #[inline(always)]
     fn hash_key(&self, key: &Self::Key) -> u64 {
-        rapidhash::rapidhash(key.as_bytes())
+        rapidhash::v3::rapidhash_v3(key.as_bytes())
     }
 
     /// Checks that the stored values match `key`.

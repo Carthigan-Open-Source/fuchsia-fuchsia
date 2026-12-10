@@ -61,6 +61,7 @@ rustc_library(
     deps = [
         "//third_party/rust_crates/vendor:bstr",
         "//third_party/rust_crates/vendor:lock_api",
+        "//third_party/rust_crates/vendor:rapidhash",
     ] + select({
         "@platforms//os:fuchsia": ["//sdk/rust/zx"],
         "//conditions:default": [],

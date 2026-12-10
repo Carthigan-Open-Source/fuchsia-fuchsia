@@ -1743,12 +1743,30 @@ group("range-alloc-0.1.5") {
   public_deps = [ ":range-alloc-v0_1_5" ]
 }
 
-group("rapidhash") {
+group("rapidhash_1_4") {
   public_deps = [ ":rapidhash-v1_4_0" ]
+
+  visibility = [
+    ":*",
+    "//src/storage/fxfs:*",
+  ]
 }
 
 group("rapidhash-1.4.0") {
   public_deps = [ ":rapidhash-v1_4_0" ]
+
+  visibility = [
+    ":*",
+    "//src/storage/fxfs:*",
+  ]
+}
+
+group("rapidhash") {
+  public_deps = [ ":rapidhash-v4_5_1" ]
+}
+
+group("rapidhash-4.5.1") {
+  public_deps = [ ":rapidhash-v4_5_1" ]
 }
 
 group("rayon") {
@@ -17947,6 +17965,8 @@ rustc_library("rapidhash-v4_5_1") {
     "--cap-lints=allow",
     "-Cmetadata=ff92066c0d50bafb",
     "-Cextra-filename=-ff92066c0d50bafb",
+    "--cfg=feature=\"default\"",
+    "--cfg=feature=\"std\"",
   ]
 
   visibility = [ ":*" ]

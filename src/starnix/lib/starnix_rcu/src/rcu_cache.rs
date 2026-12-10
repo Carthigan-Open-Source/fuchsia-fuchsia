@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 use fuchsia_rcu::{RcuDroppable, RcuReadScope};
-use fuchsia_rcu_collections::rcu_raw_hash_map::{InsertionResult, RcuRawHashMap};
+use fuchsia_rcu_collections::rcu_raw_hash_map::{
+    DefaultHashBuilder, InsertionResult, RcuRawHashMap,
+};
 use starnix_sync::{LockDepGuard, LockDepMutex, RcuCacheLock};
 use std::hash::Hash;
 
@@ -29,11 +31,11 @@ pub enum RcuCacheInsertionResult<V> {
 ///
 /// Entries are evicted in a FIFO manner.
 ///
-/// By default, this map uses `rapidhash::RapidBuildHasher`, which provides high performance.
+/// By default, this map uses [`DefaultHashBuilder`], which provides high performance.
 /// However, if this map holds keys which may be attacker-controlled, consider using
 /// `std::collections::hash_map::RandomState` instead.
 #[derive(Debug, RcuDroppable)]
-pub struct RcuCache<K, V, S = rapidhash::RapidBuildHasher>
+pub struct RcuCache<K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -49,7 +51,7 @@ where
     mutex: LockDepMutex<(), RcuCacheLock>,
 }
 
-impl<K, V> RcuCache<K, V, rapidhash::RapidBuildHasher>
+impl<K, V> RcuCache<K, V, DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,
@@ -122,7 +124,7 @@ where
     }
 }
 
-pub struct RcuCacheGuard<'a, K, V, S = rapidhash::RapidBuildHasher>
+pub struct RcuCacheGuard<'a, K, V, S = DefaultHashBuilder>
 where
     K: Eq + Hash + Clone + RcuDroppable + Sync,
     V: Clone + RcuDroppable + Sync,

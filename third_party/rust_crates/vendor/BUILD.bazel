@@ -2326,8 +2326,26 @@ alias(
 )
 
 alias(
-    name = "rapidhash",
+    name = "rapidhash_1_4-1.4.0",
     actual = "//third_party/rust_crates/forks/rapidhash-1.4.0:rapidhash",
+    tags = ["manual"],
+)
+
+alias(
+    name = "rapidhash_1_4",
+    actual = "//third_party/rust_crates/forks/rapidhash-1.4.0:rapidhash",
+    tags = ["manual"],
+)
+
+alias(
+    name = "rapidhash-4.5.1",
+    actual = "//third_party/rust_crates/vendor/rapidhash-4.5.1:rapidhash",
+    tags = ["manual"],
+)
+
+alias(
+    name = "rapidhash",
+    actual = "//third_party/rust_crates/vendor/rapidhash-4.5.1:rapidhash",
     tags = ["manual"],
 )
 

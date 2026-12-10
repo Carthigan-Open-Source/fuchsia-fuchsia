@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 use std::fmt::Debug;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
 use hashbrown::hash_table::Entry;
@@ -12,13 +12,6 @@ use super::error::{ParseError, SerializeError, ValidateError};
 use super::parser::{PolicyCursor, PolicyWriter, SymbolArray};
 use super::traits::{HasName, HasPolicyId, Parse, PolicyId, Serialize, Validate};
 use super::{Policy, U24Index};
-
-/// Helper to hash a byte slice name using the rapidhash hasher.
-pub fn hash_name(hasher: &rapidhash::RapidBuildHasher, name: &[u8]) -> u64 {
-    let mut state = hasher.build_hasher();
-    name.hash(&mut state);
-    state.finish()
-}
 
 /// Trait for slice-backed containers that can be indexed by [`IdAndNameIndexed`].
 pub trait AsSlice {
@@ -61,7 +54,7 @@ pub struct IdAndNameIndexed<C> {
     container: C,
     id_to_index: Box<[Option<U24Index>]>,
     name_to_index: HashTable<U24Index>,
-    hasher: rapidhash::RapidBuildHasher,
+    hasher: rapidhash::fast::GlobalState,
 }
 
 impl<C: AsSlice> IdAndNameIndexed<C> {
@@ -103,7 +96,7 @@ where
     pub(super) fn new(container: C, max_id: usize) -> Result<Self, ParseError> {
         let items = container.as_slice();
         let mut id_to_index = vec![None; max_id + 1].into_boxed_slice();
-        let hasher = rapidhash::RapidBuildHasher::default();
+        let hasher = rapidhash::fast::GlobalState::default();
         let mut name_to_index: HashTable<U24Index> = HashTable::with_capacity(items.len());
 
         for (index, item) in items.iter().enumerate() {
@@ -118,18 +111,18 @@ where
             id_to_index[id] = Some(u24_idx);
 
             let name = item.name();
-            let hash = hash_name(&hasher, name);
+            let hash = hasher.hash_one(name);
             let Entry::Vacant(entry) = name_to_index.entry(
                 hash,
                 |&idx| items[idx].name() == name,
-                |&idx| hash_name(&hasher, items[idx].name()),
+                |&idx| hasher.hash_one(items[idx].name()),
             ) else {
                 return Err(ParseError::DuplicateName { name: name.into() });
             };
             entry.insert(u24_idx);
         }
 
-        name_to_index.shrink_to_fit(|&idx| hash_name(&hasher, items[idx].name()));
+        name_to_index.shrink_to_fit(|&idx| hasher.hash_one(items[idx].name()));
 
         Ok(Self { container, id_to_index, name_to_index, hasher })
     }
@@ -143,7 +136,7 @@ where
     /// Returns a reference to the item with the specified `name`, if it exists.
     pub fn get_by_name(&self, name: &[u8]) -> Option<&C::Item> {
         let items = self.container.as_slice();
-        let hash = hash_name(&self.hasher, name);
+        let hash = self.hasher.hash_one(name);
         let idx = self.name_to_index.find(hash, |&idx| items[idx].name() == name)?;
         Some(&items[*idx])
     }
@@ -159,7 +152,7 @@ where
     /// Callers must not mutate the returned item's ID or name, as doing so would invalidate the
     /// index lookup tables.
     pub(super) fn get_mut_by_name(&mut self, name: &[u8]) -> Option<&mut C::Item> {
-        let hash = hash_name(&self.hasher, name);
+        let hash = self.hasher.hash_one(name);
         let container = self.container.as_mut();
         let idx = *self.name_to_index.find(hash, |&idx| container[idx].name() == name)?;
         Some(&mut container[usize::from(idx)])

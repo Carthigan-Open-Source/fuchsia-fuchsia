@@ -1965,6 +1965,7 @@ dependencies = [
  "rand_xorshift",
  "range-alloc",
  "rapidhash 1.4.0",
+ "rapidhash 4.5.1",
  "rayon",
  "ref-cast",
  "regex",
