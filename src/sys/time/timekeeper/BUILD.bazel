@@ -39,6 +39,12 @@ exports_files(
 )
 
 cml_shard(
+    name = "config.capabilities.shard",
+    shard = "config.capabilities.shard.cml",
+    visibility = ["//src/sys/time/testing/realm-proxy:__pkg__"],
+)
+
+cml_shard(
     name = "config.shard",
     shard = "config.shard.cml",
     visibility = ["//src/sys/time/testing:__pkg__"],
