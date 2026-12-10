@@ -706,7 +706,6 @@
                 "PrctlKeepCapsSetuidTest.NoKeepCapsAfterNewUserNamespace",
 
                 // prctl_test
-                "PrctlTest.PDeathSig",
                 "PrctlTest.OrphansReparentedToSubreaper",
 
                 // TODO(https://fxbug.dev/322874733): Support prctl(PR_SET_MM).

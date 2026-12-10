@@ -8,14 +8,14 @@ use crate::mm::{
     AioContextInheritance, CompareExchangeResult, DumpPolicy, ExecOldMappings, MappingAccess,
     MemoryAccessor, MemoryAccessorExt, MemoryManager, TaskMemoryAccessor,
 };
-use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, StopState};
+use crate::ptrace::{PtraceEvent, PtraceEventData, PtraceOptions, PtraceTracer, StopState, Tracee};
 use crate::security;
 use crate::signals::{SignalInfo, send_standard_signal};
 use crate::task::loader::{
     ResolvedProgram, load_executable, resolve_elf_interpreter, resolve_executable,
 };
 use crate::task::{
-    EventHandler, ExitStatus, PageFaultExceptionReport, RobustList, RobustListHead,
+    EventHandler, ExitStatus, PageFaultExceptionReport, PidTableGuard, RobustList, RobustListHead,
     RobustListHeadPtr, RunState, SeccompFilter, SeccompFilterContainer, SeccompState,
     SeccompStateValue, SignalHandler, SignalHandlerInner, Task, TaskFlags, TaskRunningState,
     ThreadState, Waiter, confirm_fs_syscall_trace_if, register_delayed_call,
@@ -355,15 +355,55 @@ impl CurrentTask {
         // We remove from the thread group here because the Weak in the pid
         // table to this task must be valid until this task is removed from the
         // thread group, and the code below will invalidate it.
-        // Moreover, this requires an Arc of the task to ensure the tasks of
-        // the thread group are always valid.
-        self.task.thread_group().remove(self.kernel().pids.lock(), &self.task);
+        // Passing `&mut self` keeps the task's `Arc` alive and proves this runs on
+        // the exiting task's own thread. The thread group and the pid table lock
+        // must not borrow from `self` to allow that.
+        let thread_group = Arc::clone(self.task.thread_group());
+        let kernel = Arc::clone(self.kernel());
+        thread_group.remove(kernel.pids.lock(), &mut self);
 
         // Drain any delayed releases queued while detaching from the thread group or ptrace state
         // (for example, dropping the last reference to a controlling terminal's devpts node).
         // Release actions drained here run after the task has been removed from its thread group
         // and the PID table, so they must not rely on thread-group or PID membership.
         self.trigger_delayed_releaser();
+    }
+
+    /// Detach from any ptraced tasks, killing the ones that set `PTRACE_O_EXITKILL`.
+    ///
+    /// The `&mut self` `CurrentTask` receiver ensures that an exiting tracer task only detaches its
+    /// own tracees, on its own thread.
+    pub(super) fn detach_ptracees(&mut self, pids: &mut PidTableGuard<'_>) {
+        assert!(self.is_exitted(), "only an exiting tracer detaches all its tracees");
+        // Always lock `ptracees`, with no `has_ptracees()` fast path, to wait for any `do_attach()`
+        // that checked `is_exitted()` before this task exited. Later attaches fail with ESRCH.
+        let tracee_tids: Vec<_> =
+            self.ptracees.lock().iter().map(|info| info.tid.clone()).collect();
+        if tracee_tids.is_empty() {
+            return;
+        }
+        for tracee_tid in tracee_tids {
+            // `pids` is held by both `detach_ptracees()` and `ThreadGroup::remove()` (which calls
+            // `ptrace_disconnect()` before removing the task from the PID table), so every tracee
+            // still in `ptracees` must still be present in the PID table and traced by `self`.
+            let tracee = Tracee::new(self, &tracee_tid)
+                .expect("attached tracee must be present while PID table lock is held");
+
+            let should_send_sigkill = tracee
+                .task()
+                .read()
+                .ptrace
+                .as_ref()
+                .is_some_and(|p| p.has_option(PtraceOptions::EXITKILL));
+            if should_send_sigkill {
+                send_standard_signal(tracee.task(), SignalInfo::kernel(SIGKILL));
+            }
+
+            let detached = tracee.detach(pids, PtraceTracer::Exiting, 0);
+            debug_assert_eq!(detached, Ok(()));
+        }
+
+        debug_assert!(self.ptracees.lock().is_empty());
     }
 
     /// Returns the [`TaskRunningState`] for the [`Task`].

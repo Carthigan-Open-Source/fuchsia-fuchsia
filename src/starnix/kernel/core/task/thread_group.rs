@@ -5,14 +5,13 @@
 use crate::device::terminal::{ControllingSession, ControllingTerminal, Terminal, TerminalSide};
 use crate::mutable_state::{state_accessor, state_implementation};
 use crate::ptrace::{
-    AtomicStopState, PtraceAllowedPtracers, PtraceEvent, PtraceOptions, PtraceTracer, StopState,
-    ZombiePtracees, ptrace_detach,
+    AtomicStopState, PtraceAllowedPtracers, PtraceEvent, PtraceOptions, StopState, ZombiePtracees,
 };
 use crate::security;
 use crate::signals::syscalls::WaitingOptions;
 use crate::signals::{
     DeliveryAction, IntoSignalInfoOptions, QueuedSignals, SignalActions, SignalDetail, SignalInfo,
-    UncheckedSignalInfo, action_for_signal, send_standard_signal,
+    UncheckedSignalInfo, action_for_signal,
 };
 use crate::task::memory_attribution::MemoryAttributionLifecycleEvent;
 use crate::task::{
@@ -24,14 +23,12 @@ use crate::vfs::rw_queue::RwQueue;
 use fuchsia_rcu::subtle::RcuPtr;
 use fuchsia_rcu::{RcuBox, RcuDroppable, RcuDroppableArc, RcuReadGuard, RcuReadScope};
 use fuchsia_rcu_collections::rcu_intrusive_list::{Link, RcuListAdapter, rcu_list_adapter};
-use itertools::Itertools;
 use macro_rules_attribute::apply;
 use starnix_lifecycle::{AtomicCounter, DropNotifier};
 use starnix_logging::{SyscallLogFilter, log_debug, log_info, log_warn, track_stub};
 use starnix_sync::{
     LockDepMutex, LockDepRwLock, LockGuarded, TaskCredsLock, TaskExecUpdateLock, ThreadGroupLimits,
-    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, ThreadGroupPtraceesLock,
-    allow_subclass,
+    ThreadGroupMutableStateLock, ThreadGroupPendingSignalsLock, allow_subclass,
 };
 use starnix_task_command::TaskCommand;
 use starnix_types::ownership::{OwnedRef, Releasable};
@@ -45,14 +42,13 @@ use starnix_uapi::signals::{
     SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SigSet, Signal,
     UncheckedSignal,
 };
-use starnix_uapi::user_address::UserAddress;
 use starnix_uapi::{
     ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, SA_NOCLDWAIT, SI_USER, SIG_IGN, errno, error,
     itimerval, pid_t, rlimit, tid_t,
 };
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use zx::{Koid, Status};
 
@@ -345,9 +341,6 @@ pub struct ThreadGroup {
     /// seccomp filters are also inherited across clone.
     pub next_seccomp_filter_id: AtomicCounter<u64>,
 
-    /// Tasks ptraced by this process
-    pub ptracees: LockDepMutex<HashSet<TaskPersistentInfo>, ThreadGroupPtraceesLock>,
-
     /// Serializes credential transitions that depend on whether the process is ptraced (such as
     /// `execve`) against `ptrace_attach`.
     pub(in crate::task) creds_lock: RwQueue<TaskCredsLock>,
@@ -376,6 +369,17 @@ pub struct ThreadGroup {
     /// Whether this process was created during shutdown, which only deferred shutdown processes
     /// may do. See `create_zircon_process()`.
     pub created_during_shutdown: AtomicBool,
+
+    /// The number of tracees of the tasks in this thread group.
+    ///
+    /// `do_attach()` increments it before it releases the tracee's lock, and it is decremented
+    /// after tracees are removed from a task's `ptracees`, so it is never less than the number of
+    /// tracees that `get_ptracees_and()` can find. It lets `wait4()` and `waitid()` skip scanning
+    /// the tasks of thread groups without tracees.
+    ///
+    /// It is not a `LockGuarded`, because no single lock serializes its updates: each task's
+    /// `ptracees` lock only guards that task's tracees.
+    num_ptracees: AtomicUsize,
 }
 
 impl fmt::Debug for ThreadGroup {
@@ -456,6 +460,7 @@ impl RcuListAdapter<ThreadGroupLinkNode> for ThreadGroupLinkAdapter {
 
 impl Drop for ThreadGroup {
     fn drop(&mut self) {
+        assert_eq!(*self.num_ptracees.get_mut(), 0);
         let state = self.mutable_state.get_mut();
         assert!(state.tasks.is_empty());
         assert!(state.children.is_empty());
@@ -495,6 +500,8 @@ pub struct ThreadGroupParent {
 
     /// Specific [`Task`] within the original parent [`ThreadGroup`] that created this child
     /// process, or `None` once the child has been reparented to an ancestor reaper.
+    ///
+    /// Used by `PR_SET_PDEATHSIG` and `PTRACE_TRACEME`.
     creator_task: Option<Weak<Task>>,
 }
 
@@ -514,7 +521,8 @@ impl ThreadGroupParent {
     ///
     /// Sets `creator_task` to `None` so that subsequent `PR_SET_PDEATHSIG` delivery is triggered
     /// only if `thread_group` is a subreaper and only when `thread_group` itself terminates as a
-    /// process, rather than when individual threads within the reaper exit.
+    /// process (rather than when individual threads within the reaper exit), and `PTRACE_TRACEME`
+    /// attaches to the reaper's leader rather than a specific creator thread.
     pub(super) fn from_reaper(thread_group: Weak<ThreadGroup>) -> Self {
         debug_assert!(thread_group.upgrade().is_some());
         Self { thread_group, creator_task: None }
@@ -522,6 +530,8 @@ impl ThreadGroupParent {
 
     /// Returns the specific [`Task`] in the original parent [`ThreadGroup`] that created this
     /// process, or `None` if this process has been reparented.
+    ///
+    /// Used by `PR_SET_PDEATHSIG` and `PTRACE_TRACEME`.
     fn creator_task(&self) -> Option<&Weak<Task>> {
         self.creator_task.as_ref()
     }
@@ -686,7 +696,6 @@ impl ThreadGroup {
                     }),
                 ),
                 next_seccomp_filter_id: Default::default(),
-                ptracees: Default::default(),
                 creds_lock: Default::default(),
                 exec_update_lock: Default::default(),
                 lifecycle_state: LockGuarded::new(RcuBox::new(ThreadGroupLifecycleState::Running)),
@@ -726,6 +735,7 @@ impl ThreadGroup {
                 .into(),
                 log_syscalls_as_info: LockGuarded::new(AtomicBool::new(false)),
                 created_during_shutdown: AtomicBool::new(false),
+                num_ptracees: AtomicUsize::new(0),
             }
         })
     }
@@ -912,16 +922,19 @@ impl ThreadGroup {
         self.write().add_task(&task)
     }
 
-    /// Remove the task from the children of this ThreadGroup.
+    /// Remove the exiting `current_task` from this `ThreadGroup`.
     ///
-    /// It is important that the task is taken as an `Arc`. It ensures the tasks of the
-    /// ThreadGroup are always valid as they are still valid when removed.
-    pub fn remove(&self, mut pids: PidTableGuard<'_>, task: &Arc<Task>) {
-        task.set_ptrace_zombie(&mut pids);
+    /// Taking `&mut CurrentTask` guarantees the task's `Arc<Task>` remains valid while removed and
+    /// proves removal runs on the exiting task's own thread.
+    pub fn remove(&self, mut pids: PidTableGuard<'_>, current_task: &mut CurrentTask) {
+        current_task.task.set_ptrace_zombie(&mut pids);
 
         // Disconnect under the PID table lock so a waiting tracer observes the task either as an
         // attached tracee or as a queued zombie ptracee, never as neither.
-        task.ptrace_disconnect();
+        current_task.task.ptrace_disconnect();
+
+        current_task.detach_ptracees(&mut pids);
+        let task = &current_task.task;
 
         let mut state = self.write();
 
@@ -997,8 +1010,6 @@ impl ThreadGroup {
             // This function will hold the CgroupState lock which should be before the TG lock. See
             // more in lock_cgroup2_pid_table comments.
             self.kernel.cgroups.lock_cgroup2_pid_table().remove_process(&self.leader);
-
-            self.detach_ptracees(&mut pids);
 
             // We will need the immediate parent and the reaper. Once we have them, we can make
             // sure to take the locks in the right order: parent before child.
@@ -1191,29 +1202,28 @@ impl ThreadGroup {
         }
     }
 
-    /// Detach from any ptraced tasks, killing the ones that set `PTRACE_O_EXITKILL`.
-    fn detach_ptracees(&self, pids: &mut PidTableGuard<'_>) {
-        let tracee_tids = self.ptracees.lock().iter().map(|info| info.tid.clone()).collect_vec();
-        for tracee_tid in tracee_tids {
-            let Ok(tracee) = tracee_tid.get_task() else {
-                continue;
-            };
+    /// Returns whether any task in this thread group has tracees.
+    pub(crate) fn has_ptracees(&self) -> bool {
+        self.num_ptracees.load(Ordering::Acquire) != 0
+    }
 
-            let mut should_send_sigkill = false;
-            if let Some(ptrace) = &tracee.read().ptrace {
-                should_send_sigkill = ptrace.has_option(PtraceOptions::EXITKILL);
-            }
-            if should_send_sigkill {
-                send_standard_signal(tracee.as_ref(), SignalInfo::kernel(SIGKILL));
-            }
+    /// Counts a tracee that a task in this thread group is attaching.
+    ///
+    /// Call this while holding the tracee's lock, before the tracee can report a stop, so that
+    /// `wait4()` and `waitid()` look for the tracee as soon as it can be waited for.
+    pub(crate) fn add_ptracee(&self) {
+        // `Relaxed` is enough: the caller releases the tracee's lock afterwards, which publishes
+        // the count before the tracee can report a stop.
+        self.num_ptracees.fetch_add(1, Ordering::Relaxed);
+    }
 
-            let _ = ptrace_detach(
-                pids,
-                PtraceTracer::Exiting(self),
-                tracee.as_ref(),
-                &UserAddress::NULL,
-            );
-        }
+    /// Stops counting a tracee that a task in this thread group removed from its `ptracees`.
+    pub(crate) fn remove_ptracee(&self) {
+        // `Release` pairs with the `Acquire` load in `has_ptracees()`, so that a waiter that sees
+        // the lower count also sees, e.g., the zombie that an exiting tracee queued before it
+        // removed itself.
+        let previous = self.num_ptracees.fetch_sub(1, Ordering::Release);
+        assert!(previous >= 1, "removed a tracee, but none were counted");
     }
 
     pub fn do_zombie_notifications(
@@ -2274,7 +2284,7 @@ impl ThreadGroupMutableState<Base = ThreadGroup> {
 
     /// Returns the parent [`ThreadGroup`] along with the specific [`Task`] in that parent that
     /// created this process, or `None` if this process has no parent.
-    pub(super) fn parent_with_creator_task(
+    pub(crate) fn parent_with_creator_task(
         &self,
     ) -> Option<(Arc<ThreadGroup>, Option<Weak<Task>>)> {
         let creator_task = self.parent.as_ref()?.creator_task().cloned();
@@ -2906,7 +2916,7 @@ impl ThreadGroupWriteGuard<'_> {
 mod test {
     use super::*;
     use crate::mm::{MemoryAccessorExt, PAGE_SIZE};
-    use crate::ptrace::{PtraceAttachType, ptrace_attach, ptrace_dispatch, ptrace_traceme};
+    use crate::ptrace::{PtraceAttachType, Tracee, ptrace_attach, ptrace_dispatch, ptrace_traceme};
     use crate::signals::syscalls::{RUsagePtr, sys_wait4};
     use crate::signals::{dequeue_signal, send_signal};
     use crate::task::Waiter;
@@ -3117,9 +3127,9 @@ mod test {
                 if signal == SIGKILL {
                     assert_eq!(
                         ptrace_dispatch(
-                            &mut tracer,
+                            Tracee::new(&mut tracer, &current_task.tid)
+                                .expect("tracer is attached"),
                             PTRACE_KILL,
-                            &current_task.tid,
                             UserAddress::NULL,
                             UserAddress::NULL,
                         ),
@@ -3133,9 +3143,8 @@ mod test {
                 // and verify `init` ignores it while waking from the ptrace stop.
                 assert_eq!(
                     ptrace_dispatch(
-                        &mut tracer,
+                        Tracee::new(&mut tracer, &current_task.tid).expect("tracer is attached"),
                         PTRACE_CONT,
-                        &current_task.tid,
                         UserAddress::NULL,
                         UserAddress::from(signal.number() as u64),
                     ),

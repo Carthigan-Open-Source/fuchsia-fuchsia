@@ -5,8 +5,8 @@
 use crate::execution::execute_task;
 use crate::mm::{DumpPolicy, MemoryAccessor, MemoryAccessorExt, PAGE_SIZE};
 use crate::ptrace::{
-    PR_SET_PTRACER_ANY, PtraceAllowedPtracers, PtraceAttachType, PtraceOptions, ptrace_attach,
-    ptrace_dispatch, ptrace_traceme,
+    PR_SET_PTRACER_ANY, PtraceAllowedPtracers, PtraceAttachType, PtraceOptions, Tracee,
+    ptrace_attach, ptrace_dispatch, ptrace_traceme,
 };
 use crate::security;
 use crate::signals::syscalls::RUsagePtr;
@@ -1368,7 +1368,12 @@ pub fn sys_ptrace(
     match request {
         PTRACE_ATTACH => ptrace_attach(current_task, &pid, PtraceAttachType::Attach, data),
         PTRACE_SEIZE => ptrace_attach(current_task, &pid, PtraceAttachType::Seize, data),
-        _ => ptrace_dispatch(current_task, request, &pid, addr, data),
+        _ => {
+            // Every other request requires the caller to be the tracee's tracer, including
+            // requests such as PTRACE_KILL that do not require the tracee to be stopped.
+            let tracee = Tracee::new(current_task, &pid)?;
+            ptrace_dispatch(tracee, request, addr, data)
+        }
     }
 }
 

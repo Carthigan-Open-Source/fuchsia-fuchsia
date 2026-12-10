@@ -25,7 +25,7 @@ pub enum PtraceStatus {
     /// Proceed as otherwise indicated by the task's stop status.
     #[default]
     Default,
-    /// Resuming after a ptrace_cont with a signal, so do not stop for signal-delivery-stop
+    /// Resuming with a signal injected by the tracer, so do not stop for signal-delivery-stop
     Continuing,
     /// "The state of the tracee after PTRACE_LISTEN is somewhat of a
     /// gray area: it is not in any ptrace-stop (ptrace commands won't work on it,
@@ -76,11 +76,6 @@ pub struct PtraceCoreState {
 impl PtraceCoreState {
     pub fn has_option(&self, option: PtraceOptions) -> bool {
         self.options.contains(option)
-    }
-
-    /// Returns true if `thread_group` is the tracer.
-    pub fn is_traced_by(&self, thread_group: &Arc<ThreadGroup>) -> bool {
-        self.thread_group.upgrade().is_some_and(|tg| Arc::ptr_eq(&tg, thread_group))
     }
 }
 

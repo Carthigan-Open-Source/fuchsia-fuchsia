@@ -2987,6 +2987,42 @@ TEST(PtraceTest, CommandsOnTaskTracedByAnotherProcess) {
   EXPECT_TRUE(helper.WaitForChildren());
 }
 
+// Forks a child that dies (via PR_SET_PDEATHSIG) after the kernel has detached the calling
+// thread's tracees. `std::thread::join()` can return earlier, so callers wait for this child to
+// die to know that the thread's tracees have been detached.
+[[nodiscard]] bool ForkThreadExitSentinel(
+    test_helper::ForkHelper &helper, std::initializer_list<test_helper::Poker *> pokers_to_close,
+    pid_t *sentinel_pid) {
+  test_helper::ScopedPipe sentinel_ready;
+  *sentinel_pid = helper.RunInForkedProcess([pokers_to_close, &sentinel_ready] {
+    // Only make async-signal-safe calls, since the parent process is multithreaded.
+    for (test_helper::Poker *poker : pokers_to_close) {
+      *poker = {};
+    }
+    sentinel_ready.ReadSide().reset();
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
+      _exit(EXIT_FAILURE);
+    }
+    char byte = 0;
+    if (HANDLE_EINTR(write(sentinel_ready.WriteSide().get(), &byte, 1)) != 1) {
+      _exit(EXIT_FAILURE);
+    }
+    sentinel_ready.WriteSide().reset();
+    while (true) {
+      pause();
+    }
+  });
+  sentinel_ready.WriteSide().reset();
+  EXPECT_GT(*sentinel_pid, 0);
+  if (*sentinel_pid <= 0) {
+    return false;
+  }
+  char byte = 0;
+  ssize_t n = HANDLE_EINTR(read(sentinel_ready.ReadSide().get(), &byte, 1));
+  EXPECT_THAT(n, SyscallSucceedsWithValue(1));
+  return n == 1;
+}
+
 class PtraceThreadTracerTest : public ::testing::Test {
  protected:
   PtraceThreadTracerTest() { helper_.KillChildrenOnDestroy(); }
@@ -2995,18 +3031,21 @@ class PtraceThreadTracerTest : public ::testing::Test {
   test_helper::ForkHelper &helper() { return helper_; }
 
   // Starts the child tracee process. It sets up PR_SET_PTRACER, signals that the tracee is ready,
-  // waits for the exit signal on `tracee_exit`, and exits.
-  void StartTracee() {
+  // runs `body` if set, waits for the exit signal on `tracee_exit`, and exits.
+  void StartTracee(fit::function<void()> body = nullptr) {
     ASSERT_EQ(tracee_pid_, 0);
-    tracee_pid_ =
-        helper_.RunInForkedProcess([tracee_ready = std::move(tracee_ready_.poker),
-                                    tracee_exit = std::move(tracee_exit_.holder), this]() mutable {
-          // Close child's inherited write-end so closing the parent's poker delivers POLLHUP.
-          tracee_exit_.poker = {};
-          SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
-          tracee_ready.poke();
-          tracee_exit.hold();
-        });
+    tracee_pid_ = helper_.RunInForkedProcess([tracee_ready = std::move(tracee_ready_.poker),
+                                              tracee_exit = std::move(tracee_exit_.holder),
+                                              body = std::move(body), this]() mutable {
+      // Close child's inherited write-end so closing the parent's poker delivers POLLHUP.
+      tracee_exit_.poker = {};
+      SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+      tracee_ready.poke();
+      if (body) {
+        body();
+      }
+      tracee_exit.hold();
+    });
     ASSERT_GT(tracee_pid_, 0);
     tracee_ready_.holder.hold();
   }
@@ -3018,38 +3057,12 @@ class PtraceThreadTracerTest : public ::testing::Test {
   // succeeded.
   [[nodiscard]] bool StartTracerThread(fit::function<void(pid_t tracee_pid)> action,
                                        bool wait_for_stop = true) {
-    if (tracer_thread_.has_value()) {
-      ADD_FAILURE() << "Tracer thread already started";
-      return false;
-    }
-    if (!action) {
-      ADD_FAILURE() << "Tracer action must not be empty";
-      return false;
-    }
-    bool setup_ok = false;
-    tracer_ready_.emplace(1);
-    tracer_thread_.emplace([this, action = std::move(action), wait_for_stop, &setup_ok] {
-      {
-        auto notify_ready = fit::defer([this] { tracer_ready_->count_down(); });
-        if (!ForkThreadExitSentinel()) {
-          return;
-        }
+    return StartTracerThreadWithRequest(PTRACE_ATTACH, std::move(action), wait_for_stop);
+  }
 
-        ASSERT_THAT(ptrace(PTRACE_ATTACH, tracee_pid_, nullptr, nullptr), SyscallSucceeds());
-        if (wait_for_stop) {
-          int status = 0;
-          ASSERT_THAT(HANDLE_EINTR(waitpid(tracee_pid_, &status, 0)),
-                      SyscallSucceedsWithValue(tracee_pid_));
-          ASSERT_TRUE(WIFSTOPPED(status));
-          ASSERT_EQ(WSTOPSIG(status), SIGSTOP);
-        }
-        setup_ok = true;
-      }
-
-      action(tracee_pid_);
-    });
-    tracer_ready_->wait();
-    return setup_ok;
+  // Like `StartTracerThread()`, but attaches with PTRACE_SEIZE, which leaves the tracee running.
+  [[nodiscard]] bool StartSeizingTracerThread(fit::function<void(pid_t tracee_pid)> action) {
+    return StartTracerThreadWithRequest(PTRACE_SEIZE, std::move(action), /*wait_for_stop=*/false);
   }
 
   // Joins the tracer thread if running, and waits until the kernel has finished exiting it.
@@ -3090,36 +3103,46 @@ class PtraceThreadTracerTest : public ::testing::Test {
   void TearDown() override { JoinTracerThread(); }
 
  private:
-  // Forks a child that dies after the kernel has detached the calling thread's tracees.
-  // `std::thread::join()` can return earlier, so `JoinTracerThread()` waits for this child to die
-  // to know that the tracees are detached.
-  [[nodiscard]] bool ForkThreadExitSentinel() {
-    test_helper::ScopedPipe sentinel_ready;
-    sentinel_pid_ = helper_.RunInForkedProcess([this, &sentinel_ready] {
-      // Only make async-signal-safe calls, since the parent process is multithreaded.
-      tracee_exit_.poker = {};
-      sentinel_ready.ReadSide().reset();
-      if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0) {
-        _exit(EXIT_FAILURE);
-      }
-      char byte = 0;
-      if (HANDLE_EINTR(write(sentinel_ready.WriteSide().get(), &byte, 1)) != 1) {
-        _exit(EXIT_FAILURE);
-      }
-      sentinel_ready.WriteSide().reset();
-      while (true) {
-        pause();
-      }
-    });
-    sentinel_ready.WriteSide().reset();
-    EXPECT_GT(sentinel_pid_, 0);
-    if (sentinel_pid_ <= 0) {
+  // Starts the tracer thread, which forks a sentinel that PR_SET_PDEATHSIG kills once the tracer
+  // thread exits, attaches to the tracee with `request`, optionally waits for the initial SIGSTOP
+  // stop notification if `wait_for_stop` is true, and then runs `action(tracee_pid_)`. Blocks until
+  // setup (sentinel fork, attach, and optional initial stop) completes and returns whether setup
+  // succeeded.
+  [[nodiscard]] bool StartTracerThreadWithRequest(enum __ptrace_request request,
+                                                  fit::function<void(pid_t tracee_pid)> action,
+                                                  bool wait_for_stop) {
+    if (tracer_thread_.has_value()) {
+      ADD_FAILURE() << "Tracer thread already started";
       return false;
     }
-    char byte = 0;
-    ssize_t n = HANDLE_EINTR(read(sentinel_ready.ReadSide().get(), &byte, 1));
-    EXPECT_THAT(n, SyscallSucceedsWithValue(1));
-    return n == 1;
+    if (!action) {
+      ADD_FAILURE() << "Tracer action must not be empty";
+      return false;
+    }
+    bool setup_ok = false;
+    tracer_ready_.emplace(1);
+    tracer_thread_.emplace([this, request, action = std::move(action), wait_for_stop, &setup_ok] {
+      {
+        auto notify_ready = fit::defer([this] { tracer_ready_->count_down(); });
+        if (!ForkThreadExitSentinel(helper_, {&tracee_exit_.poker}, &sentinel_pid_)) {
+          return;
+        }
+
+        ASSERT_THAT(ptrace(request, tracee_pid_, nullptr, nullptr), SyscallSucceeds());
+        if (wait_for_stop) {
+          int status = 0;
+          ASSERT_THAT(HANDLE_EINTR(waitpid(tracee_pid_, &status, 0)),
+                      SyscallSucceedsWithValue(tracee_pid_));
+          ASSERT_TRUE(WIFSTOPPED(status));
+          ASSERT_EQ(WSTOPSIG(status), SIGSTOP);
+        }
+        setup_ok = true;
+      }
+
+      action(tracee_pid_);
+    });
+    tracer_ready_->wait();
+    return setup_ok;
   }
 
   test_helper::Rendezvous tracee_ready_ = test_helper::MakeRendezvous();
@@ -3151,9 +3174,15 @@ TEST_F(PtraceThreadTracerTest, SiblingThreadCannotIssuePtraceCommands) {
   }));
 
   // In Linux, the tracer is a specific thread (task), not the whole thread group.
-  // A sibling thread in the tracer thread group cannot issue ptrace commands to the tracee.
+  // A sibling thread in the tracer thread group cannot issue ptrace commands to the tracee,
+  // including the requests that do not require the tracee to be stopped.
   EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, tracee_pid(), nullptr, PTRACE_O_TRACESYSGOOD),
               SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_INTERRUPT, tracee_pid(), nullptr, nullptr),
+              SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(ptrace(PTRACE_DETACH, tracee_pid(), nullptr, 0), SyscallFailsWithErrno(ESRCH));
+  // The tracee survives this PTRACE_KILL, so `FinishAndVerifyTracee()` sees it exit normally.
+  EXPECT_THAT(ptrace(PTRACE_KILL, tracee_pid(), nullptr, nullptr), SyscallFailsWithErrno(ESRCH));
 
   release_tracer.call();
   FinishAndVerifyTracee();
@@ -3197,9 +3226,43 @@ TEST_F(PtraceThreadTracerTest, TraceeDetachesWhenTracerThreadExits) {
   JoinTracerThread();
 
   // In Linux, when the tracer thread exits, the tracee is automatically detached, so it can be
-  // traced again. PTRACE_SEIZE fails with EPERM if the tracee is still attached (e.g., on
-  // Starnix); ASSERT_THAT returns early so ~ForkHelper kills the still-stopped tracee instead of
-  // hanging in FinishAndVerifyTracee().
+  // traced again. PTRACE_SEIZE fails with EPERM if the tracee is still attached; ASSERT_THAT
+  // returns early so ~ForkHelper kills the still-stopped tracee instead of hanging in
+  // FinishAndVerifyTracee().
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid(), nullptr, nullptr), SyscallSucceeds());
+
+  FinishAndVerifyTracee();
+}
+
+TEST_F(PtraceThreadTracerTest, RunningTraceeDetachesWhenTracerThreadExits) {
+  ASSERT_NO_FATAL_FAILURE(StartTracee());
+
+  // PTRACE_SEIZE leaves the tracee running, so the tracer thread exits while the tracee is not
+  // in a ptrace-stop.
+  ASSERT_TRUE(StartSeizingTracerThread([](pid_t) {}));
+
+  JoinTracerThread();
+
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid(), nullptr, nullptr), SyscallSucceeds());
+
+  FinishAndVerifyTracee();
+}
+
+TEST_F(PtraceThreadTracerTest, ListeningTraceeDetachesWhenTracerThreadExits) {
+  ASSERT_NO_FATAL_FAILURE(StartTracee());
+
+  ASSERT_TRUE(StartSeizingTracerThread([](pid_t pid) {
+    ASSERT_THAT(ptrace(PTRACE_INTERRUPT, pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &status, 0)), SyscallSucceedsWithValue(pid));
+    ASSERT_TRUE(WIFSTOPPED(status));
+    ASSERT_EQ(SIGTRAP | (PTRACE_EVENT_STOP << 8), status >> 8);
+    // The tracer thread exits while the tracee is in PTRACE_LISTEN, which is not a ptrace-stop.
+    ASSERT_THAT(ptrace(PTRACE_LISTEN, pid, nullptr, nullptr), SyscallSucceeds());
+  }));
+
+  JoinTracerThread();
+
   ASSERT_THAT(ptrace(PTRACE_SEIZE, tracee_pid(), nullptr, nullptr), SyscallSucceeds());
 
   FinishAndVerifyTracee();
@@ -3217,13 +3280,93 @@ TEST_F(PtraceThreadTracerTest, TraceeKilledWhenTracerThreadExitsWithExitKill) {
   JoinTracerThread();
 
   // In Linux, when a tracer thread with PTRACE_O_EXITKILL exits, the tracee is sent SIGKILL.
-  // Therefore, issuing PTRACE_DETACH to the dead tracee fails with ESRCH.
-  // On Starnix, the tracee was not killed, so this PTRACE_DETACH succeeds (failing the
-  // assertion as expected) and detaches the tracee so it can exit cleanly.
-  EXPECT_THAT(ptrace(PTRACE_DETACH, tracee_pid(), nullptr, 0), SyscallFailsWithErrno(ESRCH));
   helper().ExpectSignal(SIGKILL);
 
   ReleaseAndVerifyTracee();
+}
+
+TEST_F(PtraceThreadTracerTest, AutoAttachedChildBelongsToTracerThread) {
+  test_helper::Rendezvous fork_now = test_helper::MakeRendezvous();
+  test_helper::ScopedPipe child_exit;
+  // The tracee forks once the tracer thread has set PTRACE_O_TRACEFORK, so the kernel attaches the
+  // child to the tracer thread.
+  ASSERT_NO_FATAL_FAILURE(StartTracee([&fork_now, &child_exit] {
+    fork_now.poker = {};
+    child_exit.WriteSide().reset();
+    fork_now.holder.hold();
+    pid_t pid = fork();
+    if (pid < 0) {
+      ADD_FAILURE() << "fork() failed: " << strerror(errno);
+      fflush(nullptr);
+      _exit(EXIT_FAILURE);
+    }
+    if (pid == 0) {
+      // The child only makes raw syscalls. It exits once every write end of `child_exit` is closed.
+      char c;
+      _exit(HANDLE_EINTR(read(child_exit.ReadSide().get(), &c, 1)) == 0 ? 0 : 1);
+    }
+  }));
+
+  std::latch child_stopped(1);
+  std::latch sibling_done(1);
+  // Release and join the tracer thread even if an assertion below fails. These run in reverse
+  // order: release the tracer thread, then join it.
+  auto join_tracer = fit::defer([&]() { JoinTracerThread(); });
+  auto release_tracer = fit::defer([&]() { sibling_done.count_down(); });
+  pid_t child_pid = 0;
+
+  // The tracer thread takes ownership of this, so that the main thread is released even if the
+  // tracer thread fails, including before it runs the lambda below.
+  auto release_stopped = fit::defer([&]() { child_stopped.count_down(); });
+  ASSERT_TRUE(
+      StartTracerThread([&, release_stopped = std::move(release_stopped)](pid_t pid) mutable {
+        ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, pid, nullptr, PTRACE_O_TRACEFORK), SyscallSucceeds());
+        ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+        fork_now.poker.poke();
+
+        // The tracee stops at PTRACE_EVENT_FORK, and the child, which the kernel attached to this
+        // thread, stops for SIGSTOP.
+        int status = 0;
+        ASSERT_THAT(HANDLE_EINTR(waitpid(pid, &status, 0)), SyscallSucceedsWithValue(pid));
+        ASSERT_EQ(status >> 8, SIGTRAP | (PTRACE_EVENT_FORK << 8)) << "status " << status;
+        pid_t forked_pid = 0;
+        ASSERT_THAT(get_event_msg<pid_t>(pid, &forked_pid), SyscallSucceeds());
+        ASSERT_THAT(HANDLE_EINTR(waitpid(forked_pid, &status, 0)),
+                    SyscallSucceedsWithValue(forked_pid));
+        ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) << "status " << status;
+        child_pid = forked_pid;
+
+        // This thread is the child's tracer, so it can issue ptrace commands to the child.
+        EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                    SyscallSucceeds());
+
+        release_stopped.call();
+        sibling_done.wait();
+
+        // Resume the child and the tracee, so that neither is in a ptrace-stop when this thread
+        // exits without detaching them.
+        ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, nullptr, 0), SyscallSucceeds());
+        ASSERT_THAT(ptrace(PTRACE_CONT, pid, nullptr, 0), SyscallSucceeds());
+      }));
+
+  child_stopped.wait();
+  ASSERT_GT(child_pid, 0);
+
+  // The child is traced by the tracer thread, not by its thread group, so a sibling thread cannot
+  // issue ptrace commands to the child.
+  EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+              SyscallFailsWithErrno(ESRCH));
+
+  release_tracer.call();
+  join_tracer.call();
+
+  // The tracer thread exiting detached the child, so it can be traced again. PTRACE_SEIZE fails
+  // with EPERM if the child is still attached.
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, child_pid, nullptr, nullptr), SyscallSucceeds());
+
+  // Let the child exit, so that waiting for all children does not block on it.
+  child_exit.WriteSide().reset();
+  FinishAndVerifyTracee();
 }
 
 TEST(PtraceTest, SigcontDoesNotWakePtraceEventStop) {
@@ -3868,6 +4011,127 @@ TEST(PtraceTest, WaitWakesOnConcurrentPtraceAttach) {
   ASSERT_TRUE(helper.WaitForChild(tracer_pid).determined_result);
   tracee_exit_pipe.WriteSide().reset();
   EXPECT_TRUE(helper.WaitForChild(tracee_pid).determined_result);
+}
+
+TEST(PtraceTest, TwoThreadsTraceDifferentTraceesIndependently) {
+  test_helper::ForkHelper helper;
+  helper.OnlyWaitForForkedChildren();
+  helper.KillChildrenOnDestroy();
+
+  test_helper::Rendezvous c1_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous c1_exit = test_helper::MakeRendezvous();
+  pid_t c1_pid = helper.RunInForkedProcess([&c1_exit, ready = std::move(c1_ready.poker),
+                                            exit_barrier = std::move(c1_exit.holder)]() mutable {
+    // Close the inherited write end so that closing the parent's poker delivers POLLHUP.
+    c1_exit.poker = {};
+    SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+    ready.poke();
+    exit_barrier.hold();
+  });
+  ASSERT_GT(c1_pid, 0);
+  c1_ready.holder.hold();
+
+  // Create these only after forking c1_pid, so that c1_pid does not inherit them.
+  test_helper::Rendezvous c2_ready = test_helper::MakeRendezvous();
+  test_helper::Rendezvous c2_exit = test_helper::MakeRendezvous();
+  pid_t c2_pid = helper.RunInForkedProcess([&c1_exit, &c2_exit, ready = std::move(c2_ready.poker),
+                                            exit_barrier = std::move(c2_exit.holder)]() mutable {
+    c1_exit.poker = {};
+    c2_exit.poker = {};
+    SAFE_SYSCALL(prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0));
+    ready.poke();
+    exit_barrier.hold();
+  });
+  ASSERT_GT(c2_pid, 0);
+  c2_ready.holder.hold();
+
+  std::latch both_attached(2);
+  std::latch commands_tested(2);
+  std::latch t1_exited(1);
+  std::latch sentinel_forked(1);
+  pid_t t1_sentinel_pid = 0;
+
+  std::thread t1([&] {
+    // Release the main thread and T2 even if an assertion below fails.
+    auto release_sentinel_forked = fit::defer([&] { sentinel_forked.count_down(); });
+    auto release_attached = fit::defer([&] { both_attached.count_down(); });
+    auto release_tested = fit::defer([&] { commands_tested.count_down(); });
+
+    // PR_SET_PDEATHSIG kills the sentinel once T1, the thread that forked it, exits.
+    if (!ForkThreadExitSentinel(helper, {&c1_exit.poker, &c2_exit.poker}, &t1_sentinel_pid)) {
+      return;
+    }
+    release_sentinel_forked.call();
+
+    ASSERT_THAT(ptrace(PTRACE_ATTACH, c1_pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(c1_pid, &status, 0)), SyscallSucceedsWithValue(c1_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    release_attached.call();
+    both_attached.wait();
+
+    // T1 cannot issue ptrace commands to T2's tracee (c2_pid), but can control its own (c1_pid).
+    EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, c2_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                SyscallFailsWithErrno(ESRCH));
+    EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, c1_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                SyscallSucceeds());
+
+    release_tested.call();
+    commands_tested.wait();
+    // T1 exits here without detaching c1_pid; the kernel must detach c1_pid automatically.
+  });
+
+  // ForkHelper::RunInForkedProcess() runs code that is not async-signal-safe after fork(), which
+  // can deadlock if another thread holds a lock that it needs during fork(). Start T2 only after
+  // T1 has forked the sentinel, so that the only other thread is this one, waiting on the latch.
+  sentinel_forked.wait();
+
+  std::thread t2([&] {
+    auto release_attached = fit::defer([&] { both_attached.count_down(); });
+    auto release_tested = fit::defer([&] { commands_tested.count_down(); });
+
+    ASSERT_THAT(ptrace(PTRACE_ATTACH, c2_pid, nullptr, nullptr), SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(HANDLE_EINTR(waitpid(c2_pid, &status, 0)), SyscallSucceedsWithValue(c2_pid));
+    ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP);
+    release_attached.call();
+    both_attached.wait();
+
+    // T2 cannot issue ptrace commands to T1's tracee (c1_pid), but can control its own (c2_pid).
+    EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, c1_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                SyscallFailsWithErrno(ESRCH));
+    EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, c2_pid, nullptr, PTRACE_O_TRACESYSGOOD),
+                SyscallSucceeds());
+
+    release_tested.call();
+    commands_tested.wait();
+
+    t1_exited.wait();
+
+    // After T1 has exited, T2 still owns c2_pid and can control and detach it.
+    EXPECT_THAT(ptrace(PTRACE_SETOPTIONS, c2_pid, nullptr, 0), SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_DETACH, c2_pid, nullptr, 0), SyscallSucceeds());
+  });
+
+  // Destroying a joinable std::thread terminates the process, so join T2 even if an assertion
+  // below fails. These run in reverse order: release T2, then join it.
+  auto join_t2 = fit::defer([&]() { t2.join(); });
+  auto release_t2 = fit::defer([&]() { t1_exited.count_down(); });
+
+  t1.join();
+  // std::thread::join() can return before the kernel finishes exiting T1, including detaching
+  // c1_pid. PR_SET_PDEATHSIG kills T1's sentinel only after that.
+  ASSERT_GT(t1_sentinel_pid, 0);
+  ASSERT_TRUE(helper.WaitForChild(t1_sentinel_pid, 0, SIGKILL).determined_result);
+  // T1 exiting must have detached c1_pid, so it can be traced again. PTRACE_SEIZE fails with EPERM
+  // if c1_pid is still attached.
+  ASSERT_THAT(ptrace(PTRACE_SEIZE, c1_pid, nullptr, nullptr), SyscallSucceeds());
+  release_t2.call();
+  join_t2.call();
+
+  c1_exit.poker.poke();
+  c2_exit.poker.poke();
+  EXPECT_TRUE(helper.WaitForChildren());
 }
 
 }  // namespace

@@ -847,13 +847,16 @@ fn wait_on_pid(
                 return Ok(Some(tracee));
             }
 
-            // We could be racing with a ptrace::do_attach here. We register the lifecycle waiters
-            // first, so that either:
-            // a) do_attach locks the ptracees first, so get_ptracees_and() below will see the
-            //    newly attached ptracee and register it on tracer_waiters.
-            // b) get_ptracees_and() below locks the ptracees first, in which case do_attach()'s
-            //    notify_child_status() will be guaranteed to see our lifecycle waiters
-            //    registration and we don't miss the wakeup.
+            // We could be racing with `ptrace::do_attach()` here. Both the `lifecycle_waiters`
+            // registration below and `do_attach()`'s `notify_child_status()` lock
+            // `thread_group.write()`, so either:
+            // a) `do_attach()`'s `notify_child_status()` locked it first, publishing
+            //    `add_ptracee()` and the `ptracees` insertion before `get_ptracees_and()` below
+            //    checks `has_ptracees()`, so `get_ptracees_and()` will see the newly attached
+            //    tracee and register on its `tracer_waiters`.
+            // b) `lifecycle_waiters` registration locked it first, in which case `do_attach()`'s
+            //    `notify_child_status()` is guaranteed to see our registration and wake us up so
+            //    we don't miss the wakeup.
             if let Some(waiter) = &waiter {
                 current_task
                     .thread_group()
