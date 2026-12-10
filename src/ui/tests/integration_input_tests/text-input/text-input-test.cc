@@ -35,6 +35,10 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
  protected:
   std::string GetTestUIStackUrl() override { return "#meta/test-ui-stack.cm"; }
 
+  // Text input tests exercise input routing and do not inspect rendered pixel
+  // output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   void SetUp() override {
     ui_testing::PortableUITest::SetUp();
 

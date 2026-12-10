@@ -508,6 +508,10 @@ class TouchInputBase : public ui_testing::PortableUITest,
   // TODO: https://fxbug.dev/42082519 - Test for DPR=2.0, too.
   float device_pixel_ratio() override { return 1.f; }
 
+  // Touch input tests exercise input routing and do not inspect rendered pixel
+  // output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   std::shared_ptr<ResponseState> response_state() const { return response_state_; }
 
  private:

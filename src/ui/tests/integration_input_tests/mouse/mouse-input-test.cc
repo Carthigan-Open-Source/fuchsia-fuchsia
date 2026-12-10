@@ -96,6 +96,10 @@ class ChromiumInputTest : public ui_testing::PortableUITest {
   // are different.
   float device_pixel_ratio() override { return 2.f; }
 
+  // Mouse input tests exercise input routing and do not inspect rendered pixel
+  // output, so use Scenic's null renderer to avoid Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   void SetUp() override {
     ui_testing::PortableUITest::SetUp();
 

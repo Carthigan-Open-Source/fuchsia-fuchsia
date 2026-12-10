@@ -109,6 +109,11 @@ class VirtualKeyboardTest : public ui_testing::PortableUITest {
 
   std::string GetTestUIStackUrl() override { return "#meta/test-ui-stack.cm"; }
 
+  // Virtual keyboard tests exercise input routing and visibility state without
+  // inspecting rendered pixel output, so use Scenic's null renderer to avoid
+  // Vulkan setup/teardown.
+  std::string renderer() override { return "null"; }
+
   void ExtendRealm() override {
     ui_testing::WebViewClient::AddToRealm(realm_builder().root(), dispatcher(), &web_client_,
                                           fuchsia::web::ContextFeatureFlags::VULKAN |
