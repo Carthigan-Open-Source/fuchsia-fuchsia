@@ -27,6 +27,10 @@ use std::sync::Arc;
 pub trait PortController: Send + Sync + 'static {
     /// Reads the instantaneous CC line state and returns the decoded [`CcStatus`]. May be called
     /// concurrently with actor turns through [`TypecExt::sample_attachable_role`].
+    ///
+    /// With `ROLE_CONTROL.DRP = 0`, drivers must decode `CC_STATUS` using `ROLE_CONTROL.CC1` /
+    /// `CC2` rather than `CC_STATUS.ConnectResult` (which can still reflect the prior toggle
+    /// result across `Try.SNK` or `TryWait.SRC`; TCPCI Rev 2.0 Ver 1.3 Figure 4-24, Table 4-22).
     fn read_cc_status(&self) -> impl Future<Output = Result<CcStatus>> + Send;
 
     /// Reads whether VBUS is at `vSafe0V` (below 0.8 V).
@@ -47,15 +51,15 @@ pub trait PortController: Send + Sync + 'static {
     ///
     /// On TCPCI, implement with `POWER_CONTROL.ForceDischarge` (non-blocking; does not inhibit
     /// `Look4Connection`) rather than `AutoDischargeDisconnect`. Never arm while sourcing
-    /// `vSafe5V`. [`TypecPort`] starts discharge with VBUS above `vSafe0V` on entering `Unattached`
-    /// or `AttachWait.SRC` (which must load VBUS, USB Type-C R2.5 §4.5.2.2.8.1) and right after
-    /// cutting sourced VBUS, and stops it on `AttachWait.SNK`, attach, enable, reset recovery
-    /// (which resynchronizes power-path state so drivers must not reset controller power-path
-    /// registers directly), and debounced `vSafe0V` (and re-arms on a `vSafe0V` bounce). On
-    /// edge-triggered hardware like TCPCI `POWER_CONTROL.ForceDischarge` (TCPCI Rev 2.0 Ver 1.3
-    /// §4.4.5.4.3, §4.4.18.2), implementations must always produce a `0 -> 1` edge when
-    /// `armed = true` (clearing the bit first if already set). Defaults to `Ok(false)` for hardware
-    /// that does not expose controllable VBUS discharge.
+    /// `vSafe5V`. [`TypecPort`] starts discharge with VBUS above `vSafe0V` on entering `Unattached`,
+    /// `AttachWait.SRC` (which must load VBUS, USB Type-C R2.5 §4.5.2.2.8.1), or `TryWait.SRC` and
+    /// right after cutting sourced VBUS, and stops it on `AttachWait.SNK`, `Try.SNK`, attach,
+    /// enable, reset recovery (which resynchronizes power-path state so drivers must not reset
+    /// controller power-path registers directly), and debounced `vSafe0V` (and re-arms on a
+    /// `vSafe0V` bounce). On edge-triggered hardware like TCPCI `POWER_CONTROL.ForceDischarge`
+    /// (TCPCI Rev 2.0 Ver 1.3 §4.4.5.4.3, §4.4.18.2), implementations must always produce a
+    /// `0 -> 1` edge when `armed = true` (clearing the bit first if already set). Defaults to
+    /// `Ok(false)` for hardware that does not expose controllable VBUS discharge.
     fn write_vbus_discharge(&self, _armed: bool) -> impl Future<Output = Result<bool>> + Send {
         async { Ok(false) }
     }
@@ -66,8 +70,10 @@ pub trait PortController: Send + Sync + 'static {
     /// for `Unattached.SNK`, [`RoleControl::DRP_RP`] for a DRP's `Unattached.SRC`), commits the
     /// resolved terminations with toggling off upon attach (single-pin `Rd/Open` or `Open/Rd` on
     /// standard Sink attach, `Rd/Rd` on `DebugAccessory.SNK`, `Rp/Rp` on Source; TCPCI Rev 2.0
-    /// Ver 1.3 Figure 4-24), and forces terminations open while disabled. Defaults to `Ok(())` only
-    /// for [`RoleControl::STATIC_RD`] on fixed-`Rd` Sink hardware, returning an error for
+    /// Ver 1.3 Figure 4-24), switches between [`RoleControl::STATIC_RD`] (or single-pin `Rd` while
+    /// probing live VBUS) and static `Rp/Rp` mid-session across `Try.SNK` and `TryWait.SRC`, and
+    /// forces terminations open while disabled. Defaults to `Ok(())` only for
+    /// [`RoleControl::STATIC_RD`] on fixed-`Rd` Sink hardware, returning an error for
     /// [`RoleControl::FORCE_OPEN`] or DRP roles unless overridden.
     fn write_role_control(&self, role: RoleControl) -> impl Future<Output = Result<()>> + Send {
         async move {
@@ -353,11 +359,12 @@ pub trait TypecExt: Typec {
     }
 
     /// Processes a hardware VBUS status change interrupt:
-    /// - In `AttachWait.SRC`: qualifies Source attach once VBUS drops to 0 V (`vSafe0V`), or
-    ///   debounces `vSafe0V` to disarm residual VBUS discharge while `tCCDebounce` or a hold is
-    ///   active.
-    /// - In `AttachWait.SNK`: qualifies Sink attach once [`PortController::is_vbus_present`]
-    ///   reports VBUS, or closes a held Sink's open sink path once VBUS drops.
+    /// - In `AttachWait.SRC` or `TryWait.SRC`: qualifies Source attach once VBUS drops to 0 V
+    ///   (`vSafe0V`), or debounces `vSafe0V` to disarm residual VBUS discharge while debounce or a
+    ///   hold is active.
+    /// - In `AttachWait.SNK` or `Try.SNK`: qualifies Sink attach once
+    ///   [`PortController::is_vbus_present`] reports VBUS, or closes a held Sink's open sink path
+    ///   once VBUS drops.
     /// - In `Attached.SNK` / `DebugAccessory.SNK`: immediately detaches the port if VBUS falls
     ///   below `vSinkDisconnect` (returning any `CC_STATUS` read error after completing the
     ///   detach).
@@ -477,18 +484,21 @@ pub trait TypecExt: Typec {
 
     /// Switches the [`PortType`].
     ///
-    /// Leaving [`PortType::Drp`] during `AttachWait.SRC` or `Attached.SRC` tears down the Source
-    /// session (stops sourcing VBUS and runs [`Typec::on_partner_detached`] if attached), then
-    /// holds `ErrorRecovery` (`RoleControl::FORCE_OPEN` for `tErrorRecovery`) before entering
-    /// `Unattached` and presenting the new [`PortType`]'s terminations (keeping any residual VBUS
-    /// discharge running). If stopping VBUS fails, the port disables itself via
-    /// [`DisableReason::VbusSourceStuck`]; if updating `ROLE_CONTROL` or restarting detection
+    /// Leaving [`PortType::Drp`] during `AttachWait.SRC`, `Try.SNK`, `TryWait.SRC`, or
+    /// `Attached.SRC` tears down the session (stops sourcing VBUS and runs
+    /// [`Typec::on_partner_detached`] if attached), then holds `ErrorRecovery`
+    /// (`RoleControl::FORCE_OPEN` for `tErrorRecovery`) before entering `Unattached` and presenting
+    /// the new [`PortType`]'s terminations (keeping any residual VBUS discharge running). Switching
+    /// only [`TryRole`](crate::TryRole) between `PortType::Drp` variants updates the `Try.SNK`
+    /// preference and clears any active `Try.SNK` cooldown without tearing down an active session
+    /// or rewriting identical `DRP` terminations. If stopping VBUS fails, the port disables itself
+    /// via [`DisableReason::VbusSourceStuck`]; if updating `ROLE_CONTROL` or restarting detection
     /// fails, the port keeps the new [`Self::port_type`] and marks [`Self::is_detection_pending`]
-    /// for retry. In `Unattached`, [`Self::port_type`] updates immediately and
-    /// [`Typec::on_unattached`] runs once `ROLE_CONTROL` succeeds and before `Look4Connection`,
-    /// keeping [`Self::port_type`] and setting [`Self::is_detection_pending`] for retry if either
-    /// `ROLE_CONTROL` or connection detection fails. During a Sink session the change is deferred
-    /// until the port next enters `Unattached`.
+    /// for retry. In `Unattached`, changing between `Sink` and `Drp` updates [`Self::port_type`]
+    /// immediately and runs [`Typec::on_unattached`] once `ROLE_CONTROL` succeeds and before
+    /// `Look4Connection`, keeping [`Self::port_type`] and setting [`Self::is_detection_pending`]
+    /// for retry if either `ROLE_CONTROL` or connection detection fails. During a Sink session the
+    /// change is deferred until the port next enters `Unattached`.
     fn set_port_type(
         self: &Arc<Self>,
         port_type: PortType,

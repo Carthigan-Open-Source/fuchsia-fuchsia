@@ -252,16 +252,31 @@ const fn rc_matches_sink_pin(rc: RoleControl, sink_pin: Option<Orientation>) -> 
         }
 }
 
+/// Classification of VBUS on entering or bounding `TryWait.SRC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TryWaitSrcVbus {
+    /// Already at or below `vSafe0V`.
+    Safe0v,
+    /// Above `vSafe0V` and below `vVBUSPresent`; safe to bleed with hardware discharge.
+    Residual,
+    /// Live 5 V partner VBUS or unreadable `is_vbus_present()`; skip hardware discharge so live
+    /// VBUS is not clamped, while keeping the `DischargeTimeout` safety bound active.
+    PartnerLive,
+}
+
 /// VBUS state observed on entering `Unattached`, used by [`UnattachedPowerPlan::decide`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UnattachedVbus {
     /// Below `vSafe0V`.
     Safe0v,
-    /// Above `vSafe0V` from an ended session or an already-confirmed residual discharge.
+    /// Above `vSafe0V` from an ended session or an already-confirmed residual discharge not yet
+    /// observed below `vVBUSPresent`.
     Residual,
-    /// Above `vSafe0V` and below `vVBUSPresent` on a non-detach entry with no confirmed discharge.
+    /// Above `vSafe0V` and below `vVBUSPresent` on a non-detach entry when VBUS has already been
+    /// seen below `vVBUSPresent` or discharge is not yet confirmed armed.
     SubPresentGap,
-    /// Live 5 V partner VBUS on a non-detach entry with no confirmed discharge.
+    /// Live 5 V partner VBUS on a non-detach entry when VBUS has already been seen below
+    /// `vVBUSPresent` or discharge is not yet confirmed armed.
     PartnerLive,
 }
 
@@ -279,11 +294,11 @@ impl UnattachedPowerPlan {
     /// Chooses whether `Unattached` closes the sink path and arms VBUS discharge:
     /// - [`UnattachedVbus::Safe0v`]: VBUS is already below `vSafe0V`, so close any sink path and
     ///   disarm discharge.
-    /// - [`UnattachedVbus::PartnerLive`]: entering `Unattached` without a prior detach or confirmed
-    ///   discharge while 5 V partner VBUS is present (e.g. dead-battery sinking, a held Sink whose
-    ///   CC glitched `SNK.Open` under load, or a legacy Type-A-to-C cable whose VBUS mated before
-    ///   CC settled) preserves the sink path and disarms discharge rather than clamping live
-    ///   partner VBUS.
+    /// - [`UnattachedVbus::PartnerLive`]: entering `Unattached` without a prior detach while 5 V
+    ///   partner VBUS is present (when discharge is not confirmed armed or VBUS has already been
+    ///   seen below `vVBUSPresent`, e.g. dead-battery sinking, a held Sink whose CC glitched
+    ///   `SNK.Open` under load, or a legacy Type-A-to-C cable whose VBUS mated before CC settled)
+    ///   preserves the sink path and disarms discharge rather than clamping live partner VBUS.
     /// - [`UnattachedVbus::Residual`] | [`UnattachedVbus::SubPresentGap`]: close the sink path and
     ///   arm discharge to bleed residual or sub-`vVBUSPresent` VBUS to `vSafe0V`.
     pub(crate) const fn decide(vbus: UnattachedVbus) -> Self {
@@ -369,14 +384,20 @@ impl<T: Typec> PortActor<'_, T> {
         detached_from: Option<PowerRole>,
     ) -> (UnattachedVbus, UnattachedPowerPlan) {
         let detached = detached_from.is_some();
-        let already_discharging = self.state().runner.hw.vbus_discharge.matches_confirmed(true);
+        let (already_discharging, seen_below_present) = {
+            let state = self.state();
+            (
+                state.runner.hw.vbus_discharge.matches_confirmed(true),
+                state.runner.hw.vbus_seen_below_present,
+            )
+        };
         let safe0v = self.is_vbus_safe0v().await.unwrap_or_else(|e| {
             log::warn!("Failed to read vSafe0V; assuming VBUS is above vSafe0V: {e:?}");
             false
         });
         let vbus = if safe0v {
             UnattachedVbus::Safe0v
-        } else if detached || already_discharging {
+        } else if detached || (already_discharging && !seen_below_present) {
             UnattachedVbus::Residual
         } else if self.is_vbus_present().await.unwrap_or_else(|e| {
             log::warn!(
@@ -474,17 +495,19 @@ impl<T: Typec> PortActor<'_, T> {
             }
             // Re-arm the safety bound whenever discharge remains armed (or an `AttachWait.SRC`
             // `vSafe0V` bound is active), even if this arm write failed or reported unsupported.
-            if arm && (self.is_vbus_discharge_armed() || self.state().machine.needs_vsafe0v_bound())
-            {
-                let mut state = self.state();
-                if state.machine.needs_vsafe0v_bound() {
-                    state
-                        .runner
-                        .discharge_timer
-                        .clear_if(|k| matches!(k, DischargeTimeoutKind::DisarmRetry { .. }));
+            if arm {
+                let (armed, needs_bound) = {
+                    let state = self.state();
+                    (
+                        state.runner.hw.vbus_discharge.is_enabled(),
+                        state.machine.needs_vsafe0v_bound(),
+                    )
+                };
+                if needs_bound {
+                    self.arm_vsafe0v_bound();
+                } else if armed {
+                    self.arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
                 }
-                drop(state);
-                self.arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
             }
         }
 
@@ -568,9 +591,10 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Bleeds residual VBUS on our own rail toward `vSafe0V` (`was_sourcing`, an already-armed
-    /// discharge across a controller reset, or `AttachWait.SRC`), bounding it with
-    /// `DischargeTimeout`; in `AttachWait.SRC` the bound runs even if the discharge write itself
-    /// fails or reports unsupported. Returns `true` when VBUS was still above `vSafe0V`.
+    /// discharge across a controller reset, `AttachWait.SRC`, or `TryWait.SRC`), bounding it with
+    /// `DischargeTimeout`; in `AttachWait.SRC` and `TryWait.SRC` the bound runs even if the
+    /// discharge write itself fails or reports unsupported. Returns `true` when VBUS was still above
+    /// `vSafe0V`.
     pub(crate) async fn arm_residual_vbus_discharge(self, context: &str) -> bool {
         if !self.should_bleed_residual_vbus(context).await {
             return false;
@@ -618,9 +642,7 @@ impl<T: Typec> PortActor<'_, T> {
                     "refusing to source VBUS while ROLE_CONTROL is not synchronized"
                 ));
             }
-            if self.role_control().is_none_or(|rc| {
-                rc.drp || rc.cc1 != CcTermination::Rp || rc.cc2 != CcTermination::Rp
-            }) {
+            if self.role_control().is_none_or(|rc| !rc.is_static_rp()) {
                 return Err(anyhow::anyhow!(
                     "refusing to source VBUS without static Rp/Rp ROLE_CONTROL"
                 ));
@@ -744,6 +766,78 @@ impl<T: Typec> PortActor<'_, T> {
         })
     }
 
+    /// Classifies VBUS before bleeding residual VBUS in `TryWait.SRC` so live 5 V partner VBUS
+    /// (or an unreadable VBUS state) is bounded by `DischargeTimeout` without engaging hardware
+    /// discharge.
+    async fn classify_try_wait_src_vbus(self, context: &str) -> TryWaitSrcVbus {
+        if self.is_vbus_safe0v().await.unwrap_or_else(|e| {
+            log::warn!("Failed to read vSafe0V {context}; assuming VBUS is above vSafe0V: {e:?}");
+            false
+        }) {
+            return TryWaitSrcVbus::Safe0v;
+        }
+        if self.is_vbus_present().await.unwrap_or_else(|e| {
+            log::warn!("Failed to read VBUS presence {context}; assuming live VBUS: {e:?}");
+            true
+        }) {
+            TryWaitSrcVbus::PartnerLive
+        } else {
+            TryWaitSrcVbus::Residual
+        }
+    }
+
+    /// Classifies VBUS in `TryWait.SRC` and either bleeds sub-`vVBUSPresent` residual VBUS (when
+    /// hardware `ROLE_CONTROL` is confirmed static `Rp/Rp`) or disarms/bounds VBUS via
+    /// `DischargeTimeout` without clamping live 5 V partner VBUS or unconfirmed-`Rp/Rp` ports.
+    pub(crate) async fn reconcile_try_wait_src_vbus(self, context: &str) {
+        let allow_arm = {
+            let state = self.state();
+            state.runner.hw.role_sync.is_role_synced()
+                && state.runner.hw.role_control.is_some_and(RoleControl::is_static_rp)
+        };
+        let vbus = self.classify_try_wait_src_vbus(context).await;
+        let discharge = match vbus {
+            TryWaitSrcVbus::Safe0v | TryWaitSrcVbus::PartnerLive => {
+                self.is_vbus_discharge_armed().then_some(Target::once(false))
+            }
+            TryWaitSrcVbus::Residual => allow_arm.then_some(Target::once(true)),
+        };
+        if let Some(discharge) = discharge {
+            let _ = self
+                .reconcile_hw(DesiredHw { discharge: Some(discharge), ..DesiredHw::default() })
+                .await;
+        }
+        match vbus {
+            TryWaitSrcVbus::Safe0v => {}
+            TryWaitSrcVbus::Residual => {
+                if self.is_vbus_discharge_armed() {
+                    self.state().runner.hw.vbus_seen_below_present = true;
+                }
+                if !allow_arm {
+                    self.arm_vsafe0v_bound();
+                }
+            }
+            TryWaitSrcVbus::PartnerLive => {
+                self.arm_vsafe0v_bound();
+            }
+        }
+    }
+
+    /// Arms `DischargeTimeout` while `needs_vsafe0v_bound()` holds, replacing any stale disarm
+    /// retry timer even when hardware discharge was skipped to protect live partner VBUS.
+    fn arm_vsafe0v_bound(self) {
+        let mut state = self.state();
+        if !state.machine.needs_vsafe0v_bound() {
+            return;
+        }
+        state
+            .runner
+            .discharge_timer
+            .clear_if(|k| matches!(k, DischargeTimeoutKind::DisarmRetry { .. }));
+        drop(state);
+        self.arm_timer(TimerKind::DischargeTimeout(DischargeTimeoutKind::Initial));
+    }
+
     /// Disarms VBUS discharge at `vSafe0V` and, if still in `Unattached` (including while
     /// disabled), invokes [`Typec::on_vsafe0v`] with any cancelled timer wake lease or the actor
     /// turn's lease.
@@ -762,10 +856,20 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     async fn disarm_discharge_on_live_vbus(self, context: &str) {
-        if self.state().can_disarm_unattached_discharge()
-            && let Err(e) = self.disarm_vbus_discharge().await
-        {
+        let allowed = {
+            let state = self.state();
+            state.can_disarm_vsafe0v()
+                && (state.machine.allows_on_vsafe0v()
+                    || state.machine.typec_state() == TypecState::TryWaitSrc)
+        };
+        if !allowed {
+            return;
+        }
+        if let Err(e) = self.disarm_vbus_discharge().await {
             log::warn!("Failed to disarm VBUS discharge {context}: {e:?}");
+        }
+        if self.state().machine.typec_state() == TypecState::TryWaitSrc {
+            self.arm_vsafe0v_bound();
         }
     }
 
@@ -812,9 +916,10 @@ impl<T: Typec> PortActor<'_, T> {
     /// (TCPCI Rev 2.0 Ver 1.3 §4.4.18.2, §4.4.5.4.3).
     ///
     /// If `is_vbus_present()` sees 5 V partner VBUS after VBUS already dipped to `vSafe0V`,
-    /// disarms discharge in `Unattached` (so level-triggered discharge hardware also removes its
-    /// load) and skips re-arming in `AttachWait.SRC`. An `is_vbus_present()` read error assumes
-    /// live VBUS and skips re-arming so a Source plugging in concurrently is not clamped.
+    /// disarms discharge in `Unattached` or `TryWait.SRC` (re-arming `TryWait.SRC`'s
+    /// `DischargeTimeout` bound so level-triggered discharge hardware also removes its load) and
+    /// skips re-arming in `AttachWait.SRC`. An `is_vbus_present()` read error assumes live VBUS
+    /// and skips re-arming so a Source plugging in concurrently is not clamped.
     pub(crate) async fn rearm_vbus_discharge_after_bounce(self) {
         if !self.state().can_disarm_vsafe0v() {
             return;

@@ -789,7 +789,7 @@ fn test_disabled_state_spec_obligations_per_4_5_2_2_1() {
 async fn test_attach_wait_snk_exit_enters_unattached_src_for_drp() {
     let scope = fasync::Scope::new();
     for (port_type, state, seed) in [
-        (PortType::Drp, TypecState::UnattachedSrc, RoleControl::DRP_RP),
+        (PortType::Drp(TryRole::None), TypecState::UnattachedSrc, RoleControl::DRP_RP),
         (PortType::Sink, TypecState::UnattachedSnk, RoleControl::STATIC_RD),
     ] {
         let tcpc = unattached_tcpc(&scope, port_type).await;
@@ -829,7 +829,7 @@ async fn test_sink_port_ignores_sink_partners() {
 #[fuchsia::test]
 async fn test_drp_commits_resolved_role_control_and_sink_path() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     {
         let gate = tcpc.port.debounce_gate().lock().await;
@@ -866,7 +866,7 @@ async fn test_drp_commits_resolved_role_control_and_sink_path() {
 #[fuchsia::test]
 async fn test_port_type_change_resets_unattached_src_seed() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     let gate = tcpc.port.debounce_gate().lock().await;
     tcpc.set_cc(SNK_CC1);
     tcpc.handle_cc_status(None).await.unwrap();
@@ -878,7 +878,7 @@ async fn test_port_type_change_resets_unattached_src_seed() {
 
     tcpc.set_port_type(PortType::Sink, None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
-    tcpc.set_port_type(PortType::Drp, None).await.unwrap();
+    tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
     assert_eq!(tcpc.typec_state(), TypecState::UnattachedSnk);
     assert_eq!(tcpc.role_control(), Some(RoleControl::DRP_RD));
 }

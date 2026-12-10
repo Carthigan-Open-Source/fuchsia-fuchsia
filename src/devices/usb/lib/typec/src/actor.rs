@@ -340,6 +340,14 @@ impl TimerKind {
                 DebounceTimer::BulkDischarge => (config.bulk_discharge_timeout
                     != zx::BootDuration::INFINITE)
                     .then_some(config.bulk_discharge_timeout),
+                DebounceTimer::DrpTry => Some(state.machine.drp_try),
+                DebounceTimer::TryCcDebounce { deadline } => Some(match deadline {
+                    Some(deadline) => {
+                        bounded_try_cc_debounce_duration(deadline, config.try_cc_debounce)
+                    }
+                    None => config.try_cc_debounce,
+                }),
+                DebounceTimer::TryWaitSrcDebounce => Some(config.try_wait_src_debounce),
             }),
             Self::EnableHold => state.runner.pending_enable_until.map(|until| {
                 let now = fasync::BootInstant::now().into_zx();
@@ -353,6 +361,22 @@ impl TimerKind {
                 .then_some(config.discharge_timeout),
             Self::Backoff { kind, attempt } => kind.config(config).delay_for_attempt(attempt),
         }
+    }
+}
+
+/// Clamps `try_cc_debounce` so an unsettled `Try.SNK` VBUS-wait or `TryWait.SRC` tick lands cleanly
+/// on its `tDRPTry` `deadline`.
+fn bounded_try_cc_debounce_duration(
+    deadline: zx::BootInstant,
+    try_cc_debounce: zx::BootDuration,
+) -> zx::BootDuration {
+    let remaining = deadline - fasync::BootInstant::now().into_zx();
+    if remaining <= zx::BootDuration::ZERO {
+        zx::BootDuration::ZERO
+    } else if try_cc_debounce > zx::BootDuration::ZERO {
+        remaining.min(try_cc_debounce)
+    } else {
+        remaining
     }
 }
 

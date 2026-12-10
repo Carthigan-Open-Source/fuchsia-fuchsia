@@ -4,7 +4,7 @@
 
 //! Inspect diagnostic recording for [`crate::TypecPort`].
 
-use crate::port::{DebounceDirection, TypecPort};
+use crate::port::{DebounceDirection, PortType, TypecPort};
 
 const INSPECTOR_PROP_IS_CONNECTED: &str = "is_connected";
 const INSPECTOR_PROP_LAST_UPDATED_TIME_NS: &str = "last_updated_time_ns";
@@ -17,6 +17,7 @@ const INSPECTOR_PROP_DISCONNECT_COUNT: &str = "disconnect_count";
 const INSPECTOR_PROP_DEBOUNCE_CANCELLED_COUNT: &str = "debounce_cancelled_count";
 const INSPECTOR_PROP_SINK_RP_LEVEL: &str = "sink_rp_level";
 const INSPECTOR_PROP_PORT_TYPE: &str = "port_type";
+const INSPECTOR_PROP_TRY_ROLE: &str = "try_role";
 const INSPECTOR_PROP_VBUS_SOURCE_ENABLED: &str = "vbus_source_enabled";
 const INSPECTOR_PROP_VBUS_DISCHARGE_ARMED: &str = "vbus_discharge_armed";
 const INSPECTOR_PROP_VBUS_SINK_ENABLED: &str = "vbus_sink_enabled";
@@ -38,6 +39,8 @@ const INSPECTOR_PROP_DISABLE_FAILURE_COUNT: &str = "disable_failure_count";
 const INSPECTOR_PROP_ENABLE_FAILURE_COUNT: &str = "enable_failure_count";
 const INSPECTOR_PROP_RESET_RECOVERY_COUNT: &str = "reset_recovery_count";
 const INSPECTOR_PROP_DISCHARGE_TIMEOUT_COUNT: &str = "discharge_timeout_count";
+const INSPECTOR_PROP_TRY_SNK_COUNT: &str = "try_snk_count";
+const INSPECTOR_PROP_TRY_SNK_SINK_COUNT: &str = "try_snk_sink_count";
 
 /// Records `port`'s Type-C state and telemetry properties onto `node`.
 pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
@@ -59,6 +62,9 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         node.record_string(INSPECTOR_PROP_SINK_RP_LEVEL, rp.as_str());
     }
     node.record_string(INSPECTOR_PROP_PORT_TYPE, machine.port_type.as_str());
+    if let PortType::Drp(try_role) = machine.port_type {
+        node.record_string(INSPECTOR_PROP_TRY_ROLE, try_role.as_str());
+    }
     node.record_bool(INSPECTOR_PROP_VBUS_SOURCE_ENABLED, state.runner.hw.is_source_enabled());
     node.record_bool(
         INSPECTOR_PROP_VBUS_DISCHARGE_ARMED,
@@ -96,6 +102,8 @@ pub(crate) fn record(port: &TypecPort, node: &fuchsia_inspect::Node) {
         (INSPECTOR_PROP_ENABLE_FAILURE_COUNT, telemetry.enable_failure_count),
         (INSPECTOR_PROP_RESET_RECOVERY_COUNT, telemetry.reset_recovery_count),
         (INSPECTOR_PROP_DISCHARGE_TIMEOUT_COUNT, telemetry.discharge_timeout_count),
+        (INSPECTOR_PROP_TRY_SNK_COUNT, telemetry.try_snk_count),
+        (INSPECTOR_PROP_TRY_SNK_SINK_COUNT, telemetry.try_snk_sink_count),
     ] {
         node.record_uint(name, count);
     }

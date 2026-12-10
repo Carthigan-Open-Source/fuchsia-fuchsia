@@ -147,6 +147,11 @@ impl RoleControl {
             },
         }
     }
+
+    /// Returns `true` if `ROLE_CONTROL` presents static Source `Rp/Rp` (`DRP = 0`).
+    pub(crate) const fn is_static_rp(self) -> bool {
+        !self.drp && matches!((self.cc1, self.cc2), (CcTermination::Rp, CcTermination::Rp))
+    }
 }
 
 impl fmt::Display for RoleControl {
@@ -296,13 +301,14 @@ impl CcStatus {
         if self.looking4connection {
             return None;
         }
+        if self.rd_on_one_pin() {
+            return Some(PowerRole::Source);
+        }
         match (self.cc1, self.cc2) {
             (cc, CcPinState::Open) | (CcPinState::Open, cc) if cc.is_sink_rp() => {
                 Some(PowerRole::Sink)
             }
             (cc1, cc2) if cc1.is_sink_rp() && cc2.is_sink_rp() => Some(PowerRole::Sink),
-            (CcPinState::SrcRd, CcPinState::Open | CcPinState::SrcRa)
-            | (CcPinState::Open | CcPinState::SrcRa, CcPinState::SrcRd) => Some(PowerRole::Source),
             // TODO(https://fxbug.dev/575661321): Support `UnorientedDebugAccessory.SRC`
             // (`SRC.Rd/SRC.Rd`). `SRC.Ra/SRC.Ra` enters `AttachWait.SRC` but never attaches (R2.5
             // §4.5.2.2.7.2, §4.5.2.2.8.2).
@@ -332,13 +338,31 @@ impl CcStatus {
             && matches!((self.cc1, self.cc2), (CcPinState::SrcRa, CcPinState::SrcRa))
     }
 
-    /// Returns `true` when `SNK.Rp` is present on exactly one CC pin (a standard Source partner).
+    /// Returns `true` when `SNK.Rp` is present on one CC pin and the other is `SNK.Open` (a
+    /// standard Source partner, R2.5 §4.5.2.2.12.2).
     pub(crate) const fn rp_on_one_pin(self) -> bool {
         !self.looking4connection
+            && (matches!((self.cc1.is_sink_rp(), self.cc2), (true, CcPinState::Open))
+                || matches!((self.cc1, self.cc2.is_sink_rp()), (CcPinState::Open, true)))
+    }
+
+    /// Returns `true` if `SRC.Rd` is on one CC pin, the other is `SRC.Open` or `SRC.Ra`, and the
+    /// port is not toggling (R2.5 §4.5.2.2.13.2).
+    pub(crate) const fn rd_on_one_pin(self) -> bool {
+        !self.looking4connection
             && matches!(
-                (self.cc1.is_sink_rp(), self.cc2.is_sink_rp()),
-                (true, false) | (false, true)
+                (self.cc1, self.cc2),
+                (CcPinState::SrcRd, CcPinState::Open | CcPinState::SrcRa)
+                    | (CcPinState::Open | CcPinState::SrcRa, CcPinState::SrcRd)
             )
+    }
+
+    /// Returns `true` if `SRC.Rd` is sensed on one or both CC pins without mixed Sink states and
+    /// the port is not toggling (R2.5 §4.5.2.2.13.2).
+    pub(crate) const fn has_rd(self) -> bool {
+        self.rd_on_one_pin()
+            || (!self.looking4connection
+                && matches!((self.cc1, self.cc2), (CcPinState::SrcRd, CcPinState::SrcRd)))
     }
 
     /// Returns `true` if `self` and `other` resolve to the same [`PowerRole`] and the exact same

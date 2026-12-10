@@ -124,12 +124,25 @@ async fn test_inspect_pending_timers_port_types_and_non_duplicable_lease() {
     let scope = fasync::Scope::new();
 
     let sink_tcpc = unattached_tcpc(&scope, PortType::Sink).await;
-    assert_data_tree!(inspect_snapshot(sink_tcpc.as_ref()), root: contains {
+    let sink_snap = inspect_snapshot(sink_tcpc.as_ref());
+    assert_data_tree!(sink_snap, root: contains {
         port_type: "sink",
         role_control: "Rd/Rd",
     });
+    let sink_hierarchy = fuchsia_inspect::reader::read(&sink_snap).await.expect("read Inspect");
+    assert!(sink_hierarchy.get_property("try_role").is_none());
 
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        port_type: "drp",
+        try_role: "none",
+    });
+    tcpc.set_port_type(PortType::Drp(TryRole::Sink), None).await.unwrap();
+    assert_data_tree!(inspect_snapshot(tcpc.as_ref()), root: contains {
+        port_type: "drp",
+        try_role: "sink",
+    });
+    tcpc.set_port_type(PortType::Drp(TryRole::None), None).await.unwrap();
     let gate = tcpc.port.debounce_gate().lock().await;
     let (lease, _peer) = zx::EventPair::create();
     let no_dup = lease.replace_handle(zx::Rights::TRANSFER).unwrap();
@@ -244,6 +257,7 @@ async fn test_port_config_and_minimal_trait_impl() {
         disconnect_count: 0u64,
         debounce_cancelled_count: 0u64,
         port_type: "drp",
+        try_role: "none",
         vbus_source_enabled: false,
         vbus_discharge_armed: false,
         vbus_sink_enabled: false,
@@ -264,6 +278,8 @@ async fn test_port_config_and_minimal_trait_impl() {
         enable_failure_count: 0u64,
         reset_recovery_count: 0u64,
         discharge_timeout_count: 0u64,
+        try_snk_count: 0u64,
+        try_snk_sink_count: 0u64,
     });
 
     assert_eq!(tcpc.cc_status(), CcStatus::default());
@@ -324,7 +340,7 @@ async fn test_port_config_and_minimal_trait_impl() {
     minimal.write_vbus_source(false).await.unwrap();
     assert!(!minimal.is_vbus_source_enabled());
     assert_eq!(minimal.port_type(), PortType::Sink);
-    assert_eq!(PortType::Drp.role_control(), RoleControl::DRP_RD);
+    assert_eq!(PortType::Drp(TryRole::None).role_control(), RoleControl::DRP_RD);
     let minimal_inspector = fuchsia_inspect::Inspector::default();
     minimal.record_typec_inspect(minimal_inspector.root());
     assert_data_tree!(minimal_inspector, root: contains { port_type: "sink" });
@@ -455,7 +471,7 @@ async fn test_role_control_tracks_enable_and_reset_recovery() {
 #[fuchsia::test(logging = false)]
 async fn test_inspect_disabled_reason_tracks_disable_causes() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     let enabled = inspect_snapshot(tcpc.as_ref());
     let hierarchy = fuchsia_inspect::reader::read(&enabled).await.expect("read Inspect");

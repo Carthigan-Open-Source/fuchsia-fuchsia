@@ -6,7 +6,7 @@ use super::*;
 
 /// Creates a zero-debounce DRP [`FakeTcpc`] entered into `Unattached`.
 async fn unattached_drp(scope: &fasync::Scope) -> Arc<FakeTcpc> {
-    unattached_tcpc(scope, PortType::Drp).await
+    unattached_tcpc(scope, PortType::Drp(TryRole::None)).await
 }
 
 /// Returns the number of recorded events starting with `prefix`.
@@ -2026,7 +2026,7 @@ async fn test_sync_initial_state_resyncs_unsynced_role_before_cc_decode() {
 #[fuchsia::test(logging = false)]
 async fn test_unsynced_role_resync_retries_once_on_transient_error() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     tcpc.fail_role_write.store(true, Ordering::SeqCst);
     assert!(tcpc.recover_from_reset(None).await.is_err());
@@ -2136,7 +2136,7 @@ fn test_static_role_control_settle_before_cc_resample() {
     // 2. `PortType::Drp` uses `Look4Connection` (`DRP = 1`) and skips the static settle wait.
     {
         let mut h = FakeTimeHarness::new(OPEN, |port| {
-            port.with_port_type(PortType::Drp).with_role_control_settle(SETTLE)
+            port.with_port_type(PortType::Drp(TryRole::None)).with_role_control_settle(SETTLE)
         });
         h.sync(None).unwrap();
         let tcpc = Arc::clone(&h.tcpc);

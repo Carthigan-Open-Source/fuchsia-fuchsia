@@ -92,6 +92,7 @@ if (is_fuchsia) {
                 "src/tests/spec.rs",
                 "src/tests/state.rs",
                 "src/tests/state_sink.rs",
+                "src/tests/try_snk.rs",
                 "src/tests/vbus.rs",
                 "src/tests/vbus_discharge.rs",
               ]

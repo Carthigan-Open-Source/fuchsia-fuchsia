@@ -1889,6 +1889,32 @@ fn test_live_vbus_arrival_during_gap_discharge_disarms_without_vsafe0v_dip() {
     assert!(!h.tcpc.is_vbus_discharge_armed());
     assert_eq!(*h.tcpc.discharge_writes.lock(), vec![false]);
     assert!(h.tcpc.events.lock().is_empty());
+
+    // 5. Exiting `AttachWait.SRC` with armed discharge after observing `vbus_seen_below_present`
+    // while partner drives live `Present` VBUS classifies as `PartnerLive`, disarming discharge
+    // and preserving the sink path.
+    drop(h);
+    let mut h = FakeTimeHarness::new(OPEN, |p| {
+        p.with_cc_debounce(CC_DEBOUNCE)
+            .with_src_disconnect(zx::BootDuration::ZERO)
+            .with_discharge_timeout(DISCHARGE_TIMEOUT)
+    });
+    h.tcpc.set_vbus_level(VbusLevel::Gap);
+    h.sync(None).unwrap();
+    assert!(h.tcpc.port.state.lock().runner.hw.vbus_seen_below_present);
+
+    h.cc_alert(SRC_CC1, None).unwrap();
+    assert_eq!(h.tcpc.typec_state(), TypecState::AttachWaitSrc);
+    assert!(h.tcpc.is_vbus_discharge_armed());
+
+    h.tcpc.discharge_writes.lock().clear();
+    h.tcpc.sink_writes.lock().clear();
+    h.tcpc.set_vbus_level(VbusLevel::Present);
+    h.cc_alert(OPEN, None).unwrap();
+    assert!(h.tcpc.typec_state().is_unattached());
+    assert!(!h.tcpc.is_vbus_discharge_armed());
+    assert_eq!(*h.tcpc.discharge_writes.lock(), vec![false]);
+    assert!(h.tcpc.sink_writes.lock().is_empty());
 }
 
 /// Verifies that when `handle_vbus_change` in `AttachWait.SNK` (`WaitingForVbus`) sees CC flip

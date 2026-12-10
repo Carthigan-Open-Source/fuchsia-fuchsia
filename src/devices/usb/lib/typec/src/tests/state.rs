@@ -7,10 +7,15 @@ use crate::cc::{Accessory, CcPinState, CcStatus, PowerRole, RoleControl, RpValue
 use crate::port::*;
 use fidl_next_fuchsia_hardware_usb_connector::Orientation;
 
+const NOW: zx::BootInstant = zx::BootInstant::from_nanos(100_000_000);
+const DEADLINE: zx::BootInstant = zx::BootInstant::from_nanos(270_000_000);
+const TRY_DEADLINE: zx::BootInstant =
+    zx::BootInstant::from_nanos(NOW.into_nanos() + crate::port::DEFAULT_T_DRP_TRY.into_nanos());
+
 /// Returns a [`Machine`] for a [`PortType::Drp`] port, which accepts Sink and Source partners.
 fn drp_machine() -> Machine {
     let mut machine = Machine::new();
-    machine.port_type = PortType::Drp;
+    machine.port_type = PortType::Drp(TryRole::None);
     machine
 }
 
@@ -36,6 +41,12 @@ fn test_typec_state_predicates() {
     assert!(!TypecState::ErrorRecovery.is_attached());
     assert!(!TypecState::ErrorRecovery.is_unattached());
     assert!(!TypecState::ErrorRecovery.is_sourcing_vbus());
+    assert!(!TypecState::TrySnk.is_attached());
+    assert!(!TypecState::TrySnk.is_unattached());
+    assert!(!TypecState::TrySnk.is_sourcing_vbus());
+    assert!(!TypecState::TryWaitSrc.is_attached());
+    assert!(!TypecState::TryWaitSrc.is_unattached());
+    assert!(!TypecState::TryWaitSrc.is_sourcing_vbus());
 
     assert_eq!(TypecState::AttachedSnk.power_role(), Some(PowerRole::Sink));
     assert_eq!(TypecState::DebugAccessorySnk.power_role(), Some(PowerRole::Sink));
@@ -44,6 +55,11 @@ fn test_typec_state_predicates() {
     assert_eq!(TypecState::UnattachedSnk.power_role(), None);
     assert_eq!(TypecState::UnattachedSrc.power_role(), None);
     assert_eq!(TypecState::ErrorRecovery.power_role(), None);
+    assert_eq!(TypecState::TrySnk.power_role(), None);
+    assert_eq!(TypecState::TryWaitSrc.power_role(), None);
+
+    assert_eq!(TypecState::TrySnk.as_str(), "Try.SNK");
+    assert_eq!(TypecState::TryWaitSrc.as_str(), "TryWait.SRC");
 
     assert_eq!(DebounceDirection::Attach.as_str(), "attach");
     assert_eq!(DebounceDirection::Disconnect.as_str(), "disconnect");
@@ -52,13 +68,86 @@ fn test_typec_state_predicates() {
     assert_eq!(DebounceTimer::SnkExit.as_str(), "snk_exit");
     assert_eq!(DebounceTimer::SrcDisconnect.as_str(), "disconnect");
     assert_eq!(DebounceTimer::RpValueChange.as_str(), "rp_value_change");
+    assert_eq!(DebounceTimer::DrpTry.as_str(), "drp_try");
+    assert_eq!(DebounceTimer::TryCcDebounce { deadline: None }.as_str(), "try_cc_debounce");
+    assert_eq!(DebounceTimer::TryWaitSrcDebounce.as_str(), "try_wait_src_debounce");
 
+    const VBUS_WAIT_DEADLINE: zx::BootInstant = zx::BootInstant::from_nanos(100_000_000);
     let cc = CcStatus::default();
     assert_eq!(Phase::Unattached(PowerRole::Sink).debounce_timer(), None);
+    assert_eq!(
+        Phase::TrySnk {
+            probed_pin: Orientation::Normal,
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingDrpTry,
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::DrpTry)
+    );
+    assert_eq!(
+        Phase::TrySnk {
+            probed_pin: Orientation::Normal,
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::Debouncing { rp: true },
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::TryCcDebounce { deadline: None })
+    );
+    assert_eq!(
+        Phase::TrySnk {
+            probed_pin: Orientation::Normal,
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::PollingVbusWait,
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::TryCcDebounce { deadline: Some(VBUS_WAIT_DEADLINE) })
+    );
+    assert_eq!(
+        Phase::TrySnk {
+            probed_pin: Orientation::Normal,
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+        }
+        .debounce_timer(),
+        None
+    );
+    assert_eq!(
+        Phase::TryWaitSrc {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+            deadline: DEADLINE,
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::TryCcDebounce { deadline: Some(DEADLINE) })
+    );
+    assert_eq!(
+        Phase::TryWaitSrc {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            deadline: DEADLINE,
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::TryWaitSrcDebounce)
+    );
+    assert_eq!(
+        Phase::TryWaitSrc { stage: TryWaitSrcStage::WaitingForVbus, deadline: DEADLINE }
+            .debounce_timer(),
+        None
+    );
+    assert_eq!(
+        Phase::TryWaitSrc { stage: TryWaitSrcStage::Parked, deadline: DEADLINE }.debounce_timer(),
+        None
+    );
     assert_eq!(
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
             .debounce_timer(),
         Some(DebounceTimer::CcAttach)
+    );
+    assert_eq!(
+        Phase::AttachWait {
+            role: PowerRole::Source,
+            stage: AttachWaitStage::Held(HoldReason::SupplyLost),
+        }
+        .debounce_timer(),
+        Some(DebounceTimer::BulkDischarge)
     );
     assert_eq!(
         Phase::AttachWait { role: PowerRole::Source, stage: AttachWaitStage::WaitingForVbus }
@@ -1074,7 +1163,7 @@ fn test_transition_table_arms() {
             _ => open,
         };
         machine.sink_debug_accessory_mode = case.sink_debug;
-        let step = machine.transition(case.event);
+        let step = machine.transition(case.event, NOW);
         assert_eq!(step, case.step, "table case {idx} transition mismatch");
         assert_eq!(machine.phase, case.next, "table case {idx} phase mismatch");
         assert_eq!(machine.telemetry.attach_count, 0, "table case {idx} attach_count mismatch");
@@ -1102,20 +1191,20 @@ fn test_vbus_loss_and_commit_lifecycle() {
     assert!(machine.allows_vsafe0v_disarm());
     assert!(machine.allows_on_vsafe0v());
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_cc1)),
+        machine.transition(Event::CcChanged(snk_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert!(!machine.allows_vsafe0v_disarm());
     assert!(!machine.allows_on_vsafe0v());
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert!(!machine.allows_vsafe0v_disarm());
     assert_eq!(machine.sink_rp_level(), Some(RpValue::Default));
 
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: snk_cc1_3a0, vbus_ready: false }),
+        machine.transition(Event::VbusChanged { cc: snk_cc1_3a0, vbus_ready: false }, NOW),
         Step::Advanced(Some(Effect::EnterUnattached {
             detached_from: Some(PowerRole::Sink),
             resample_cc: true,
@@ -1124,7 +1213,7 @@ fn test_vbus_loss_and_commit_lifecycle() {
     assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(machine.cc_status, CcStatus::default());
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_cc1_3a0)),
+        machine.transition(Event::CcChanged(snk_cc1_3a0), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
@@ -1134,13 +1223,13 @@ fn test_vbus_loss_and_commit_lifecycle() {
 
     let mut machine = drp_machine();
     assert_eq!(
-        machine.transition(Event::CcChanged(src_cc1)),
+        machine.transition(Event::CcChanged(src_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert!(machine.allows_vsafe0v_disarm());
     assert!(!machine.allows_on_vsafe0v());
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
     );
     assert!(!machine.allows_vsafe0v_disarm());
@@ -1159,22 +1248,22 @@ fn test_debug_accessory_snk_exits_only_on_vbus_loss() {
     let mut machine = Machine::new();
     machine.sink_debug_accessory_mode = true;
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_dbg)),
+        machine.transition(Event::CcChanged(snk_dbg), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_dbg, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: snk_dbg, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
     assert_eq!(machine.accessory(), Some(Accessory::DebugAccessorySnk));
 
-    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(open), NOW), Step::Absorbed);
     assert_eq!(machine.phase, attached);
     assert_eq!(machine.typec_state(), TypecState::DebugAccessorySnk);
 
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }, NOW),
         Step::Advanced(Some(Effect::EnterUnattached {
             detached_from: Some(PowerRole::Sink),
             resample_cc: false,
@@ -1196,45 +1285,45 @@ fn test_ignored_event_keeps_cc_status() {
 
     let mut disabled = Machine::new();
     assert!(disabled.set_disabled(true));
-    assert_eq!(disabled.transition(Event::CcChanged(snk_cc1)), Step::Absorbed);
+    assert_eq!(disabled.transition(Event::CcChanged(snk_cc1), NOW), Step::Absorbed);
     assert_eq!(
-        disabled.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: true }),
+        disabled.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        disabled.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }),
+        disabled.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }, NOW),
         Step::Absorbed
     );
-    assert_eq!(disabled.transition_initial(snk_cc1, true, true), Step::Absorbed);
+    assert_eq!(disabled.transition_initial(snk_cc1, true, true, NOW), Step::Absorbed);
     assert_eq!(disabled.phase, Phase::Unattached(PowerRole::Sink));
     assert_eq!(disabled.cc_status, open);
     assert_eq!(disabled.telemetry.attach_count, 0);
 
     let mut machine = Machine::new();
     machine.cc_status = snk_cc1;
-    assert_eq!(machine.transition(Event::CcChanged(searching)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(searching), NOW), Step::Absorbed);
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(machine.cc_status, snk_cc1);
 
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_cc1)),
+        machine.transition(Event::CcChanged(snk_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(machine.cc_status, snk_cc1);
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }, NOW),
         Step::Advanced(None)
     );
     assert_eq!(
@@ -1242,11 +1331,11 @@ fn test_ignored_event_keeps_cc_status() {
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::WaitingForVbus }
     );
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }, NOW),
         Step::Absorbed
     );
     assert_eq!(
@@ -1255,16 +1344,16 @@ fn test_ignored_event_keeps_cc_status() {
     );
     assert_eq!(machine.cc_status, snk_cc1);
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }),
+        machine.transition(Event::VbusChanged { cc: snk_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
-    assert_eq!(machine.transition(Event::CcChanged(searching)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(searching), NOW), Step::Absorbed);
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(machine.cc_status, snk_cc1);
@@ -1276,37 +1365,37 @@ fn test_ignored_event_keeps_cc_status() {
     };
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_dbg)),
+        machine.transition(Event::CcChanged(snk_dbg), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(machine.phase, held);
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }, NOW),
         Step::Absorbed
     );
     assert_eq!(machine.cc_status, snk_dbg);
-    assert_eq!(machine.transition(Event::CcChanged(snk_dbg)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_dbg), NOW), Step::Absorbed);
     assert_eq!(machine.phase, held);
 
     let mut machine = drp_machine();
     assert_eq!(
-        machine.transition(Event::CcChanged(src_cc1)),
+        machine.transition(Event::CcChanged(src_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
     );
     assert_eq!(
-        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }),
+        machine.transition(Event::VbusChanged { cc: open, vbus_ready: false }, NOW),
         Step::Absorbed
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }, NOW),
         Step::Absorbed
     );
     assert_eq!(machine.cc_status, src_cc1);
@@ -1327,7 +1416,7 @@ fn test_transition_initial() {
     let mut machine = Machine::new();
     assert_eq!(machine.initial_vbus_role(snk_cc1), Some(PowerRole::Sink));
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, true),
+        machine.transition_initial(snk_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(
@@ -1335,14 +1424,14 @@ fn test_transition_initial() {
         Phase::AttachedSnk { cc_status: snk_cc1, rp: RpValue::Default, stage: SinkStage::Steady }
     );
     assert_eq!(machine.debounce_timer(), None);
-    assert_eq!(machine.transition_initial(snk_cc1, true, true), Step::Absorbed);
+    assert_eq!(machine.transition_initial(snk_cc1, true, true, NOW), Step::Absorbed);
 
     // 2. Initial-sync Sink without VBUS debounces `tCCDebounce` (`DebouncingCc`) per R2.5
     // §4.5.2.2.4.2; a follow-up `transition_initial` once VBUS is ready supersedes either
     // `DebouncingCc` or `WaitingForVbus` into `Attached.SNK`.
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition_initial(snk_cc1, false, true),
+        machine.transition_initial(snk_cc1, false, true, NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
@@ -1351,18 +1440,18 @@ fn test_transition_initial() {
     );
     assert_eq!(machine.debounce_timer(), Some(DebounceTimer::CcAttach));
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, true),
+        machine.transition_initial(snk_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.typec_state(), TypecState::AttachedSnk);
 
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition_initial(snk_cc1, false, true),
+        machine.transition_initial(snk_cc1, false, true, NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }, NOW),
         Step::Advanced(None)
     );
     assert_eq!(
@@ -1371,7 +1460,7 @@ fn test_transition_initial() {
     );
     assert_eq!(machine.debounce_timer(), None);
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, true),
+        machine.transition_initial(snk_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.typec_state(), TypecState::AttachedSnk);
@@ -1381,7 +1470,7 @@ fn test_transition_initial() {
     let mut machine = drp_machine();
     assert_eq!(machine.initial_vbus_role(src_cc1), None);
     assert_eq!(
-        machine.transition_initial(src_cc1, false, true),
+        machine.transition_initial(src_cc1, false, true, NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert_eq!(
@@ -1390,12 +1479,12 @@ fn test_transition_initial() {
     );
     assert_eq!(machine.debounce_timer(), Some(DebounceTimer::CcAttach));
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }, NOW),
         Step::Advanced(None)
     );
     assert_eq!(machine.initial_vbus_role(src_cc1), Some(PowerRole::Source));
     assert_eq!(
-        machine.transition_initial(src_cc1, true, true),
+        machine.transition_initial(src_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
     );
     assert_eq!(machine.typec_state(), TypecState::AttachedSrc);
@@ -1404,7 +1493,7 @@ fn test_transition_initial() {
     // `Step::Advanced(Some(Effect::EnterUnattached { .. }))` so `on_unattached` runs.
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition_initial(searching, false, true),
+        machine.transition_initial(searching, false, true, NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
@@ -1414,11 +1503,11 @@ fn test_transition_initial() {
     // `AttachWait.SNK` and debounces `tCCDebounce` rather than bypassing `enter_attach_wait`.
     let mut machine = drp_machine();
     assert_eq!(
-        machine.transition(Event::CcChanged(src_cc1)),
+        machine.transition(Event::CcChanged(src_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, true),
+        machine.transition_initial(snk_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
@@ -1431,7 +1520,7 @@ fn test_transition_initial() {
     // even when VBUS is already present.
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, false),
+        machine.transition_initial(snk_cc1, true, false, NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
     assert_eq!(
@@ -1458,7 +1547,7 @@ fn test_hold_failed_attach_and_unattached_resample() {
 
     let mut machine = Machine::new();
     assert_eq!(
-        machine.transition_initial(snk_cc1, true, true),
+        machine.transition_initial(snk_cc1, true, true, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     assert_eq!(machine.telemetry.attach_count, 0);
@@ -1467,15 +1556,15 @@ fn test_hold_failed_attach_and_unattached_resample() {
     assert_eq!(machine.typec_state(), TypecState::AttachWaitSnk);
     assert_eq!(machine.telemetry.attach_count, 0);
     assert_eq!(machine.telemetry.sink_attach_failure_count, 1);
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0), NOW), Step::Absorbed);
     assert!(machine.is_partner_held());
-    assert_eq!(machine.transition(Event::CcChanged(snk_cc2)), Step::Advanced(None));
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc2), NOW), Step::Advanced(None));
     assert_eq!(
         machine.phase,
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingCc }
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: snk_cc2, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: snk_cc2, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
     );
     machine.record_attached();
@@ -1483,27 +1572,27 @@ fn test_hold_failed_attach_and_unattached_resample() {
 
     let mut machine = drp_machine();
     assert_eq!(
-        machine.transition(Event::CcChanged(src_cc1)),
+        machine.transition(Event::CcChanged(src_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
     );
     assert!(machine.hold_failed_attach(PowerRole::Source));
     assert!(machine.is_partner_held());
     assert_eq!(machine.telemetry.source_attach_failure_count, 1);
-    assert_eq!(machine.transition(Event::CcChanged(src_cc1_ra)), Step::Absorbed);
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1_ra), NOW), Step::Absorbed);
     assert!(machine.is_partner_held());
     assert_eq!(
-        machine.transition(Event::CcChanged(open)),
+        machine.transition(Event::CcChanged(open), NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
 
     // Lone `SRC.Ra` enters `Unattached` with `resample_cc: false` and preserves `ra_cc1`.
     assert_eq!(
-        machine.transition(Event::CcChanged(ra_cc1)),
+        machine.transition(Event::CcChanged(ra_cc1), NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.cc_status, ra_cc1);
@@ -1511,16 +1600,16 @@ fn test_hold_failed_attach_and_unattached_resample() {
     // Detaching when a partner termination (`src_cc2` on the opposite pin) is already present sets
     // `resample_cc: true` and clears `cc_status` to `Open` until the runner resamples `CC_STATUS`.
     assert_eq!(
-        machine.transition(Event::CcChanged(src_cc1)),
+        machine.transition(Event::CcChanged(src_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Source)))
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: true }, NOW),
         Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source)))
     );
-    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Advanced(None));
+    assert_eq!(machine.transition(Event::CcChanged(open), NOW), Step::Advanced(None));
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc2, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: src_cc2, vbus_ready: false }, NOW),
         Step::Advanced(Some(Effect::EnterUnattached {
             detached_from: Some(PowerRole::Source),
             resample_cc: true,
@@ -1541,12 +1630,12 @@ fn test_unattached_src_preserves_role_across_settled_non_partner_cc() {
 
     let mut machine = drp_machine();
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_cc1)),
+        machine.transition(Event::CcChanged(snk_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
-    assert_eq!(machine.transition(Event::CcChanged(open)), Step::Advanced(None));
+    assert_eq!(machine.transition(Event::CcChanged(open), NOW), Step::Advanced(None));
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: open, vbus_ready: false }, NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
@@ -1554,7 +1643,7 @@ fn test_unattached_src_preserves_role_across_settled_non_partner_cc() {
 
     for non_partner in [open, ra_cc1] {
         assert_eq!(
-            machine.transition(Event::CcChanged(non_partner)),
+            machine.transition(Event::CcChanged(non_partner), NOW),
             Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false
@@ -1565,7 +1654,7 @@ fn test_unattached_src_preserves_role_across_settled_non_partner_cc() {
     }
 
     assert_eq!(
-        machine.transition_initial(CcStatus::LOOKING4CONNECTION, false, true),
+        machine.transition_initial(CcStatus::LOOKING4CONNECTION, false, true, NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.typec_state(), TypecState::UnattachedSrc);
@@ -1593,7 +1682,7 @@ fn test_sink_port_ignores_source_and_source_accessories() {
 
     for cc in [src_cc1, ra_ra, src_dbg] {
         assert_eq!(
-            machine.transition(Event::CcChanged(cc)),
+            machine.transition(Event::CcChanged(cc), NOW),
             Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false
@@ -1603,7 +1692,7 @@ fn test_sink_port_ignores_source_and_source_accessories() {
         assert_eq!(machine.typec_state(), TypecState::UnattachedSnk);
 
         assert_eq!(
-            machine.transition_initial(cc, true, true),
+            machine.transition_initial(cc, true, true, NOW),
             Step::Advanced(Some(Effect::EnterUnattached {
                 detached_from: None,
                 resample_cc: false
@@ -1614,16 +1703,16 @@ fn test_sink_port_ignores_source_and_source_accessories() {
     }
 
     assert_eq!(
-        machine.transition(Event::CcChanged(snk_cc1)),
+        machine.transition(Event::CcChanged(snk_cc1), NOW),
         Step::Advanced(Some(Effect::EnterAttachWait(PowerRole::Sink)))
     );
-    assert_eq!(machine.transition(Event::CcChanged(src_cc1)), Step::Advanced(None));
+    assert_eq!(machine.transition(Event::CcChanged(src_cc1), NOW), Step::Advanced(None));
     assert_eq!(
         machine.phase,
         Phase::AttachWait { role: PowerRole::Sink, stage: AttachWaitStage::DebouncingSnkExit }
     );
     assert_eq!(
-        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }),
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }, NOW),
         Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: false }))
     );
     assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
@@ -1738,7 +1827,7 @@ fn test_machine_source_failure_holds_and_error_recovery() {
         role: PowerRole::Source,
         stage: AttachWaitStage::Held(HoldReason::VbusFault),
     };
-    let step = machine.transition(Event::CcChanged(src_ra_ra));
+    let step = machine.transition(Event::CcChanged(src_ra_ra), NOW);
     assert_eq!(step, Step::Advanced(None));
     assert_eq!(machine.cc_status, src_ra_ra);
     assert!(machine.is_held_for(HoldReason::UnsupportedAccessory));
@@ -1751,4 +1840,589 @@ fn test_machine_source_failure_holds_and_error_recovery() {
     };
     assert_eq!(machine.debounce_timer(), Some(DebounceTimer::BulkDischarge));
     assert_eq!(machine.uncommitted_debounce_direction(), None);
+}
+
+/// Verifies that `Machine::transition` keeps `TryWait.SRC` ticking before `tDRPTry` and while
+/// `SRC.Rd` is on one pin, parks it without a debounce on `SRC.Rd/SRC.Rd`, and leaves for
+/// `Unattached.SNK` when neither pin has `SRC.Rd` (`Open` or `SRC.Ra/SRC.Ra`, R2.5 §4.5.2.2.13.2).
+#[fuchsia::test]
+fn test_try_wait_src_timeout_checks_has_rd() {
+    const EXPIRE_AT: zx::BootInstant = zx::BootInstant::from_nanos(100_000_000);
+    const BEFORE_DEADLINE: zx::BootInstant = zx::BootInstant::from_nanos(99_999_999);
+    const TICKING: Phase = Phase::TryWaitSrc {
+        stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+        deadline: EXPIRE_AT,
+    };
+    const PARKED: Phase = Phase::TryWaitSrc { stage: TryWaitSrcStage::Parked, deadline: EXPIRE_AT };
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let rd_rd = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
+    let ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
+
+    let mut machine = drp_machine();
+    machine.cc_status = rd_rd;
+    machine.set_phase(TICKING);
+    assert_eq!(
+        machine
+            .transition(Event::DebounceExpired { cc: rd_rd, vbus_ready: false }, BEFORE_DEADLINE),
+        Step::Advanced(None)
+    );
+    assert_eq!(machine.phase, TICKING);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: src_cc1, vbus_ready: false }, EXPIRE_AT),
+        Step::Advanced(None)
+    );
+    assert_eq!(
+        machine.phase,
+        Phase::TryWaitSrc {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            deadline: EXPIRE_AT
+        }
+    );
+    assert!(machine.has_faultable_source_session());
+
+    assert_eq!(machine.transition(Event::CcChanged(rd_rd), EXPIRE_AT), Step::Advanced(None));
+    assert_eq!(machine.phase, PARKED);
+    assert!(!machine.has_faultable_source_session());
+    assert_eq!(machine.uncommitted_debounce_direction(), None);
+    assert_eq!(machine.transition(Event::CcChanged(rd_rd), EXPIRE_AT), Step::Absorbed);
+
+    machine.set_phase(TICKING);
+    machine.cc_status = ra_ra;
+    assert_eq!(
+        machine.transition(Event::CcChanged(ra_ra), EXPIRE_AT),
+        Step::Advanced(Some(Effect::EnterUnattached { detached_from: None, resample_cc: true }))
+    );
+    assert_eq!(machine.phase, Phase::Unattached(PowerRole::Sink));
+    assert_eq!(machine.try_deadline(), None);
+    assert_eq!(
+        machine.transition(Event::VbusChanged { cc: ra_ra, vbus_ready: false }, EXPIRE_AT),
+        Step::Absorbed
+    );
+}
+
+/// Verifies that a parked `TryWait.SRC` ignores timer and VBUS events and an unchanged
+/// `SRC.Rd/SRC.Rd`, restarts `try_wait_src_debounce` once `SRC.Rd` is on one pin, and leaves for
+/// `Unattached.SNK` once neither pin has `SRC.Rd` (R2.5 §4.5.2.2.13.2).
+#[fuchsia::test]
+fn test_parked_try_wait_src_exits_only_on_cc_change() {
+    const EXPIRE_AT: zx::BootInstant = zx::BootInstant::from_nanos(100_000_000);
+    const PARKED: Phase = Phase::TryWaitSrc { stage: TryWaitSrcStage::Parked, deadline: EXPIRE_AT };
+    let open = CcStatus::default();
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let rd_rd = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRd);
+    let ra_ra = CcStatus::new(CcPinState::SrcRa, CcPinState::SrcRa);
+    let cases = [
+        (Event::CcChanged(rd_rd), PARKED, Step::Absorbed, rd_rd),
+        (Event::DebounceExpired { cc: src_cc1, vbus_ready: true }, PARKED, Step::Absorbed, rd_rd),
+        (Event::VbusChanged { cc: src_cc1, vbus_ready: false }, PARKED, Step::Absorbed, rd_rd),
+        (
+            Event::CcChanged(src_cc1),
+            Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: EXPIRE_AT,
+            },
+            Step::Advanced(None),
+            src_cc1,
+        ),
+        (
+            Event::CcChanged(ra_ra),
+            Phase::Unattached(PowerRole::Sink),
+            Step::Advanced(Some(Effect::EnterUnattached {
+                detached_from: None,
+                resample_cc: true,
+            })),
+            open,
+        ),
+    ];
+
+    for (idx, (event, next, step, expected_cc)) in cases.into_iter().enumerate() {
+        let mut machine = drp_machine();
+        machine.cc_status = rd_rd;
+        machine.set_phase(PARKED);
+        assert_eq!(machine.transition(event, NOW), step, "parked case {idx} step mismatch");
+        assert_eq!(machine.phase, next, "parked case {idx} phase mismatch");
+        assert_eq!(machine.cc_status, expected_cc, "parked case {idx} cc_status mismatch");
+    }
+}
+
+/// Verifies that `Try.SNK` transition table behavior (including `ignores_event` absorption of
+/// non-applicable events keeping `prev_cc`, `SNK.Rp` pin/presence changes restarting
+/// `tTryCCDebounce`, lowest-`Rp` base preservation across `Try.SNK` for `tRpValueChange`, and
+/// preservation of `vbus_wait_deadline` across flaps) matches USB Type-C
+/// R2.5 §4.5.2.2.12.2.
+#[fuchsia::test]
+fn test_try_snk_transition_table_arms() {
+    const VBUS_WAIT_DEADLINE: zx::BootInstant = TRY_DEADLINE;
+    let rd_cc1 = RoleControl::STATIC_RD.resolved(PowerRole::Sink, Some(Orientation::Normal));
+    let rd_cc2 = RoleControl::STATIC_RD.resolved(PowerRole::Sink, Some(Orientation::Reverse));
+    let open = CcStatus::default();
+    let snk_cc1 = CcStatus::new(CcPinState::SnkDefault, CcPinState::Open);
+    let snk_cc1_3a0 = CcStatus::new(CcPinState::SnkPower3_0, CcPinState::Open);
+    let snk_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SnkDefault);
+
+    struct Case {
+        vbus_wait_deadline: Option<zx::BootInstant>,
+        stage: TrySnkStage,
+        prev_cc: CcStatus,
+        event: Event,
+        now: zx::BootInstant,
+        next: Phase,
+        step: Step,
+        expected_cc: CcStatus,
+    }
+
+    let try_snk = |vbus_wait_deadline, stage| Phase::TrySnk {
+        probed_pin: Orientation::Normal,
+        vbus_wait_deadline,
+        stage,
+    };
+
+    let cases = [
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingDrpTry,
+            prev_cc: open,
+            event: Event::CcChanged(snk_cc1),
+            now: NOW,
+            next: try_snk(None, TrySnkStage::WaitingDrpTry),
+            step: Step::Absorbed,
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingDrpTry,
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: true },
+            now: NOW,
+            next: try_snk(None, TrySnkStage::Debouncing { rp: true }),
+            step: Step::Advanced(None),
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: true },
+            prev_cc: snk_cc1,
+            event: Event::CcChanged(snk_cc1_3a0),
+            now: NOW,
+            next: try_snk(None, TrySnkStage::Debouncing { rp: true }),
+            step: Step::Absorbed,
+            expected_cc: snk_cc1_3a0,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: true },
+            prev_cc: snk_cc1,
+            event: Event::VbusChanged { cc: open, vbus_ready: false },
+            now: NOW,
+            next: try_snk(None, TrySnkStage::Debouncing { rp: true }),
+            step: Step::Absorbed,
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: true },
+            prev_cc: snk_cc1,
+            event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: true },
+            now: NOW,
+            next: Phase::AttachedSnk {
+                cc_status: snk_cc1,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
+            },
+            step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink))),
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: true },
+            prev_cc: snk_cc1,
+            event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: false },
+            now: NOW,
+            next: try_snk(None, TrySnkStage::WaitingForVbus),
+            step: Step::Advanced(None),
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: false },
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: open, vbus_ready: false },
+            now: NOW,
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(Some(Effect::EnterTryWaitSrc)),
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: false },
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: open, vbus_ready: true },
+            now: NOW,
+            next: try_snk(Some(VBUS_WAIT_DEADLINE), TrySnkStage::PollingVbusWait),
+            step: Step::Advanced(Some(Effect::ProbeTrySnkSinglePinRd(rd_cc1))),
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::PollingVbusWait,
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: open, vbus_ready: true },
+            now: NOW,
+            next: try_snk(Some(VBUS_WAIT_DEADLINE), TrySnkStage::PollingVbusWait),
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::PollingVbusWait,
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: open, vbus_ready: true },
+            now: VBUS_WAIT_DEADLINE,
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: VBUS_WAIT_DEADLINE + DEFAULT_T_DRP_TRY,
+            },
+            step: Step::Advanced(Some(Effect::EnterTryWaitSrc)),
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::PollingVbusWait,
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: snk_cc1, vbus_ready: true },
+            now: NOW,
+            next: try_snk(Some(VBUS_WAIT_DEADLINE), TrySnkStage::Debouncing { rp: true }),
+            step: Step::Advanced(None),
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::Debouncing { rp: true },
+            prev_cc: snk_cc1,
+            event: Event::CcChanged(snk_cc2),
+            now: NOW,
+            next: try_snk(Some(VBUS_WAIT_DEADLINE), TrySnkStage::Debouncing { rp: true }),
+            step: Step::Advanced(None),
+            expected_cc: snk_cc2,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::CcChanged(snk_cc1_3a0),
+            now: NOW,
+            next: try_snk(None, TrySnkStage::WaitingForVbus),
+            step: Step::Absorbed,
+            expected_cc: snk_cc1_3a0,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::DebounceExpired { cc: open, vbus_ready: false },
+            now: NOW,
+            next: try_snk(None, TrySnkStage::WaitingForVbus),
+            step: Step::Absorbed,
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::VbusChanged { cc: snk_cc1, vbus_ready: true },
+            now: NOW,
+            next: Phase::AttachedSnk {
+                cc_status: snk_cc1,
+                rp: RpValue::Default,
+                stage: SinkStage::Steady,
+            },
+            step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink))),
+            expected_cc: snk_cc1,
+        },
+        Case {
+            vbus_wait_deadline: Some(VBUS_WAIT_DEADLINE),
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::VbusChanged { cc: open, vbus_ready: true },
+            now: NOW,
+            next: try_snk(Some(VBUS_WAIT_DEADLINE), TrySnkStage::Debouncing { rp: false }),
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::VbusChanged { cc: snk_cc2, vbus_ready: true },
+            now: NOW,
+            next: try_snk(None, TrySnkStage::Debouncing { rp: true }),
+            step: Step::Advanced(None),
+            expected_cc: snk_cc2,
+        },
+        Case {
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::WaitingForVbus,
+            prev_cc: snk_cc1,
+            event: Event::CcChanged(open),
+            now: NOW,
+            next: try_snk(None, TrySnkStage::Debouncing { rp: false }),
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+    ];
+
+    for (idx, case) in cases.iter().enumerate() {
+        let mut machine = drp_machine();
+        machine.cc_status = case.prev_cc;
+        machine.set_phase(try_snk(case.vbus_wait_deadline, case.stage));
+        let step = machine.transition(case.event, case.now);
+        assert_eq!(step, case.step, "Try.SNK case {idx} step mismatch");
+        assert_eq!(machine.phase, case.next, "Try.SNK case {idx} phase mismatch");
+        assert_eq!(machine.cc_status, case.expected_cc, "Try.SNK case {idx} cc_status mismatch");
+    }
+
+    // Verify single-pin `Rd` probe role selection emits once per live-VBUS wait in `Try.SNK` for
+    // both orientations and stops at `vbus_wait_deadline`.
+    for (pin, expected_rc) in [(Orientation::Normal, rd_cc1), (Orientation::Reverse, rd_cc2)] {
+        let mut machine = drp_machine();
+        machine.cc_status = open;
+        machine.set_phase(Phase::TrySnk {
+            probed_pin: pin,
+            vbus_wait_deadline: None,
+            stage: TrySnkStage::Debouncing { rp: false },
+        });
+        assert_eq!(machine.try_snk_single_pin_role(), Some(expected_rc));
+        assert!(machine.can_extend_try_snk_vbus_wait(open, NOW));
+        assert_eq!(
+            machine.transition(Event::DebounceExpired { cc: open, vbus_ready: true }, NOW),
+            Step::Advanced(Some(Effect::ProbeTrySnkSinglePinRd(expected_rc)))
+        );
+        assert_eq!(
+            machine.transition(
+                Event::DebounceExpired { cc: open, vbus_ready: true },
+                NOW + zx::BootDuration::from_millis(15),
+            ),
+            Step::Advanced(None)
+        );
+        assert!(!machine.can_extend_try_snk_vbus_wait(open, TRY_DEADLINE));
+        assert_eq!(
+            machine
+                .transition(Event::DebounceExpired { cc: open, vbus_ready: false }, TRY_DEADLINE,),
+            Step::Advanced(Some(Effect::EnterTryWaitSrc))
+        );
+    }
+
+    // Verify lowest-Rp tracking across WaitingDrpTry -> Debouncing -> WaitingForVbus -> AttachedSnk.
+    let mut machine = drp_machine();
+    machine.cc_status = open;
+    machine.set_phase(try_snk(None, TrySnkStage::WaitingDrpTry));
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: snk_cc1, vbus_ready: false }, NOW),
+        Step::Advanced(None)
+    );
+    assert_eq!(machine.transition(Event::CcChanged(snk_cc1_3a0), NOW), Step::Absorbed);
+    assert_eq!(
+        machine.transition(Event::DebounceExpired { cc: snk_cc1_3a0, vbus_ready: false }, NOW),
+        Step::Advanced(None)
+    );
+    assert_eq!(
+        machine.transition(Event::VbusChanged { cc: snk_cc1_3a0, vbus_ready: true }, NOW),
+        Step::Advanced(Some(Effect::EnterAttached(PowerRole::Sink)))
+    );
+    assert_eq!(
+        machine.phase,
+        Phase::AttachedSnk {
+            cc_status: snk_cc1,
+            rp: RpValue::Default,
+            stage: SinkStage::DebouncingRpRise { candidate: snk_cc1_3a0 },
+        }
+    );
+}
+
+/// Verifies that `TryWait.SRC` transition table behavior in `Debouncing` and `WaitingForVbus`
+/// (including unchanged `SRC.Rd` alerts, `VbusChanged` qualification from `WaitingForVbus`,
+/// `DebounceExpired` qualification, and `ignores_event` absorption of non-applicable events)
+/// matches USB Type-C R2.5 §4.5.2.2.13.2.
+#[fuchsia::test]
+fn test_try_wait_src_transition_table_arms() {
+    let open = CcStatus::default();
+    let src_cc1 = CcStatus::new(CcPinState::SrcRd, CcPinState::Open);
+    let src_cc1_ra = CcStatus::new(CcPinState::SrcRd, CcPinState::SrcRa);
+    let src_cc2 = CcStatus::new(CcPinState::Open, CcPinState::SrcRd);
+
+    struct Case {
+        stage: TryWaitSrcStage,
+        prev_cc: CcStatus,
+        event: Event,
+        next: Phase,
+        step: Step,
+        expected_cc: CcStatus,
+    }
+
+    let cases = [
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::CcChanged(src_cc1_ra),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Absorbed,
+            expected_cc: src_cc1_ra,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+            prev_cc: open,
+            event: Event::CcChanged(src_cc1),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::CcChanged(src_cc2),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: src_cc2,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::CcChanged(open),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+            prev_cc: open,
+            event: Event::DebounceExpired { cc: src_cc1, vbus_ready: true },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::DebounceExpired { cc: src_cc1, vbus_ready: false },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::WaitingForVbus,
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::DebounceExpired { cc: src_cc1, vbus_ready: true },
+            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
+            step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source))),
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+            prev_cc: src_cc1,
+            event: Event::VbusChanged { cc: open, vbus_ready: false },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Absorbed,
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::CcChanged(src_cc1_ra),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::WaitingForVbus,
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Absorbed,
+            expected_cc: src_cc1_ra,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::DebounceExpired { cc: open, vbus_ready: false },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::WaitingForVbus,
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Absorbed,
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::VbusChanged { cc: src_cc1, vbus_ready: true },
+            next: Phase::AttachedSrc { cc_status: src_cc1, disconnecting: false },
+            step: Step::Advanced(Some(Effect::EnterAttached(PowerRole::Source))),
+            expected_cc: src_cc1,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::VbusChanged { cc: open, vbus_ready: true },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::VbusChanged { cc: src_cc2, vbus_ready: true },
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: true },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: src_cc2,
+        },
+        Case {
+            stage: TryWaitSrcStage::WaitingForVbus,
+            prev_cc: src_cc1,
+            event: Event::CcChanged(open),
+            next: Phase::TryWaitSrc {
+                stage: TryWaitSrcStage::Debouncing { rd_seen: false },
+                deadline: TRY_DEADLINE,
+            },
+            step: Step::Advanced(None),
+            expected_cc: open,
+        },
+    ];
+
+    for (idx, case) in cases.iter().enumerate() {
+        let mut machine = drp_machine();
+        machine.cc_status = case.prev_cc;
+        machine.set_phase(Phase::TryWaitSrc { stage: case.stage, deadline: TRY_DEADLINE });
+        let step = machine.transition(case.event, NOW);
+        assert_eq!(step, case.step, "TryWait.SRC case {idx} step mismatch");
+        assert_eq!(machine.phase, case.next, "TryWait.SRC case {idx} phase mismatch");
+        assert_eq!(
+            machine.cc_status, case.expected_cc,
+            "TryWait.SRC case {idx} cc_status mismatch"
+        );
+    }
 }

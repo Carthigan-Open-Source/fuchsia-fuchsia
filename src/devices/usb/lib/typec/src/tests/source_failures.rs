@@ -183,7 +183,7 @@ fn test_attach_wait_src_failed_discharge_write_times_out_holding_wake_lease() {
 #[fuchsia::test(logging = false)]
 async fn test_failed_discharge_disarm_at_attach_retries_then_holds_partner() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
 
     // 1. A transient disarm write failure succeeds on the immediate retry and commits
     // `Attached.SRC`.
@@ -300,7 +300,7 @@ fn test_port_type_change_during_error_recovery_waits_for_t_error_recovery() {
 #[fuchsia::test(logging = false)]
 async fn test_retry_source_attach_after_failed_attach() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     tcpc.retry_source_attach(None).await.unwrap();
     assert!(tcpc.typec_state().is_unattached());
 
@@ -342,7 +342,7 @@ async fn test_retry_source_attach_after_failed_attach() {
 #[fuchsia::test(logging = false)]
 async fn test_retry_source_attach_ignores_vbus_fault_hold() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     tcpc.set_vsafe0v(false);
@@ -561,7 +561,7 @@ fn test_discharge_timeout_vsafe0v_read_error_recovers_to_unattached() {
 #[fuchsia::test(logging = false)]
 async fn test_vbus_fault_holds_source_partner() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     tcpc.source_writes.lock().clear();
     settle_cc(&tcpc, SRC_CC1).await;
 
@@ -569,7 +569,7 @@ async fn test_vbus_fault_holds_source_partner() {
     assert_eq!(*tcpc.source_enabled_at_detach.lock(), Some(false));
     assert_eq!(*tcpc.source_writes.lock(), vec![true, false]);
     assert_eq!(tcpc.typec_state(), TypecState::AttachWaitSrc);
-    assert_eq!(tcpc.port_type(), PortType::Drp);
+    assert_eq!(tcpc.port_type(), PortType::Drp(TryRole::None));
     assert_eq!(tcpc.port.state.lock().machine.telemetry.disconnect_count, 1);
     assert_eq!(tcpc.port.state.lock().machine.telemetry.vbus_fault_count, 1);
     assert_eq!(tcpc.port.state.lock().machine.partner_held_reason(), "vbus_fault");
@@ -594,7 +594,7 @@ async fn test_vbus_fault_holds_source_partner() {
 #[fuchsia::test]
 async fn test_attach_wait_src_discharges_until_vsafe0v() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     tcpc.discharge_writes.lock().clear();
     tcpc.source_writes.lock().clear();
 
@@ -617,7 +617,7 @@ async fn test_attach_wait_src_discharges_until_vsafe0v() {
 #[fuchsia::test(logging = false)]
 async fn test_vbus_fault_during_attach_wait_src_holds_without_detach() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     tcpc.source_writes.lock().clear();
 
     tcpc.set_vsafe0v(false);
@@ -634,7 +634,7 @@ async fn test_vbus_fault_during_attach_wait_src_holds_without_detach() {
 #[fuchsia::test(logging = false)]
 async fn test_inspect_source_session_and_held_partner() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     let inspect = |tcpc: &FakeTcpc| {
         let inspector = fuchsia_inspect::Inspector::default();
         tcpc.record_typec_inspect(inspector.root());
@@ -808,7 +808,7 @@ async fn test_vbus_fault_while_disabled_with_stuck_source_cuts_and_discharges() 
 #[fuchsia::test(logging = false)]
 async fn test_source_supply_lost_holds_partner_for_retry() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     settle_cc(&tcpc, SNK_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSnk);
     tcpc.handle_source_supply_lost(None).await.unwrap();
@@ -1066,7 +1066,7 @@ fn test_attach_wait_src_disarm_retry_and_second_timeout_hold() {
 #[fuchsia::test(logging = false)]
 async fn test_retry_source_attach_ignores_failed_disable_hold() {
     let scope = fasync::Scope::new();
-    let tcpc = unattached_tcpc(&scope, PortType::Drp).await;
+    let tcpc = unattached_tcpc(&scope, PortType::Drp(TryRole::None)).await;
     settle_cc(&tcpc, SRC_CC1).await;
     assert_eq!(tcpc.typec_state(), TypecState::AttachedSrc);
     assert!(tcpc.is_vbus_source_enabled());

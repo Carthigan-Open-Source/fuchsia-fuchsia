@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Source VBUS fault/supply-loss teardown, stuck-source self-disable, `AttachWait.SRC`
-//! `vSafe0V` bounding, `ErrorRecovery`, and bounded self-disable recovery.
+//! Source VBUS fault/supply-loss teardown, stuck-source self-disable, `AttachWait.SRC` /
+//! `TryWait.SRC` `vSafe0V` bounding, `ErrorRecovery`, and bounded self-disable recovery.
 
 use crate::actor::{BackoffKind, CcSampleMode, PortActor, TimerKind};
 use crate::cc::{PowerRole, RoleControl};
@@ -161,21 +161,32 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Bounds an unheld `AttachWait.SRC` whose VBUS rose above `vSafe0V` after `AttachWait.SRC`
-    /// entry once `tCCDebounce` or `retry_source_attach` sees VBUS not yet at `vSafe0V`.
+    /// Bounds an unheld `AttachWait.SRC` or `TryWait.SRC` whose VBUS rose above `vSafe0V` after
+    /// entry once `tCCDebounce`, `try_wait_src_debounce`, or `retry_source_attach` sees VBUS not
+    /// yet at `vSafe0V`.
     pub(crate) async fn bound_late_source_wait_vbus(self) {
-        let should_bound_late_vbus = !self.is_vbus_discharge_armed() && {
+        let (should_bound_late_vbus, in_try_wait_src) = {
             let state = self.state();
-            !state.runner.discharge_timer.is_active() && state.machine.needs_vsafe0v_bound()
+            (
+                !state.runner.hw.vbus_discharge.is_enabled()
+                    && !state.runner.discharge_timer.is_active()
+                    && state.machine.needs_vsafe0v_bound(),
+                state.machine.typec_state() == TypecState::TryWaitSrc,
+            )
         };
-        if should_bound_late_vbus {
+        if !should_bound_late_vbus {
+            return;
+        }
+        if in_try_wait_src {
+            self.reconcile_try_wait_src_vbus("for late VBUS rise in TryWait.SRC").await;
+        } else {
             let _ = self.arm_residual_vbus_discharge("for late VBUS rise in AttachWait.SRC").await;
         }
     }
 
-    /// Qualifies an unheld `AttachWait.SRC` waiting on `vSafe0V` after `handle_discharge_timeout`
-    /// observed `vSafe0V` directly and disarmed discharge, recovering to `Unattached` if a status
-    /// read fails.
+    /// Qualifies an unheld `AttachWait.SRC` or `TryWait.SRC` waiting on `vSafe0V` after
+    /// `handle_discharge_timeout` observed `vSafe0V` directly and disarmed discharge, recovering to
+    /// `Unattached` if a status read fails.
     pub(crate) async fn qualify_source_at_discharge_timeout(self) {
         if let Err(e) = self.handle_vbus_change().await {
             let should_recover = {
@@ -198,9 +209,9 @@ impl<T: Typec> PortActor<'_, T> {
         }
     }
 
-    /// Handles `DischargeTimeout` expiry while `needs_vsafe0v_bound()` holds in `AttachWait.SRC`:
-    /// exits through `ErrorRecovery` on the first consecutive timeout and holds a Sink partner
-    /// (`HoldReason::DischargeTimeout`) until unplug on the second (falling back to
+    /// Handles `DischargeTimeout` expiry while `needs_vsafe0v_bound()` holds in `AttachWait.SRC`
+    /// or `TryWait.SRC`: exits through `ErrorRecovery` on the first consecutive timeout and holds a
+    /// Sink partner (`HoldReason::DischargeTimeout`) until unplug on the second (falling back to
     /// `ErrorRecovery` if CC no longer shows an attachable Sink; R2.5 §4.5.2.2.8.2).
     pub(crate) async fn on_source_wait_vsafe0v_timeout(self) {
         let hold_partner = {

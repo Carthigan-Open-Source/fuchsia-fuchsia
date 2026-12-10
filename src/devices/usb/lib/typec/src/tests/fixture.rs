@@ -47,7 +47,7 @@ impl FakeTimeHarness {
         let scope = fasync::Scope::new();
         let port = configure(
             TypecPort::new(scope.to_handle())
-                .with_port_type(PortType::Drp)
+                .with_port_type(PortType::Drp(TryRole::None))
                 .with_cc_debounce(zx::BootDuration::ZERO)
                 .with_pd_debounce(zx::BootDuration::ZERO)
                 .with_error_recovery(zx::BootDuration::ZERO)
@@ -330,6 +330,7 @@ pub(in crate::tests) struct FakeTcpc {
     pub(in crate::tests) toggling: AtomicBool,
     pub(in crate::tests) vbus: Mutex<FakeVbus>,
     pub(in crate::tests) cc_read_count: AtomicUsize,
+    pub(in crate::tests) vbus_present_read_count: AtomicUsize,
     pub(in crate::tests) unattached_count: AtomicUsize,
     pub(in crate::tests) reentrant_query_in_callbacks: AtomicBool,
     pub(in crate::tests) yield_in_callbacks: AtomicBool,
@@ -431,7 +432,7 @@ impl FakeTcpc {
     /// Creates a [`FakeTcpc`] on `port` as a [`PortType::Drp`] port, so it accepts Sink and Source
     /// partners.
     pub(in crate::tests) fn new_drp_with_port(port: TypecPort, initial_cc: CcStatus) -> Arc<Self> {
-        Self::new_with_port_type(port.with_port_type(PortType::Drp), initial_cc)
+        Self::new_with_port_type(port.with_port_type(PortType::Drp(TryRole::None)), initial_cc)
     }
 
     /// Creates a [`FakeTcpc`] on `port`, keeping its configured [`PortType`].
@@ -447,6 +448,7 @@ impl FakeTcpc {
             toggling: AtomicBool::new(initial_role.drp),
             vbus: Mutex::new(FakeVbus::new()),
             cc_read_count: AtomicUsize::new(0),
+            vbus_present_read_count: AtomicUsize::new(0),
             unattached_count: AtomicUsize::new(0),
             reentrant_query_in_callbacks: AtomicBool::new(false),
             yield_in_callbacks: AtomicBool::new(false),
@@ -599,7 +601,11 @@ impl FakeTcpc {
         }
         match state {
             TypecState::AttachedSrc => {
-                assert!(!self.presented_role.lock().drp);
+                let role = *self.presented_role.lock();
+                assert!(
+                    !role.drp && role.cc1 == CcTermination::Rp && role.cc2 == CcTermination::Rp,
+                    "Attached.SRC requires static Rp/Rp ROLE_CONTROL (got {role:?})"
+                );
                 assert_eq!(hw_sink, expected_sink(false));
                 assert_ne!(hw_discharge, Some(true));
                 assert!(!self.is_vbus_discharge_armed());
@@ -693,6 +699,7 @@ impl PortController for FakeTcpc {
     }
 
     async fn is_vbus_present(&self) -> Result<bool> {
+        self.vbus_present_read_count.fetch_add(1, Ordering::SeqCst);
         let err = {
             let mut vbus = self.vbus.lock();
             vbus.vbus_present_err_once.take().or(vbus.vbus_present_err)
@@ -814,9 +821,10 @@ impl PortController for FakeTcpc {
                 Some(true),
                 "cannot source VBUS while VBUS discharge is armed"
             );
+            let role = *self.presented_role.lock();
             assert!(
-                !self.presented_role.lock().drp,
-                "cannot source VBUS while DRP toggling is enabled"
+                !role.drp && role.cc1 == CcTermination::Rp && role.cc2 == CcTermination::Rp,
+                "cannot source VBUS without static Rp/Rp ROLE_CONTROL (got {role:?})"
             );
         }
         if enable && self.fail_source_write.load(Ordering::SeqCst) {
@@ -901,7 +909,11 @@ impl Typec for FakeTcpc {
         let expected_sink = |open| self.supports_vbus_sink.load(Ordering::SeqCst).then_some(open);
         match role {
             PowerRole::Source => {
-                assert!(!self.presented_role.lock().drp);
+                let role = *self.presented_role.lock();
+                assert!(
+                    !role.drp && role.cc1 == CcTermination::Rp && role.cc2 == CcTermination::Rp,
+                    "Attached.SRC requires static Rp/Rp ROLE_CONTROL (got {role:?})"
+                );
                 assert_eq!(*self.hw_sink.lock(), expected_sink(false));
                 assert_ne!(*self.hw_discharge.lock(), Some(true));
                 assert!(self.vbus.lock().local_sourced);

@@ -487,14 +487,27 @@ async fn test_randomized_state_machine_invariants() {
 
     for cfg_idx in 0..RANDOM_CONFIG_COMBINATIONS {
         let port = TypecPort::new(scope.to_handle())
+            .with_port_type(if cfg_idx & 2 != 0 {
+                PortType::Drp(TryRole::Sink)
+            } else {
+                PortType::Drp(TryRole::None)
+            })
             .with_cc_debounce(zx::BootDuration::ZERO)
             .with_pd_debounce(zx::BootDuration::ZERO)
             .with_rp_value_change(zx::BootDuration::ZERO)
             .with_error_recovery(zx::BootDuration::ZERO)
             .with_role_control_settle(zx::BootDuration::ZERO)
             .with_discharge_timeout(zx::BootDuration::INFINITE)
-            .with_sink_debug_accessory_mode(cfg_idx & 1 != 0);
-        let tcpc = FakeTcpc::new_drp_with_port(port, CcStatus::LOOKING4CONNECTION);
+            .with_sink_debug_accessory_mode(cfg_idx & 1 != 0)
+            .with_drp_try(zx::BootDuration::ZERO)
+            .with_try_cc_debounce(zx::BootDuration::ZERO)
+            .with_try_wait_src_debounce(zx::BootDuration::ZERO)
+            .with_try_snk_cooldown(if cfg_idx & 1 != 0 {
+                zx::BootDuration::ZERO
+            } else {
+                zx::BootDuration::INFINITE
+            });
+        let tcpc = FakeTcpc::new_with_port_type(port, CcStatus::LOOKING4CONNECTION);
         tcpc.yield_in_callbacks.store(true, Ordering::SeqCst);
 
         for step in 0..RANDOM_STEPS_PER_CONFIG {
@@ -548,8 +561,11 @@ async fn test_randomized_state_machine_invariants() {
                     let _ = tcpc.set_enabled(next_u64() & 1 == 0, None).await;
                 }
                 9 => {
-                    let port_type =
-                        if next_u64() & 1 == 0 { PortType::Sink } else { PortType::Drp };
+                    let port_type = match next_u64() % 3 {
+                        0 => PortType::Sink,
+                        1 => PortType::Drp(TryRole::None),
+                        _ => PortType::Drp(TryRole::Sink),
+                    };
                     let _ = tcpc.set_port_type(port_type, None).await;
                 }
                 10 => {

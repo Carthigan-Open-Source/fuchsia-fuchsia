@@ -195,6 +195,7 @@ impl<T: Typec> PortActor<'_, T> {
             (false, None)
         };
 
+        let now = fasync::BootInstant::now().into_zx();
         let (was_unattached, step) = {
             let mut state = self.state();
             if state.machine.is_disabled() {
@@ -210,9 +211,9 @@ impl<T: Typec> PortActor<'_, T> {
                 None => true,
             };
             let step = if initial_sync {
-                state.transition_initial(cc, vbus_ready, allow_immediate_sink_attach)
+                state.transition_initial(cc, vbus_ready, allow_immediate_sink_attach, now)
             } else {
-                state.transition(Event::CcChanged(cc))
+                state.transition(Event::CcChanged(cc), now)
             };
             (was_unattached, step)
         };
@@ -353,12 +354,13 @@ impl<T: Typec> PortActor<'_, T> {
             Ok(cc) => cc,
             Err(e) => return (true, Err(e)),
         };
+        let now = fasync::BootInstant::now().into_zx();
         let (step, arm_vsafe0v) = {
             let mut state = self.state();
             if state.machine.vbus_action() != VbusAction::QualifyAttach(role) {
                 return (true, Ok(()));
             }
-            let step = state.transition(Event::VbusChanged { cc, vbus_ready: true });
+            let step = state.transition(Event::VbusChanged { cc, vbus_ready: true }, now);
             // If `WaitingForVbus` re-evaluated into `AttachWait.SRC` (e.g. CC pin swap or `Ra/Ra`)
             // while residual VBUS discharge remained armed, `vSafe0V` is already confirmed here.
             let arm_vsafe0v = role == PowerRole::Source
@@ -396,12 +398,13 @@ impl<T: Typec> PortActor<'_, T> {
                 (CcStatus::default(), Some(e))
             }
         };
+        let now = fasync::BootInstant::now().into_zx();
         let step = {
             let mut state = self.state();
             if state.machine.vbus_action() != VbusAction::CheckSinkDisconnect {
                 return (true, Ok(()));
             }
-            state.transition(Event::VbusChanged { cc, vbus_ready: false })
+            state.transition(Event::VbusChanged { cc, vbus_ready: false }, now)
         };
         let res = self.execute_step(step, StepExec::RUNTIME).await;
         let out = match cc_err {
@@ -557,7 +560,17 @@ impl<T: Typec> PortActor<'_, T> {
         };
         let cc = match cc_res {
             Ok(cc) => cc,
-            Err(e) if timer_kind == Some(DebounceTimer::CcAttach) => {
+            Err(e)
+                if matches!(
+                    timer_kind,
+                    Some(
+                        DebounceTimer::CcAttach
+                            | DebounceTimer::DrpTry
+                            | DebounceTimer::TryCcDebounce { .. }
+                            | DebounceTimer::TryWaitSrcDebounce
+                    )
+                ) =>
+            {
                 self.handle_attach_debounce_read_error(allow_recovery, "CC", e).await;
                 return;
             }
@@ -577,18 +590,38 @@ impl<T: Typec> PortActor<'_, T> {
             }
         };
 
-        let vbus_role = {
+        let (vbus_role, try_snk_vbus_wait) = {
+            let check_now = fasync::BootInstant::now().into_zx();
             let state = self.state();
             if state.machine.is_disabled() {
                 return;
             }
-            state.machine.attach_debounce_vbus_role(cc)
+            let vbus_role = state.machine.attach_debounce_vbus_role(cc);
+            let try_snk_vbus_wait = vbus_role.is_none()
+                && state.runner.hw.role_control.is_some_and(|rc| {
+                    rc == RoleControl::STATIC_RD
+                        || state.machine.try_snk_single_pin_role() == Some(rc)
+                })
+                && state.machine.can_extend_try_snk_vbus_wait(cc, check_now);
+            (vbus_role, try_snk_vbus_wait)
         };
-        let vbus_ready = match self.is_vbus_ready(vbus_role).await {
-            Ok(v) => v,
-            Err(e) => {
-                self.handle_attach_debounce_read_error(allow_recovery, "VBUS", e).await;
-                return;
+        let vbus_ready = if try_snk_vbus_wait {
+            match self.is_vbus_present().await {
+                Ok(present) => present,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to read VBUS presence during Try.SNK; proceeding to TryWait.SRC: {e:?}"
+                    );
+                    false
+                }
+            }
+        } else {
+            match self.is_vbus_ready(vbus_role).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.handle_attach_debounce_read_error(allow_recovery, "VBUS", e).await;
+                    return;
+                }
             }
         };
         if vbus_role == Some(PowerRole::Source)
@@ -598,12 +631,13 @@ impl<T: Typec> PortActor<'_, T> {
             self.rearm_vbus_discharge_after_bounce().await;
         }
 
+        let now = fasync::BootInstant::now().into_zx();
         let step = {
             let mut state = self.state();
             if state.machine.is_disabled() {
                 return;
             }
-            state.transition(Event::DebounceExpired { cc, vbus_ready })
+            state.transition(Event::DebounceExpired { cc, vbus_ready }, now)
         };
         if vbus_role == Some(PowerRole::Source) && !vbus_ready {
             self.bound_late_source_wait_vbus().await;
@@ -918,24 +952,26 @@ impl<T: Typec> PortActor<'_, T> {
         let change = {
             let mut state = self.state();
             let prev = state.machine.port_type;
-            if prev == port_type {
-                let unattached_synced = state.machine.is_disabled()
-                    || !state.machine.typec_state().is_unattached()
-                    || (state.runner.hw.role_sync == RoleSync::Synced
-                        && state.runner.hw.role_control
-                            == Some(state.machine.unattached_role_control()));
-                if unattached_synced {
-                    return Ok(());
-                }
-            }
+            let same_role_kind = prev.is_drp() == port_type.is_drp();
+            let unattached_synced = state.machine.is_disabled()
+                || !state.machine.typec_state().is_unattached()
+                || (state.runner.hw.role_sync == RoleSync::Synced
+                    && state.runner.hw.role_control
+                        == Some(state.machine.unattached_role_control()));
             state.with_machine(|m| {
                 m.port_type = port_type;
-                // An `Unattached.SRC` toggle seed was chosen under the old port type; restart from
-                // `Unattached.SNK` when switching port types.
                 if prev != port_type {
-                    m.set_unattached_seed(PowerRole::Sink);
+                    m.clear_try_snk_cooldown();
+                    // An `Unattached.SRC` toggle seed was chosen under the old port type; restart
+                    // from `Unattached.SNK` when switching between `Sink` and `Drp`.
+                    if !same_role_kind {
+                        m.set_unattached_seed(PowerRole::Sink);
+                    }
                 }
             });
+            if same_role_kind && unattached_synced {
+                return Ok(());
+            }
             if state.machine.is_disabled() {
                 return Ok(());
             }
@@ -1463,8 +1499,9 @@ impl<T: Typec> PortActor<'_, T> {
     }
 
     /// Ends a VBUS discharge that has not reached `vSafe0V` within `discharge_timeout`; in
-    /// `AttachWait.SRC`, exits through `ErrorRecovery` once and holds a Sink partner
-    /// (`HoldReason::DischargeTimeout`) on a second consecutive timeout (R2.5 §4.5.2.2.8.2).
+    /// `AttachWait.SRC` or `TryWait.SRC`, exits through `ErrorRecovery` once and holds a Sink
+    /// partner (`HoldReason::DischargeTimeout`) on a second consecutive timeout (or resets via
+    /// `ErrorRecovery` if no attachable Sink remains; R2.5 §4.5.2.2.8.2).
     async fn handle_discharge_timeout(self, kind: DischargeTimeoutKind) {
         let (allow_retry, already_counted) = match kind {
             DischargeTimeoutKind::Initial => (true, false),
@@ -1581,12 +1618,13 @@ impl<T: Typec> PortActor<'_, T> {
         self.state().runner.hw.last_role_write_at = None;
         match self.read_cc_status().await {
             Ok(cc) => {
+                let now = fasync::BootInstant::now().into_zx();
                 let step = {
                     let mut state = self.state();
                     if state.machine.is_disabled() {
                         return None;
                     }
-                    state.transition(Event::CcChanged(cc))
+                    state.transition(Event::CcChanged(cc), now)
                 };
                 // `Unattached` handling already ran; only follow up when a partner entered
                 // `AttachWait`.
@@ -1807,6 +1845,62 @@ impl<T: Typec> PortActor<'_, T> {
                     Effect::NotifySinkRp(rp) => {
                         self.on_sink_rp_changed(rp, self.wake_lease).await;
                     }
+                    Effect::EnterTrySnk => {
+                        // `Try.SNK` drives no VBUS, stops `AttachWait.SRC` discharge so it does not
+                        // fight a Source-switching partner, and presents `Rd` on both pins (R2.5
+                        // §4.5.2.2.12.1); a failed `ROLE_CONTROL` write counts in
+                        // `enable_failure_count` and still falls through after `tDRPTry` +
+                        // `tTryCCDebounce`.
+                        let outcome = self
+                            .reconcile_hw(DesiredHw {
+                                role: Some(RoleTarget::BeforePower(Target::retry(
+                                    RoleControl::STATIC_RD,
+                                ))),
+                                discharge: Some(Target::retry(false)),
+                                ..DesiredHw::default()
+                            })
+                            .await;
+                        if let Some(e) = outcome.role_err {
+                            self.record_detection_failure(true);
+                            log::warn!("Failed to set ROLE_CONTROL on Try.SNK: {e:?}");
+                        }
+                    }
+                    Effect::ProbeTrySnkSinglePinRd(probe_role) => {
+                        // Library extension deviating from R2.5 §4.5.2.2.12.1 (`Rd/Rd`): switch
+                        // once to single-pin `Rd` during live-VBUS polling so a partner holding
+                        // VBUS without exposing `Rp` under dual `Rd` can answer `SNK.Rp`.
+                        let outcome = self
+                            .reconcile_hw(DesiredHw {
+                                role: Some(RoleTarget::BeforePower(Target::retry(probe_role))),
+                                ..DesiredHw::default()
+                            })
+                            .await;
+                        if let Some(e) = outcome.role_err {
+                            self.record_detection_failure(true);
+                            log::warn!("Failed to set single-pin Rd on Try.SNK: {e:?}");
+                        }
+                    }
+                    Effect::EnterTryWaitSrc => {
+                        // `TryWait.SRC` presents `Rp` like `Unattached.SRC` (R2.5 §4.5.2.2.13.1),
+                        // with toggling off, for `tDRPTry` unless `SRC.Rd` is present, and bleeds
+                        // sub-`vVBUSPresent` residual VBUS toward `vSafe0V` bounded by
+                        // `discharge_timeout`. Live 5 V partner VBUS skips hardware discharge so
+                        // a Source-switching partner is not clamped, while keeping the unarmed
+                        // `DischargeTimeout` bound active. Write `Rp/Rp` first; if the role write
+                        // fails, skip arming residual discharge while still bounding `vSafe0V`.
+                        let rp = self.port_type().role_control().resolved(PowerRole::Source, None);
+                        let role_outcome = self
+                            .reconcile_hw(DesiredHw {
+                                role: Some(RoleTarget::BeforePower(Target::retry(rp))),
+                                ..DesiredHw::default()
+                            })
+                            .await;
+                        if let Some(ref e) = role_outcome.role_err {
+                            self.record_detection_failure(true);
+                            log::warn!("Failed to set ROLE_CONTROL on TryWait.SRC: {e:?}");
+                        }
+                        self.reconcile_try_wait_src_vbus("on TryWait.SRC").await;
+                    }
                 }
             }
             self.arm_timer(TimerKind::Debounce { allow_recovery: exec.allow_recovery });
@@ -1931,8 +2025,8 @@ impl PortState {
     }
 
     /// Names the sleeping timer, for Inspect: `tErrorRecovery` hold, an attach, `AttachWait.SNK`
-    /// exit, or disconnect debounce, a Sink `Rp` change debounce, a `vSafe0V` debounce, the
-    /// discharge timeout, self-disable recovery, or detection retry backoff.
+    /// exit, disconnect, Sink `Rp` change, or `Try.SNK` / `TryWait.SRC` debounce, a `vSafe0V`
+    /// debounce, the discharge timeout, self-disable recovery, or detection retry backoff.
     pub(crate) fn pending_timer(&self) -> &'static str {
         if self.runner.error_recovery_timer.is_active()
             || self.runner.enable_hold_timer.is_active()
@@ -1966,6 +2060,7 @@ impl PortState {
     pub(crate) fn cancel_debounce(&mut self) {
         self.with_machine(Machine::cancel_debounce);
         self.cancel_timer();
+        self.clear_unarmed_discharge_timer();
     }
 
     /// Enters `Disabled` with `origin`, cancelling any uncommitted connection debounce timer
@@ -2065,16 +2160,16 @@ impl PortState {
         replies
     }
 
-    /// Drops a `discharge_timer` that was running only to bound `AttachWait.SRC` without hardware
-    /// discharge armed, once the port leaves that wait.
+    /// Drops a `discharge_timer` that was running only to bound `AttachWait.SRC` or `TryWait.SRC`
+    /// without hardware discharge armed, once the port leaves that wait.
     pub(crate) fn clear_unarmed_discharge_timer(&mut self) {
         if !self.runner.hw.vbus_discharge.is_enabled() && !self.machine.needs_vsafe0v_bound() {
             self.runner.discharge_timer.clear();
         }
     }
 
-    /// Cancels any pending debounce, `vSafe0V`, or unarmed `AttachWait.SRC` discharge timeout
-    /// timer.
+    /// Cancels any pending debounce, `vSafe0V`, or unarmed `AttachWait.SRC` / `TryWait.SRC`
+    /// discharge timeout timer.
     pub(crate) fn cancel_pending_timers(&mut self) {
         self.cancel_timer();
         let _ = self.cancel_vsafe0v_timer();
@@ -2082,7 +2177,7 @@ impl PortState {
     }
 
     /// Snapshots `(clear_discharge_timeouts, can_disarm)` while polling VBUS in `Unattached`,
-    /// `Disabled`, or `AttachWait.SRC`.
+    /// `Disabled`, `AttachWait.SRC`, `ErrorRecovery`, or `TryWait.SRC`.
     pub(crate) fn vsafe0v_poll_flags(&self) -> (bool, bool) {
         (
             self.machine.typec_state().is_unattached()
@@ -2251,6 +2346,9 @@ impl PortState {
                 | Some(
                     Effect::EnterAttachWait(_)
                     | Effect::NotifySinkRp(_)
+                    | Effect::EnterTrySnk
+                    | Effect::ProbeTrySnkSinglePinRd(_)
+                    | Effect::EnterTryWaitSrc
                     | Effect::EnterUnattached { detached_from: None, .. },
                 ),
             ) => {}
@@ -2259,8 +2357,8 @@ impl PortState {
     }
 
     /// Transitions [`Self::machine`] on `event` and atomically prepares [`Self::runner`].
-    fn transition(&mut self, event: Event) -> Step {
-        let outcome = self.with_machine(|m| m.transition(event));
+    fn transition(&mut self, event: Event, now: zx::BootInstant) -> Step {
+        let outcome = self.with_machine(|m| m.transition(event, now));
         self.apply_step(outcome)
     }
 
@@ -2270,9 +2368,11 @@ impl PortState {
         cc: CcStatus,
         vbus_ready: bool,
         allow_immediate_sink_attach: bool,
+        now: zx::BootInstant,
     ) -> Step {
-        let outcome = self
-            .with_machine(|m| m.transition_initial(cc, vbus_ready, allow_immediate_sink_attach));
+        let outcome = self.with_machine(|m| {
+            m.transition_initial(cc, vbus_ready, allow_immediate_sink_attach, now)
+        });
         self.apply_step(outcome)
     }
 

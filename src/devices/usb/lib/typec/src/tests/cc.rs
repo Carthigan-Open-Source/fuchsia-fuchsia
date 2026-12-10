@@ -223,13 +223,19 @@ fn test_accessory_and_unsupported_terminations() {
     assert!(CcStatus::new(CcPinState::SrcRa, CcPinState::Open).keeps_attached_source(src_cc1));
     assert!(!CcStatus::new(CcPinState::Open, CcPinState::SrcRa).keeps_attached_source(src_cc1));
 
-    // Invalid mixed Sink/Source states return `None`.
+    // Invalid mixed Sink/Source states return `None` and do not match single-role `Try.SNK` /
+    // `TryWait.SRC` pin predicates.
     for invalid in [
         CcStatus::new(CcPinState::SnkDefault, CcPinState::SrcRd),
+        CcStatus::new(CcPinState::SrcRd, CcPinState::SnkDefault),
         CcStatus::new(CcPinState::SnkDefault, CcPinState::SrcRa),
+        CcStatus::new(CcPinState::SrcRa, CcPinState::SnkPower3_0),
     ] {
         assert_eq!(invalid.accessory(), None);
         assert_eq!(invalid.power_role(), None);
         assert_eq!(invalid.orientation(), None);
+        assert!(!invalid.rp_on_one_pin());
+        assert!(!invalid.rd_on_one_pin());
+        assert!(!invalid.has_rd());
     }
 }
