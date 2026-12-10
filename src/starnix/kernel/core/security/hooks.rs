@@ -42,7 +42,6 @@ use super::{
     SecurityContextToken, common_cap, selinux_hooks, yama,
 };
 use crate::mm::{Mapping, MappingOptions, MemoryManagerState, ProtectionFlags};
-use crate::perf::PerfEventFile;
 use crate::security::selinux_hooks::current_task_state;
 use crate::task::container_namespace::NamespaceNodePurpose;
 use crate::task::loader::ResolvedProgram;
@@ -2470,34 +2469,36 @@ pub fn perf_event_alloc(current_task: &CurrentTask) -> PerfEventState {
     PerfEventState { state: selinux_hooks::perf_event::perf_event_alloc(current_task) }
 }
 
-/// Checks whether `current_task` has the correct permissions to read the given `perf_event_file`
+/// Checks whether `current_task` has the correct permissions to read the perf event represented by
+/// `perf_event_state`.
 /// Corresponds to the `perf_event_read` LSM hook.
 pub fn check_perf_event_read_access(
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &PerfEventState,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_perf_event_read_access");
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::perf_event::check_perf_event_read_access(
             security_server,
             current_task,
-            perf_event_file,
+            perf_event_state,
         )
     })
 }
 
-/// Checks whether `current_task` has the correct permissions to write to the given `perf_event_file`.
+/// Checks whether `current_task` has the correct permissions to write to the perf event
+/// represented by `perf_event_state`.
 /// Corresponds to the `perf_event_write` LSM hook.
 pub fn check_perf_event_write_access(
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &PerfEventState,
 ) -> Result<(), Errno> {
     track_hook_duration!("security.hooks.check_perf_event_write_access");
     if_selinux_else_default_ok(current_task, |security_server| {
         selinux_hooks::perf_event::check_perf_event_write_access(
             security_server,
             current_task,
-            perf_event_file,
+            perf_event_state,
         )
     })
 }

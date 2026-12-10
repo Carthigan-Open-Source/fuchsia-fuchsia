@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use crate::perf::PerfEventFile;
 use crate::security::PerfEventOpenType;
 use crate::security::selinux_hooks::{PerfEventState, check_permission};
 use crate::task::CurrentTask;
@@ -42,15 +41,16 @@ pub(in crate::security) fn perf_event_alloc(current_task: &CurrentTask) -> PerfE
     PerfEventState { sid: current_task_state(current_task).current_sid }
 }
 
-/// Checks whether `current_task` has the necessary permissions to read the given `perf_event_file`.
+/// Checks whether `current_task` has the necessary permissions to read the perf event represented by
+/// `perf_event_state`.
 pub(in crate::security) fn check_perf_event_read_access(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &crate::security::PerfEventState,
 ) -> Result<(), Errno> {
     let audit_context = current_task.into();
     let subject_sid = current_task_state(current_task).current_sid;
-    let target_sid = perf_event_file.security_state.state.sid;
+    let target_sid = perf_event_state.state.sid;
     check_permission(
         &build_permission_check(current_task, security_server),
         current_task,
@@ -61,15 +61,16 @@ pub(in crate::security) fn check_perf_event_read_access(
     )
 }
 
-/// Checks whether `current_task` has the necessary permissions to write to the given `perf_event_file`.
+/// Checks whether `current_task` has the necessary permissions to write to the perf event
+/// represented by `perf_event_state`.
 pub(in crate::security) fn check_perf_event_write_access(
     security_server: &SecurityServer,
     current_task: &CurrentTask,
-    perf_event_file: &PerfEventFile,
+    perf_event_state: &crate::security::PerfEventState,
 ) -> Result<(), Errno> {
     let audit_context = current_task.into();
     let subject_sid = current_task_state(current_task).current_sid;
-    let target_sid = perf_event_file.security_state.state.sid;
+    let target_sid = perf_event_state.state.sid;
     check_permission(
         &build_permission_check(current_task, security_server),
         current_task,
