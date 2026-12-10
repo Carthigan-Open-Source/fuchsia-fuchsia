@@ -55,11 +55,16 @@ impl UseDictionaryRouter {
         self_dictionary: Arc<Dictionary>,
         other_dict: Arc<Dictionary>,
     ) -> Vec<(cm_types::Name, Capability, Capability)> {
-        let self_clone = self_dictionary;
+        // Hold only a weak reference so dropping the routed dictionary allows
+        // it to be freed and its notifier pruned from `other_dict`.
+        let weak_self = Arc::downgrade(&self_dictionary);
         let (sender, receiver) = oneshot::channel();
         let mut sender = Some(sender);
         let mut initial_conflicts = vec![];
         other_dict.register_update_notifier(Box::new(move |entry_update| {
+            let Some(self_clone) = weak_self.upgrade() else {
+                return UpdateNotifierRetention::Drop_;
+            };
             match entry_update {
                 EntryUpdate::Add(key, capability) => {
                     if let Some(preexisting_value) = self_clone.get(key) {
@@ -82,10 +87,16 @@ impl UseDictionaryRouter {
                         let _ = sender.send(std::mem::take(&mut initial_conflicts));
                     }
                 }
+                EntryUpdate::CheckLiveness => {
+                    // Liveness already checked by the upgrade above.
+                }
             }
             UpdateNotifierRetention::Retain
         }));
 
+        // `self_dictionary` remains alive in this frame across synchronous
+        // `register_update_notifier`, so `weak_self.upgrade()` always
+        // succeeds for initial population.
         receiver.await.expect("sender was dropped unexpectedly")
     }
 }
@@ -177,4 +188,75 @@ async fn try_get_router_source(
         _ => return None,
     };
     Some(format!("{}", source))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use capability_source::{BuiltinSource, InternalCapability};
+    use std::sync::Weak;
+
+    struct StaticDictRouter(Arc<Dictionary>);
+
+    #[async_trait]
+    impl Routable<Dictionary> for StaticDictRouter {
+        async fn route(
+            &self,
+            _request: RouteRequest,
+            _target: Arc<WeakInstanceToken>,
+        ) -> Result<Option<Arc<Dictionary>>, RouterError> {
+            Ok(Some(self.0.clone()))
+        }
+
+        async fn route_debug(
+            &self,
+            _request: RouteRequest,
+            _target: Arc<WeakInstanceToken>,
+        ) -> Result<CapabilitySource, RouterError> {
+            Ok(CapabilitySource::Builtin(BuiltinSource {
+                capability: InternalCapability::Protocol("source".parse().unwrap()),
+            }))
+        }
+    }
+
+    #[fuchsia::test]
+    async fn dropped_routed_dictionaries_are_not_retained_by_source() {
+        let source_dict = Dictionary::new();
+        let entry_key: cm_types::Name = "entry".parse().unwrap();
+        let _ = source_dict.insert(entry_key.clone(), Capability::Dictionary(Dictionary::new()));
+
+        let router = UseDictionaryRouter::new(
+            "/svc".parse().unwrap(),
+            moniker::Moniker::root(),
+            Dictionary::new(),
+            vec![Router::new(StaticDictRouter(source_dict.clone()))],
+            CapabilitySource::Builtin(BuiltinSource {
+                capability: InternalCapability::Protocol("test".parse().unwrap()),
+            }),
+        );
+
+        let token = WeakInstanceToken::new_invalid();
+        let mut weak_results: Vec<Weak<Dictionary>> = Vec::new();
+
+        for _ in 0..100 {
+            let routed =
+                router.route(RouteRequest::default(), token.clone()).await.unwrap().unwrap();
+            assert!(routed.get(&entry_key).is_some());
+            weak_results.push(Arc::downgrade(&routed));
+            drop(routed);
+        }
+
+        // Source dictionary must not hold strong Arcs to dropped results.
+        for weak in &weak_results {
+            assert!(weak.upgrade().is_none());
+        }
+
+        // Verify live updates still propagate while a result is kept alive.
+        let live = router.route(RouteRequest::default(), token).await.unwrap().unwrap();
+        let dynamic_key: cm_types::Name = "dynamic".parse().unwrap();
+        let _ = source_dict.insert(dynamic_key.clone(), Capability::Dictionary(Dictionary::new()));
+        assert!(live.get(&dynamic_key).is_some());
+        let _ = source_dict.remove(&dynamic_key);
+        assert!(live.get(&dynamic_key).is_none());
+    }
 }
