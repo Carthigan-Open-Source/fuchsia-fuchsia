@@ -107,3 +107,48 @@ async fn test_list_with_data_with_url() {
     let output = test_buffers.into_stdout_str();
     assert_eq!(output.trim_end(), expected);
 }
+
+#[fuchsia::test]
+async fn test_list_text_sanitizes_control_characters() {
+    use diagnostics_data::{InspectDataBuilder, InspectHandleName, Timestamp};
+
+    let params = StreamParameters {
+        stream_mode: Some(StreamMode::Snapshot),
+        data_type: Some(DataType::Inspect),
+        format: Some(fdomain_fuchsia_diagnostics::Format::Json),
+        client_selector_configuration: Some(ClientSelectorConfiguration::SelectAll(true)),
+        ..Default::default()
+    };
+    let inspect = InspectDataBuilder::new(
+        "test/moniker1".try_into().unwrap(),
+        "fuchsia-pkg://evil\x1b[31m\x1b]52;c;YWJj\x07\u{009b}2J",
+        Timestamp::from_nanos(1),
+    )
+    .with_name(InspectHandleName::name("fake-name"))
+    .build();
+    let value = serde_json::to_string(&vec![inspect]).unwrap();
+    let expected_responses = Rc::new(vec![FakeArchiveIteratorResponse::new_with_value(value)]);
+    let test_buffers = TestBuffers::default();
+    let mut writer = VerifiedMachineWriter::new_test(None, &test_buffers);
+    let cmd = ListCommand { component: None, with_url: true, accessor: None };
+    let client = fdomain_local::local_client_empty();
+    let rcs_proxy = setup_fake_rcs(client.clone(), vec![]);
+    let accessor_proxy = setup_fake_archive_accessor(
+        client,
+        vec![FakeAccessorData::new(params, expected_responses)],
+    );
+    run_command(rcs_proxy, accessor_proxy, cmd, &mut writer).await.unwrap();
+
+    let output = test_buffers.into_stdout_str();
+    for c in output.chars() {
+        if c == '\n' {
+            continue;
+        }
+        assert!(
+            !c.is_control(),
+            "found raw control character {c:?} (U+{:04X}) in list output:\n{output}",
+            c as u32
+        );
+    }
+    assert!(output.contains("fuchsia-pkg://evil\\u{1b}[31m\\u{1b}]52;c;YWJj\\u{7}\\u{9b}2J"));
+}

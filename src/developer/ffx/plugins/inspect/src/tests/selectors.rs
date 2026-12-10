@@ -209,3 +209,56 @@ async fn test_selectors_with_selectors() {
     let output = test_buffers.into_stdout_str();
     assert_eq!(output.trim_end(), expected);
 }
+
+#[fuchsia::test]
+async fn test_selectors_text_sanitizes_control_characters() {
+    use diagnostics_data::{
+        DiagnosticsHierarchy, InspectDataBuilder, InspectHandleName, Property, Timestamp,
+    };
+
+    let hierarchy = DiagnosticsHierarchy::new(
+        "root",
+        vec![Property::String("prop\x1b[2J\u{009b}31m".to_string(), "val".to_string())],
+        vec![],
+    );
+    let malicious = InspectDataBuilder::new(
+        "test/moniker1".try_into().unwrap(),
+        "fake-url://test/moniker1",
+        Timestamp::from_nanos(1),
+    )
+    .with_hierarchy(hierarchy)
+    .with_name(InspectHandleName::name("tree\x1b]0;pwn\x07"))
+    .build();
+
+    let test_buffers = TestBuffers::default();
+    let mut writer = VerifiedMachineWriter::new_test(None, &test_buffers);
+    let cmd = SelectorsCommand {
+        data: vec![],
+        selectors: vec![String::from("test/moniker1:root:*")],
+        accessor: None,
+    };
+    let inspect_data = inspect_accessor_data(
+        ClientSelectorConfiguration::Selectors(vec![SelectorArgument::StructuredSelector(
+            selectors::parse_verbose("test/moniker1:[...]root:*").unwrap(),
+        )]),
+        vec![malicious],
+    );
+    let client = fdomain_local::local_client_empty();
+    let rcs_proxy = setup_fake_rcs(client.clone(), vec![]);
+    let accessor_proxy = setup_fake_archive_accessor(client, vec![inspect_data]);
+    run_command(rcs_proxy, accessor_proxy, cmd, &mut writer).await.unwrap();
+
+    let output = test_buffers.into_stdout_str();
+    for c in output.chars() {
+        if c == '\n' {
+            continue;
+        }
+        assert!(
+            !c.is_control(),
+            "found raw control character {c:?} (U+{:04X}) in selectors output:\n{output}",
+            c as u32
+        );
+    }
+    assert!(output.contains("tree\\u{1b}]0;pwn\\u{7}"));
+    assert!(output.contains("prop\\u{1b}[2J\\u{9b}31m"));
+}

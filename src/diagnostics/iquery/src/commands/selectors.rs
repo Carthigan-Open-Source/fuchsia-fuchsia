@@ -9,6 +9,7 @@ use argh::{ArgsInfo, FromArgs};
 use diagnostics_data::{InspectData, InspectHandleName};
 use diagnostics_hierarchy::DiagnosticsHierarchy;
 use flex_fuchsia_diagnostics as fdiagnostics;
+use safe_string::TermSafe;
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
 use std::fmt;
@@ -109,7 +110,7 @@ impl fmt::Display for SelectorsResult {
             .collect::<Result<Vec<_>, _>>()?;
         stringified.sort();
         for item in stringified {
-            writeln!(f, "{item}")?;
+            writeln!(f, "{}", TermSafe::from_str_escaped(&item))?;
         }
         Ok(())
     }

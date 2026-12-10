@@ -9,6 +9,7 @@ use diagnostics_hierarchy::{
 use either::Either;
 use nom::HexDisplay;
 use num_traits::{Bounded, Zero};
+use safe_string::TermSafe;
 use std::fmt;
 use std::ops::{Add, AddAssign, Mul, MulAssign};
 
@@ -19,7 +20,7 @@ pub fn format<W>(w: &mut W, path: &str, diagnostics_hierarchy: DiagnosticsHierar
 where
     W: fmt::Write,
 {
-    writeln!(w, "{path}:")?;
+    writeln!(w, "{}:", TermSafe::from_str_escaped(path))?;
     output_hierarchy(w, &diagnostics_hierarchy, 1)
 }
 
@@ -35,23 +36,23 @@ where
         version: _,
     } = schema;
 
-    writeln!(w, "{moniker}:")?;
+    writeln!(w, "{}:", TermSafe::from_str_escaped(moniker))?;
     writeln!(w, "  metadata:")?;
     if let Some(errors) = &errors {
         let errors = errors.join(", ");
-        writeln!(w, "    errors = {errors}")?;
+        writeln!(w, "    errors = {}", TermSafe::from_str_escaped(&errors))?;
     }
 
     match &name {
         InspectHandleName::Filename(f) => {
-            writeln!(w, "    filename = {f}")?;
+            writeln!(w, "    filename = {}", TermSafe::from_str_escaped(f))?;
         }
         InspectHandleName::Name(n) => {
-            writeln!(w, "    name = {n}")?;
+            writeln!(w, "    name = {}", TermSafe::from_str_escaped(n))?;
         }
     }
 
-    writeln!(w, "    component_url = {component_url}")?;
+    writeln!(w, "    component_url = {}", TermSafe::from_str_escaped(component_url))?;
     writeln!(w, "    timestamp = {}", timestamp.into_nanos())?;
 
     if *escrowed {
@@ -79,23 +80,53 @@ where
     let value_indent = " ".repeat(INDENT * (indent + 1));
     let array_broken_line_indent = " ".repeat(INDENT * (indent + 2));
 
-    writeln!(w, "{}{}:", name_indent, diagnostics_hierarchy.name)?;
+    writeln!(w, "{}{}:", name_indent, TermSafe::from_str_escaped(&diagnostics_hierarchy.name))?;
 
     for property in &diagnostics_hierarchy.properties {
         match property {
-            Property::String(name, value) => writeln!(w, "{value_indent}{name} = {value}")?,
-            Property::Int(name, value) => writeln!(w, "{value_indent}{name} = {value}")?,
-            Property::Uint(name, value) => writeln!(w, "{value_indent}{name} = {value}")?,
-            Property::Double(name, value) => writeln!(w, "{value_indent}{name} = {value:.6}")?,
-            Property::Bytes(name, array) => {
-                let byte_str = array.to_hex(HEX_DISPLAY_CHUNK_SIZE);
-                writeln!(w, "{}{} = Binary:\n{}", value_indent, name, byte_str.trim())?;
+            Property::String(name, value) => writeln!(
+                w,
+                "{value_indent}{} = {}",
+                TermSafe::from_str_escaped(name),
+                TermSafe::from_str_escaped(value)
+            )?,
+            Property::Int(name, value) => {
+                writeln!(w, "{value_indent}{} = {value}", TermSafe::from_str_escaped(name))?
             }
-            Property::Bool(name, value) => writeln!(w, "{value_indent}{name} = {value}")?,
+            Property::Uint(name, value) => {
+                writeln!(w, "{value_indent}{} = {value}", TermSafe::from_str_escaped(name))?
+            }
+            Property::Double(name, value) => {
+                writeln!(w, "{value_indent}{} = {value:.6}", TermSafe::from_str_escaped(name))?
+            }
+            Property::Bytes(name, array) => {
+                let byte_str: String = array
+                    .to_hex(HEX_DISPLAY_CHUNK_SIZE)
+                    .chars()
+                    .map(|c| {
+                        if safe_string::is_control_character(c) && c != '\n' && c != '\t' {
+                            '.'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                writeln!(
+                    w,
+                    "{}{} = Binary:\n{}",
+                    value_indent,
+                    TermSafe::from_str_escaped(name),
+                    byte_str.trim()
+                )?;
+            }
+            Property::Bool(name, value) => {
+                writeln!(w, "{value_indent}{} = {value}", TermSafe::from_str_escaped(name))?
+            }
             Property::IntArray(name, array) => output_array(w, &value_indent, name, array)?,
             Property::UintArray(name, array) => output_array(w, &value_indent, name, array)?,
             Property::DoubleArray(name, array) => output_array(w, &value_indent, name, array)?,
             Property::StringList(name, list) => {
+                let safe_name = TermSafe::from_str_escaped(name);
                 let max_line_length = 100;
                 let length_of_brackets = 2;
                 let length_of_comma_space = 2;
@@ -103,11 +134,15 @@ where
                     .iter()
                     .fold(length_of_brackets, |acc, v| acc + v.len() + length_of_comma_space);
                 if total_len < max_line_length {
-                    writeln!(w, "{value_indent}{name} = {list:?}")?;
+                    writeln!(w, "{value_indent}{safe_name} = {list:?}")?;
                 } else {
-                    writeln!(w, "{value_indent}{name} = [")?;
+                    writeln!(w, "{value_indent}{safe_name} = [")?;
                     for v in list {
-                        writeln!(w, r#"{array_broken_line_indent}"{v}","#)?;
+                        writeln!(
+                            w,
+                            r#"{array_broken_line_indent}"{}","#,
+                            TermSafe::from_str_escaped(v)
+                        )?;
                     }
                     writeln!(w, "{value_indent}]")?;
                 }
@@ -237,9 +272,10 @@ where
         bound_calculator,
     } = args;
     let value_indent = format!("{}{}", indent, " ".repeat(INDENT));
+    let safe_name = TermSafe::from_str_escaped(name);
     write!(
         w,
-        "{indent}{name}:\n\
+        "{indent}{safe_name}:\n\
                 {value_indent}type = {histogram_type}\n\
                 {value_indent}size = {size}\n\
                 {value_indent}buckets = ["
@@ -286,9 +322,10 @@ where
         + PartialOrd
         + Zero,
 {
+    let safe_name = TermSafe::from_str_escaped(name);
     match array {
         ArrayContent::Values(values) => {
-            write!(w, "{value_indent}{name} = [")?;
+            write!(w, "{value_indent}{safe_name} = [")?;
             for (i, value) in values.iter().enumerate() {
                 write!(w, "{value}")?;
                 if i < values.len() - 1 {
@@ -310,7 +347,7 @@ where
                 w,
                 OutputHistogramArgs {
                     indent: value_indent,
-                    name,
+                    name: &safe_name,
                     histogram_type: "linear",
                     counts,
                     indexes: indexes.as_deref(),
@@ -340,7 +377,7 @@ where
                 w,
                 OutputHistogramArgs {
                     indent: value_indent,
-                    name,
+                    name: &safe_name,
                     histogram_type: "exponential",
                     counts,
                     indexes: indexes.as_deref(),
@@ -858,5 +895,173 @@ mod tests {
   payload: null
 "#;
         assert_eq!(expected, buf);
+    }
+
+    fn assert_no_unsafe_control_chars(output: &str, allow_tabs: bool) {
+        for c in output.chars() {
+            if c == '\n' || (allow_tabs && c == '\t') {
+                continue;
+            }
+            assert!(
+                !c.is_control(),
+                "found raw control character {c:?} (U+{:04X}) in output:\n{output}",
+                c as u32
+            );
+        }
+    }
+
+    #[fuchsia::test]
+    fn sanitizes_terminal_control_sequences_in_hierarchy() {
+        let long_list = vec![
+            "item_with_csi_\x1b[2J\x1b[H_clear_screen_payload_padding_0123456789".to_string(),
+            "item_with_osc52_\x1b]52;c;YWJj\x07_clipboard_padding_0123456789".to_string(),
+            "item_with_c1_\u{009b}31m\u{009d}0;pwned\u{009c}_padding_0123456789".to_string(),
+        ];
+        let hierarchy = DiagnosticsHierarchy::new(
+            "root\x1b[31m_node",
+            vec![
+                Property::String(
+                    "prop\x1b[2J_name".into(),
+                    "val\x1b[31mred\x1b[0m\x1b]52;c;YWJj\x07\x1b]0;title\x1b\\\r\n\t\x08\0\x7f\u{009b}2J\u{009d}0;x\u{009c}".into(),
+                ),
+                Property::Int("int\x1b[1A".into(), -42),
+                Property::Uint("uint\u{009b}32m".into(), 7),
+                Property::Double("dbl\x07".into(), 1.5),
+                Property::Bool("bool\r\n".into(), true),
+                Property::Bytes(
+                    "bytes\x1b[33m".into(),
+                    b"\x1b[31m\xc2\x9b31m\xc2\x9d0;pwn\xc2\x9c".to_vec(),
+                ),
+                Property::IntArray("arr\x1b[34m".into(), ArrayContent::Values(vec![1, 2])),
+                Property::UintArray(
+                    "lin\u{009b}35m".into(),
+                    ArrayContent::LinearHistogram(LinearHistogram {
+                        floor: 0,
+                        step: 10,
+                        counts: vec![0, 1, 0],
+                        indexes: None,
+                        size: 3,
+                    }),
+                ),
+                Property::DoubleArray(
+                    "exp\x1b]0;h\x07".into(),
+                    ArrayContent::ExponentialHistogram(ExponentialHistogram {
+                        floor: 1.0,
+                        initial_step: 2.0,
+                        step_multiplier: 2.0,
+                        counts: vec![0.0, 1.0, 0.0],
+                        indexes: None,
+                        size: 3,
+                    }),
+                ),
+                Property::StringList(
+                    "short_list\x1b[36m".into(),
+                    vec!["a\x1b[31mb".into(), "c\u{009b}2Jd".into()],
+                ),
+                Property::StringList("long_list\u{009d}0;l\x07".into(), long_list),
+            ],
+            vec![DiagnosticsHierarchy::new(
+                "child\u{009b}2J\r\nfake = injected",
+                vec![Property::String("k".into(), "v".into())],
+                vec![],
+            )],
+        );
+
+        let mut buf = String::new();
+        output_hierarchy(&mut buf, &hierarchy, 0).unwrap();
+
+        assert_no_unsafe_control_chars(&buf, true);
+        assert!(buf.contains("root\\u{1b}[31m_node:"));
+        assert!(buf.contains(
+            r#"prop\u{1b}[2J_name = val\u{1b}[31mred\u{1b}[0m\u{1b}]52;c;YWJj\u{7}\u{1b}]0;title\u{1b}\\r\n\t\u{8}\u{0}\u{7f}\u{9b}2J\u{9d}0;x\u{9c}"#
+        ));
+        assert!(buf.contains("int\\u{1b}[1A = -42"));
+        assert!(buf.contains("uint\\u{9b}32m = 7"));
+        assert!(buf.contains("dbl\\u{7} = 1.500000"));
+        assert!(buf.contains("bool\\r\\n = true"));
+        assert!(buf.contains("bytes\\u{1b}[33m = Binary:"));
+        assert!(buf.contains("arr\\u{1b}[34m = [1, 2]"));
+        assert!(buf.contains("lin\\u{9b}35m:"));
+        assert!(buf.contains("exp\\u{1b}]0;h\\u{7}:"));
+        assert!(buf.contains("short_list\\u{1b}[36m = [\"a\\u{1b}[31mb\", \"c\\u{9b}2Jd\"]"));
+        assert!(buf.contains("long_list\\u{9d}0;l\\u{7} = ["));
+        assert!(buf.contains(
+            "\"item_with_csi_\\u{1b}[2J\\u{1b}[H_clear_screen_payload_padding_0123456789\","
+        ));
+        assert!(
+            buf.contains(
+                "\"item_with_osc52_\\u{1b}]52;c;YWJj\\u{7}_clipboard_padding_0123456789\","
+            )
+        );
+        assert!(
+            buf.contains("\"item_with_c1_\\u{9b}31m\\u{9d}0;pwned\\u{9c}_padding_0123456789\",")
+        );
+        assert!(buf.contains("child\\u{9b}2J\\r\\nfake = injected:"));
+    }
+
+    #[fuchsia::test]
+    fn sanitizes_schema_metadata_and_format_path() {
+        use diagnostics_data::{InspectError, InspectHandleName};
+
+        let data = InspectDataBuilder::new(
+            "a/b/c".try_into().unwrap(),
+            "fuchsia-pkg://evil\x1b[31m#meta/app.cm\x07",
+            Timestamp::from_nanos(42),
+        )
+        .with_name(InspectHandleName::name("tree\x1b]52;c;YWJj\x07"))
+        .with_errors(vec![InspectError { message: "err\u{009b}2J\r\nspoof".into() }])
+        .with_hierarchy(DiagnosticsHierarchy::new("root", vec![], vec![]))
+        .build();
+
+        let mut buf = String::new();
+        output_schema(&mut buf, &data).unwrap();
+        assert_no_unsafe_control_chars(&buf, false);
+        assert!(buf.contains("errors = err\\u{9b}2J\\r\\nspoof"));
+        assert!(buf.contains("name = tree\\u{1b}]52;c;YWJj\\u{7}"));
+        assert!(buf.contains("component_url = fuchsia-pkg://evil\\u{1b}[31m#meta/app.cm\\u{7}"));
+
+        let data_filename = InspectDataBuilder::new(
+            "a/b/c".try_into().unwrap(),
+            "test-url",
+            Timestamp::from_nanos(42),
+        )
+        .with_name(InspectHandleName::filename("file\x1b[2J.inspect"))
+        .build();
+        let mut filename_buf = String::new();
+        output_schema(&mut filename_buf, &data_filename).unwrap();
+        assert_no_unsafe_control_chars(&filename_buf, false);
+        assert!(filename_buf.contains("filename = file\\u{1b}[2J.inspect"));
+
+        let mut format_buf = String::new();
+        format(
+            &mut format_buf,
+            "path\x1b[31m/moniker\u{009d}0;x\u{009c}",
+            DiagnosticsHierarchy::new("root", vec![], vec![]),
+        )
+        .unwrap();
+        assert_no_unsafe_control_chars(&format_buf, false);
+        assert!(format_buf.contains("path\\u{1b}[31m/moniker\\u{9d}0;x\\u{9c}:"));
+    }
+
+    #[fuchsia::test]
+    fn preserves_benign_utf8_and_printable_strings() {
+        let hierarchy = DiagnosticsHierarchy::new(
+            "root_café",
+            vec![
+                Property::String("greeting_🚀".into(), "こんにちは, café résumé! [ok]".into()),
+                Property::StringList(
+                    "labels".into(),
+                    vec!["alpha-1".into(), "日本語".into(), "emoji 🎉".into()],
+                ),
+            ],
+            vec![],
+        );
+
+        let mut buf = String::new();
+        output_hierarchy(&mut buf, &hierarchy, 0).unwrap();
+        assert_eq!(
+            buf,
+            "root_café:\n  greeting_🚀 = こんにちは, café résumé! [ok]\n  labels = [\"alpha-1\", \"日本語\", \"emoji 🎉\"]\n"
+        );
     }
 }

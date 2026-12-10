@@ -20,6 +20,7 @@ rustc_library(
     visibility = [
         "//src/developer/ffx:__subpackages__",
         "//src/devices/bin/driver_tools:__pkg__",
+        "//src/diagnostics/iquery:__pkg__",
         "//src/sys/lib/component_debug:__pkg__",
     ],
     with_host_unit_tests = True,

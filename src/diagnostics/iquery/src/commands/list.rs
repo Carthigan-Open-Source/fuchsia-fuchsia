@@ -13,6 +13,7 @@ use component_debug::realm::Instance;
 use diagnostics_data::InspectData;
 use flex_fuchsia_diagnostics::Selector;
 use flex_fuchsia_sys2 as fsys;
+use safe_string::TermSafe;
 use serde::Serialize;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -68,10 +69,12 @@ impl fmt::Display for ListResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for item in self.0.iter() {
             match item {
-                ListResultItem::Moniker(moniker) => writeln!(f, "{moniker}")?,
+                ListResultItem::Moniker(moniker) => {
+                    writeln!(f, "{}", TermSafe::from_str_escaped(moniker))?
+                }
                 ListResultItem::MonikerWithUrl(MonikerWithUrl { component_url, moniker }) => {
-                    writeln!(f, "{moniker}:")?;
-                    writeln!(f, "  {component_url}")?;
+                    writeln!(f, "{}:", TermSafe::from_str_escaped(moniker))?;
+                    writeln!(f, "  {}", TermSafe::from_str_escaped(component_url))?;
                 }
             }
         }
@@ -219,5 +222,21 @@ mod tests {
         let components = components_from_inspect_data(inspect_data).collect::<Vec<_>>();
 
         assert_eq!(components.len(), 4);
+    }
+
+    #[fuchsia::test]
+    fn list_result_display_sanitizes_control_characters() {
+        let result = ListResult(vec![ListResultItem::MonikerWithUrl(MonikerWithUrl {
+            moniker: "core/evil\x1b[31m".to_string(),
+            component_url: "fuchsia-pkg://test\x1b]52;c;YWJj\x07\u{009b}2J".to_string(),
+        })]);
+        let rendered = result.to_string();
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert!(!rendered.contains('\u{009b}'));
+        assert_eq!(
+            rendered,
+            "core/evil\\u{1b}[31m:\n  fuchsia-pkg://test\\u{1b}]52;c;YWJj\\u{7}\\u{9b}2J\n"
+        );
     }
 }
