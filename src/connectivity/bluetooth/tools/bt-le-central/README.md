@@ -19,10 +19,10 @@ bt-le-central <command>
 ```
 
 ### Commands
-#### `scan (--connect|--scan-count=N) [--name-filter=NAME] [--uuid-filter=UUID]`
+#### `scan (--connect|--scan-count N) [--name-filter NAME] [--uuid-filter UUID]`
 Scan for nearby devices and optionally connect to them.
 ##### Options
-###### `-h, --help`
+###### `--help, help`
 ###### `-s, --scan-count SCAN_COUNT`
 Number of scan results to return before scanning is stopped.
 ###### `-c, --connect`
