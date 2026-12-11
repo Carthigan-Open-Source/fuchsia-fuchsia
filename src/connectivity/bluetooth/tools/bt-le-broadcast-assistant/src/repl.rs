@@ -176,7 +176,7 @@ fn handle_set_peer_addr_cmd(cache: &LocalPeerAddrCache, args: &[&str]) -> Result
 mod tests {
     use super::*;
     use crate::assistant::AssistantState;
-    use bt_common::core::AddressType;
+    use bt_common::core::{Address, AddressType};
     use bt_gatt::pii::StaticPeerAddr;
     use bt_gatt_fuchsia::{Central, FuchsiaTypes};
 
@@ -186,7 +186,7 @@ mod tests {
         let (central_proxy, _central_mock) =
             fidl::endpoints::create_proxy_and_stream::<fidl_fuchsia_bluetooth_le::CentralMarker>();
         let central = Central::new(central_proxy);
-        let peer_addr_getter = StaticPeerAddr::new([0; 6], AddressType::Public);
+        let peer_addr_getter = StaticPeerAddr::new(Address::default(), AddressType::Public);
         let debug = AssistantDebug::<FuchsiaTypes, _>::new(central, peer_addr_getter);
         AssistantHandler { state: AssistantState::new(debug, local_cache) }
     }

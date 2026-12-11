@@ -70,7 +70,7 @@ mod tests {
     async fn test_local_peer_addr_cache() {
         let cache = LocalPeerAddrCache::new();
         let peer_id = PeerId(123);
-        let address = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let address = Address::new([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         let address_type = AddressType::Public;
 
         // Initially, the address should not be found.
@@ -95,7 +95,7 @@ mod tests {
         let local = LocalPeerAddrCache::new();
 
         let peer_id = PeerId(123);
-        let address = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let address = Address::new([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         let address_type = AddressType::Public;
 
         let getter = BroadcastSourceAddressGetter::new(Some(fuchsia), local);
@@ -118,7 +118,7 @@ mod tests {
 
         let fidl_addr = fidl_fuchsia_bluetooth::Address {
             type_: fidl_fuchsia_bluetooth::AddressType::Public,
-            bytes: address,
+            bytes: *address.as_bytes(),
         };
         responder.send(Ok(&fidl_addr.into())).unwrap();
 
@@ -140,7 +140,7 @@ mod tests {
         let local = LocalPeerAddrCache::new();
 
         let peer_id = PeerId(123);
-        let address = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+        let address = Address::new([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
         let address_type = AddressType::Public;
 
         // Seed the local cache

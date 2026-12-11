@@ -5093,12 +5093,12 @@ rustc_library("bstr-v1_14_0") {
 
 license("bt-bap-v0_0_1.license") {
   public_package_name = "bt_bap"
-  license_files = [ "//third_party/rust_crates/forks/bluetooth/bt-bap/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-bap/LICENSE" ]
 }
 
 rustc_library("bt-bap-v0_0_1") {
   crate_name = "bt_bap"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-bap/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-bap/src/lib.rs"
   output_name = "bt_bap-46980e5854de5c7e"
   edition = "2021"
   disable_clippy = true
@@ -5123,13 +5123,12 @@ rustc_library("bt-bap-v0_0_1") {
 
 license("bt-bass-v0_0_1.license") {
   public_package_name = "bt_bass"
-  license_files =
-      [ "//third_party/rust_crates/forks/bluetooth/bt-bass/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-bass/LICENSE" ]
 }
 
 rustc_library("bt-bass-v0_0_1") {
   crate_name = "bt_bass"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-bass/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-bass/src/lib.rs"
   output_name = "bt_bass-33851d730b4a29e9"
   edition = "2021"
   disable_clippy = true
@@ -5163,14 +5162,14 @@ rustc_library("bt-bass-v0_0_1") {
 
 license("bt-broadcast-assistant-v0_0_1.license") {
   public_package_name = "bt_broadcast_assistant"
-  license_files = [
-    "//third_party/rust_crates/forks/bluetooth/bt-broadcast-assistant/LICENSE",
-  ]
+  license_files =
+      [ "//third_party/bluetooth/src/rust/bt-broadcast-assistant/LICENSE" ]
 }
 
 rustc_library("bt-broadcast-assistant-v0_0_1") {
   crate_name = "bt_broadcast_assistant"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-broadcast-assistant/src/lib.rs"
+  source_root =
+      "//third_party/bluetooth/src/rust/bt-broadcast-assistant/src/lib.rs"
   output_name = "bt_broadcast_assistant-e9a9556275641351"
   edition = "2021"
   disable_clippy = true
@@ -5205,13 +5204,12 @@ rustc_library("bt-broadcast-assistant-v0_0_1") {
 
 license("bt-common-v0_0_1.license") {
   public_package_name = "bt_common"
-  license_files =
-      [ "//third_party/rust_crates/forks/bluetooth/bt-common/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-common/LICENSE" ]
 }
 
 rustc_library("bt-common-v0_0_1") {
   crate_name = "bt_common"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-common/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-common/src/lib.rs"
   output_name = "bt_common-bbbdc3b0d0c26c5b"
   edition = "2021"
   disable_clippy = true
@@ -5220,6 +5218,7 @@ rustc_library("bt-common-v0_0_1") {
 
   deps = []
   deps += [ ":futures-v0_3_34" ]
+  deps += [ ":log-v0_4_35" ]
   deps += [ ":thiserror-v2_0_21" ]
   deps += [ ":uuid-v1_29_3" ]
 
@@ -5238,13 +5237,12 @@ rustc_library("bt-common-v0_0_1") {
 
 license("bt-gatt-v0_0_1.license") {
   public_package_name = "bt_gatt"
-  license_files =
-      [ "//third_party/rust_crates/forks/bluetooth/bt-gatt/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-gatt/LICENSE" ]
 }
 
 rustc_library("bt-gatt-v0_0_1") {
   crate_name = "bt_gatt"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-gatt/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-gatt/src/lib.rs"
   output_name = "bt_gatt-fc064e97b0828fb3"
   edition = "2021"
   disable_clippy = true
@@ -5274,13 +5272,12 @@ rustc_library("bt-gatt-v0_0_1") {
 
 license("bt-pacs-v0_0_1.license") {
   public_package_name = "bt_pacs"
-  license_files =
-      [ "//third_party/rust_crates/forks/bluetooth/bt-pacs/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-pacs/LICENSE" ]
 }
 
 rustc_library("bt-pacs-v0_0_1") {
   crate_name = "bt_pacs"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-pacs/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-pacs/src/lib.rs"
   output_name = "bt_pacs-36eafd209f466e47"
   edition = "2021"
   disable_clippy = true
@@ -5291,6 +5288,7 @@ rustc_library("bt-pacs-v0_0_1") {
   deps += [ ":bt-common-v0_0_1" ]
   deps += [ ":bt-gatt-v0_0_1" ]
   deps += [ ":futures-v0_3_34" ]
+  deps += [ ":log-v0_4_35" ]
   deps += [ ":parking_lot-v0_12_5" ]
   deps += [ ":pin-project-v1_2_0" ]
   deps += [ ":thiserror-v2_0_21" ]
@@ -5310,12 +5308,12 @@ rustc_library("bt-pacs-v0_0_1") {
 
 license("bt-vcs-v0_0_1.license") {
   public_package_name = "bt_vcs"
-  license_files = [ "//third_party/rust_crates/forks/bluetooth/bt-vcs/LICENSE" ]
+  license_files = [ "//third_party/bluetooth/src/rust/bt-vcs/LICENSE" ]
 }
 
 rustc_library("bt-vcs-v0_0_1") {
   crate_name = "bt_vcs"
-  source_root = "//third_party/rust_crates/forks/bluetooth/bt-vcs/src/lib.rs"
+  source_root = "//third_party/bluetooth/src/rust/bt-vcs/src/lib.rs"
   output_name = "bt_vcs-bc01bf8d8281ac9f"
   edition = "2021"
   disable_clippy = true

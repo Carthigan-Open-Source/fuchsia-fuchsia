@@ -603,6 +603,7 @@ name = "bt-common"
 version = "0.0.1"
 dependencies = [
  "futures",
+ "log",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -624,6 +625,7 @@ dependencies = [
  "bt-common",
  "bt-gatt",
  "futures",
+ "log",
  "parking_lot",
  "pin-project",
  "thiserror 2.0.21",

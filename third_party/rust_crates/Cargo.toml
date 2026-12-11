@@ -18,6 +18,10 @@
 
 [workspace]
 resolver = "3"
+# bluetooth.git is its own cargo workspace (reached through a symlink). Exclude
+# it so its crates inherit from their own workspace root instead of being
+# treated as implicit members of this one.
+exclude = ["intree/bluetooth"]
 
 [package]
 name = "fuchsia-third-party"
@@ -401,6 +405,13 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate-flate2
 ### In-tree Crates: crates which are on crates.io but which we build from our in-tree copy
 # keep-sorted start
 bssl-sys = { path = "intree/bssl-sys" }
+bt-bap = { path = "intree/bluetooth/bt-bap" }
+bt-bass = { path = "intree/bluetooth/bt-bass" }
+bt-broadcast-assistant = { path = "intree/bluetooth/bt-broadcast-assistant" }
+bt-common = { path = "intree/bluetooth/bt-common" }
+bt-gatt = { path = "intree/bluetooth/bt-gatt" }
+bt-pacs = { path = "intree/bluetooth/bt-pacs" }
+bt-vcs = { path = "intree/bluetooth/bt-vcs" }
 emboss_runtime = { path = "intree/emboss_runtime" }
 fuchsia-cprng = { path = "intree/fuchsia-cprng" }
 sapphire-async = { path = "intree/sunstone/sapphire-async" }
@@ -471,13 +482,6 @@ zlib-rs = { path = "empty/zlib-rs" }
 ### Forks: vendored crates whose code doesn't match the upstream version
 # keep-sorted start
 anes = { path = "forks/anes-0.1.6" }
-bt-bap = { path = "forks/bluetooth/bt-bap" }
-bt-bass = { path = "forks/bluetooth/bt-bass" }
-bt-broadcast-assistant = { path = "forks/bluetooth/bt-broadcast-assistant" }
-bt-common = { path = "forks/bluetooth/bt-common" }
-bt-gatt = { path = "forks/bluetooth/bt-gatt" }
-bt-pacs = { path = "forks/bluetooth/bt-pacs" }
-bt-vcs = { path = "forks/bluetooth/bt-vcs" }
 constant_time_eq = { path = "forks/constant_time_eq" }
 fatfs = { path = "forks/fatfs" }
 fuse3 = { path = "forks/fuse3" }
