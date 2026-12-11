@@ -25,12 +25,13 @@ import (
 )
 
 type fakeSubprocessRunner struct {
-	commandsRun [][]string
-	run         func(cmd []string, stdout io.Writer, stderr io.Writer) error
-	mockStdout  []byte
-	mockStderr  []byte
-	fail        bool
-	mu          sync.Mutex
+	commandsRun   [][]string
+	capturedStdin []string
+	run           func(cmd []string, stdout io.Writer, stderr io.Writer) error
+	mockStdout    []byte
+	mockStderr    []byte
+	fail          bool
+	mu            sync.Mutex
 }
 
 var errSubprocessFailure = errors.New("exit status 1")
@@ -46,6 +47,12 @@ func (r *fakeSubprocessRunner) Run(_ context.Context, cmd []string, options subp
 		options.Stderr = os.Stderr
 	}
 	r.commandsRun = append(r.commandsRun, cmd)
+	if options.Stdin != nil {
+		b, _ := io.ReadAll(options.Stdin)
+		r.capturedStdin = append(r.capturedStdin, string(b))
+	} else {
+		r.capturedStdin = append(r.capturedStdin, "")
+	}
 	if r.run != nil {
 		return r.run(cmd, options.Stdout, options.Stderr)
 	}
@@ -206,6 +213,35 @@ func TestSet(t *testing.T) {
 		}
 		if artifacts.FailureSummary != "" {
 			t.Errorf("Expected setImpl to leave failure summary empty but got: %q", artifacts.FailureSummary)
+		}
+	})
+
+	t.Run("resets temporary go cache directory when UseTemporaryGoCache is enabled", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		cacheDir := filepath.Join(tmpDir, "fuchsia_go_cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		staleFile := filepath.Join(cacheDir, "stale")
+		if err := os.WriteFile(staleFile, []byte("stale"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := proto.Clone(staticSpec).(*fintpb.Static)
+		staticSpec.UseTemporaryGoCache = true
+		runner := &fakeSubprocessRunner{}
+		if _, err := setImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, []string{}); err != nil {
+			t.Fatalf("Unexpected error from setImpl: %s", err)
+		}
+		if _, err := os.Stat(staleFile); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Expected setImpl to delete stale file in temporary go cache, stat err = %v", err)
+		}
+		entries, err := os.ReadDir(cacheDir)
+		if err != nil {
+			t.Fatalf("Expected temporary go cache dir to be recreated: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("Expected recreated temporary go cache dir to be empty, got: %v", entries)
 		}
 	})
 }
@@ -417,6 +453,31 @@ func TestRunGen(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("aborts without writing args.gn when context is canceled during gn format", func(t *testing.T) {
+		cancelCtx, cancel := context.WithCancel(ctx)
+		buildDir := t.TempDir()
+		cancelContextSpec := fintpb.Context{
+			CheckoutDir: "/path/to/checkout",
+			BuildDir:    buildDir,
+		}
+		runner := &fakeSubprocessRunner{
+			run: func([]string, io.Writer, io.Writer) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+		_, err := runGen(cancelCtx, runner, &fintpb.Static{}, &cancelContextSpec, "linux-x64", "", []string{"arg1=true"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runGen() error = %v, want %v", err, context.Canceled)
+		}
+		if len(runner.commandsRun) != 1 {
+			t.Errorf("Expected runGen to stop after gn format, ran %d commands: %v", len(runner.commandsRun), runner.commandsRun)
+		}
+		if _, statErr := os.Stat(filepath.Join(buildDir, "args.gn")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("Expected runGen not to write args.gn after cancellation, stat err = %v", statErr)
+		}
+	})
 }
 
 func TestToGNValue(t *testing.T) {
@@ -957,4 +1018,194 @@ func TestAssertSubset(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFormatArgs(t *testing.T) {
+	t.Run("invokes gn format --stdin and returns formatted output without touching buildDir", func(t *testing.T) {
+		ctx := context.Background()
+		checkoutDir := t.TempDir()
+		buildDir := t.TempDir()
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:         "products/core.gni",
+			TargetArch:      fintpb.Static_X64,
+			GnArgs:          []string{`foo="bar"`},
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: checkoutDir,
+			BuildDir:    buildDir,
+		}
+		wantFormatted := "import(\"//boards/x64.gni\")\nimport(\"//products/core.gni\")\ncompilation_mode = \"balanced\"\nfoo = \"bar\"\n"
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte(wantFormatted),
+		}
+		got, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil)
+		if err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if got != wantFormatted {
+			t.Errorf("formatArgsImpl() = %q, want %q", got, wantFormatted)
+		}
+		wantCmd := []string{
+			filepath.Join(checkoutDir, "prebuilt", "third_party", "gn", "linux-x64", "gn"),
+			"format",
+			"--stdin",
+		}
+		if diff := cmp.Diff([][]string{wantCmd}, runner.commandsRun); diff != "" {
+			t.Errorf("unexpected gn format command (-want +got):\n%s", diff)
+		}
+		if len(runner.capturedStdin) != 1 {
+			t.Fatalf("expected 1 stdin capture, got %d", len(runner.capturedStdin))
+		}
+		for _, wantSub := range []string{
+			`import("//boards/x64.gni")`,
+			`import("//products/core.gni")`,
+			`compilation_mode="balanced"`,
+			`foo="bar"`,
+		} {
+			if !strings.Contains(runner.capturedStdin[0], wantSub) {
+				t.Errorf("gn format stdin %q missing %q", runner.capturedStdin[0], wantSub)
+			}
+		}
+		entries, err := os.ReadDir(buildDir)
+		if err != nil {
+			t.Fatalf("ReadDir(buildDir) failed: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("formatArgsImpl() unexpectedly wrote to buildDir: %v", entries)
+		}
+	})
+
+	t.Run("includes local/args.gn when skipLocalArgs is false", func(t *testing.T) {
+		ctx := context.Background()
+		checkoutDir := t.TempDir()
+		localDir := filepath.Join(checkoutDir, "local")
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(localDir, "args.gn"), []byte("local_flag = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:         "products/core.gni",
+			TargetArch:      fintpb.Static_X64,
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: checkoutDir,
+			BuildDir:    t.TempDir(),
+		}
+		runner := &fakeSubprocessRunner{
+			mockStdout: []byte("formatted\n"),
+		}
+		if _, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", false, nil); err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if len(runner.capturedStdin) != 1 || !strings.Contains(runner.capturedStdin[0], "local_flag = true") {
+			t.Errorf("gn format stdin %q missing local/args.gn content", runner.capturedStdin)
+		}
+	})
+
+	t.Run("propagates gn format failure", func(t *testing.T) {
+		testCases := []struct {
+			name       string
+			mockStdout string
+			mockStderr string
+			wantErr    string
+		}{
+			{
+				name:       "stdout parse error",
+				mockStdout: "ERROR at line 1:4: Unexpected token\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1:4: Unexpected token",
+			},
+			{
+				name:       "stderr error",
+				mockStderr: "ERROR at line 1: syntax error\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1: syntax error",
+			},
+			{
+				name:       "stdout and stderr",
+				mockStdout: "ERROR at line 1: syntax error\n",
+				mockStderr: "additional stderr\n",
+				wantErr:    "gn format failed: exit status 1: ERROR at line 1: syntax error\nadditional stderr",
+			},
+			{
+				name:    "no output",
+				wantErr: "gn format failed: exit status 1",
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				staticSpec := &fintpb.Static{
+					Board:           "boards/x64.gni",
+					CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+					Product:         "products/core.gni",
+					TargetArch:      fintpb.Static_X64,
+				}
+				contextSpec := &fintpb.Context{
+					CheckoutDir: t.TempDir(),
+					BuildDir:    t.TempDir(),
+				}
+				runner := &fakeSubprocessRunner{
+					fail:       true,
+					mockStdout: []byte(tc.mockStdout),
+					mockStderr: []byte(tc.mockStderr),
+				}
+				_, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil)
+				if !errors.Is(err, errSubprocessFailure) {
+					t.Fatalf("formatArgsImpl() error = %v, want wrapped %v", err, errSubprocessFailure)
+				}
+				if err.Error() != tc.wantErr {
+					t.Errorf("formatArgsImpl() error = %q, want %q", err.Error(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("does not modify temporary go cache directory", func(t *testing.T) {
+		ctx := context.Background()
+		tmpDir := t.TempDir()
+		t.Setenv("TMPDIR", tmpDir)
+		cacheDir := filepath.Join(tmpDir, "fuchsia_go_cache")
+		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(cacheDir, "keep")
+		if err := os.WriteFile(marker, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		staticSpec := &fintpb.Static{
+			Board:               "boards/x64.gni",
+			CompilationMode:     fintpb.Static_COMPILATION_MODE_BALANCED,
+			Product:             "products/core.gni",
+			TargetArch:          fintpb.Static_X64,
+			UseTemporaryGoCache: true,
+		}
+		contextSpec := &fintpb.Context{
+			CheckoutDir: t.TempDir(),
+			BuildDir:    t.TempDir(),
+		}
+		runner := &fakeSubprocessRunner{mockStdout: []byte("formatted\n")}
+		if _, err := formatArgsImpl(ctx, runner, staticSpec, contextSpec, "linux-x64", true, nil); err != nil {
+			t.Fatalf("formatArgsImpl() unexpected error: %v", err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Errorf("formatArgsImpl() unexpectedly deleted temporary go cache marker: %v", err)
+		}
+	})
+
+	t.Run("requires checkout_dir", func(t *testing.T) {
+		ctx := context.Background()
+		staticSpec := &fintpb.Static{
+			Board:           "boards/x64.gni",
+			CompilationMode: fintpb.Static_COMPILATION_MODE_BALANCED,
+		}
+		if _, err := FormatArgs(ctx, staticSpec, &fintpb.Context{}, true, nil); err == nil {
+			t.Fatalf("FormatArgs() expected error for empty checkout_dir")
+		}
+	})
 }
