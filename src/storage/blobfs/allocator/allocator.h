@@ -8,13 +8,15 @@
 #include <lib/fzl/resizeable-vmo-mapper.h>
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
+#include <zircon/compiler.h>
 #include <zircon/types.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <shared_mutex>
 
+#include <fbl/condition_variable.h>
+#include <fbl/mutex.h>
 #include <id_allocator/id_allocator.h>
 
 #include "src/storage/blobfs/allocator/base_allocator.h"
@@ -102,7 +104,9 @@ class Allocator : public BaseAllocator {
 
   fzl::ResizeableVmoMapper node_map_;
   // Guards growing node_map_, which will invalidate outstanding pointers.
-  std::shared_mutex node_map_grow_mutex_;
+  fbl::Mutex node_map_grow_mutex_;
+  fbl::ConditionVariable node_map_grow_cv_;
+  size_t live_inode_ptrs_ __TA_GUARDED(node_map_grow_mutex_) = 0;
 
   bool log_allocation_failure_ = true;
 };

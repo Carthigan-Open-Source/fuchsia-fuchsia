@@ -10,7 +10,6 @@
 #include <lib/zx/result.h>
 #include <lib/zx/vmo.h>
 #include <zircon/assert.h>
-#include <zircon/compiler.h>
 #include <zircon/errors.h>
 #include <zircon/syscalls.h>
 #include <zircon/types.h>
@@ -18,11 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <utility>
 #include <vector>
 
 #include <fbl/algorithm.h>
+#include <fbl/auto_lock.h>
 #include <id_allocator/id_allocator.h>
 
 #include "src/storage/blobfs/allocator/base_allocator.h"
@@ -44,13 +43,12 @@ Allocator::Allocator(SpaceManager* space_manager, RawBitmap block_map,
       space_manager_(space_manager),
       node_map_(std::move(node_map)) {}
 
-zx::result<InodePtr> Allocator::GetNode(uint32_t node_index) __TA_NO_THREAD_SAFETY_ANALYSIS {
+zx::result<InodePtr> Allocator::GetNode(uint32_t node_index) {
+  fbl::AutoLock lock(&node_map_grow_mutex_);
   if (node_index >= node_map_.size() / kBlobfsInodeSize) {
     return zx::error(ZX_ERR_INVALID_ARGS);
   }
-  // TODO(https://fxbug.dev/42160756): Calling lock_shared from a thread that already holds the lock
-  // is undefined behaviour.
-  node_map_grow_mutex_.lock_shared();
+  ++live_inode_ptrs_;
   return zx::ok(
       InodePtr(&reinterpret_cast<Inode*>(node_map_.start())[node_index], InodePtrDeleter(this)));
 }
@@ -93,23 +91,21 @@ zx_status_t Allocator::ResetFromStorage(fs::DeviceTransactionHandler& transactio
   std::vector<storage::BufferedOperation> operations;
   operations.push_back({
       .vmoid = transfer_vmo_vmoid.get(),
-      .op =
-          {
-              .type = storage::OperationType::kRead,
-              .vmo_offset = 0,
-              .dev_offset = BlockMapStartBlock(info),
-              .length = block_map_blocks,
-          },
+      .op = {
+          .type = storage::OperationType::kRead,
+          .vmo_offset = 0,
+          .dev_offset = BlockMapStartBlock(info),
+          .length = block_map_blocks,
+      },
   });
   operations.push_back({
       .vmoid = transfer_vmo_vmoid.get(),
-      .op =
-          {
-              .type = storage::OperationType::kRead,
-              .vmo_offset = block_map_blocks,
-              .dev_offset = NodeMapStartBlock(info),
-              .length = node_map_blocks,
-          },
+      .op = {
+          .type = storage::OperationType::kRead,
+          .vmo_offset = block_map_blocks,
+          .dev_offset = NodeMapStartBlock(info),
+          .length = node_map_blocks,
+      },
   });
 
   if (zx_status_t status = transaction_handler.RunRequests(operations); status != ZX_OK) {
@@ -214,14 +210,19 @@ void Allocator::LogAllocationFailure(uint64_t num_blocks) const {
 }
 
 zx_status_t Allocator::GrowNodeMap(size_t size) {
-  std::scoped_lock lock(node_map_grow_mutex_);
+  fbl::AutoLock lock(&node_map_grow_mutex_);
+  while (live_inode_ptrs_ > 0) {
+    node_map_grow_cv_.Wait(&node_map_grow_mutex_);
+  }
   return node_map_.Grow(size);
 }
 
-// TODO(https://fxbug.dev/42080556): change this to __TA_RELEASE_SHARED(node_map_grow_mutex_) after
-// clang roll.
-void Allocator::DropInodePtr() __TA_NO_THREAD_SAFETY_ANALYSIS {
-  node_map_grow_mutex_.unlock_shared();
+void Allocator::DropInodePtr() {
+  fbl::AutoLock lock(&node_map_grow_mutex_);
+  ZX_DEBUG_ASSERT(live_inode_ptrs_ > 0);
+  if (--live_inode_ptrs_ == 0) {
+    node_map_grow_cv_.Broadcast();
+  }
 }
 
 zx::result<> Allocator::AddBlocks(uint64_t block_count) {
