@@ -158,7 +158,7 @@ void PowerManager::CreateStoragePowerElement(fuchsia_power_broker::DependencyTok
           fdf_log::error("Could not create storage power element, FIDL error: {}",
                          add_result.error_value().FormatDescription());
         } else if (add_result.is_error()) {
-          fdf_log::error("Could not create storage power element, protocol error: ",
+          fdf_log::error("Could not create storage power element, protocol error: {}",
                          static_cast<uint32_t>(add_result.error_value().domain_error()));
         } else {
           storage_control_ = std::move(element_control_client);
