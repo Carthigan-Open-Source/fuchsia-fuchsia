@@ -13,3 +13,22 @@ closed protocol TwoWay {
         sum uint16;
     });
 };
+
+@discoverable
+@transport("Driver")
+closed protocol DiscoverableDriverProtocol {
+    compose TwoWay;
+};
+
+closed protocol ChannelBase {
+    strict Echo(struct {
+        val uint32;
+    }) -> (struct {
+        val uint32;
+    });
+};
+
+@transport("Driver")
+closed protocol DriverComposesChannel {
+    compose ChannelBase;
+};

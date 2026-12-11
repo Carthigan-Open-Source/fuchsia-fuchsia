@@ -36,6 +36,10 @@ struct TwoWayAddRequest;
 
 struct TwoWayAddResponse;
 
+struct ChannelBaseEchoRequest;
+
+struct ChannelBaseEchoResponse;
+
 struct TwoWayAddRequest {
   uint16_t addend1 = {};
 
@@ -44,6 +48,14 @@ struct TwoWayAddRequest {
 
 struct TwoWayAddResponse {
   uint16_t sum = {};
+};
+
+struct ChannelBaseEchoRequest {
+  uint32_t val = {};
+};
+
+struct ChannelBaseEchoResponse {
+  uint32_t val = {};
 };
 
 }  // namespace wire
@@ -110,6 +122,70 @@ struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::TwoWayAddRe
 
   static void Encode(
       internal::WireEncoder* encoder, ::test_drivertwoway::wire::TwoWayAddResponse* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 4;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsFidlType<::test_drivertwoway::wire::ChannelBaseEchoRequest> : public std::true_type {};
+template <>
+struct IsWire<::test_drivertwoway::wire::ChannelBaseEchoRequest> : public std::true_type {};
+template <>
+struct IsStruct<::test_drivertwoway::wire::ChannelBaseEchoRequest> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_drivertwoway::wire::ChannelBaseEchoRequest* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+  static void Decode(
+      internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
+};
+
+template <>
+struct TypeTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 4;
+  [[maybe_unused]]
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasFlexibleEnvelope = false;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsFidlType<::test_drivertwoway::wire::ChannelBaseEchoResponse> : public std::true_type {};
+template <>
+struct IsWire<::test_drivertwoway::wire::ChannelBaseEchoResponse> : public std::true_type {};
+template <>
+struct IsStruct<::test_drivertwoway::wire::ChannelBaseEchoResponse> : public std::true_type {};
+
+template <bool IsRecursive>
+struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive> {
+  static constexpr size_t kInlineSize = 4;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::WireStructMemberCodingInfo<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>());
+  static constexpr bool kHasPadding = false;
+  using Base = WireStructCodingTraitsBase<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>;
+  static constexpr bool kIsMemcpyCompatible = Base::kIsMemcpyCompatible;
+
+  static void Encode(
+      internal::WireEncoder* encoder, ::test_drivertwoway::wire::ChannelBaseEchoResponse* value, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
   static void Decode(
       internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, RecursionDepth<IsRecursive> recursion_depth);
 };

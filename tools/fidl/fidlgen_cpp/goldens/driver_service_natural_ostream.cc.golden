@@ -24,6 +24,21 @@ std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_drivers
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol>& value) {
   return fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol>>::Format(os, value);
 }
+std::ostream& fidl::ostream::Formatter<::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>>::Format(std::ostream& os, const ::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>& value) {
+  return os << "ClientEnd<" << "test_driverservice::AnotherDriverProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>>::Format(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>& value) {
+  return os << "ServerEnd<" << "test_driverservice::AnotherDriverProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>& value) {
+  return fidl::ostream::Formatter<::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>& value) {
+  return fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>>::Format(os, value);
+}
 
 #endif  // __FIDL_SUPPORT_HANDLES
 

@@ -30,6 +30,19 @@ namespace internal {
   };
 }
 
+::test_driverhandle::OptionalDriverEnds WireNaturalConversionTraits<::test_driverhandle::wire::OptionalDriverEnds, ::test_driverhandle::OptionalDriverEnds>::ToNatural(::test_driverhandle::wire::OptionalDriverEnds src) {
+  return ::test_driverhandle::OptionalDriverEnds{{
+      .client = WireNaturalConversionTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>::ToNatural(std::move(src.client)),
+      .server = WireNaturalConversionTraits<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>, ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>>::ToNatural(std::move(src.server)),
+  }};
+}
+::test_driverhandle::wire::OptionalDriverEnds WireNaturalConversionTraits<::test_driverhandle::wire::OptionalDriverEnds, ::test_driverhandle::OptionalDriverEnds>::ToWire(fidl::AnyArena& arena, ::test_driverhandle::OptionalDriverEnds src) {
+  return ::test_driverhandle::wire::OptionalDriverEnds{
+      .client = WireNaturalConversionTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>::ToWire(arena, std::move(src.client())),
+      .server = WireNaturalConversionTraits<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>, ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>>::ToWire(arena, std::move(src.server())),
+  };
+}
+
 ::test_driverhandle::HandlesInProtocolSendHandlesRequest WireNaturalConversionTraits<::test_driverhandle::wire::HandlesInProtocolSendHandlesRequest, ::test_driverhandle::HandlesInProtocolSendHandlesRequest>::ToNatural(::test_driverhandle::wire::HandlesInProtocolSendHandlesRequest src) {
   return ::test_driverhandle::HandlesInProtocolSendHandlesRequest(WireNaturalConversionTraits<::test_driverhandle::wire::T, ::test_driverhandle::T>::ToNatural(std::move(src.t)));
 }
@@ -49,6 +62,14 @@ namespace internal {
     dst.fdf_handle() =
         WireNaturalConversionTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>::ToNatural(std::move(src.fdf_handle()));
   }
+  if (src.has_channel_client_end()) {
+    dst.channel_client_end() =
+        WireNaturalConversionTraits<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>::ToNatural(std::move(src.channel_client_end()));
+  }
+  if (src.has_channel_server_end()) {
+    dst.channel_server_end() =
+        WireNaturalConversionTraits<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>::ToNatural(std::move(src.channel_server_end()));
+  }
 
   return dst;
 }
@@ -61,6 +82,14 @@ namespace internal {
   if (src.fdf_handle().has_value()) {
     builder.fdf_handle(
         WireNaturalConversionTraits<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>, ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>::ToWire(arena, std::move(src.fdf_handle().value())));
+  }
+  if (src.channel_client_end().has_value()) {
+    builder.channel_client_end(
+        WireNaturalConversionTraits<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>, ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>::ToWire(arena, std::move(src.channel_client_end().value())));
+  }
+  if (src.channel_server_end().has_value()) {
+    builder.channel_server_end(
+        WireNaturalConversionTraits<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>, ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>::ToWire(arena, std::move(src.channel_server_end().value())));
   }
   return builder.Build();
 }

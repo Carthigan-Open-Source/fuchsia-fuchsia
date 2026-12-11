@@ -7,12 +7,16 @@
 
 ## **PROTOCOLS**
 
+## ChannelProtocol {#ChannelProtocol}
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=12)*
+
+
 ## DriverProtocol {#DriverProtocol}
 *Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=10)*
 
 
 ## HandlesInProtocol {#HandlesInProtocol}
-*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=24)*
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=32)*
 
 
 ### SendHandles {#HandlesInProtocol.SendHandles}
@@ -37,7 +41,7 @@
 ## **STRUCTS**
 
 ### ClientEndWrapper [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#ClientEndWrapper data-text="ClientEndWrapper"}
-*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=13)*
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=15)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -51,8 +55,31 @@
         </tr>
 </table>
 
+### OptionalDriverEnds [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#OptionalDriverEnds data-text="OptionalDriverEnds"}
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=25)*
+
+<table>
+    <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
+        <tr id="OptionalDriverEnds.client">
+            <td><code>client</code></td>
+            <td>
+                <code>client_end:<a class='link' href='#DriverProtocol'>DriverProtocol</a>?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+        <tr id="OptionalDriverEnds.server">
+            <td><code>server</code></td>
+            <td>
+                <code>server_end:<a class='link' href='#DriverProtocol'>DriverProtocol</a>?</code>
+            </td>
+            <td></td>
+            <td>No default</td>
+        </tr>
+</table>
+
 ### ServerEndWrapper [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#ServerEndWrapper data-text="ServerEndWrapper"}
-*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=18)*
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=20)*
 
 <table>
     <tr><th>Field</th><th>Type</th><th>Description</th><th>Default</th></tr>
@@ -73,7 +100,7 @@
 ### T [resource](/fuchsia-src/reference/fidl/language/language.md#value-vs-resource){:.fidl-attribute} {#T data-text="T"}
 
 
-*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=26)*
+*Defined in [test.driverhandle/driver_handle.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_handle.test.fidl;l=34)*
 
 <table>
     <tr><th>Ordinal</th><th>Field</th><th>Type</th><th>Description</th></tr>
@@ -90,6 +117,22 @@
             <td><code>fdf_handle</code></td>
             <td>
                 <code>client_end:<a class='link' href='#DriverProtocol'>DriverProtocol</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="T.channel_client_end">
+<td><h3 id="T.channel_client_end" class="add-link hide-from-toc">3</h3></td>
+            <td><code>channel_client_end</code></td>
+            <td>
+                <code>client_end:<a class='link' href='#ChannelProtocol'>ChannelProtocol</a></code>
+            </td>
+            <td></td>
+        </tr>
+        <tr id="T.channel_server_end">
+<td><h3 id="T.channel_server_end" class="add-link hide-from-toc">4</h3></td>
+            <td><code>channel_server_end</code></td>
+            <td>
+                <code>server_end:<a class='link' href='#ChannelProtocol'>ChannelProtocol</a></code>
             </td>
             <td></td>
         </tr>

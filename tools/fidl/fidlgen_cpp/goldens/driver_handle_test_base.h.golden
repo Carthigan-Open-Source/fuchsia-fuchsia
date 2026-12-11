@@ -9,4 +9,16 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wshadow"
 
+namespace fidl {
+namespace testing {
+
+template <>
+class TestBase<::test_driverhandle::ChannelProtocol> : public ::fidl::Server<::test_driverhandle::ChannelProtocol> {
+ public:
+  virtual ~TestBase<::test_driverhandle::ChannelProtocol>() = default;
+  virtual void NotImplemented_(const std::string& name, ::fidl::CompleterBase& completer) = 0;
+};
 #pragma clang diagnostic pop
+
+}  // namespace testing
+}  // namespace fidl

@@ -1,0 +1,78 @@
+{
+  "name": "test.servicecrosslibrary",
+  "lib_declarations": [
+    {
+      "is_virtual": false,
+      "file": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+      "data": "test.servicecrosslibrary",
+      "start_offset": 173,
+      "end_offset": 197
+    }
+  ],
+  "using_declarations": [
+    {
+      "library_name": "test.servicecrosslibrary.imported",
+      "referenced_at": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+        "data": "test.servicecrosslibrary.imported",
+        "start_offset": 206,
+        "end_offset": 239
+      }
+    }
+  ],
+  "dependencies": [
+    {
+      "library_name": "test.servicecrosslibrary.imported",
+      "library_location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/service_cross_library/imported.test.fidl",
+        "data": "test.servicecrosslibrary.imported",
+        "start_offset": 173,
+        "end_offset": 206
+      }
+    }
+  ],
+  "dependency_identifiers": [
+    {
+      "identifier": "test.servicecrosslibrary.imported/ImportedProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/service_cross_library/imported.test.fidl",
+        "data": "ImportedProtocol",
+        "start_offset": 225,
+        "end_offset": 241
+      }
+    }
+  ],
+  "consts": [],
+  "enums": [],
+  "unions": [],
+  "tables": [],
+  "structs": [],
+  "protocols": [
+    {
+      "identifier": "test.servicecrosslibrary/LocalProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+        "data": "LocalProtocol",
+        "start_offset": 258,
+        "end_offset": 271
+      },
+      "methods": [
+        {
+          "identifier": "MethodOnLocal",
+          "location": {
+            "is_virtual": false,
+            "file": "tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl",
+            "data": "MethodOnLocal",
+            "start_offset": 285,
+            "end_offset": 298
+          }
+        }
+      ],
+      "composed_protocols": []
+    }
+  ]
+}

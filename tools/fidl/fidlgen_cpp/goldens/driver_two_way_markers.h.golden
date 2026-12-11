@@ -36,10 +36,98 @@ class TwoWay final {
   };
 };
 
+class DiscoverableDriverProtocol final {
+  DiscoverableDriverProtocol() = delete;
+
+ public:
+  using Transport = ::fidl::internal::DriverTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+  static constexpr char kDiscoverableName[] = "test.drivertwoway.DiscoverableDriverProtocol";
+
+  class Add final {
+    Add() = delete;
+
+   public:
+    using Protocol = ::test_drivertwoway::DiscoverableDriverProtocol;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = true;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = true;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 989730524426044687;
+  };
+};
+
+class ChannelBase final {
+  ChannelBase() = delete;
+
+ public:
+  using Transport = ::fidl::internal::ChannelTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+
+  class Echo final {
+    Echo() = delete;
+
+   public:
+    using Protocol = ::test_drivertwoway::ChannelBase;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = true;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = true;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 4653022627462126106;
+  };
+};
+
+class DriverComposesChannel final {
+  DriverComposesChannel() = delete;
+
+ public:
+  using Transport = ::fidl::internal::DriverTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+
+  class Echo final {
+    Echo() = delete;
+
+   public:
+    using Protocol = ::test_drivertwoway::DriverComposesChannel;
+    static constexpr bool kHasClientToServer = true;
+    static constexpr bool kHasClientToServerBody = true;
+    static constexpr bool kHasServerToClient = true;
+    static constexpr bool kHasServerToClientBody = true;
+
+    static constexpr bool kHasNonEmptyUserFacingResponse = true;
+    static constexpr bool kHasDomainError = false;
+    static constexpr bool kHasFrameworkError = false;
+
+    static constexpr uint64_t kOrdinal = 4653022627462126106;
+  };
+};
+
 }  // namespace test_drivertwoway
 namespace fidl {
 
 template <>
 struct IsProtocol<::test_drivertwoway::TwoWay> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_drivertwoway::DiscoverableDriverProtocol> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_drivertwoway::ChannelBase> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_drivertwoway::DriverComposesChannel> : public std::true_type {};
 
 }  // namespace fidl

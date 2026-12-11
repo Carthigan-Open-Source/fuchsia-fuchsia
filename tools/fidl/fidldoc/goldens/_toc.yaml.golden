@@ -131,6 +131,9 @@ toc:
   - title: test.service
     path: /test.service
     version_added: ""
+  - title: test.servicecrosslibrary
+    path: /test.servicecrosslibrary
+    version_added: ""
   - title: test.struct
     path: /test.struct
     version_added: ""

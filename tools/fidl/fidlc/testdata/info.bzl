@@ -386,6 +386,17 @@ _RAW_FIDL_TESTDATA_INFO = [
         ],
     },
     {
+        "name": "service_cross_library",
+        "target": "//tools/fidl/fidlc/testdata/service_cross_library:test.servicecrosslibrary",
+        "host_build_denylist": [
+            # TODO(https://fxbug.dev/42140981): Add ifdefs so that protocols compile on host.
+            "fidlgen_cpp",
+
+            # Host-side FIDL doesn't support handles
+            "fidlgen_rust_next",
+        ],
+    },
+    {
         "name": "sensitive",
         "target": "//tools/fidl/fidlc/testdata:test.sensitive",
     },

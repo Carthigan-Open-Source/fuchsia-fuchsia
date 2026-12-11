@@ -19,6 +19,15 @@ class DriverProtocol final {
   static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
 };
 
+class ChannelProtocol final {
+  ChannelProtocol() = delete;
+
+ public:
+  using Transport = ::fidl::internal::ChannelTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
+};
+
 class HandlesInProtocol final {
   HandlesInProtocol() = delete;
 
@@ -50,6 +59,9 @@ namespace fidl {
 
 template <>
 struct IsProtocol<::test_driverhandle::DriverProtocol> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_driverhandle::ChannelProtocol> : public std::true_type {};
 
 template <>
 struct IsProtocol<::test_driverhandle::HandlesInProtocol> : public std::true_type {};

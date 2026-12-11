@@ -26,6 +26,11 @@ struct fidl::ostream::Formatter<::test_driverhandle::ServerEndWrapper> {
 };
 
 template <>
+struct fidl::ostream::Formatter<::test_driverhandle::OptionalDriverEnds> {
+  static std::ostream& Format(std::ostream& os, const ::test_driverhandle::OptionalDriverEnds& value);
+};
+
+template <>
 struct fidl::ostream::Formatter<::test_driverhandle::T> {
   static std::ostream& Format(std::ostream& os, const ::test_driverhandle::T& value);
 };
@@ -44,6 +49,8 @@ namespace test_driverhandle {
 std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::ClientEndWrapper& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::ServerEndWrapper& value);
+
+std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::OptionalDriverEnds& value);
 
 std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::T& value);
 
@@ -65,6 +72,15 @@ struct fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverhandle::DriverProt
   static std::ostream& Format(std::ostream& os, const ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>& value);
 };
 template <>
+struct fidl::ostream::Formatter<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>> {
+  static std::ostream& Format(std::ostream& os, const ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& value);
+};
+template <>
 struct fidl::ostream::Formatter<::fdf::ClientEnd<::test_driverhandle::HandlesInProtocol>> {
   static std::ostream& Format(std::ostream& os, const ::fdf::ClientEnd<::test_driverhandle::HandlesInProtocol>& value);
 };
@@ -77,6 +93,9 @@ struct fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverhandle::HandlesInP
 std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverhandle::DriverProtocol>& value);
 
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>& value);
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& value);
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& value);
 std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverhandle::HandlesInProtocol>& value);
 
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverhandle::HandlesInProtocol>& value);

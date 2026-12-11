@@ -82,6 +82,74 @@ struct ::fidl::internal::NaturalServerDispatcher<::test_driverservice::SomeDrive
       ::fidl::internal::UnknownMethodHandlerEntry::kClosedProtocolHandlerEntry;
 };
 
+template <>
+class ::fidl::internal::NaturalClientImpl<::test_driverservice::AnotherDriverProtocol> final : public ::fidl::internal::NaturalClientBase {
+ public:
+  using NaturalClientBase::NaturalClientBase;
+};
+
+template <>
+class ::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::AnotherDriverProtocol> : public ::fidl::internal::BaseEventHandlerInterface, public ::fidl::UnknownEventHandler<::test_driverservice::AnotherDriverProtocol> {
+ public:
+  NaturalEventHandlerInterface() = default;
+  virtual ~NaturalEventHandlerInterface() = default;
+};
+
+template <>
+class ::fdf::AsyncEventHandler<::test_driverservice::AnotherDriverProtocol>
+    : public ::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::AnotherDriverProtocol>, public ::fidl::internal::AsyncEventHandler {
+ public:
+  AsyncEventHandler() = default;
+};
+
+template <>
+class ::fidl::internal::NaturalEventDispatcher<::test_driverservice::AnotherDriverProtocol> final : public ::fidl::internal::IncomingEventDispatcher<::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::AnotherDriverProtocol>> {
+ public:
+  explicit NaturalEventDispatcher(::fidl::internal::NaturalEventHandlerInterface<::test_driverservice::AnotherDriverProtocol>* event_handler);
+  ::fidl::Status DispatchEvent(
+      ::fidl::IncomingHeaderAndMessage& msg,
+      internal::MessageStorageViewBase* storage_view) override;
+};
+
+template <>
+class ::fdf::Server<::test_driverservice::AnotherDriverProtocol> : public ::fidl::internal::IncomingMessageDispatcher, public ::fidl::UnknownMethodHandler<::test_driverservice::AnotherDriverProtocol> {
+ public:
+  Server() = default;
+  virtual ~Server() = default;
+
+  // The FIDL protocol type that is implemented by this server.
+  using _EnclosingProtocol = ::test_driverservice::AnotherDriverProtocol;
+
+  using Handler = fidl::ProtocolHandler<::test_driverservice::AnotherDriverProtocol>;
+
+  // |bind_handler| returns a handler that binds incoming connections to this
+  // server implementation.
+  //
+  // The returned handler borrows the server instance.
+  // The server must outlive the provided |dispatcher|. Only after
+  // the dispatcher is shutdown will it be safe to destroy the servers.
+  // The server should not be moved.
+  Handler bind_handler(fdf_dispatcher_t* dispatcher);
+
+ private:
+  void dispatch_message(
+      ::fidl::IncomingHeaderAndMessage&& msg, ::fidl::Transaction* txn,
+      ::fidl::internal::MessageStorageViewBase* storage_view) final;
+};
+
+template <>
+struct ::fidl::internal::NaturalServerDispatcher<::test_driverservice::AnotherDriverProtocol> final {
+  NaturalServerDispatcher() = delete;
+  static void Dispatch(::fdf::Server<::test_driverservice::AnotherDriverProtocol>* impl, ::fidl::IncomingHeaderAndMessage&& msg,
+                       internal::MessageStorageViewBase* storage_view,
+                       ::fidl::Transaction* txn);
+
+ private:
+  static const ::fidl::internal::MethodEntry entries_[];
+  static const ::fidl::internal::MethodEntry* entries_end_;
+  static const ::fidl::internal::UnknownMethodHandlerEntry unknown_method_handler_entry_;
+};
+
 #pragma clang diagnostic pop
 
 #endif  // __FIDL_SUPPORT_HANDLES

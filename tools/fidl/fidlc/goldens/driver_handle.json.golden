@@ -127,6 +127,19 @@
   "experimental_resource_declarations": [],
   "protocol_declarations": [
     {
+      "name": "test.driverhandle/ChannelProtocol",
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+        "line": 12,
+        "column": 17,
+        "length": 15
+      },
+      "deprecated": false,
+      "openness": "closed",
+      "composed_protocols": [],
+      "methods": []
+    },
+    {
       "name": "test.driverhandle/DriverProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
@@ -176,7 +189,7 @@
       "name": "test.driverhandle/HandlesInProtocol",
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-        "line": 24,
+        "line": 32,
         "column": 17,
         "length": 17
       },
@@ -200,7 +213,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-                "line": 22,
+                "line": 30,
                 "column": 12,
                 "length": 8
               }
@@ -208,7 +221,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 22,
+            "line": 30,
             "column": 1,
             "length": 20
           }
@@ -231,7 +244,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-                "line": 23,
+                "line": 31,
                 "column": 20,
                 "length": 19
               }
@@ -239,7 +252,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 23,
+            "line": 31,
             "column": 1,
             "length": 39
           }
@@ -255,7 +268,7 @@
           "strict": true,
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 25,
+            "line": 33,
             "column": 12,
             "length": 11
           },
@@ -269,8 +282,8 @@
               "inline_size": 16,
               "alignment": 8,
               "depth": 2,
-              "max_handles": 2,
-              "max_out_of_line": 16,
+              "max_handles": 4,
+              "max_out_of_line": 32,
               "has_padding": false,
               "has_flexible_envelope": true
             }
@@ -291,7 +304,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-        "line": 13,
+        "line": 15,
         "column": 6,
         "length": 16
       },
@@ -315,7 +328,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-                "line": 12,
+                "line": 14,
                 "column": 20,
                 "length": 19
               }
@@ -323,7 +336,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 12,
+            "line": 14,
             "column": 1,
             "length": 39
           }
@@ -350,7 +363,7 @@
           "name": "value",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 14,
+            "line": 16,
             "column": 5,
             "length": 5
           },
@@ -382,9 +395,9 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-        "line": 25,
+        "line": 33,
         "column": 24,
-        "length": 160
+        "length": 284
       },
       "deprecated": false,
       "members": [
@@ -397,8 +410,8 @@
               "inline_size": 16,
               "alignment": 8,
               "depth": 2,
-              "max_handles": 2,
-              "max_out_of_line": 16,
+              "max_handles": 4,
+              "max_out_of_line": 32,
               "has_padding": false,
               "has_flexible_envelope": true
             }
@@ -406,7 +419,7 @@
           "name": "t",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 26,
+            "line": 34,
             "column": 9,
             "length": 1
           },
@@ -423,10 +436,129 @@
         "inline_size": 16,
         "alignment": 8,
         "depth": 2,
-        "max_handles": 2,
-        "max_out_of_line": 16,
+        "max_handles": 4,
+        "max_out_of_line": 32,
         "has_padding": false,
         "has_flexible_envelope": true
+      }
+    },
+    {
+      "name": "test.driverhandle/OptionalDriverEnds",
+      "naming_context": [
+        "OptionalDriverEnds"
+      ],
+      "location": {
+        "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+        "line": 25,
+        "column": 6,
+        "length": 18
+      },
+      "deprecated": false,
+      "maybe_attributes": [
+        {
+          "name": "bindings_denylist",
+          "arguments": [
+            {
+              "name": "value",
+              "type": "string",
+              "value": {
+                "kind": "literal",
+                "value": "rust, hlcpp, dart",
+                "expression": "\"rust, hlcpp, dart\"",
+                "literal": {
+                  "kind": "string",
+                  "value": "rust, hlcpp, dart",
+                  "expression": "\"rust, hlcpp, dart\""
+                }
+              },
+              "location": {
+                "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+                "line": 24,
+                "column": 20,
+                "length": 19
+              }
+            }
+          ],
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+            "line": 24,
+            "column": 1,
+            "length": 39
+          }
+        }
+      ],
+      "members": [
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "client",
+            "protocol": "test.driverhandle/DriverProtocol",
+            "nullable": true,
+            "protocol_transport": "Driver",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "client",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+            "line": 26,
+            "column": 5,
+            "length": 6
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 0,
+            "padding": 0
+          }
+        },
+        {
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "server",
+            "protocol": "test.driverhandle/DriverProtocol",
+            "nullable": true,
+            "protocol_transport": "Driver",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "server",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+            "line": 27,
+            "column": 5,
+            "length": 6
+          },
+          "deprecated": false,
+          "field_shape_v2": {
+            "offset": 4,
+            "padding": 0
+          }
+        }
+      ],
+      "resource": true,
+      "is_empty_success_struct": false,
+      "type_shape_v2": {
+        "inline_size": 8,
+        "alignment": 4,
+        "depth": 0,
+        "max_handles": 2,
+        "max_out_of_line": 0,
+        "has_padding": false,
+        "has_flexible_envelope": false
       }
     },
     {
@@ -436,7 +568,7 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-        "line": 18,
+        "line": 20,
         "column": 6,
         "length": 16
       },
@@ -460,7 +592,7 @@
               },
               "location": {
                 "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-                "line": 17,
+                "line": 19,
                 "column": 20,
                 "length": 19
               }
@@ -468,7 +600,7 @@
           ],
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 17,
+            "line": 19,
             "column": 1,
             "length": 39
           }
@@ -495,7 +627,7 @@
           "name": "value",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 19,
+            "line": 21,
             "column": 5,
             "length": 5
           },
@@ -531,9 +663,9 @@
       ],
       "location": {
         "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-        "line": 26,
+        "line": 34,
         "column": 11,
-        "length": 125
+        "length": 249
       },
       "deprecated": false,
       "members": [
@@ -559,7 +691,7 @@
           "name": "zircon_handle",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 27,
+            "line": 35,
             "column": 16,
             "length": 13
           },
@@ -586,9 +718,63 @@
           "name": "fdf_handle",
           "location": {
             "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
-            "line": 28,
+            "line": 36,
             "column": 16,
             "length": 10
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 3,
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "client",
+            "protocol": "test.driverhandle/ChannelProtocol",
+            "nullable": false,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "channel_client_end",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+            "line": 37,
+            "column": 16,
+            "length": 18
+          },
+          "deprecated": false
+        },
+        {
+          "ordinal": 4,
+          "type": {
+            "kind_v2": "endpoint",
+            "role": "server",
+            "protocol": "test.driverhandle/ChannelProtocol",
+            "nullable": false,
+            "protocol_transport": "Channel",
+            "type_shape_v2": {
+              "inline_size": 4,
+              "alignment": 4,
+              "depth": 0,
+              "max_handles": 1,
+              "max_out_of_line": 0,
+              "has_padding": false,
+              "has_flexible_envelope": false
+            }
+          },
+          "name": "channel_server_end",
+          "location": {
+            "filename": "tools/fidl/fidlc/testdata/driver_handle.test.fidl",
+            "line": 38,
+            "column": 16,
+            "length": 18
           },
           "deprecated": false
         }
@@ -599,8 +785,8 @@
         "inline_size": 16,
         "alignment": 8,
         "depth": 2,
-        "max_handles": 2,
-        "max_out_of_line": 16,
+        "max_handles": 4,
+        "max_out_of_line": 32,
         "has_padding": false,
         "has_flexible_envelope": true
       }
@@ -610,18 +796,22 @@
   "alias_declarations": [],
   "new_type_declarations": [],
   "declaration_order": [
+    "test.driverhandle/ChannelProtocol",
     "test.driverhandle/ClientEndWrapper",
     "test.driverhandle/DriverProtocol",
     "test.driverhandle/T",
     "test.driverhandle/HandlesInProtocolSendHandlesRequest",
     "test.driverhandle/HandlesInProtocol",
+    "test.driverhandle/OptionalDriverEnds",
     "test.driverhandle/ServerEndWrapper"
   ],
   "declarations": {
+    "test.driverhandle/ChannelProtocol": "protocol",
     "test.driverhandle/DriverProtocol": "protocol",
     "test.driverhandle/HandlesInProtocol": "protocol",
     "test.driverhandle/ClientEndWrapper": "struct",
     "test.driverhandle/HandlesInProtocolSendHandlesRequest": "struct",
+    "test.driverhandle/OptionalDriverEnds": "struct",
     "test.driverhandle/ServerEndWrapper": "struct",
     "test.driverhandle/T": "table"
   }

@@ -28,6 +28,10 @@ class TwoWayAddRequest;
 
 class TwoWayAddResponse;
 
+class ChannelBaseEchoRequest;
+
+class ChannelBaseEchoResponse;
+
 class TwoWayAddRequest {
  private:
   struct Storage_;
@@ -138,6 +142,104 @@ class TwoWayAddResponse {
   static constexpr auto kPadding = std::make_tuple();
 };
 
+class ChannelBaseEchoRequest {
+ private:
+  struct Storage_;
+
+ public:
+  ChannelBaseEchoRequest(Storage_ storage) noexcept;
+  ChannelBaseEchoRequest(uint32_t val) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |ChannelBaseEchoRequest| only if all of its members are default constructible.
+  ChannelBaseEchoRequest() = default;
+#pragma clang diagnostic pop
+
+  ChannelBaseEchoRequest(ChannelBaseEchoRequest&&) noexcept = default;
+  ChannelBaseEchoRequest& operator=(ChannelBaseEchoRequest&&) noexcept = default;
+  ChannelBaseEchoRequest(const ChannelBaseEchoRequest& other) noexcept;
+  ChannelBaseEchoRequest& operator=(const ChannelBaseEchoRequest& other) noexcept;
+
+  bool operator==(const ChannelBaseEchoRequest& other) const noexcept;
+  bool operator!=(const ChannelBaseEchoRequest& other) const noexcept;
+
+  uint32_t
+  val() const;
+
+  uint32_t& val();
+
+  // Setter for val.
+  //
+
+  ChannelBaseEchoRequest& val(uint32_t value);
+
+  ChannelBaseEchoRequest(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    uint32_t val = {};
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_drivertwoway::ChannelBaseEchoRequest, 4>;
+  friend struct ::fidl::internal::MemberVisitor<::test_drivertwoway::ChannelBaseEchoRequest>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, uint32_t, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::val, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
+class ChannelBaseEchoResponse {
+ private:
+  struct Storage_;
+
+ public:
+  ChannelBaseEchoResponse(Storage_ storage) noexcept;
+  ChannelBaseEchoResponse(uint32_t val) noexcept;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdefaulted-function-deleted"
+  // Default constructs a |ChannelBaseEchoResponse| only if all of its members are default constructible.
+  ChannelBaseEchoResponse() = default;
+#pragma clang diagnostic pop
+
+  ChannelBaseEchoResponse(ChannelBaseEchoResponse&&) noexcept = default;
+  ChannelBaseEchoResponse& operator=(ChannelBaseEchoResponse&&) noexcept = default;
+  ChannelBaseEchoResponse(const ChannelBaseEchoResponse& other) noexcept;
+  ChannelBaseEchoResponse& operator=(const ChannelBaseEchoResponse& other) noexcept;
+
+  bool operator==(const ChannelBaseEchoResponse& other) const noexcept;
+  bool operator!=(const ChannelBaseEchoResponse& other) const noexcept;
+
+  uint32_t
+  val() const;
+
+  uint32_t& val();
+
+  // Setter for val.
+  //
+
+  ChannelBaseEchoResponse& val(uint32_t value);
+
+  ChannelBaseEchoResponse(::fidl::internal::DefaultConstructPossiblyInvalidObjectTag);
+
+ private:
+  struct Storage_ final {
+    uint32_t val = {};
+  };
+
+  Storage_ storage_;
+  Storage_ CloneStorage_() const;
+
+  friend struct ::fidl::internal::NaturalStructCodingTraits<::test_drivertwoway::ChannelBaseEchoResponse, 4>;
+  friend struct ::fidl::internal::MemberVisitor<::test_drivertwoway::ChannelBaseEchoResponse>;
+  static constexpr auto kMembers = std::make_tuple(::fidl::internal::NaturalStructMember<Storage_, uint32_t, fidl::internal::NaturalCodingConstraintEmpty>{
+      &Storage_::val, 0});
+  static constexpr auto kPadding = std::make_tuple();
+};
+
 }  // namespace test_drivertwoway
 namespace fidl {
 
@@ -177,6 +279,42 @@ struct IsStruct<::test_drivertwoway::TwoWayAddResponse> : public std::true_type 
 template <>
 struct internal::NaturalCodingTraits<::test_drivertwoway::TwoWayAddResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
     : public ::fidl::internal::NaturalStructCodingTraits<::test_drivertwoway::TwoWayAddResponse, 2> {};
+template <>
+struct IsFidlType<::test_drivertwoway::ChannelBaseEchoRequest> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_drivertwoway::ChannelBaseEchoRequest> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 4;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_drivertwoway::ChannelBaseEchoRequest> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_drivertwoway::ChannelBaseEchoRequest, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_drivertwoway::ChannelBaseEchoRequest, 4> {};
+template <>
+struct IsFidlType<::test_drivertwoway::ChannelBaseEchoResponse> : public std::true_type {};
+
+template <>
+struct TypeTraits<::test_drivertwoway::ChannelBaseEchoResponse> {
+  static constexpr uint32_t kMaxNumHandles = 0;
+  static constexpr uint32_t kMaxDepth = 0;
+  static constexpr uint32_t kPrimarySize = 4;
+  static constexpr uint32_t kMaxOutOfLine = 0;
+  static constexpr bool kHasPointer = false;
+};
+
+template <>
+struct IsStruct<::test_drivertwoway::ChannelBaseEchoResponse> : public std::true_type {};
+
+template <>
+struct internal::NaturalCodingTraits<::test_drivertwoway::ChannelBaseEchoResponse, ::fidl::internal::NaturalCodingConstraintEmpty> final
+    : public ::fidl::internal::NaturalStructCodingTraits<::test_drivertwoway::ChannelBaseEchoResponse, 4> {};
 
 #pragma clang diagnostic pop
 

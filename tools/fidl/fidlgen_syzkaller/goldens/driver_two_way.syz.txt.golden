@@ -6,6 +6,24 @@
 # fidl_experiment = output_index_json
 
 include <test/drivertwoway/c/fidl.h>
+test_drivertwoway_ChannelBaseEchoRequestInLine {
+    val int32
+} [packed]
+test_drivertwoway_ChannelBaseEchoRequestOutOfLine {
+    void void
+} [packed]
+test_drivertwoway_ChannelBaseEchoRequestHandles {
+    void void
+} [packed]
+test_drivertwoway_ChannelBaseEchoResponseInLine {
+    val int32
+} [packed]
+test_drivertwoway_ChannelBaseEchoResponseOutOfLine {
+    void void
+} [packed]
+test_drivertwoway_ChannelBaseEchoResponseHandles {
+    void void
+} [packed]
 test_drivertwoway_TwoWayAddRequestInLine {
     addend1 int16
     addend2 int16
@@ -25,6 +43,76 @@ test_drivertwoway_TwoWayAddResponseOutOfLine {
 test_drivertwoway_TwoWayAddResponseHandles {
     void void
 } [packed]
+
+
+test_drivertwoway_ChannelBaseEchoRequest {
+    hdr fidl_message_header[4653022627462126106]
+    val int32
+} [packed]
+test_drivertwoway_ChannelBaseEchoRequestHandles {
+    void void
+} [packed]
+test_drivertwoway_ChannelBaseEchoResponse {
+    hdr fidl_message_header[4653022627462126106]
+    val int32
+} [packed]
+test_drivertwoway_ChannelBaseEchoResponseHandles {
+    void void
+} [packed]
+
+resource zx_chan_test_drivertwoway_ChannelBase_client[zx_chan]
+resource zx_chan_test_drivertwoway_ChannelBase_server[zx_chan]
+
+zx_channel_create$test_drivertwoway_ChannelBase(options const[0], out0 ptr[out, zx_chan_test_drivertwoway_ChannelBase_client], out1 ptr[out, zx_chan_test_drivertwoway_ChannelBase_server])
+fdio_service_connect$test_drivertwoway_ChannelBase(path ptr[in, string["/svc/"]], handle zx_chan_test_drivertwoway_ChannelBase_server)
+zx_channel_call$test_drivertwoway_ChannelBaseEcho(handle zx_chan_test_drivertwoway_ChannelBase_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_drivertwoway_ChannelBaseEchoRequest, test_drivertwoway_ChannelBaseEchoRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_drivertwoway_ChannelBaseEchoResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+
+
+test_drivertwoway_DiscoverableDriverProtocolAddRequest {
+    hdr fidl_message_header[989730524426044687]
+    addend1 int16
+    addend2 int16
+} [packed]
+test_drivertwoway_DiscoverableDriverProtocolAddRequestHandles {
+    void void
+} [packed]
+test_drivertwoway_DiscoverableDriverProtocolAddResponse {
+    hdr fidl_message_header[989730524426044687]
+    sum int16
+} [packed]
+test_drivertwoway_DiscoverableDriverProtocolAddResponseHandles {
+    void void
+} [packed]
+
+resource zx_chan_test_drivertwoway_DiscoverableDriverProtocol_client[zx_chan]
+resource zx_chan_test_drivertwoway_DiscoverableDriverProtocol_server[zx_chan]
+
+zx_channel_create$test_drivertwoway_DiscoverableDriverProtocol(options const[0], out0 ptr[out, zx_chan_test_drivertwoway_DiscoverableDriverProtocol_client], out1 ptr[out, zx_chan_test_drivertwoway_DiscoverableDriverProtocol_server])
+fdio_service_connect$test_drivertwoway_DiscoverableDriverProtocol(path ptr[in, string["/svc/test.drivertwoway.DiscoverableDriverProtocol"]], handle zx_chan_test_drivertwoway_DiscoverableDriverProtocol_server)
+zx_channel_call$test_drivertwoway_DiscoverableDriverProtocolAdd(handle zx_chan_test_drivertwoway_DiscoverableDriverProtocol_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_drivertwoway_DiscoverableDriverProtocolAddRequest, test_drivertwoway_DiscoverableDriverProtocolAddRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_drivertwoway_DiscoverableDriverProtocolAddResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
+
+
+test_drivertwoway_DriverComposesChannelEchoRequest {
+    hdr fidl_message_header[4653022627462126106]
+    val int32
+} [packed]
+test_drivertwoway_DriverComposesChannelEchoRequestHandles {
+    void void
+} [packed]
+test_drivertwoway_DriverComposesChannelEchoResponse {
+    hdr fidl_message_header[4653022627462126106]
+    val int32
+} [packed]
+test_drivertwoway_DriverComposesChannelEchoResponseHandles {
+    void void
+} [packed]
+
+resource zx_chan_test_drivertwoway_DriverComposesChannel_client[zx_chan]
+resource zx_chan_test_drivertwoway_DriverComposesChannel_server[zx_chan]
+
+zx_channel_create$test_drivertwoway_DriverComposesChannel(options const[0], out0 ptr[out, zx_chan_test_drivertwoway_DriverComposesChannel_client], out1 ptr[out, zx_chan_test_drivertwoway_DriverComposesChannel_server])
+fdio_service_connect$test_drivertwoway_DriverComposesChannel(path ptr[in, string["/svc/"]], handle zx_chan_test_drivertwoway_DriverComposesChannel_server)
+zx_channel_call$test_drivertwoway_DriverComposesChannelEcho(handle zx_chan_test_drivertwoway_DriverComposesChannel_client, options const[0], deadline zx_time, args ptr[in, fidl_call_args[test_drivertwoway_DriverComposesChannelEchoRequest, test_drivertwoway_DriverComposesChannelEchoRequestHandles, array[int8, ZX_CHANNEL_MAX_MSG_BYTES], test_drivertwoway_DriverComposesChannelEchoResponseHandles]], actual_bytes ptr[out, int32], actual_handles ptr[out, int32])
 
 
 test_drivertwoway_TwoWayAddRequest {

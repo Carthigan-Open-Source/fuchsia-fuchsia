@@ -24,10 +24,22 @@ template <>
 struct fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol>> {
   static std::ostream& Format(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol>& value);
 };
+template <>
+struct fidl::ostream::Formatter<::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>> {
+  static std::ostream& Format(std::ostream& os, const ::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>& value);
+};
+
+template <>
+struct fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>> {
+  static std::ostream& Format(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>& value);
+};
 
 std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverservice::SomeDriverProtocol>& value);
 
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::SomeDriverProtocol>& value);
+std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverservice::AnotherDriverProtocol>& value);
+
+std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverservice::AnotherDriverProtocol>& value);
 
 #endif  // __FIDL_SUPPORT_HANDLES
 

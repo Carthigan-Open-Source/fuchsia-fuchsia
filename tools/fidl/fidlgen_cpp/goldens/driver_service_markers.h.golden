@@ -19,10 +19,22 @@ class SomeDriverProtocol final {
   static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kClosed;
 };
 
+class AnotherDriverProtocol final {
+  AnotherDriverProtocol() = delete;
+
+ public:
+  using Transport = ::fidl::internal::DriverTransport;
+
+  static constexpr ::fidl::internal::Openness kOpenness = ::fidl::internal::Openness::kOpen;
+};
+
 }  // namespace test_driverservice
 namespace fidl {
 
 template <>
 struct IsProtocol<::test_driverservice::SomeDriverProtocol> : public std::true_type {};
+
+template <>
+struct IsProtocol<::test_driverservice::AnotherDriverProtocol> : public std::true_type {};
 
 }  // namespace fidl

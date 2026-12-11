@@ -1,0 +1,52 @@
+<link rel="stylesheet" href="../style.css" />
+
+[TOC]
+# test.servicecrosslibrary
+
+
+
+## **PROTOCOLS**
+
+## LocalProtocol {#LocalProtocol}
+*Defined in [test.servicecrosslibrary/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl;l=9)*
+
+
+### MethodOnLocal {#LocalProtocol.MethodOnLocal}
+
+
+
+
+#### Request {#LocalProtocol.MethodOnLocal_Request}
+
+&lt;EMPTY&gt;
+
+
+
+
+
+
+
+
+
+## **SERVICES**
+
+### CrossLibraryService {#CrossLibraryService data-text="CrossLibraryService"}
+
+*Defined in [test.servicecrosslibrary/example.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl;l=13)*
+<table>
+    <tr><th>Name</th><th>Type</th><th>Transport</th></tr>
+        <tr id="local_member">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl;l=14">local_member</a></td>
+            <td>
+                <code>test.servicecrosslibrary/LocalProtocol</code>
+            </td>
+            <td>Channel</td>
+        </tr>
+        <tr id="imported_member">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/service_cross_library/example.test.fidl;l=15">imported_member</a></td>
+            <td>
+                <code>test.servicecrosslibrary.imported/ImportedProtocol</code>
+            </td>
+            <td>Channel</td>
+        </tr>
+</table>

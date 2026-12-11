@@ -27,6 +27,17 @@ std::ostream& fidl::ostream::Formatter<::test_driverhandle::ServerEndWrapper>::F
   return os;
 }
 
+std::ostream& fidl::ostream::Formatter<::test_driverhandle::OptionalDriverEnds>::Format(std::ostream& os, const ::test_driverhandle::OptionalDriverEnds& value) {
+  os << "test_driverhandle::OptionalDriverEnds";
+  os << "{ ";
+  os << "client";
+  os << " = " << fidl::ostream::Formatted<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>(value.client()) << ", ";
+  os << "server";
+  os << " = " << fidl::ostream::Formatted<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>>(value.server()) << ", ";
+  os << "}";
+  return os;
+}
+
 std::ostream& fidl::ostream::Formatter<::test_driverhandle::HandlesInProtocolSendHandlesRequest>::Format(std::ostream& os, const ::test_driverhandle::HandlesInProtocolSendHandlesRequest& value) {
   os << "test_driverhandle::HandlesInProtocolSendHandlesRequest";
   os << "{ ";
@@ -47,6 +58,14 @@ std::ostream& fidl::ostream::Formatter<::test_driverhandle::T>::Format(std::ostr
     os << "fdf_handle";
     os << " = " << fidl::ostream::Formatted<::fdf::ClientEnd<::test_driverhandle::DriverProtocol>>(value.fdf_handle().value()) << ", ";
   }
+  if (value.channel_client_end().has_value()) {
+    os << "channel_client_end";
+    os << " = " << fidl::ostream::Formatted<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>(value.channel_client_end().value()) << ", ";
+  }
+  if (value.channel_server_end().has_value()) {
+    os << "channel_server_end";
+    os << " = " << fidl::ostream::Formatted<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>(value.channel_server_end().value()) << ", ";
+  }
   os << "}";
   return os;
 }
@@ -65,6 +84,21 @@ std::ostream& operator<<(std::ostream& os, const ::fdf::ClientEnd<::test_driverh
 
 std::ostream& operator<<(std::ostream& os, const ::fdf::ServerEnd<::test_driverhandle::DriverProtocol>& value) {
   return fidl::ostream::Formatter<::fdf::ServerEnd<::test_driverhandle::DriverProtocol>>::Format(os, value);
+}
+std::ostream& fidl::ostream::Formatter<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>::Format(std::ostream& os, const ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& value) {
+  return os << "ClientEnd<" << "test_driverhandle::ChannelProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& fidl::ostream::Formatter<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>::Format(std::ostream& os, const ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& value) {
+  return os << "ServerEnd<" << "test_driverhandle::ChannelProtocol" << ">(" << value.channel().get() << ")";
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>& value) {
+  return fidl::ostream::Formatter<::fidl::ClientEnd<::test_driverhandle::ChannelProtocol>>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>& value) {
+  return fidl::ostream::Formatter<::fidl::ServerEnd<::test_driverhandle::ChannelProtocol>>::Format(os, value);
 }
 std::ostream& fidl::ostream::Formatter<::fdf::ClientEnd<::test_driverhandle::HandlesInProtocol>>::Format(std::ostream& os, const ::fdf::ClientEnd<::test_driverhandle::HandlesInProtocol>& value) {
   return os << "ClientEnd<" << "test_driverhandle::HandlesInProtocol" << ">(" << value.channel().get() << ")";
@@ -93,6 +127,10 @@ std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::ClientEndW
 
 std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::ServerEndWrapper& value) {
   return fidl::ostream::Formatter<::test_driverhandle::ServerEndWrapper>::Format(os, value);
+}
+
+std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::OptionalDriverEnds& value) {
+  return fidl::ostream::Formatter<::test_driverhandle::OptionalDriverEnds>::Format(os, value);
 }
 
 std::ostream& operator<<(std::ostream& os, const ::test_driverhandle::T& value) {

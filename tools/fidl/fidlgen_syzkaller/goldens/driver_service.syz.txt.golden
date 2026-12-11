@@ -9,6 +9,14 @@ include <test/driverservice/c/fidl.h>
 
 
 
+resource zx_chan_test_driverservice_AnotherDriverProtocol_client[zx_chan]
+resource zx_chan_test_driverservice_AnotherDriverProtocol_server[zx_chan]
+
+zx_channel_create$test_driverservice_AnotherDriverProtocol(options const[0], out0 ptr[out, zx_chan_test_driverservice_AnotherDriverProtocol_client], out1 ptr[out, zx_chan_test_driverservice_AnotherDriverProtocol_server])
+fdio_service_connect$test_driverservice_AnotherDriverProtocol(path ptr[in, string["/svc/"]], handle zx_chan_test_driverservice_AnotherDriverProtocol_server)
+
+
+
 resource zx_chan_test_driverservice_SomeDriverProtocol_client[zx_chan]
 resource zx_chan_test_driverservice_SomeDriverProtocol_server[zx_chan]
 

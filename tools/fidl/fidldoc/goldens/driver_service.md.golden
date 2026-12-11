@@ -7,6 +7,10 @@
 
 ## **PROTOCOLS**
 
+## AnotherDriverProtocol {#AnotherDriverProtocol}
+*Defined in [test.driverservice/driver_service.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=10)*
+
+
 ## SomeDriverProtocol {#SomeDriverProtocol}
 *Defined in [test.driverservice/driver_service.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=7)*
 
@@ -22,13 +26,33 @@
 
 ### DriverOnlyService {#DriverOnlyService data-text="DriverOnlyService"}
 
-*Defined in [test.driverservice/driver_service.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=9)*
+*Defined in [test.driverservice/driver_service.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=12)*
 <table>
     <tr><th>Name</th><th>Type</th><th>Transport</th></tr>
         <tr id="member">
-            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=10">member</a></td>
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=13">member</a></td>
             <td>
                 <code>test.driverservice/SomeDriverProtocol</code>
+            </td>
+            <td>Driver</td>
+        </tr>
+</table>
+### MultiMemberDriverService {#MultiMemberDriverService data-text="MultiMemberDriverService"}
+
+*Defined in [test.driverservice/driver_service.test.fidl](https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=16)*
+<table>
+    <tr><th>Name</th><th>Type</th><th>Transport</th></tr>
+        <tr id="first">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=17">first</a></td>
+            <td>
+                <code>test.driverservice/SomeDriverProtocol</code>
+            </td>
+            <td>Driver</td>
+        </tr>
+        <tr id="second">
+            <td><a href="https://cs.opensource.google/fuchsia/fuchsia/+/main:tools/fidl/fidlc/testdata/driver_service.test.fidl;l=18">second</a></td>
+            <td>
+                <code>test.driverservice/AnotherDriverProtocol</code>
             </td>
             <td>Driver</td>
         </tr>

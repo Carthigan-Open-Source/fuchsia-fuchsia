@@ -19,6 +19,18 @@
   "structs": [],
   "protocols": [
     {
+      "identifier": "test.driverservice/AnotherDriverProtocol",
+      "location": {
+        "is_virtual": false,
+        "file": "tools/fidl/fidlc/testdata/driver_service.test.fidl",
+        "data": "AnotherDriverProtocol",
+        "start_offset": 289,
+        "end_offset": 310
+      },
+      "methods": [],
+      "composed_protocols": []
+    },
+    {
       "identifier": "test.driverservice/SomeDriverProtocol",
       "location": {
         "is_virtual": false,

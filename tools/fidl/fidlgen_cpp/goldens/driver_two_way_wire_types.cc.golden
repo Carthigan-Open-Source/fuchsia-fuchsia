@@ -63,4 +63,56 @@ static_assert(std::is_standard_layout_v<::test_drivertwoway::wire::TwoWayAddResp
 static_assert(offsetof(::test_drivertwoway::wire::TwoWayAddResponse, sum) == 0);
 static_assert(sizeof(::test_drivertwoway::wire::TwoWayAddResponse) == ::fidl::TypeTraits<::test_drivertwoway::wire::TwoWayAddResponse>::kPrimarySize);
 
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_drivertwoway::wire::ChannelBaseEchoRequest* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_drivertwoway::wire::ChannelBaseEchoRequest));
+  } else {
+    internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(encoder, &value->val, position + 0, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_drivertwoway::wire::ChannelBaseEchoRequest>);
+static_assert(offsetof(::test_drivertwoway::wire::ChannelBaseEchoRequest, val) == 0);
+static_assert(sizeof(::test_drivertwoway::wire::ChannelBaseEchoRequest) == ::fidl::TypeTraits<::test_drivertwoway::wire::ChannelBaseEchoRequest>::kPrimarySize);
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(
+    ::fidl::internal::WireEncoder* encoder, ::test_drivertwoway::wire::ChannelBaseEchoResponse* value, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (kIsMemcpyCompatible) {
+    memcpy(position.As<void>(), value, sizeof(::test_drivertwoway::wire::ChannelBaseEchoResponse));
+  } else {
+    internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Encode(encoder, &value->val, position + 0, recursion_depth);
+  }
+}
+
+template <bool IsRecursive>
+void fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+    ::fidl::internal::WireDecoder* decoder, ::fidl::internal::WirePosition position, ::fidl::internal::RecursionDepth<IsRecursive> recursion_depth) {
+  if constexpr (!Base::are_members_memcpy_compatible) {
+    internal::WireCodingTraits<uint32_t, fidl::internal::WireCodingConstraintEmpty, IsRecursive>::Decode(
+        decoder, position + 0, recursion_depth);
+  }
+}
+
+template struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, true>;
+template struct ::fidl::internal::WireCodingTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse, ::fidl::internal::WireCodingConstraintEmpty, false>;
+
+static_assert(std::is_standard_layout_v<::test_drivertwoway::wire::ChannelBaseEchoResponse>);
+static_assert(offsetof(::test_drivertwoway::wire::ChannelBaseEchoResponse, val) == 0);
+static_assert(sizeof(::test_drivertwoway::wire::ChannelBaseEchoResponse) == ::fidl::TypeTraits<::test_drivertwoway::wire::ChannelBaseEchoResponse>::kPrimarySize);
+
 #pragma clang diagnostic pop
