@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -17,6 +16,7 @@ rustc_library(
     proc_macro_deps = [
         "//third_party/rust_crates/vendor:derivative",
     ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/network/netlink:__pkg__",
         "//src/connectivity/network/netstack3:__pkg__",
@@ -41,17 +41,12 @@ rustc_test(
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":fidl_fuchsia_net_ndp_ext",
     edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//sdk/fidl/fuchsia.net:fuchsia.net_rust",
         "//src/connectivity/lib/net-declare",
         "//third_party/rust_crates/vendor:test-case",
     ],
-)
-
-# @bazel2gn:skip
-wrap_host_rust_test(
-    name = "fidl_fuchsia_net_ndp_ext_host_test",
-    binary_name = "fidl_fuchsia_net_ndp_ext_test",
 )
 
 # @bazel2gn:skip

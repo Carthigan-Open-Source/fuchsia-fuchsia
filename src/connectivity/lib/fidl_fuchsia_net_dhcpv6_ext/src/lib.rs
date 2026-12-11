@@ -7,20 +7,22 @@
 //! Extension types and helpers for the fuchsia.net.dhcpv6 FIDL library.
 
 use fidl_table_validation::{ValidFidlTable, Validate};
+#[cfg(target_os = "fuchsia")]
 use futures::FutureExt as _;
+#[cfg(target_os = "fuchsia")]
 use futures::future::Either;
 
 /// Parameters to configure a new client.
 ///
-/// See [`fidl_fuchsia_net_dhcpv6::NewClientParams`].
+/// See [`fidl_fuchsia_net_dhcpv6_common::NewClientParams`].
 #[derive(ValidFidlTable, Debug, Clone, PartialEq)]
-#[fidl_table_src(fidl_fuchsia_net_dhcpv6::NewClientParams)]
+#[fidl_table_src(fidl_fuchsia_net_dhcpv6_common::NewClientParams)]
 #[fidl_table_strict]
 pub struct NewClientParams {
     /// The ID of the interface the client will run on.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::NewClientParams::interface_id`].
-    pub interface_id: fidl_fuchsia_net::InterfaceId,
+    /// See [`fidl_fuchsia_net_dhcpv6_common::NewClientParams::interface_id`].
+    pub interface_id: fidl_fuchsia_net_common::InterfaceId,
     /// The socket address to use when communicating with servers.
     ///
     /// DHCPv6 servers listen for link-local multicasts, so not using a
@@ -36,8 +38,8 @@ pub struct NewClientParams {
     /// Client creation will fail if it fails to bind a socket to this
     /// address.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::NewClientParams::address`].
-    pub address: fidl_fuchsia_net::Ipv6SocketAddress,
+    /// See [`fidl_fuchsia_net_dhcpv6_common::NewClientParams::address`].
+    pub address: fidl_fuchsia_net_common::Ipv6SocketAddress,
     /// Configuration for starting the DHCPv6 client.
     ///
     /// If the configuration requests both addresses and other
@@ -51,7 +53,7 @@ pub struct NewClientParams {
     /// information (all fields are empty), or if it contains invalid
     /// fields.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::NewClientParams::config`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::NewClientParams::config`].
     ///
     /// [RFC 8415, Section 6.1]: https://tools.ietf.org/html/rfc8415#section-6.1
     pub config: ClientConfig,
@@ -62,20 +64,20 @@ pub struct NewClientParams {
     /// in [RFC 8415 section 11].
     ///
     /// [RFC 8415 section 11]: https://datatracker.ietf.org/doc/html/rfc8415#section-11
-    pub duid: Option<fidl_fuchsia_net_dhcpv6::Duid>,
+    pub duid: Option<fidl_fuchsia_net_dhcpv6_common::Duid>,
 }
 
 /// Configuration for what the client should request from DHCPv6 server(s).
 ///
-/// See [`fidl_fuchsia_net_dhcpv6::ClientConfig`].
+/// See [`fidl_fuchsia_net_dhcpv6_common::ClientConfig`].
 #[derive(ValidFidlTable, Debug, Clone, PartialEq)]
-#[fidl_table_src(fidl_fuchsia_net_dhcpv6::ClientConfig)]
+#[fidl_table_src(fidl_fuchsia_net_dhcpv6_common::ClientConfig)]
 #[fidl_table_strict]
 pub struct ClientConfig {
     #[fidl_field_type(default)]
     /// Configuration for requesting configuration information.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::ClientConfig::information_config`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::ClientConfig::information_config`].
     pub information_config: InformationConfig,
     #[fidl_field_type(default)]
     /// Non-temporary address configuration.
@@ -84,7 +86,7 @@ pub struct ClientConfig {
     /// addresses (IA_NA), as defined in
     /// [RFC 8415, section 6.2].
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::ClientConfig::non_temporary_address_config`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::ClientConfig::non_temporary_address_config`].
     ///
     /// [RFC 8415, section 6.2]: https://tools.ietf.org/html/rfc8415#section-6.2
     pub non_temporary_address_config: AddressConfig,
@@ -98,21 +100,21 @@ pub struct ClientConfig {
     /// requested. If invalid, client creation will fail and
     /// the pipelined channel will be closed.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::ClientConfig::prefix_delegation_config`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::ClientConfig::prefix_delegation_config`].
     ///
     /// [RFC 8415 6.3]: https://datatracker.ietf.org/doc/html/rfc8415#section-6.3
-    pub prefix_delegation_config: Option<fidl_fuchsia_net_dhcpv6::PrefixDelegationConfig>,
+    pub prefix_delegation_config: Option<fidl_fuchsia_net_dhcpv6_common::PrefixDelegationConfig>,
 }
 
 /// Configuration for informational data to request.
 ///
-/// See [`fidl_fuchsia_net_dhcpv6::InformationConfig`].
+/// See [`fidl_fuchsia_net_dhcpv6_common::InformationConfig`].
 #[derive(ValidFidlTable, Debug, Clone, PartialEq, Default)]
-#[fidl_table_src(fidl_fuchsia_net_dhcpv6::InformationConfig)]
+#[fidl_table_src(fidl_fuchsia_net_dhcpv6_common::InformationConfig)]
 #[fidl_table_strict]
 pub struct InformationConfig {
     #[fidl_field_type(default)]
-    /// See [`fidl_fuchsia_net_dhcpv6::InformationConfig::dns_servers`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::InformationConfig::dns_servers`].
     pub dns_servers: bool,
 }
 
@@ -125,7 +127,7 @@ pub enum AddressConfigCustomValidationError {
         /// Address count.
         address_count: u8,
         /// Preferred addresses.
-        preferred_addresses: Vec<fidl_fuchsia_net::Ipv6Address>,
+        preferred_addresses: Vec<fidl_fuchsia_net_common::Ipv6Address>,
     },
 }
 
@@ -156,9 +158,9 @@ impl Validate<AddressConfig> for AddressConfigValidator {
 
 /// Configuration for requesting addresses.
 ///
-/// See [`fidl_fuchsia_net_dhcpv6::AddressConfig`].
+/// See [`fidl_fuchsia_net_dhcpv6_common::AddressConfig`].
 #[derive(ValidFidlTable, Debug, Clone, PartialEq, Default)]
-#[fidl_table_src(fidl_fuchsia_net_dhcpv6::AddressConfig)]
+#[fidl_table_src(fidl_fuchsia_net_dhcpv6_common::AddressConfig)]
 #[fidl_table_validator(AddressConfigValidator)]
 #[fidl_table_strict]
 pub struct AddressConfig {
@@ -169,7 +171,7 @@ pub struct AddressConfig {
     /// non-temporary addresses, i.e. its messages to the
     /// server will not contain the IA_NA option.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::AddressConfig::address_count`].
+    /// See [`fidl_fuchsia_net_dhcpv6_common::AddressConfig::address_count`].
     pub address_count: u8,
     #[fidl_field_type(optional)]
     /// Preferred addresses.
@@ -185,11 +187,12 @@ pub struct AddressConfig {
     /// `preferred_addresses` is empty, no address hints are
     /// provided.
     ///
-    /// See [`fidl_fuchsia_net_dhcpv6::AddressConfig::preferred_addresses`].
-    pub preferred_addresses: Option<Vec<fidl_fuchsia_net::Ipv6Address>>,
+    /// See [`fidl_fuchsia_net_dhcpv6_common::AddressConfig::preferred_addresses`].
+    pub preferred_addresses: Option<Vec<fidl_fuchsia_net_common::Ipv6Address>>,
 }
 
 /// Responses from watch methods on `fuchsia.net.dhcpv6/Client`.
+#[cfg(target_os = "fuchsia")]
 #[derive(Debug)]
 pub enum WatchItem {
     /// Return value of `fuchsia.net.dhcpv6/Client.WatchServers`.
@@ -197,7 +200,7 @@ pub enum WatchItem {
     /// Return value of `fuchsia.net.dhcpv6/Client.WatchAddress`.
     Address {
         /// The address bits and prefix.
-        addr: fidl_fuchsia_net::Subnet,
+        addr: fidl_fuchsia_net_common::Subnet,
         /// Address parameters.
         parameters: fidl_fuchsia_net_interfaces_admin::AddressParameters,
         /// Server end of a `fuchsia.net.interfaces.admin/AddressStateProvider`
@@ -208,10 +211,11 @@ pub enum WatchItem {
     },
 }
 
+#[cfg(target_os = "fuchsia")]
 impl WatchItem {
     /// Constructs a new [`WatchItem::Address`].
     pub fn new_address(
-        addr: fidl_fuchsia_net::Subnet,
+        addr: fidl_fuchsia_net_common::Subnet,
         parameters: fidl_fuchsia_net_interfaces_admin::AddressParameters,
         address_state_provider_server_end: fidl::endpoints::ServerEnd<
             fidl_fuchsia_net_interfaces_admin::AddressStateProviderMarker,
@@ -229,6 +233,7 @@ impl WatchItem {
 /// called on the protocol channel `client_proxy` belongs to once this function
 /// returns until the stream ends or returns an error, as only one pending call
 /// is allowed at a time.
+#[cfg(target_os = "fuchsia")]
 pub fn into_watch_stream(
     client_proxy: fidl_fuchsia_net_dhcpv6::ClientProxy,
 ) -> impl futures::Stream<Item = Result<WatchItem, fidl::Error>> + Unpin {
@@ -268,28 +273,27 @@ pub fn into_watch_stream(
 
 #[cfg(test)]
 mod tests {
-    use super::{WatchItem, into_watch_stream};
-
     use assert_matches::assert_matches;
-    use futures::{StreamExt as _, TryStreamExt as _};
     use net_declare::fidl_ip_v6;
     use test_case::test_case;
 
-    #[test_case(fidl_fuchsia_net_dhcpv6::AddressConfig {
+    #[test_case(fidl_fuchsia_net_dhcpv6_common::AddressConfig {
         address_count: Some(0),
         preferred_addresses: Some(vec![fidl_ip_v6!("2001:db8::1")]),
         ..Default::default()
     })]
-    #[test_case(fidl_fuchsia_net_dhcpv6::AddressConfig {
+    #[test_case(fidl_fuchsia_net_dhcpv6_common::AddressConfig {
         address_count: Some(1),
         preferred_addresses: Some(vec![fidl_ip_v6!("2001:db8::1"), fidl_ip_v6!("2001:db8::2")]),
         ..Default::default()
     })]
     #[fuchsia::test]
-    fn address_config_custom_validation(address_config: fidl_fuchsia_net_dhcpv6::AddressConfig) {
+    fn address_config_custom_validation(
+        address_config: fidl_fuchsia_net_dhcpv6_common::AddressConfig,
+    ) {
         let (want_address_count, want_preferred_addresses) = assert_matches!(
             address_config.clone(),
-            fidl_fuchsia_net_dhcpv6::AddressConfig {
+            fidl_fuchsia_net_dhcpv6_common::AddressConfig {
             address_count: Some(address_count),
             preferred_addresses: Some(preferred_addresses),
             ..
@@ -308,6 +312,15 @@ mod tests {
             }
         );
     }
+}
+
+#[cfg(all(test, target_os = "fuchsia"))]
+mod fuchsia_tests {
+    use super::{WatchItem, into_watch_stream};
+
+    use assert_matches::assert_matches;
+    use futures::{StreamExt as _, TryStreamExt as _};
+    use test_case::test_case;
 
     #[derive(Debug, Clone, Copy)]
     enum WatchType {
@@ -315,7 +328,7 @@ mod tests {
         Address,
     }
 
-    const SUBNET: fidl_fuchsia_net::Subnet = net_declare::fidl_subnet!("abcd::1/128");
+    const SUBNET: fidl_fuchsia_net_common::Subnet = net_declare::fidl_subnet!("abcd::1/128");
 
     /// Run a fake server which reads requests from `request_stream` and
     /// makes responses in the order as given in `response_types`.

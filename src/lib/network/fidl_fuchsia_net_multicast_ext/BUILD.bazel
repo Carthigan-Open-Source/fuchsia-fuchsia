@@ -2,7 +2,6 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("//build/bazel/rules/host_tests:host_rustc_test.bzl", "wrap_host_rust_test")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -14,6 +13,7 @@ rustc_library(
     srcs = ["src/lib.rs"],
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [
         "//src/connectivity/network/netstack3:__pkg__",
         "//src/connectivity/network/tests/integration/inspect:__pkg__",
@@ -34,15 +34,11 @@ rustc_test(
     build_flags = ["//build/config/rust/lints:deny_unused_results"],
     crate = ":fidl_fuchsia_net_multicast_ext",
     edition = "2024",
+    target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
         "//src/connectivity/lib/net-declare",
         "//third_party/rust_crates/vendor:test-case",
     ],
-)
-
-wrap_host_rust_test(
-    name = "fidl_fuchsia_net_multicast_ext_host_test",
-    binary_name = "fidl_fuchsia_net_multicast_ext_test",
 )
 
 fx_unittest_package(
