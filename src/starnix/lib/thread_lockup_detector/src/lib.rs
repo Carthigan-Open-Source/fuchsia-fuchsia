@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! This module implements a lockup detector for Starnix kernel threads.
+//! This crate implements a lockup detector for Starnix kernel threads.
 //! It tracks the operations running on threads and reports threads that run for too long
 //! without pausing or stopping the operation.
 //!
@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct ThreadLockupDetector;
 
 /// Thread-local state that registers the thread in the global registry on creation
@@ -252,6 +252,12 @@ impl ThreadLockupDetector {
         (sender, LockupDetectorReceiver::new(receiver))
     }
 
+    /// Invokes `check` for each registered thread currently holding an RCU read lock, passing the
+    /// thread handle, its KOID, and its current RCU counter index.
+    ///
+    /// `check` is invoked while holding the `REGISTRY` read lock, so callers must not acquire
+    /// `LockDep` locks or re-enter registry write paths (such as registering or unregistering
+    /// threads).
     pub fn active_rcu_read_locks<F>(mut check: F)
     where
         F: FnMut(&zx::Thread, zx::Koid, u8),
@@ -279,6 +285,7 @@ impl ThreadLockupDetector {
     }
 }
 
+#[derive(Debug)]
 pub struct LockupDetectorGuard;
 
 impl LockupDetectorGuard {
@@ -294,6 +301,7 @@ impl Drop for LockupDetectorGuard {
     }
 }
 
+#[derive(Debug)]
 pub struct LockupDetectorWaitingGuard;
 
 impl LockupDetectorWaitingGuard {
@@ -313,6 +321,12 @@ impl Drop for LockupDetectorWaitingGuard {
 pub struct LockupDetectorFuture<F> {
     #[pin]
     inner: F,
+}
+
+impl<F> std::fmt::Debug for LockupDetectorFuture<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockupDetectorFuture").finish_non_exhaustive()
+    }
 }
 
 impl<F> LockupDetectorFuture<F> {
@@ -336,6 +350,12 @@ impl<F: std::future::Future> std::future::Future for LockupDetectorFuture<F> {
 
 pub struct LockupDetectorReceiver<T> {
     inner: std::sync::mpsc::Receiver<T>,
+}
+
+impl<T> std::fmt::Debug for LockupDetectorReceiver<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockupDetectorReceiver").field("inner", &self.inner).finish()
+    }
 }
 
 impl<T> LockupDetectorReceiver<T> {
@@ -552,5 +572,37 @@ mod tests {
         tx.send(()).unwrap();
 
         t.join().unwrap();
+    }
+
+    #[test]
+    fn test_active_rcu_read_locks() {
+        let koid = fuchsia_runtime::with_thread_self(|thread| thread.koid()).unwrap();
+        let active_rcu_koids = || {
+            let mut koids = Vec::new();
+            ThreadLockupDetector::active_rcu_read_locks(|thread, thread_koid, _counter_index| {
+                assert_eq!(thread.koid().unwrap(), thread_koid);
+                koids.push(thread_koid);
+            });
+            koids
+        };
+
+        let _guard = ThreadLockupDetector::track();
+        assert!(!active_rcu_koids().contains(&koid));
+
+        {
+            let _outer = fuchsia_rcu::RcuReadScope::new();
+            assert!(active_rcu_koids().contains(&koid));
+
+            {
+                let _inner = fuchsia_rcu::RcuReadScope::new();
+                assert!(active_rcu_koids().contains(&koid));
+            }
+
+            // Still active while outer scope is held.
+            assert!(active_rcu_koids().contains(&koid));
+        }
+
+        // All RCU read scopes dropped.
+        assert!(!active_rcu_koids().contains(&koid));
     }
 }

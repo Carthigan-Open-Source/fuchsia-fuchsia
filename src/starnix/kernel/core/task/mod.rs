@@ -26,7 +26,6 @@ pub(crate) mod syslog;
 mod task;
 mod task_running_state;
 mod thread_group;
-mod thread_lockup_detector;
 mod thread_state;
 pub mod tracing;
 mod uts_namespace;
