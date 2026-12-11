@@ -12,6 +12,7 @@ load(
     "//build/bazel/rules/components:structured_config.bzl",
     "fuchsia_structured_config_rust_lib",
 )
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
 load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
@@ -169,6 +170,19 @@ fx_component(
     deps = [":bin_fdr_packaged_bin"],
 )
 
+fx_package(
+    name = "system_recovery_fdr",
+    components = [":component_fdr"],
+    resources = [":roboto_regular"],
+    visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+fx_packaged_binary(
+    name = "android_bin_packaged_bin",
+    binary = "//src/recovery/system/android:bin",
+    binary_name = "system_recovery_android",
+)
+
 fx_component_manifest(
     name = "manifest_android",
     component_name = "system_recovery_android",
@@ -179,6 +193,25 @@ fx_component_manifest(
         "//sdk/lib/syslog:client.shard",
     ],
     manifest = "meta/system_recovery_android.cml",
+)
+
+# Kept in BUILD.gn above the sentinel: bazel2gn cannot sync fx_component
+# referencing an fx_packaged_binary from another package (//src/recovery/system/android:bin).
+# @bazel2gn:skip
+fx_component(
+    name = "component_android",
+    compiled_manifest = ":manifest_android",
+    deps = [":android_bin_packaged_bin"],
+)
+
+fx_package(
+    name = "system_recovery_android",
+    components = [
+        ":component_android",
+        "//src/sys/pkg/lib/isolated-swd:pkg-component",
+    ],
+    resources = [":roboto_regular"],
+    visibility = ["//bundles/assembly:__subpackages__"],
 )
 
 fuchsia_structured_config_rust_lib(

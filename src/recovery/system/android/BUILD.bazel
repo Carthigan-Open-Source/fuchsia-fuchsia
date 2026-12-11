@@ -22,6 +22,7 @@ rustc_binary(
         "src/view_sender.rs",
     ],
     binary_name = "system_recovery_android",
+    crate_name = "system_recovery_android",  # @bazel2gn:skip
     edition = "2024",
     visibility = ["//src/recovery/system:__pkg__"],
     deps = [

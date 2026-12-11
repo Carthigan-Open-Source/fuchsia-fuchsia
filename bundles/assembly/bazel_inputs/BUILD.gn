@@ -1580,16 +1580,13 @@ group("factory_reset_no_tee") {
 }
 
 group("recovery_fdr") {
-  deps = [
-    "//bundles/assembly/bazel_inputs/src/recovery/system:system_recovery_fdr",
-  ]
+  deps = []
 }
 
 group("recovery_android") {
   deps = [
     "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
     "//bundles/assembly/bazel_inputs/src/developer/adb/bin:adb",
-    "//bundles/assembly/bazel_inputs/src/recovery/system:system_recovery_android",
   ]
 }
 

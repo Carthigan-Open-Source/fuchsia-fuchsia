@@ -5235,7 +5235,7 @@ assembly_input_bundle(
 assembly_input_bundle(
     name = "recovery_fdr",
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/recovery/system:system_recovery_fdr",
+        "//src/recovery/system:system_recovery_fdr",
     ],
     core_shards = [
         "//src/recovery/system/meta/core_shards:system_recovery_fdr.core_shard.cml",
@@ -5251,7 +5251,7 @@ assembly_input_bundle(
         "eng",
     ],
     base_packages = [
-        "//bundles/assembly/bazel_inputs/src/recovery/system:system_recovery_android",
+        "//src/recovery/system:system_recovery_android",
         "//bundles/assembly/bazel_inputs/src/developer/adb/bin:adb",
         "//bundles/assembly/bazel_inputs/src/cobalt/bin/app:cobalt",
         "//src/security/bin/root_ssl_certificates",
