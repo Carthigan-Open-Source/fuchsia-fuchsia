@@ -1004,7 +1004,15 @@ async def run_iperf_measurements(
         max_phy_mbps,
     )
 
+    async def _wait_for_legacy_iperf_listener() -> None:
+        # Pause between back-to-back iperf3 runs on legacy Whirlwind/RPi
+        # testbeds so `iperf3 -s` finishes closing and reopening its listening
+        # socket. Remove with legacy `access_point` support once OpenWrt-only.
+        if access_point is not None:
+            await asyncio.sleep(0.5)
+
     if access_point is not None:
+        await _wait_for_legacy_iperf_listener()
         # Whirlwind (ath10k) rate control can stay stuck at VHT80 MCS5
         # (234 Mbps) through TCP TX and single-stream TCP RX until a downlink
         # UDP burst fills the AP TX queue and triggers upward rate adaptation.
@@ -1030,6 +1038,7 @@ async def run_iperf_measurements(
         )
         _parse_iperf_json(warmup_output)
 
+    await _wait_for_legacy_iperf_listener()
     tcp_rx, tcp_rx_metrics = await get_iperf_throughput_bps(
         iperf_server_address=iperf_server_address,
         reverse=True,
@@ -1051,6 +1060,7 @@ async def run_iperf_measurements(
         max_phy_mbps,
     )
 
+    await _wait_for_legacy_iperf_listener()
     udp_tx, udp_tx_metrics = await get_iperf_throughput_bps(
         iperf_server_address=iperf_server_address,
         reverse=False,
@@ -1074,6 +1084,7 @@ async def run_iperf_measurements(
         max_phy_mbps,
     )
 
+    await _wait_for_legacy_iperf_listener()
     udp_rx, udp_rx_metrics = await get_iperf_throughput_bps(
         iperf_server_address=iperf_server_address,
         reverse=True,
