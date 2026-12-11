@@ -377,6 +377,12 @@ mod test {
                 Ok(())
             })
         }
+        fn continue_boot_and_wait(
+            &mut self,
+            _timeout: Duration,
+        ) -> BoxFuture<'_, Result<(), FastbootError>> {
+            unimplemented!()
+        }
 
         fn flash<'a>(
             &'a mut self,
