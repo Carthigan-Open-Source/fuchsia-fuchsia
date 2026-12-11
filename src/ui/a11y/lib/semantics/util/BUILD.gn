@@ -30,7 +30,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 source_set("util") {
   sources = [ "semantic_transform.cc" ]
   public = [ "semantic_transform.h" ]
-  deps = [ "//sdk/lib/fidl/hlcpp" ]
   visibility = [
     ":*",
     "//src/ui/a11y/lib/*",
