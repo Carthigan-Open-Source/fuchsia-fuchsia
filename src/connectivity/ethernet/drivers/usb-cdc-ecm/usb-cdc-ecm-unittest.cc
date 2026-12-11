@@ -26,6 +26,7 @@
 #include <functional>
 #include <latch>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -666,6 +667,16 @@ class FakeUsbParentServer {
     control_out_status_ = status;
   }
 
+  void set_reset_endpoint_status(zx_status_t status) {
+    fbl::AutoLock lock(&mutex_);
+    reset_endpoint_status_ = status;
+  }
+
+  void set_on_reset_endpoint(std::function<void(uint8_t)> cb) {
+    fbl::AutoLock lock(&mutex_);
+    on_reset_endpoint_ = std::move(cb);
+  }
+
   void set_inline_completion_status(std::optional<zx_status_t> status,
                                     std::optional<uint8_t> ep_address = std::nullopt) {
     fbl::AutoLock lock(&mutex_);
@@ -848,15 +859,24 @@ class FakeUsbParentServer {
 
   static zx_status_t UsbResetEndpoint(void* ctx, uint8_t ep_address) {
     auto* self = static_cast<FakeUsbParentServer*>(ctx);
-    fbl::AutoLock lock(&self->mutex_);
-    if (ep_address == kTestIntEpAddr) {
-      self->int_reset_count_++;
-    } else if (ep_address == kTestRxEpAddr) {
-      self->rx_reset_count_++;
-    } else if (ep_address == kTestTxEpAddr) {
-      self->tx_reset_count_++;
+    std::function<void(uint8_t)> on_reset_endpoint;
+    zx_status_t status = ZX_OK;
+    {
+      fbl::AutoLock lock(&self->mutex_);
+      if (ep_address == kTestIntEpAddr) {
+        self->int_reset_count_++;
+      } else if (ep_address == kTestRxEpAddr) {
+        self->rx_reset_count_++;
+      } else if (ep_address == kTestTxEpAddr) {
+        self->tx_reset_count_++;
+      }
+      status = self->reset_endpoint_status_;
+      on_reset_endpoint = self->on_reset_endpoint_;
     }
-    return ZX_OK;
+    if (on_reset_endpoint) {
+      on_reset_endpoint(ep_address);
+    }
+    return status;
   }
 
   static size_t CompositeGetAdditionalDescriptorLength(void* ctx) {
@@ -914,12 +934,14 @@ class FakeUsbParentServer {
   std::optional<zx_instant_mono_t> last_rx_queue_time_ __TA_GUARDED(mutex_);
   std::optional<zx_instant_mono_t> last_tx_queue_time_ __TA_GUARDED(mutex_);
   zx_status_t control_out_status_ __TA_GUARDED(mutex_) = ZX_OK;
+  zx_status_t reset_endpoint_status_ __TA_GUARDED(mutex_) = ZX_OK;
   // When set, UsbRequestQueue() completes matching requests inline before
   // returning.
   std::optional<zx_status_t> inline_completion_status_ __TA_GUARDED(mutex_);
   std::optional<uint8_t> inline_completion_ep_ __TA_GUARDED(mutex_);
   size_t inline_completion_count_ __TA_GUARDED(mutex_) = 0;
   std::function<void(uint8_t)> on_cancel_all_ __TA_GUARDED(mutex_);
+  std::function<void(uint8_t)> on_reset_endpoint_ __TA_GUARDED(mutex_);
 };
 
 class UsbCdcEcmTestEnvironment : public fdf_testing::Environment {
@@ -978,6 +1000,58 @@ ethernet_ifc_protocol_t StatusHistoryEthernetIfc(std::vector<uint32_t>* status_h
   return {.ops = &kStatusHistoryOps, .ctx = status_history};
 }
 
+ethernet_ifc_protocol_t NoOpEthernetIfc() {
+  static constexpr ethernet_ifc_protocol_ops_t kNoOpIfcOps = {
+      .status = [](void* ctx, uint32_t status) {},
+      .recv = [](void* ctx, const uint8_t* data_buffer, size_t data_size, uint32_t flags) {},
+  };
+  return {.ops = &kNoOpIfcOps, .ctx = nullptr};
+}
+
+void RecordTxStatusCallback(void* cookie, zx_status_t status, ethernet_netbuf_t* netbuf) {
+  *static_cast<std::optional<zx_status_t>*>(cookie) = status;
+}
+
+struct TestTxFrame {
+  std::vector<uint8_t> storage;
+  std::optional<zx_status_t> status;
+};
+
+// Callers must wrap in ASSERT_NO_FATAL_FAILURE.
+void StartNoOpEthernet(usb_cdc_ecm::UsbCdcEcm* drv, ethernet_info_t* info_out) {
+  ASSERT_OK(drv->EthernetImplQuery(0, info_out));
+  ASSERT_GE(info_out->netbuf_size, sizeof(ethernet_netbuf_t));
+  ethernet_ifc_protocol_t ifc = NoOpEthernetIfc();
+  ASSERT_OK(drv->EthernetImplStart(&ifc));
+}
+
+void QueueTestTxFrame(usb_cdc_ecm::UsbCdcEcm* drv, size_t netbuf_size, TestTxFrame* frame,
+                      const uint8_t* data, size_t len,
+                      ethernet_impl_queue_tx_callback cb = RecordTxStatusCallback,
+                      void* cookie = nullptr) {
+  EXPECT_GE(netbuf_size, sizeof(ethernet_netbuf_t));
+  if (netbuf_size < sizeof(ethernet_netbuf_t)) {
+    return;
+  }
+  frame->status.reset();
+  frame->storage.assign(netbuf_size, 0);
+  auto* netbuf = reinterpret_cast<ethernet_netbuf_t*>(frame->storage.data());
+  netbuf->data_buffer = data;
+  netbuf->data_size = len;
+  drv->EthernetImplQueueTx(0, netbuf, cb, cookie != nullptr ? cookie : &frame->status);
+}
+
+bool CompletePoppedRequest(std::optional<QueuedUsbRequest>* req, zx_status_t status,
+                           size_t actual = 0) {
+  if (!req->has_value()) {
+    return false;
+  }
+  QueuedUsbRequest item = **req;
+  req->reset();
+  usb_request_complete(item.req, status, actual, &item.cb);
+  return true;
+}
+
 class UsbCdcEcmDriverTest : public ::testing::Test {
  public:
   void SetUp() override {
@@ -1026,6 +1100,11 @@ class UsbCdcEcmDriverTest : public ::testing::Test {
   void SetControlOutStatus(zx_status_t status) {
     driver_test_.RunInEnvironmentTypeContext(
         [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_control_out_status(status); });
+  }
+
+  void SetResetEndpointStatus(zx_status_t status) {
+    driver_test_.RunInEnvironmentTypeContext(
+        [&](UsbCdcEcmTestEnvironment& env) { env.usb_server().set_reset_endpoint_status(status); });
   }
 
   void SetInlineCompletionStatus(std::optional<zx_status_t> status,
@@ -1253,6 +1332,7 @@ TEST_F(UsbCdcEcmDriverTest, QueueTxAndStopDrainsPendingTxQueue) {
     usb_request_complete(tx_req->req, ZX_ERR_IO_INVALID, 0, &tx_req->cb);
   }
   EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), 2u);
+  EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), 10u);
   ASSERT_TRUE(tx_status3.has_value());
   EXPECT_OK(tx_status3.value());
   EXPECT_FALSE(reentrant_tx_status.has_value());
@@ -2185,6 +2265,948 @@ TEST_F(UsbCdcEcmDriverTest, NetworkConnectionBounceWithEmptyRxPoolBalancesRequeu
   driver_started_ = false;
   ASSERT_OK(driver_test().StopDriver().status_value());
   EXPECT_EQ(QueuedCount(kTestRxEpAddr), 0u);
+}
+
+TEST_F(UsbCdcEcmDriverTest, UsbWriteCompleteDrainsPendingTxOnRecoverableStatuses) {
+  usb_cdc_ecm::UsbCdcEcm* drv = driver_test().driver();
+  ethernet_info_t info = {};
+  ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv, &info));
+
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame2;
+  auto stop_eth = fit::defer([&] { drv->EthernetImplStop(); });
+
+  auto verify_drains = [&](zx_status_t tx_status, size_t expected_resets, uint64_t expected_delay) {
+    SCOPED_TRACE(zx_status_get_string(tx_status));
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame1, payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(
+        QueueTestTxFrame(drv, info.netbuf_size, &frame2, payload, sizeof(payload)));
+    ASSERT_TRUE(frame1.status.has_value());
+    EXPECT_OK(frame1.status.value());
+    EXPECT_FALSE(frame2.status.has_value());
+    ASSERT_EQ(QueuedCount(kTestTxEpAddr), 1u);
+
+    {
+      auto tx_req = PopRequest(kTestTxEpAddr);
+      ASSERT_TRUE(tx_req.has_value());
+      const size_t actual = tx_status == ZX_OK ? sizeof(payload) : 0u;
+      CompletePoppedRequest(&tx_req, tx_status, actual);
+    }
+    EXPECT_EQ(ResetEndpointCount(kTestTxEpAddr), expected_resets);
+    EXPECT_EQ(drv->tx_endpoint_delay_for_testing(), expected_delay);
+    ASSERT_TRUE(frame2.status.has_value());
+    EXPECT_OK(frame2.status.value());
+    ASSERT_EQ(QueuedCount(kTestTxEpAddr), 1u);
+
+    auto tx_req = PopRequest(kTestTxEpAddr);
+    ASSERT_TRUE(tx_req.has_value());
+    CompletePoppedRequest(&tx_req, ZX_OK, sizeof(payload));
+    EXPECT_EQ(QueuedCount(kTestTxEpAddr), 0u);
+  };
+
+  // Healthy ZX_OK and transient non-reset errors drain pending_tx_queue_
+  // without resetting the TX endpoint or incrementing tx_endpoint_delay_.
+  for (zx_status_t tx_status : {ZX_OK, ZX_ERR_IO, ZX_ERR_NO_MEMORY}) {
+    ASSERT_NO_FATAL_FAILURE(
+        verify_drains(tx_status, /*expected_resets=*/0u, /*expected_delay=*/0u));
+  }
+
+  // ZX_ERR_INVALID_ARGS from ResetEndpoint (non-stalled endpoint on xHCI)
+  // allows pending TX frames to continue draining on both REFUSED and INVALID.
+  SetResetEndpointStatus(ZX_ERR_INVALID_ARGS);
+  ASSERT_NO_FATAL_FAILURE(
+      verify_drains(ZX_ERR_IO_REFUSED, /*expected_resets=*/1u, /*expected_delay=*/0u));
+  ASSERT_NO_FATAL_FAILURE(
+      verify_drains(ZX_ERR_IO_INVALID, /*expected_resets=*/2u, /*expected_delay=*/10u));
+}
+
+// Compact RAII harness for isolated TX lifecycle tests using
+// ForegroundDriverTest; tears down Ethernet and stops the driver before
+// clearing fake USB callbacks.
+struct TxTestHarness {
+  fdf_testing::ForegroundDriverTest<UsbCdcEcmFixtureConfig> driver_test;
+  ethernet_info_t info = {};
+  bool driver_started = false;
+  bool eth_started = false;
+
+  explicit TxTestHarness(std::optional<uint16_t> mtu = 1500) {
+    if (mtu.has_value()) {
+      driver_test.RunInEnvironmentTypeContext([mtu](UsbCdcEcmTestEnvironment& env) {
+        env.usb_server().set_descriptors(BuildValidCdcEcmDescriptors(*mtu));
+      });
+    }
+  }
+
+  ~TxTestHarness() {
+    if (driver_started) {
+      if (eth_started) {
+        eth_started = false;
+        driver_test.driver()->EthernetImplStop();
+      }
+      driver_started = false;
+      EXPECT_OK(driver_test.StopDriver().status_value());
+    }
+    ClearResetHook();
+    ClearCancelHook();
+  }
+
+  void Start() {
+    ASSERT_OK(driver_test.StartDriver().status_value());
+    driver_started = true;
+    ASSERT_NO_FATAL_FAILURE(StartNoOpEthernet(drv(), &info));
+    eth_started = true;
+  }
+
+  void StopDriver() {
+    if (eth_started) {
+      eth_started = false;
+      drv()->EthernetImplStop();
+    }
+    if (driver_started) {
+      driver_started = false;
+      ASSERT_OK(driver_test.StopDriver().status_value());
+    }
+  }
+
+  usb_cdc_ecm::UsbCdcEcm* drv() { return driver_test.driver(); }
+
+  size_t QueuedTx() {
+    size_t count = 0;
+    driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      count = env.usb_server().QueuedCount(kTestTxEpAddr);
+    });
+    return count;
+  }
+
+  size_t ResetTxCount() {
+    size_t count = 0;
+    driver_test.RunInEnvironmentTypeContext([&](UsbCdcEcmTestEnvironment& env) {
+      count = env.usb_server().ResetEndpointCount(kTestTxEpAddr);
+    });
+    return count;
+  }
+
+  std::optional<QueuedUsbRequest> PopTx() {
+    std::optional<QueuedUsbRequest> req;
+    driver_test.RunInEnvironmentTypeContext(
+        [&](UsbCdcEcmTestEnvironment& env) { req = env.usb_server().PopRequest(kTestTxEpAddr); });
+    return req;
+  }
+
+  void SetResetEndpointStatus(zx_status_t status) {
+    driver_test.RunInEnvironmentTypeContext([status](UsbCdcEcmTestEnvironment& env) {
+      env.usb_server().set_reset_endpoint_status(status);
+    });
+  }
+
+  void SetOnResetEndpoint(std::function<void(uint8_t)> cb) {
+    driver_test.RunInEnvironmentTypeContext(
+        [cb = std::move(cb)](UsbCdcEcmTestEnvironment& env) mutable {
+          env.usb_server().set_on_reset_endpoint(std::move(cb));
+        });
+  }
+
+  void SetOnCancelAll(std::function<void(uint8_t)> cb) {
+    driver_test.RunInEnvironmentTypeContext(
+        [cb = std::move(cb)](UsbCdcEcmTestEnvironment& env) mutable {
+          env.usb_server().set_on_cancel_all(std::move(cb));
+        });
+  }
+
+  void ClearResetHook() { SetOnResetEndpoint(nullptr); }
+  void ClearCancelHook() { SetOnCancelAll(nullptr); }
+};
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteQueuesReentrantTxDuringEndpointReset) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame_other, frame2;
+  std::optional<QueuedUsbRequest> tx_req1, tx_req_other;
+  bool reset_cb_ran = false;
+  bool queued_while_resetting = false;
+  bool stayed_queued_after_ok = false;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_other,
+                                           payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 2u);
+  tx_req1 = harness.PopTx();
+  tx_req_other = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_req1, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_req_other, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_req1.has_value());
+  ASSERT_TRUE(tx_req_other.has_value());
+
+  harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    reset_cb_ran = true;
+    QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2, payload, sizeof(payload));
+    queued_while_resetting = !frame2.status.has_value() && harness.QueuedTx() == 0u;
+    // Completing another TX request with ZX_OK while reset is active must
+    // not drain pending_tx_queue_ prematurely.
+    CompletePoppedRequest(&tx_req_other, ZX_OK, sizeof(payload));
+    stayed_queued_after_ok = !frame2.status.has_value() && harness.QueuedTx() == 0u;
+  });
+
+  CompletePoppedRequest(&tx_req1, ZX_ERR_IO_REFUSED);
+  harness.ClearResetHook();
+  EXPECT_TRUE(reset_cb_ran);
+  EXPECT_TRUE(queued_while_resetting);
+  EXPECT_TRUE(stayed_queued_after_ok);
+  EXPECT_EQ(harness.ResetTxCount(), 1u);
+  ASSERT_TRUE(frame2.status.has_value());
+  EXPECT_OK(frame2.status.value());
+  ASSERT_EQ(harness.QueuedTx(), 1u);
+  {
+    auto drained_req = harness.PopTx();
+    ASSERT_TRUE(drained_req.has_value());
+    CompletePoppedRequest(&drained_req, ZX_OK, sizeof(payload));
+  }
+  EXPECT_EQ(harness.QueuedTx(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteCoalescesConcurrentEndpointResets) {
+  struct CoalesceCase {
+    zx_status_t first_status;
+    std::optional<zx_status_t> third_status;
+    uint64_t expected_delay;
+  };
+  for (const auto& [first_status, third_status, expected_delay] : {
+           CoalesceCase{
+               .first_status = ZX_ERR_IO_REFUSED,
+               .third_status = ZX_ERR_IO_REFUSED,
+               .expected_delay = 10u,
+           },
+           CoalesceCase{
+               .first_status = ZX_ERR_IO_INVALID,
+               .third_status = std::nullopt,
+               .expected_delay = 20u,
+           },
+       }) {
+    SCOPED_TRACE(zx_status_get_string(first_status));
+    const uint8_t payload[64] = {1, 2, 3, 4};
+    TestTxFrame frame1, frame2, frame3, frame_queued, frame_after;
+    std::optional<QueuedUsbRequest> tx_req1, tx_req2, tx_req3;
+    sync_completion_t reset_entered;
+    sync_completion_t second_complete_done;
+    std::atomic<bool> abort_t2 = false;
+    std::atomic<bool> t2_completed = false;
+    std::atomic<uint32_t> reset_calls = 0;
+    bool queued_while_resetting = false;
+    bool stayed_queued_after_concurrent_complete = false;
+    size_t usb_queued_after_concurrent_complete = 0;
+    uint64_t delay_after_concurrent_complete = 0;
+
+    TxTestHarness harness;
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+    if (first_status == ZX_ERR_IO_INVALID) {
+      harness.SetResetEndpointStatus(ZX_ERR_INVALID_ARGS);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1,
+                                             payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2,
+                                             payload, sizeof(payload)));
+    if (third_status.has_value()) {
+      ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame3,
+                                               payload, sizeof(payload)));
+    }
+    ASSERT_EQ(harness.QueuedTx(), third_status.has_value() ? 3u : 2u);
+
+    tx_req1 = harness.PopTx();
+    tx_req2 = harness.PopTx();
+    if (third_status.has_value()) {
+      tx_req3 = harness.PopTx();
+    }
+    auto cancel_popped = fit::defer([&] {
+      CompletePoppedRequest(&tx_req1, ZX_ERR_CANCELED);
+      CompletePoppedRequest(&tx_req2, ZX_ERR_CANCELED);
+      CompletePoppedRequest(&tx_req3, ZX_ERR_CANCELED);
+    });
+    ASSERT_TRUE(tx_req1.has_value());
+    ASSERT_TRUE(tx_req2.has_value());
+    ASSERT_EQ(tx_req3.has_value(), third_status.has_value());
+
+    std::thread t2([&] {
+      sync_completion_wait(&reset_entered, ZX_TIME_INFINITE);
+      if (!abort_t2.load(std::memory_order_acquire)) {
+        CompletePoppedRequest(&tx_req2, ZX_ERR_IO_INVALID);
+        if (third_status.has_value()) {
+          // Concurrent IO_REFUSED while kInProgress is active must coalesce
+          // without scheduling a follow-up stall reset.
+          CompletePoppedRequest(&tx_req3, *third_status);
+        }
+        t2_completed.store(true, std::memory_order_release);
+      }
+      sync_completion_signal(&second_complete_done);
+    });
+    auto join_t2 = fit::defer([&] {
+      abort_t2.store(true, std::memory_order_release);
+      sync_completion_signal(&reset_entered);
+      sync_completion_signal(&second_complete_done);
+      if (t2.joinable()) {
+        t2.join();
+      }
+    });
+
+    harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+      if (ep_addr != kTestTxEpAddr) {
+        return;
+      }
+      if (reset_calls.fetch_add(1, std::memory_order_acq_rel) != 0) {
+        return;
+      }
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_queued, payload,
+                       sizeof(payload));
+      queued_while_resetting = !frame_queued.status.has_value() && harness.QueuedTx() == 0u;
+      sync_completion_signal(&reset_entered);
+      sync_completion_wait(&second_complete_done, ZX_TIME_INFINITE);
+      stayed_queued_after_concurrent_complete = !frame_queued.status.has_value();
+      usb_queued_after_concurrent_complete = harness.QueuedTx();
+      delay_after_concurrent_complete = harness.drv()->tx_endpoint_delay_for_testing();
+    });
+
+    CompletePoppedRequest(&tx_req1, first_status);
+    EXPECT_EQ(reset_calls.load(std::memory_order_acquire), 1u);
+    EXPECT_TRUE(t2_completed.load(std::memory_order_acquire));
+    join_t2.call();
+    harness.ClearResetHook();
+
+    EXPECT_EQ(harness.ResetTxCount(), 1u);
+    EXPECT_TRUE(queued_while_resetting);
+    EXPECT_TRUE(stayed_queued_after_concurrent_complete);
+    EXPECT_EQ(usb_queued_after_concurrent_complete, 0u);
+    EXPECT_EQ(delay_after_concurrent_complete, expected_delay);
+
+    ASSERT_TRUE(frame_queued.status.has_value());
+    EXPECT_OK(frame_queued.status.value());
+    ASSERT_EQ(harness.QueuedTx(), 1u);
+    {
+      auto drained_req = harness.PopTx();
+      ASSERT_TRUE(drained_req.has_value());
+      CompletePoppedRequest(&drained_req, ZX_OK, sizeof(payload));
+    }
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_OK(frame_after.status.value());
+    ASSERT_EQ(harness.QueuedTx(), 1u);
+    {
+      auto after_req = harness.PopTx();
+      ASSERT_TRUE(after_req.has_value());
+      CompletePoppedRequest(&after_req, ZX_OK, sizeof(payload));
+    }
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+
+    cancel_popped.call();
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteRunsSequentialResetWhenRefusedArrivesDuringInvalidReset) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame_invalid, frame_refused, frame_queued, frame_after;
+  std::optional<QueuedUsbRequest> tx_req_invalid, tx_req_refused;
+  sync_completion_t first_reset_entered;
+  sync_completion_t refused_completed;
+  std::atomic<bool> abort_t2 = false;
+  std::atomic<bool> t2_completed = false;
+  std::atomic<uint32_t> active_resets = 0;
+  std::atomic<uint32_t> max_active_resets = 0;
+  std::atomic<uint32_t> reset_calls = 0;
+  bool frame_queued_still_pending_on_call_2 = false;
+  bool usb_empty_on_call_2 = false;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+  // Mirror xHCI returning ZX_ERR_INVALID_ARGS on a non-stalled TX ring during
+  // the initial ZX_ERR_IO_INVALID reset.
+  harness.SetResetEndpointStatus(ZX_ERR_INVALID_ARGS);
+
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_invalid,
+                                           payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_refused,
+                                           payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 2u);
+
+  tx_req_invalid = harness.PopTx();
+  tx_req_refused = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_req_invalid, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_req_refused, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_req_invalid.has_value());
+  ASSERT_TRUE(tx_req_refused.has_value());
+
+  std::thread t2([&] {
+    sync_completion_wait(&first_reset_entered, ZX_TIME_INFINITE);
+    if (!abort_t2.load(std::memory_order_acquire)) {
+      CompletePoppedRequest(&tx_req_refused, ZX_ERR_IO_REFUSED);
+      t2_completed.store(true, std::memory_order_release);
+    }
+    sync_completion_signal(&refused_completed);
+  });
+  auto join_t2 = fit::defer([&] {
+    abort_t2.store(true, std::memory_order_release);
+    sync_completion_signal(&first_reset_entered);
+    sync_completion_signal(&refused_completed);
+    if (t2.joinable()) {
+      t2.join();
+    }
+  });
+
+  harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    const uint32_t cur = active_resets.fetch_add(1, std::memory_order_acq_rel) + 1;
+    uint32_t prev_max = max_active_resets.load(std::memory_order_relaxed);
+    while (cur > prev_max && !max_active_resets.compare_exchange_weak(prev_max, cur)) {
+    }
+    const uint32_t call = reset_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (call == 0) {
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_queued, payload,
+                       sizeof(payload));
+      sync_completion_signal(&first_reset_entered);
+      sync_completion_wait(&refused_completed, ZX_TIME_INFINITE);
+      // Upgrade fake status to ZX_OK for the upcoming sequential stall reset.
+      harness.SetResetEndpointStatus(ZX_OK);
+    } else if (call == 1) {
+      frame_queued_still_pending_on_call_2 = !frame_queued.status.has_value();
+      usb_empty_on_call_2 = harness.QueuedTx() == 0u;
+    }
+    active_resets.fetch_sub(1, std::memory_order_acq_rel);
+  });
+
+  CompletePoppedRequest(&tx_req_invalid, ZX_ERR_IO_INVALID);
+  EXPECT_EQ(reset_calls.load(std::memory_order_acquire), 2u);
+  EXPECT_TRUE(t2_completed.load(std::memory_order_acquire));
+  join_t2.call();
+  harness.ClearResetHook();
+
+  EXPECT_EQ(max_active_resets.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(harness.ResetTxCount(), 2u);
+  EXPECT_TRUE(frame_queued_still_pending_on_call_2);
+  EXPECT_TRUE(usb_empty_on_call_2);
+  EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), 10u);
+
+  ASSERT_TRUE(frame_queued.status.has_value());
+  EXPECT_OK(frame_queued.status.value());
+  ASSERT_EQ(harness.QueuedTx(), 1u);
+  {
+    auto drained_req = harness.PopTx();
+    ASSERT_TRUE(drained_req.has_value());
+    CompletePoppedRequest(&drained_req, ZX_OK, sizeof(payload));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                           payload, sizeof(payload)));
+  ASSERT_TRUE(frame_after.status.has_value());
+  EXPECT_OK(frame_after.status.value());
+  ASSERT_EQ(harness.QueuedTx(), 1u);
+  {
+    auto after_req = harness.PopTx();
+    ASSERT_TRUE(after_req.has_value());
+    CompletePoppedRequest(&after_req, ZX_OK, sizeof(payload));
+  }
+  EXPECT_EQ(harness.QueuedTx(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteSkipsQueuedStallResetOnFailedResetOrMidAbort) {
+  struct SuppressionCase {
+    zx_status_t first_reset_status;
+    std::optional<zx_status_t> mid_reset_abort_status;
+  };
+  for (const auto& [first_reset_status, mid_reset_abort_status] : {
+           SuppressionCase{
+               .first_reset_status = ZX_ERR_IO,
+               .mid_reset_abort_status = std::nullopt,
+           },
+           SuppressionCase{
+               .first_reset_status = ZX_ERR_INVALID_ARGS,
+               .mid_reset_abort_status = ZX_ERR_BAD_STATE,
+           },
+       }) {
+    SCOPED_TRACE(zx_status_get_string(first_reset_status));
+    const uint8_t payload[64] = {1, 2, 3, 4};
+    TestTxFrame frame_invalid, frame_refused, frame_abort, frame_queued, frame_after;
+    std::optional<QueuedUsbRequest> tx_req_invalid, tx_req_refused, tx_req_abort;
+    sync_completion_t first_reset_entered;
+    sync_completion_t helper_done;
+    std::atomic<bool> abort_t2 = false;
+    std::atomic<bool> t2_completed = false;
+    std::atomic<uint32_t> reset_calls = 0;
+
+    TxTestHarness harness;
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+    harness.SetResetEndpointStatus(first_reset_status);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                             &frame_invalid, payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                             &frame_refused, payload, sizeof(payload)));
+    if (mid_reset_abort_status.has_value()) {
+      ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                               &frame_abort, payload, sizeof(payload)));
+    }
+    ASSERT_EQ(harness.QueuedTx(), mid_reset_abort_status.has_value() ? 3u : 2u);
+
+    tx_req_invalid = harness.PopTx();
+    tx_req_refused = harness.PopTx();
+    if (mid_reset_abort_status.has_value()) {
+      tx_req_abort = harness.PopTx();
+    }
+    auto cancel_popped = fit::defer([&] {
+      CompletePoppedRequest(&tx_req_invalid, ZX_ERR_CANCELED);
+      CompletePoppedRequest(&tx_req_refused, ZX_ERR_CANCELED);
+      CompletePoppedRequest(&tx_req_abort, ZX_ERR_CANCELED);
+    });
+    ASSERT_TRUE(tx_req_invalid.has_value());
+    ASSERT_TRUE(tx_req_refused.has_value());
+    ASSERT_EQ(tx_req_abort.has_value(), mid_reset_abort_status.has_value());
+
+    std::thread t2([&] {
+      sync_completion_wait(&first_reset_entered, ZX_TIME_INFINITE);
+      if (!abort_t2.load(std::memory_order_acquire)) {
+        CompletePoppedRequest(&tx_req_refused, ZX_ERR_IO_REFUSED);
+        if (mid_reset_abort_status.has_value()) {
+          CompletePoppedRequest(&tx_req_abort, *mid_reset_abort_status);
+        }
+        t2_completed.store(true, std::memory_order_release);
+      }
+      sync_completion_signal(&helper_done);
+    });
+    auto join_t2 = fit::defer([&] {
+      abort_t2.store(true, std::memory_order_release);
+      sync_completion_signal(&first_reset_entered);
+      sync_completion_signal(&helper_done);
+      if (t2.joinable()) {
+        t2.join();
+      }
+    });
+
+    harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+      if (ep_addr != kTestTxEpAddr) {
+        return;
+      }
+      if (reset_calls.fetch_add(1, std::memory_order_acq_rel) != 0) {
+        return;
+      }
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_queued, payload,
+                       sizeof(payload));
+      sync_completion_signal(&first_reset_entered);
+      sync_completion_wait(&helper_done, ZX_TIME_INFINITE);
+      // Allow future calls to return ZX_OK so only failed resets or latched
+      // tx_aborted_ suppress a queued retry.
+      harness.SetResetEndpointStatus(ZX_OK);
+    });
+
+    CompletePoppedRequest(&tx_req_invalid, ZX_ERR_IO_INVALID);
+    EXPECT_EQ(reset_calls.load(std::memory_order_acquire), 1u);
+    EXPECT_TRUE(t2_completed.load(std::memory_order_acquire));
+    join_t2.call();
+    harness.ClearResetHook();
+
+    EXPECT_EQ(harness.ResetTxCount(), 1u);
+    ASSERT_TRUE(frame_queued.status.has_value());
+    EXPECT_STATUS(frame_queued.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+
+    cancel_popped.call();
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteSkipsQueuedStallResetAfterStop) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame_invalid, frame_refused;
+  std::optional<QueuedUsbRequest> tx_req_invalid, tx_req_refused;
+  sync_completion_t first_reset_entered;
+  sync_completion_t allow_reset_return;
+  std::atomic<uint32_t> reset_calls = 0;
+  bool posted_allow_exit = false;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+  harness.SetResetEndpointStatus(ZX_ERR_INVALID_ARGS);
+
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_invalid,
+                                           payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_refused,
+                                           payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 2u);
+
+  tx_req_invalid = harness.PopTx();
+  tx_req_refused = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_req_invalid, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_req_refused, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_req_invalid.has_value());
+  ASSERT_TRUE(tx_req_refused.has_value());
+
+  harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    if (reset_calls.fetch_add(1, std::memory_order_acq_rel) != 0) {
+      return;
+    }
+    sync_completion_signal(&first_reset_entered);
+    sync_completion_wait(&allow_reset_return, ZX_TIME_INFINITE);
+  });
+
+  std::thread t_reset([&] { CompletePoppedRequest(&tx_req_invalid, ZX_ERR_IO_INVALID); });
+  auto join_reset_thread = fit::defer([&] {
+    sync_completion_signal(&allow_reset_return);
+    if (t_reset.joinable()) {
+      t_reset.join();
+    }
+  });
+
+  sync_completion_wait(&first_reset_entered, ZX_TIME_INFINITE);
+  CompletePoppedRequest(&tx_req_refused, ZX_ERR_IO_REFUSED);
+
+  // Post allow_reset_return on the dispatcher when Stop() cancels TX so
+  // unbound_ and stop_completer_ are armed before ResetTxEndpoint() returns.
+  harness.SetOnCancelAll([&](uint8_t ep_addr) {
+    if (ep_addr == kTestTxEpAddr) {
+      async::PostTask(fdf::Dispatcher::GetCurrent()->async_dispatcher(), [&] {
+        posted_allow_exit = true;
+        sync_completion_signal(&allow_reset_return);
+      });
+    }
+  });
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  EXPECT_TRUE(posted_allow_exit);
+  join_reset_thread.call();
+  harness.ClearCancelHook();
+  harness.ClearResetHook();
+
+  EXPECT_EQ(reset_calls.load(std::memory_order_acquire), 1u);
+  EXPECT_EQ(harness.ResetTxCount(), 1u);
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteAbortsQueuedTxOnFailedResetAndSkipsTrailing) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame_trailing_refused, frame_trailing_invalid, frame2, frame3;
+  std::optional<QueuedUsbRequest> tx_fail1, tx_trailing_refused, tx_trailing_invalid;
+  bool failed_reset_cb_ran = false;
+  bool queued_during_failed_reset = false;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                           &frame_trailing_refused, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size,
+                                           &frame_trailing_invalid, payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 3u);
+  tx_fail1 = harness.PopTx();
+  tx_trailing_refused = harness.PopTx();
+  tx_trailing_invalid = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_fail1, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_trailing_refused, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_trailing_invalid, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_fail1.has_value());
+  ASSERT_TRUE(tx_trailing_refused.has_value());
+  ASSERT_TRUE(tx_trailing_invalid.has_value());
+
+  harness.SetResetEndpointStatus(ZX_ERR_NOT_SUPPORTED);
+  harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    failed_reset_cb_ran = true;
+    QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2, payload, sizeof(payload));
+    queued_during_failed_reset = !frame2.status.has_value() && harness.QueuedTx() == 0u;
+  });
+
+  CompletePoppedRequest(&tx_fail1, ZX_ERR_IO_REFUSED);
+  harness.ClearResetHook();
+  EXPECT_TRUE(failed_reset_cb_ran);
+  EXPECT_TRUE(queued_during_failed_reset);
+  EXPECT_EQ(harness.ResetTxCount(), 1u);
+  ASSERT_TRUE(frame2.status.has_value());
+  EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+  EXPECT_EQ(harness.QueuedTx(), 0u);
+
+  // Trailing REFUSED and INVALID after tx_aborted_ must not call
+  // ResetEndpoint() or increment tx_endpoint_delay_.
+  CompletePoppedRequest(&tx_trailing_refused, ZX_ERR_IO_REFUSED);
+  CompletePoppedRequest(&tx_trailing_invalid, ZX_ERR_IO_INVALID);
+  EXPECT_EQ(harness.ResetTxCount(), 1u);
+  EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), 0u);
+
+  // Subsequent QueueTx() calls immediately fail with ZX_ERR_UNAVAILABLE.
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame3, payload, sizeof(payload)));
+  ASSERT_TRUE(frame3.status.has_value());
+  EXPECT_STATUS(frame3.status.value(), ZX_ERR_UNAVAILABLE);
+  EXPECT_EQ(harness.QueuedTx(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteAbortsPendingTxOnMidResetTerminalError) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame_terminal, frame_queued, frame_mid_abort, frame_after;
+  std::optional<QueuedUsbRequest> tx_req1, tx_req_terminal;
+  bool aborted_queued_during_reset = false;
+  bool rejected_mid_reset_after_abort = false;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_terminal,
+                                           payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 2u);
+  tx_req1 = harness.PopTx();
+  tx_req_terminal = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_req1, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_req_terminal, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_req1.has_value());
+  ASSERT_TRUE(tx_req_terminal.has_value());
+
+  harness.SetOnResetEndpoint([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_queued, payload,
+                     sizeof(payload));
+    CompletePoppedRequest(&tx_req_terminal, ZX_ERR_IO_NOT_PRESENT);
+    aborted_queued_during_reset =
+        frame_queued.status.has_value() && frame_queued.status.value() == ZX_ERR_UNAVAILABLE;
+    // Queueing while tx_reset_state_ is still active after tx_aborted_ latched
+    // must fail immediately instead of re-queueing onto pending_tx_queue_.
+    QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_mid_abort, payload,
+                     sizeof(payload));
+    rejected_mid_reset_after_abort =
+        frame_mid_abort.status.has_value() && frame_mid_abort.status.value() == ZX_ERR_UNAVAILABLE;
+  });
+
+  CompletePoppedRequest(&tx_req1, ZX_ERR_IO_REFUSED);
+  harness.ClearResetHook();
+  EXPECT_TRUE(aborted_queued_during_reset);
+  EXPECT_TRUE(rejected_mid_reset_after_abort);
+
+  ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                           payload, sizeof(payload)));
+  ASSERT_TRUE(frame_after.status.has_value());
+  EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+  EXPECT_EQ(harness.QueuedTx(), 0u);
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteSkipsResetAndDelayAfterStop) {
+  const uint8_t payload[64] = {1, 2, 3, 4};
+  TestTxFrame frame1, frame2;
+  std::optional<QueuedUsbRequest> tx_req_refused, tx_req_invalid;
+  bool completed_in_cancel_all = false;
+  uint64_t delay_after_cancel_all = UINT64_MAX;
+
+  TxTestHarness harness;
+  ASSERT_NO_FATAL_FAILURE(harness.Start());
+
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1, payload, sizeof(payload)));
+  ASSERT_NO_FATAL_FAILURE(
+      QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2, payload, sizeof(payload)));
+  ASSERT_EQ(harness.QueuedTx(), 2u);
+  tx_req_refused = harness.PopTx();
+  tx_req_invalid = harness.PopTx();
+  auto cancel_popped = fit::defer([&] {
+    CompletePoppedRequest(&tx_req_refused, ZX_ERR_CANCELED);
+    CompletePoppedRequest(&tx_req_invalid, ZX_ERR_CANCELED);
+  });
+  ASSERT_TRUE(tx_req_refused.has_value());
+  ASSERT_TRUE(tx_req_invalid.has_value());
+
+  harness.SetOnCancelAll([&](uint8_t ep_addr) {
+    if (ep_addr != kTestTxEpAddr) {
+      return;
+    }
+    bool did_refused = CompletePoppedRequest(&tx_req_refused, ZX_ERR_IO_REFUSED);
+    bool did_invalid = CompletePoppedRequest(&tx_req_invalid, ZX_ERR_IO_INVALID);
+    completed_in_cancel_all = did_refused && did_invalid;
+    delay_after_cancel_all = harness.drv()->tx_endpoint_delay_for_testing();
+  });
+
+  ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  EXPECT_TRUE(completed_in_cancel_all);
+  EXPECT_EQ(delay_after_cancel_all, 0u);
+  EXPECT_EQ(harness.ResetTxCount(), 0u);
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteAbortsPendingTxOnFailedReset) {
+  // Non-recoverable and terminal TX reset failures abort pending ops and latch
+  // tx_aborted_ against both re-entrant and subsequent QueueTx() calls.
+  struct FailureCase {
+    zx_status_t reset_err;
+    zx_status_t tx_err;
+    uint64_t expected_delay;
+  };
+  for (const auto& [reset_err, tx_err, expected_delay] : {
+           FailureCase{
+               .reset_err = ZX_ERR_NOT_SUPPORTED,
+               .tx_err = ZX_ERR_IO_REFUSED,
+               .expected_delay = 0u,
+           },
+           FailureCase{
+               .reset_err = ZX_ERR_IO_NOT_PRESENT,
+               .tx_err = ZX_ERR_IO_REFUSED,
+               .expected_delay = 0u,
+           },
+           FailureCase{
+               .reset_err = ZX_ERR_IO,
+               .tx_err = ZX_ERR_IO_INVALID,
+               .expected_delay = 10u,
+           },
+       }) {
+    SCOPED_TRACE(std::string(zx_status_get_string(tx_err)) + " / reset " +
+                 zx_status_get_string(reset_err));
+    const uint8_t payload[64] = {1, 2, 3, 4};
+    TestTxFrame frame1, frame2, frame3, frame_reentrant, frame_after;
+    struct ReentrantCtx {
+      usb_cdc_ecm::UsbCdcEcm* drv;
+      size_t netbuf_size;
+      const uint8_t* payload;
+      size_t payload_len;
+      TestTxFrame* frame2;
+      TestTxFrame* frame_reentrant;
+    } reentrant_ctx = {
+        .drv = nullptr,
+        .netbuf_size = 0,
+        .payload = payload,
+        .payload_len = sizeof(payload),
+        .frame2 = &frame2,
+        .frame_reentrant = &frame_reentrant,
+    };
+
+    TxTestHarness harness(/*mtu=*/std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+    reentrant_ctx.drv = harness.drv();
+    reentrant_ctx.netbuf_size = harness.info.netbuf_size;
+    harness.SetResetEndpointStatus(reset_err);
+
+    auto reentrant_cb = [](void* cookie, zx_status_t status, ethernet_netbuf_t*) {
+      auto* ctx = static_cast<ReentrantCtx*>(cookie);
+      ctx->frame2->status = status;
+      QueueTestTxFrame(ctx->drv, ctx->netbuf_size, ctx->frame_reentrant, ctx->payload,
+                       ctx->payload_len);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1,
+                                             payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2,
+                                             payload, sizeof(payload), reentrant_cb,
+                                             &reentrant_ctx));
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame3,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame1.status.has_value());
+    EXPECT_OK(frame1.status.value());
+    EXPECT_FALSE(frame2.status.has_value());
+    EXPECT_FALSE(frame3.status.has_value());
+
+    ASSERT_EQ(harness.QueuedTx(), 1u);
+    auto tx_req = harness.PopTx();
+    ASSERT_TRUE(tx_req.has_value());
+
+    CompletePoppedRequest(&tx_req, tx_err);
+
+    EXPECT_EQ(harness.ResetTxCount(), 1u);
+    EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), expected_delay);
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+    ASSERT_TRUE(frame2.status.has_value());
+    ASSERT_TRUE(frame_reentrant.status.has_value());
+    ASSERT_TRUE(frame3.status.has_value());
+    EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_STATUS(frame_reentrant.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_STATUS(frame3.status.value(), ZX_ERR_UNAVAILABLE);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
+}
+
+TEST(UsbCdcEcmStartTest, UsbWriteCompleteAbortsPendingTxOnTerminalAndNonRetryableErrors) {
+  for (zx_status_t err : {
+           ZX_ERR_IO_NOT_PRESENT,
+           ZX_ERR_CANCELED,
+           ZX_ERR_PEER_CLOSED,
+           ZX_ERR_BAD_STATE,
+           ZX_ERR_INVALID_ARGS,
+           ZX_ERR_NOT_SUPPORTED,
+           ZX_ERR_INTERNAL,
+       }) {
+    SCOPED_TRACE(zx_status_get_string(err));
+    const uint8_t payload[64] = {1, 2, 3, 4};
+    TestTxFrame frame1, frame2, frame_after;
+
+    TxTestHarness harness(/*mtu=*/std::nullopt);
+    ASSERT_NO_FATAL_FAILURE(harness.Start());
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame1,
+                                             payload, sizeof(payload)));
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame2,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame1.status.has_value());
+    EXPECT_OK(frame1.status.value());
+    EXPECT_FALSE(frame2.status.has_value());
+
+    ASSERT_EQ(harness.QueuedTx(), 1u);
+    auto tx_req = harness.PopTx();
+    ASSERT_TRUE(tx_req.has_value());
+
+    CompletePoppedRequest(&tx_req, err);
+
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+    EXPECT_EQ(harness.ResetTxCount(), 0u);
+    EXPECT_EQ(harness.drv()->tx_endpoint_delay_for_testing(), 0u);
+    ASSERT_TRUE(frame2.status.has_value());
+    EXPECT_STATUS(frame2.status.value(), ZX_ERR_UNAVAILABLE);
+
+    ASSERT_NO_FATAL_FAILURE(QueueTestTxFrame(harness.drv(), harness.info.netbuf_size, &frame_after,
+                                             payload, sizeof(payload)));
+    ASSERT_TRUE(frame_after.status.has_value());
+    EXPECT_STATUS(frame_after.status.value(), ZX_ERR_UNAVAILABLE);
+    EXPECT_EQ(harness.QueuedTx(), 0u);
+
+    ASSERT_NO_FATAL_FAILURE(harness.StopDriver());
+  }
 }
 
 }  // namespace

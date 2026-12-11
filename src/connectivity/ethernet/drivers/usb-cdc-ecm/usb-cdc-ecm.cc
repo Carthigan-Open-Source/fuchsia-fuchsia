@@ -20,6 +20,7 @@
 #include <zircon/status.h>
 #include <zircon/syscalls.h>
 #include <zircon/time.h>
+#include <zircon/types.h>
 
 #include <algorithm>
 #include <atomic>
@@ -82,6 +83,33 @@ std::optional<uint64_t> IncrementDelayCapped(std::atomic<uint64_t>& delay_us, ui
 // recursing unboundedly.
 thread_local usb_cdc_ecm::UsbCdcEcm* g_inline_rx_submit_driver = nullptr;
 
+// Statuses indicating expected disconnect or teardown cancellation.
+bool IsDisconnectOrCanceledUsbStatus(zx_status_t status) {
+  return status == ZX_ERR_IO_NOT_PRESENT || status == ZX_ERR_CANCELED ||
+         status == ZX_ERR_PEER_CLOSED;
+}
+
+// Statuses indicating the device or endpoint pipe is torn down or disconnected.
+bool IsTerminalUsbStatus(zx_status_t status) {
+  return IsDisconnectOrCanceledUsbStatus(status) || status == ZX_ERR_BAD_STATE;
+}
+
+// Statuses indicating an invalid or unsupported request/endpoint or inactive
+// transfer ring; must not be retried.
+bool IsNonRetryableUsbStatus(zx_status_t status) {
+  return status == ZX_ERR_INVALID_ARGS || status == ZX_ERR_NOT_SUPPORTED ||
+         status == ZX_ERR_INTERNAL;
+}
+
+// xHCI returns ZX_ERR_INVALID_ARGS when an endpoint is not marked stalled (for
+// example, on ZX_ERR_IO_INVALID or trailing completions after a prior reset; it
+// also uses ZX_ERR_INVALID_ARGS for invalid device/endpoint arguments).
+// Treat other non-OK statuses (such as ZX_ERR_NOT_SUPPORTED, which cannot clear
+// a host-side halt, or hardware errors) as failed resets.
+bool IsEndpointResetOk(zx_status_t status) {
+  return status == ZX_OK || status == ZX_ERR_INVALID_ARGS;
+}
+
 }  // namespace
 
 namespace usb_cdc_ecm {
@@ -142,6 +170,21 @@ void UsbCdcEcm::Stop(fdf::StopCompleter completer) {
     }
   }
   completer(zx::ok());
+}
+
+bool UsbCdcEcm::ResetTxEndpoint() {
+  ZX_ASSERT(tx_endpoint_.has_value());
+  fdf::debug("Resetting transmit endpoint");
+  const zx_status_t status = usb_.ResetEndpoint(tx_endpoint_->addr);
+  if (IsEndpointResetOk(status)) {
+    return true;
+  }
+  if (IsDisconnectOrCanceledUsbStatus(status)) {
+    fdf::debug("Failed to reset transmit endpoint: {}", zx_status_get_string(status));
+  } else {
+    fdf::warn("Failed to reset transmit endpoint: {}", zx_status_get_string(status));
+  }
+  return false;
 }
 
 std::optional<fdf::StopCompleter> UsbCdcEcm::TakeStopCompleterOnLastRequestLocked() {
@@ -308,7 +351,13 @@ void UsbCdcEcm::EthernetImplQueueTx(uint32_t options, ethernet_netbuf_t* netbuf,
     }
   }
 
-  if (!pending_tx_queue_.is_empty()) {
+  if (tx_aborted_) {
+    lock.release();
+    op.Complete(ZX_ERR_UNAVAILABLE);
+    return;
+  }
+
+  if (tx_reset_state_ != TxResetState::kIdle || !pending_tx_queue_.is_empty()) {
     pending_tx_queue_.push(std::move(op));
     return;
   }
@@ -791,43 +840,91 @@ void UsbCdcEcm::UsbReadComplete(usb_request_t* usb_request) {
 
 void UsbCdcEcm::UsbWriteComplete(usb_request_t* usb_request) {
   usb::Request<> request(usb_request, parent_req_size_);
+  const zx_status_t response_status = request.request()->response.status;
 
-  if (request.request()->response.status == ZX_ERR_IO_REFUSED) {
-    fdf::debug("Resetting transmit endpoint");
-    usb_.ResetEndpoint(tx_endpoint_->addr);
-
-  } else if (request.request()->response.status == ZX_ERR_IO_INVALID) {
-    if (std::optional<uint64_t> new_delay = IncrementDelayCapped(
-            tx_endpoint_delay_, kEthernetTransmitDelay, kEthernetMaxTransmitDelay)) {
+  bool needs_reset = false;
+  bool reset_ok = true;
+  if (response_status == ZX_ERR_IO_REFUSED || response_status == ZX_ERR_IO_INVALID) {
+    std::optional<uint64_t> new_delay;
+    {
+      fbl::AutoLock tx_lock(&mutex_);
+      if (!unbound_ && !tx_aborted_) {
+        if (response_status == ZX_ERR_IO_INVALID) {
+          new_delay = IncrementDelayCapped(tx_endpoint_delay_, kEthernetTransmitDelay,
+                                           kEthernetMaxTransmitDelay);
+        }
+        if (tx_reset_state_ == TxResetState::kIdle) {
+          tx_reset_state_ = response_status == ZX_ERR_IO_REFUSED
+                                ? TxResetState::kInProgress
+                                : TxResetState::kNonStallInProgress;
+          needs_reset = true;
+        } else if (response_status == ZX_ERR_IO_REFUSED &&
+                   tx_reset_state_ == TxResetState::kNonStallInProgress) {
+          tx_reset_state_ = TxResetState::kStallQueued;
+        }
+      }
+    }
+    if (new_delay.has_value()) {
       fdf::debug("Slowing down TX requests to {} usec", *new_delay);
     }
-    fdf::debug("Resetting transmit endpoint");
-    usb_.ResetEndpoint(tx_endpoint_->addr);
   }
 
-  // Return transmission buffer to pool
+  // Return transmission buffer to pool, run any TX reset (plus at most one
+  // sequential follow-up stall reset if IO_REFUSED arrived during an
+  // IO_INVALID reset), then drain or abort pending TX.
+  bool log_tx_abort = false;
   std::optional<fdf::StopCompleter> completer;
   std::vector<std::pair<eth::BorrowedOperation<>, zx_status_t>> completed_ops;
-  {
-    fbl::AutoLock tx_lock(&mutex_);
-    tx_request_pool_.Add(std::move(request));
+  for (;;) {
+    if (needs_reset) {
+      reset_ok = ResetTxEndpoint();
+    }
+    {
+      fbl::AutoLock tx_lock(&mutex_);
+      if (needs_reset) {
+        if (reset_ok && !unbound_ && !tx_aborted_ &&
+            tx_reset_state_ == TxResetState::kStallQueued) {
+          tx_reset_state_ = TxResetState::kInProgress;
+          continue;
+        }
+        tx_reset_state_ = TxResetState::kIdle;
+      }
+      tx_request_pool_.Add(std::move(request));
 
-    while (!unbound_ && !pending_tx_queue_.is_empty()) {
-      auto op = pending_tx_queue_.pop().value();
-      zx_status_t status = SendLocked(op);
-      if (status == ZX_ERR_SHOULD_WAIT) {
-        pending_tx_queue_.push_next(std::move(op));
-        break;
+      const bool was_tx_aborted = tx_aborted_;
+      const bool non_retryable = IsNonRetryableUsbStatus(response_status);
+      if (!reset_ok || IsTerminalUsbStatus(response_status) || non_retryable) {
+        tx_aborted_ = true;
+        log_tx_abort =
+            !was_tx_aborted && !unbound_ && (non_retryable || response_status == ZX_ERR_BAD_STATE);
       }
-      completed_ops.emplace_back(std::move(op), status);
-    }
-    if (completed_ops.empty()) {
-      if (auto c = TakeStopCompleterOnLastRequestLocked()) {
-        completer.emplace(std::move(*c));
+      if (!unbound_ && (tx_aborted_ || tx_reset_state_ == TxResetState::kIdle)) {
+        while (std::optional<eth::BorrowedOperation<>> op = pending_tx_queue_.pop()) {
+          if (tx_aborted_) {
+            completed_ops.emplace_back(std::move(*op), ZX_ERR_UNAVAILABLE);
+            continue;
+          }
+          zx_status_t status = SendLocked(*op);
+          if (status == ZX_ERR_SHOULD_WAIT) {
+            pending_tx_queue_.push_next(std::move(*op));
+            break;
+          }
+          completed_ops.emplace_back(std::move(*op), status);
+        }
       }
-    } else {
-      tx_completions_in_progress_ += completed_ops.size();
+      if (completed_ops.empty()) {
+        if (auto c = TakeStopCompleterOnLastRequestLocked()) {
+          completer.emplace(std::move(*c));
+        }
+      } else {
+        tx_completions_in_progress_ += completed_ops.size();
+      }
+      break;
     }
+  }
+  if (log_tx_abort) {
+    fdf::warn("Transmit completion error ({}); aborting any pending TX",
+              zx_status_get_string(response_status));
   }
   if (!completed_ops.empty()) {
     for (auto& [op, status] : completed_ops) {

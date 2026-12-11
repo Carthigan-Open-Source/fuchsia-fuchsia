@@ -81,6 +81,9 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   // interrupt is ignored.
   void HandleInterrupt(usb::Request<void>& request);
 
+  // Resets the bulk TX endpoint, returning true on ZX_OK or
+  // ZX_ERR_INVALID_ARGS (when xHCI has not marked it stalled).
+  bool ResetTxEndpoint() __TA_EXCLUDES(mutex_, ethernet_mutex_);
   void InterruptComplete(usb_request_t* request);
   // Decrements in_flight_requests_ and returns stop_completer_ once the count reaches zero.
   std::optional<fdf::StopCompleter> TakeStopCompleterOnLastRequestLocked() __TA_REQUIRES(mutex_);
@@ -133,10 +136,27 @@ class UsbCdcEcm : public fdf::DriverBase2, public ddk::EthernetImplProtocol<UsbC
   sync_completion_t completion_;
 
   // Send context
+  enum class TxResetState : uint8_t {
+    kIdle,
+    // Reset triggered by a TX stall (ZX_ERR_IO_REFUSED), or a sequential
+    // follow-up stall reset promoted from kStallQueued.
+    kInProgress,
+    // Reset triggered only by ZX_ERR_IO_INVALID (endpoint not marked stalled
+    // by xHCI).
+    kNonStallInProgress,
+    // ZX_ERR_IO_REFUSED arrived during kNonStallInProgress; run one sequential
+    // stall reset before returning to kIdle and draining pending TX.
+    kStallQueued,
+  };
+
   std::optional<EcmEndpoint> tx_endpoint_;
   usb::RequestPool<void> tx_request_pool_ __TA_GUARDED(mutex_);
   eth::BorrowedOperationQueue<> pending_tx_queue_ __TA_GUARDED(mutex_);
   bool unbound_ __TA_GUARDED(mutex_) = false;
+  // Latched once for the remaining driver lifetime on unrecoverable TX or reset
+  // errors; carrier `online_` remains governed by RX and notifications.
+  bool tx_aborted_ __TA_GUARDED(mutex_) = false;
+  TxResetState tx_reset_state_ __TA_GUARDED(mutex_) = TxResetState::kIdle;
   size_t in_flight_requests_ __TA_GUARDED(mutex_) = 0;
   size_t rx_requests_in_flight_ __TA_GUARDED(mutex_) = 0;
   size_t rx_requeues_in_progress_ __TA_GUARDED(mutex_) = 0;
