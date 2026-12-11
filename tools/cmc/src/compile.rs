@@ -377,6 +377,52 @@ mod tests {
                 ..Default::default()
             },
         },
+        test_compile_use_service_dedup => {
+            input = json!({
+                "use": [
+                    { "service": "myservice" },
+                    { "service": [ "myservice", "myservice2" ] },
+                    { "service": "myservice2" },
+                    { "service": "myservice3", "path": "/svc/myservice3" },
+                    { "service": "myservice3", "path": "/svc/myservice3" },
+                ]
+            }),
+            output = fdecl::Component {
+                uses: Some(vec![
+                    fdecl::Use::Service (
+                        fdecl::UseService {
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            source_name: Some("myservice".to_string()),
+                            target_path: Some("/svc/myservice".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Use::Service (
+                        fdecl::UseService {
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            source_name: Some("myservice2".to_string()),
+                            target_path: Some("/svc/myservice2".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                    fdecl::Use::Service (
+                        fdecl::UseService {
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            source_name: Some("myservice3".to_string()),
+                            target_path: Some("/svc/myservice3".to_string()),
+                            availability: Some(fdecl::Availability::Required),
+                            ..Default::default()
+                        }
+                    ),
+                ]),
+                ..Default::default()
+            },
+        },
         test_compile_offer_service => {
             input = json!({
                 "offer": [
@@ -1428,6 +1474,33 @@ mod tests {
         // Including both foo.cml and bar.cml should fail to validate because of an incoming
         // namespace collision.
         assert_matches!(result, Err(Error::ValidateContexts { err, .. }) if err.contains("is a duplicate \"use\""));
+    }
+
+    #[test]
+    fn test_compile_use_service_conflicting_duplicates() {
+        let tmp_dir = TempDir::new().unwrap();
+        let in_path = tmp_dir.path().join("test.cml");
+        let out_path = tmp_dir.path().join("test.cm");
+        let result = compile_test(
+            in_path,
+            out_path,
+            None,
+            json!({
+                "use": [
+                    { "service": "myservice" },
+                    { "service": "myservice", "availability": "optional" },
+                ]
+            }),
+            default_component_decl(),
+            &FeatureSet::empty(),
+        );
+        // These uses have different availabilities, so they should conflict instead of being
+        // deduplicated.
+        assert_matches!(
+            result,
+            Err(Error::ValidateContexts { err, .. })
+                if err == "\"/svc/myservice\" is a duplicate \"use\" target service"
+        );
     }
 
     #[test]

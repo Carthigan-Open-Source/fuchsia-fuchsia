@@ -5460,6 +5460,70 @@ mod tests {
                 Error::duplicate_field(DeclType::UseProtocol, "target_path", "/bar"),
             ])),
         },
+        test_validate_uses_duplicate_service => {
+            input = {
+                let mut decl = new_component_decl();
+                decl.uses = Some(vec![
+                    fdecl::Use::Service(fdecl::UseService {
+                        source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                        source_name: Some("fuchsia.foo.Service".to_string()),
+                        target_path: Some("/svc/fuchsia.foo.Service".to_string()),
+                        dependency_type: Some(fdecl::DependencyType::Strong),
+                        ..Default::default()
+                    }),
+                    fdecl::Use::Service(fdecl::UseService {
+                        source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                        source_name: Some("fuchsia.foo.Service".to_string()),
+                        target_path: Some("/svc/fuchsia.foo.Service".to_string()),
+                        dependency_type: Some(fdecl::DependencyType::Strong),
+                        ..Default::default()
+                    }),
+                ]);
+                decl
+            },
+            result = Err(ErrorList::new(vec![
+                Error::duplicate_field(
+                    DeclType::UseService, "target_path", "/svc/fuchsia.foo.Service"),
+            ])),
+        },
+        test_validate_uses_duplicate_service_from_different_sources => {
+            input = {
+                fdecl::Component {
+                    uses: Some(vec![
+                        fdecl::Use::Service(fdecl::UseService {
+                            source: Some(fdecl::Ref::Parent(fdecl::ParentRef {})),
+                            source_name: Some("fuchsia.foo.Service".to_string()),
+                            target_path: Some("/svc/fuchsia.foo.Service".to_string()),
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            ..Default::default()
+                        }),
+                        fdecl::Use::Service(fdecl::UseService {
+                            source: Some(fdecl::Ref::Child(fdecl::ChildRef {
+                                name: "child".to_string(),
+                                collection: None,
+                            })),
+                            source_name: Some("fuchsia.foo.Service".to_string()),
+                            target_path: Some("/svc/fuchsia.foo.Service".to_string()),
+                            dependency_type: Some(fdecl::DependencyType::Strong),
+                            ..Default::default()
+                        }),
+                    ]),
+                    children: Some(vec![
+                        fdecl::Child {
+                            name: Some("child".to_string()),
+                            url: Some("fuchsia-pkg://fuchsia.com/foo".to_string()),
+                            startup: Some(fdecl::StartupMode::Lazy),
+                            ..Default::default()
+                        }
+                    ]),
+                    ..new_component_decl()
+                }
+            },
+            result = Err(ErrorList::new(vec![
+                Error::duplicate_field(
+                    DeclType::UseService, "target_path", "/svc/fuchsia.foo.Service"),
+            ])),
+        },
         // exposes
         test_validate_exposes_empty => {
             input = {
