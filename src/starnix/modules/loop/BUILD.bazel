@@ -3,10 +3,6 @@
 # found in the LICENSE file.
 
 load(
-    "@fuchsia_rules_common//packages:resources.bzl",
-    "fuchsia_package_resource_group",
-)
-load(
     "//build/bazel/rules/components:fx_component.bzl",
     "fx_component_manifest",
     "fx_test_component",
@@ -16,6 +12,7 @@ load(
     "//build/bazel/rules/packages:fx_packaged_binary.bzl",
     "fx_packaged_binary",
 )
+load("//build/bazel/rules/packages:resources.bzl", "resource")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
@@ -62,20 +59,15 @@ rustc_test(
     ],
 )
 
-# LINT.IfChange
-# Hand-maintained in BUILD.gn above the sentinel while GN consumers remain.
-# @bazel2gn:skip
-fuchsia_package_resource_group(
+resource(
     name = "test_files",
     testonly = True,
     srcs = [
         "test_data/testfile.txt",
         "test_data/testfile2.txt",
     ],
-    basename_only = True,
-    dest = "data",
+    outputs = ["data/{{source_file_part}}"],
 )
-# LINT.ThenChange(BUILD.gn)
 
 fx_packaged_binary(
     name = "loop_test_packaged_bin",
