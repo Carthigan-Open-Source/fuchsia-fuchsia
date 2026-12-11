@@ -124,6 +124,14 @@ def _fx_cc_binary_impl(
 fx_cc_binary = macro(
     doc = """Wrapper for cc_binary() binaries for Fuchsia.
 
+    For shared libraries, prefer `fx_cc_shared_library()` (or
+    `fx_cc_shared_library_no_import()` when `CcInfo` is not needed) instead of
+    `fx_cc_binary(linkshared = True)` when applicable. When `linkshared = True`,
+    `fx_cc_binary()` automatically prepends `-Wl,-soname=<soname>` using the
+    basename of the output `.so` filename (unlike `@rules_cc`'s
+    `cc_binary(linkshared = True)`, which leaves `DT_SONAME` unset unless
+    passed manually via `linkopts`).
+
     Toolchain overrides can be specified using build_flags and
     disable_build_flags. These will not affect dependencies.
 

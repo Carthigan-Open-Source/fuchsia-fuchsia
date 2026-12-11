@@ -596,8 +596,10 @@ cc_binary(
 
 ## Supporting `cc_shared_library()` targets
 
-`fx_cc_shared_library()` wraps `@rules_cc`'s `cc_shared_library()`, which cannot
-use the `deps`-based wiring shown above for `cc_binary()`:
+`fx_cc_shared_library_only()` (which `fx_cc_shared_library()` and
+`fx_cc_shared_library_no_import()` delegate linking to) wraps `@rules_cc`'s
+`cc_shared_library()`, which cannot use the `deps`-based wiring shown above for
+`cc_binary()`:
 
 1. `cc_shared_library()` does not compile sources of its own (`copts`,
    `cxxopts`, and `conlyopts` do not exist) and accepts custom linker arguments
@@ -608,9 +610,16 @@ use the `deps`-based wiring shown above for `cc_binary()`:
    such as `:<name>.final_build_flags` to `deps` is rejected or distorts the
    target's export graph.
 
-Instead, `wrap_cc_macro_args_with_build_flags()` passes the link response file
-through `user_link_flags` and attaches both helper targets to
-`additional_linker_inputs`:
+Because `fx_cc_shared_library()` and `fx_cc_shared_library_no_import()` compile
+`srcs`, `deps`, and `implementation_deps` in an internal `fx_cc_library()`
+target and link the `.so` via `fx_cc_shared_library_only()` (with
+`fx_cc_shared_library()` then exposing the built `.so` via
+`built_cc_shared_library_import()`), they pass `build_flags` and
+`disable_build_flags` to both the internal `fx_cc_library()` (which uses the
+`deps`-based `cc_library()` wiring) and `fx_cc_shared_library_only()`. On the
+`cc_shared_library()` link target, `wrap_cc_macro_args_with_build_flags()` passes
+the link response file through `user_link_flags` and attaches both helper
+targets to `additional_linker_inputs`:
 
 ```py
 _final_cc_build_flags(
