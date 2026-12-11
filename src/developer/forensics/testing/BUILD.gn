@@ -6,22 +6,7 @@
 # SOURCES
 ###############################################################################
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/attachments:attachments migrate
-source_set("gmatchers") {
-  testonly = true
-  visibility = [ "//src/developer/forensics/*" ]
-
-  sources = [ "gmatchers.h" ]
-
-  public_deps = [
-    "//src/developer/forensics/feedback/attachments",
-    "//src/developer/forensics/utils:errors",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback/attachments:attachments, //src/developer/forensics/feedback:stop_signals migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/developer/forensics/feedback:stop_signals migrate
 source_set("gpretty_printers") {
   testonly = true
   visibility = [ "//src/developer/forensics/*" ]
@@ -67,6 +52,20 @@ source_set("gpretty_printers") {
 # rerun bazel2gn.
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
+
+source_set("gmatchers") {
+  testonly = true
+  public = [ "gmatchers.h" ]
+  visibility = [
+    ":*",
+    "//src/developer/forensics/*",
+  ]
+  public_deps = [
+    "//src/developer/forensics/feedback/attachments",
+    "//src/developer/forensics/utils:errors",
+    "//third_party/googletest:gtest",
+  ]
+}
 
 source_set("backoff") {
   testonly = true
