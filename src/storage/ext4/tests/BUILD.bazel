@@ -20,7 +20,6 @@ exports_files(
     visibility = ["//src/starnix/lib/starnix_container:__pkg__"],
 )
 
-# LINT.IfChange
 rustc_test(
     name = "ext4_to_pkg_test",
     srcs = ["src/lib.rs"],
@@ -61,4 +60,3 @@ fx_unittest_package(
     resources = [":test_img"],
     unit_tests = [":ext4_to_pkg_test"],
 )
-# LINT.ThenChange(BUILD.gn)
