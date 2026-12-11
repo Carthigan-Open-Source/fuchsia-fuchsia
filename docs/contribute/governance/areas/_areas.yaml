@@ -260,7 +260,7 @@
       description: 'Application-level name resolution.'
 
 - name: 'Power'
-  api_primary: 'mbrunson@google.com'
+  api_primary: 'claridge@google.com'
   api_secondary: 'prashanthsw@google.com'
   description: |
     <p>
