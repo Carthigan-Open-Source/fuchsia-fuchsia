@@ -23,28 +23,6 @@
 
 namespace virtio {
 
-namespace {
-
-zx_status_t QueueTransfer(Ring* ring, uintptr_t phys, uint32_t len, bool write) {
-  uint16_t index;
-  vring_desc* desc = ring->AllocDescChain(1, &index);
-  if (!desc) {
-    // This should not happen
-    zxlogf(ERROR, "Failed to find free descriptor for the virtio ring");
-    return ZX_ERR_NO_MEMORY;
-  }
-
-  desc->addr = phys;
-  desc->len = len;
-  // writeable for the driver is readonly for the device and vice versa
-  desc->flags = write ? 0 : VRING_DESC_F_WRITE;
-  ring->SubmitChain(index);
-
-  return ZX_OK;
-}
-
-}  // namespace
-
 TransferBuffer::TransferBuffer() { memset(&buf_, 0, sizeof(buf_)); }
 
 TransferBuffer::~TransferBuffer() { io_buffer_release(&buf_); }
@@ -53,23 +31,23 @@ zx_status_t TransferBuffer::Init(const zx::bti& bti, size_t count, uint32_t chun
   if (!count)
     return ZX_OK;
 
-  count_ = count;
-  chunk_size_ = chunk_size;
-  size_ = count * chunk_size;
+  const size_t size = count * chunk_size;
 
-  TransferDescriptor* descriptor = new TransferDescriptor[count_];
+  TransferDescriptor* descriptor = new TransferDescriptor[count];
   if (!descriptor) {
     zxlogf(ERROR, "Failed to allocate transfer descriptors (%d)", ZX_ERR_NO_MEMORY);
     return ZX_ERR_NO_MEMORY;
   }
 
-  descriptor_.reset(descriptor, count_);
+  descriptor_.reset(descriptor, count);
 
-  zx_status_t status = io_buffer_init(&buf_, bti.get(), size_, IO_BUFFER_RW | IO_BUFFER_CONTIG);
+  zx_status_t status = io_buffer_init(&buf_, bti.get(), size, IO_BUFFER_RW | IO_BUFFER_CONTIG);
   if (status != ZX_OK) {
     zxlogf(ERROR, "Failed to allocate transfer buffers: %s", zx_status_get_string(status));
     return status;
   }
+
+  count_ = count;
 
   void* virt = io_buffer_virt(&buf_);
   zx_paddr_t phys = io_buffer_phys(&buf_);
@@ -87,16 +65,9 @@ zx_status_t TransferBuffer::Init(const zx::bti& bti, size_t count, uint32_t chun
 }
 
 TransferDescriptor* TransferBuffer::GetDescriptor(size_t index) {
-  if (index > count_)
+  if (index >= count_)
     return nullptr;
   return &descriptor_[index];
-}
-
-TransferDescriptor* TransferBuffer::PhysicalToDescriptor(uintptr_t phys) {
-  zx_paddr_t base = io_buffer_phys(&buf_);
-  if (phys < base || phys >= base + size_)
-    return nullptr;
-  return &descriptor_[(phys - base) / chunk_size_];
 }
 
 void TransferQueue::Add(TransferDescriptor* desc) { queue_.push_front(desc); }
@@ -159,7 +130,11 @@ zx_status_t ConsoleDevice::Init() TA_NO_THREAD_SAFETY_ANALYSIS {
   // put all descriptors in the virtio ring available list
   for (size_t i = 0; i < kDescriptors; ++i) {
     TransferDescriptor* desc = port0_receive_buffer_.GetDescriptor(i);
-    QueueTransfer(&port0_receive_queue_, desc->phys, desc->total_len, /*write*/ false);
+    if (zx_status_t status = QueueTransfer(&port0_receive_queue_, port0_receive_in_flight_, desc,
+                                           desc->total_len, /*write=*/false);
+        status != ZX_OK) {
+      return status;
+    }
   }
 
   if (zx_status_t status = port0_transmit_queue_.Init(1, kDescriptors); status != ZX_OK) {
@@ -224,77 +199,123 @@ void ConsoleDevice::DdkUnbind(ddk::UnbindTxn txn) {
   }
 }
 
+zx_status_t ConsoleDevice::QueueTransfer(Ring* ring,
+                                         std::array<TransferDescriptor*, kDescriptors>& in_flight,
+                                         TransferDescriptor* trans, uint32_t len, bool write) {
+  uint16_t index;
+  vring_desc* desc = ring->AllocDescChain(1, &index);
+  if (!desc) {
+    // This should not happen
+    zxlogf(ERROR, "Failed to find free descriptor for the virtio ring");
+    return ZX_ERR_NO_MEMORY;
+  }
+
+  ZX_ASSERT(index < in_flight.size());
+  ZX_ASSERT(in_flight[index] == nullptr);
+  in_flight[index] = trans;
+
+  desc->addr = trans->phys;
+  desc->len = len;
+  // writeable for the driver is readonly for the device and vice versa
+  desc->flags = write ? 0 : VRING_DESC_F_WRITE;
+  ring->SubmitChain(index);
+
+  return ZX_OK;
+}
+
+TransferDescriptor* ConsoleDevice::ReclaimUsedDescriptor(
+    Ring& ring, std::array<TransferDescriptor*, kDescriptors>& in_flight, uint32_t id) {
+  const uint16_t index = static_cast<uint16_t>(id);
+  if (!ring.FreeDesc(index)) {
+    return nullptr;
+  }
+  ZX_ASSERT(index < in_flight.size());
+  TransferDescriptor* trans = std::exchange(in_flight[index], nullptr);
+  if (!trans || trans->InContainer()) {
+    return nullptr;
+  }
+  return trans;
+}
+
+void ConsoleDevice::OnReceiveUsedElem(vring_used_elem* elem, bool& rx_added,
+                                      std::array<TransferDescriptor*, kDescriptors>& rx_to_recycle,
+                                      size_t& rx_to_recycle_count) {
+  // VIRTIO 1.4 Section 2.7.5.1, 2.7.8, and 5.3.6.1: this driver only submits single-descriptor
+  // transfers, so identify the completed buffer via host-owned in-flight state instead of
+  // re-reading device-accessible descriptor table fields.
+  TransferDescriptor* trans =
+      ReclaimUsedDescriptor(port0_receive_queue_, port0_receive_in_flight_, elem->id);
+  if (!trans) {
+    return;
+  }
+
+  if (elem->len == 0) {
+    // Defer recycling until after draining the used ring so duplicate entries in the same batch
+    // cannot observe the slot re-allocated before the device is notified.
+    ZX_ASSERT(rx_to_recycle_count < rx_to_recycle.size());
+    rx_to_recycle[rx_to_recycle_count++] = trans;
+    return;
+  }
+
+  if (elem->len > trans->total_len) {
+    zxlogf(WARNING, "Receive completion length %u exceeds buffer size %u; clamping", elem->len,
+           trans->total_len);
+  }
+  trans->processed_len = 0;
+  trans->used_len = std::min(trans->total_len, elem->len);
+  port0_receive_descriptors_.Add(trans);
+  rx_added = true;
+}
+
+void ConsoleDevice::OnTransmitUsedElem(vring_used_elem* elem, bool& tx_added) {
+  // VIRTIO 1.4 Section 2.7.8 and 5.3.6.1: transmit buffers are device-read-only, so ignore
+  // elem->len (modern devices set it to 0) and identify the completed buffer via host-owned
+  // in-flight state.
+  TransferDescriptor* trans =
+      ReclaimUsedDescriptor(port0_transmit_queue_, port0_transmit_in_flight_, elem->id);
+  if (!trans) {
+    return;
+  }
+
+  port0_transmit_descriptors_.Add(trans);
+  tx_added = true;
+}
+
 void ConsoleDevice::IrqRingUpdate() {
   zxlogf(TRACE, "entry");
 
   fbl::AutoLock a(&request_lock_);
 
-  // These callbacks are called synchronously, so we don't need to acquire request_lock_
-  port0_receive_queue_.IrqRingUpdate([this](vring_used_elem* elem) TA_NO_THREAD_SAFETY_ANALYSIS {
-    uint16_t index = static_cast<uint16_t>(elem->id);
-    vring_desc* desc = port0_receive_queue_.DescFromIndex(index);
-    uint32_t remain = elem->len;
-
-    for (;;) {
-      if (!desc) {
-        zxlogf(ERROR, "Invalid descriptor index %u in receive queue", index);
-        break;
-      }
-      bool has_next = desc->flags & VRING_DESC_F_NEXT;
-      uint16_t next = desc->next;
-      uintptr_t addr = desc->addr;
-
-      if (!port0_receive_queue_.FreeDesc(index)) {
-        break;
-      }
-
-      TransferDescriptor* trans = port0_receive_buffer_.PhysicalToDescriptor(addr);
-      if (trans && !trans->InContainer()) {
-        trans->processed_len = 0;
-        trans->used_len = std::min(trans->total_len, remain);
-        remain -= trans->used_len;
-        port0_receive_descriptors_.Add(trans);
-      }
-
-      if (!has_next)
-        break;
-
-      index = next;
-      desc = port0_receive_queue_.DescFromIndex(index);
+  bool rx_added = false;
+  std::array<TransferDescriptor*, kDescriptors> rx_to_recycle = {};
+  size_t rx_to_recycle_count = 0;
+  // These callbacks are called synchronously while request_lock_ is held.
+  port0_receive_queue_.IrqRingUpdate([this, &rx_added, &rx_to_recycle, &rx_to_recycle_count](
+                                         vring_used_elem* elem) TA_NO_THREAD_SAFETY_ANALYSIS {
+    OnReceiveUsedElem(elem, rx_added, rx_to_recycle, rx_to_recycle_count);
+  });
+  bool rx_recycled = false;
+  for (size_t i = 0; i < rx_to_recycle_count; ++i) {
+    TransferDescriptor* trans = rx_to_recycle[i];
+    if (QueueTransfer(&port0_receive_queue_, port0_receive_in_flight_, trans, trans->total_len,
+                      /*write=*/false) == ZX_OK) {
+      rx_recycled = true;
     }
+  }
+  if (rx_recycled) {
+    port0_receive_queue_.Kick();
+  }
+  if (rx_added) {
     event_.signal_peer(0, DEV_STATE_READABLE);
-  });
+  }
 
-  port0_transmit_queue_.IrqRingUpdate([this](vring_used_elem* elem) TA_NO_THREAD_SAFETY_ANALYSIS {
-    uint16_t index = static_cast<uint16_t>(elem->id);
-    vring_desc* desc = port0_transmit_queue_.DescFromIndex(index);
-
-    for (;;) {
-      if (!desc) {
-        zxlogf(ERROR, "Invalid descriptor index %u in transmit queue", index);
-        break;
-      }
-      bool has_next = desc->flags & VRING_DESC_F_NEXT;
-      uint16_t next = desc->next;
-      uintptr_t addr = desc->addr;
-
-      if (!port0_transmit_queue_.FreeDesc(index)) {
-        break;
-      }
-
-      TransferDescriptor* trans = port0_transmit_buffer_.PhysicalToDescriptor(addr);
-      if (trans && !trans->InContainer()) {
-        port0_transmit_descriptors_.Add(trans);
-      }
-
-      if (!has_next)
-        break;
-
-      index = next;
-      desc = port0_transmit_queue_.DescFromIndex(index);
-    }
+  bool tx_added = false;
+  port0_transmit_queue_.IrqRingUpdate(
+      [this, &tx_added](vring_used_elem* elem)
+          TA_NO_THREAD_SAFETY_ANALYSIS { OnTransmitUsedElem(elem, tx_added); });
+  if (tx_added) {
     event_.signal_peer(0, DEV_STATE_WRITABLE);
-  });
+  }
   zxlogf(TRACE, "exit");
 }
 
@@ -344,8 +365,10 @@ void ConsoleDevice::Read(ReadRequestView request, ReadCompleter::Sync& completer
   // Did we read the whole buffer? If so return it back to the device
   if (desc->processed_len == desc->used_len) {
     port0_receive_descriptors_.Dequeue();
-    QueueTransfer(&port0_receive_queue_, desc->phys, desc->total_len, /*write*/ false);
-    port0_receive_queue_.Kick();
+    if (QueueTransfer(&port0_receive_queue_, port0_receive_in_flight_, desc, desc->total_len,
+                      /*write=*/false) == ZX_OK) {
+      port0_receive_queue_.Kick();
+    }
   }
 
   zxlogf(TRACE, "exit");
@@ -371,7 +394,12 @@ void ConsoleDevice::Write(WriteRequestView request, WriteCompleter::Sync& comple
   memcpy(desc->virt, request->data.data(), len);
   desc->used_len = len;
 
-  QueueTransfer(&port0_transmit_queue_, desc->phys, desc->used_len, /*write*/ true);
+  if (zx_status_t status = QueueTransfer(&port0_transmit_queue_, port0_transmit_in_flight_, desc,
+                                         desc->used_len, /*write=*/true);
+      status != ZX_OK) {
+    port0_transmit_descriptors_.Add(desc);
+    return completer.ReplyError(status);
+  }
   port0_transmit_queue_.Kick();
 
   zxlogf(TRACE, "exit");
