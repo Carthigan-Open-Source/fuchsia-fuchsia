@@ -1,0 +1,170 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load(
+    "//build/bazel/rules/drivers:deprecated_legacy_dfv1.bzl",
+    "deprecated_do_not_use_legacy_dfv1_cc_driver",
+    "deprecated_do_not_use_legacy_dfv1_driver_component",
+)
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/fidl:fidl_library.bzl", "fidl_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load("//build/bazel/rules/testing:fx_unittest_component.bzl", "fx_unittest_component")
+
+package(default_applicable_licenses = ["//:license"])
+
+fidl_library(
+    name = "echo",
+    testonly = True,
+    srcs = ["echo.test.fidl"],
+    contains_drivers = True,
+    library_name = "fidl.examples.echo",
+    visibility = [
+        "//src/devices/testing/mock-ddk:__pkg__",
+        "//src/devices/tests/eval/debug_fidl_connection:__pkg__",
+        "//src/devices/tests/eval/devicetree:__subpackages__",
+    ],
+)
+
+fx_cc_test_binary(
+    name = "test",
+    srcs = ["fidl-service-test.cc"],
+    gn_output_name = "fidl-service-test",
+    deps = [
+        ":echo_cpp",
+        "//sdk/fidl/fuchsia.driver.test:fuchsia.driver.test_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/device-watcher/cpp",
+        "//sdk/lib/driver_test_realm/realm_builder/cpp",
+        "//sdk/lib/sys/component/cpp/testing:cpp",
+        "//src/lib/ddk",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/loop_fixture",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+fx_unittest_component(
+    name = "fidl-service-test-component",
+    binary = ":test",
+    component_name = "fidl-service-test",
+)
+
+fx_package(
+    name = "fidl-service-test_pkg",
+    package_name = "fidl-service-test",
+    components = [
+        ":child",
+        ":parent",
+        "//sdk/lib/driver_test_realm:driver_manager_test",
+        "//sdk/lib/driver_test_realm:driver_test_realm_component",
+        "//sdk/lib/driver_test_realm:dtr_support_component",
+        "//sdk/lib/driver_test_realm:fake_resolver",
+        "//sdk/lib/driver_test_realm:manifest_provider",
+        "//src/devices/bin/devfs:component-for-test",
+        "//src/devices/bin/driver-host:component",
+        "//src/devices/bin/driver-host:next_component",
+        "//src/devices/bin/driver-index:component",
+        "//src/devices/bin/driver_manager/devfs:component",
+        "//src/devices/misc/drivers/test-parent",
+        "//src/lib/fuchsia-component-test/realm_builder_server:realm_builder_server_component",
+    ],
+    resources = [
+        "//src/devices/bin/driver_manager:driver_shared_libraries",
+    ],
+    test_components = [":fidl-service-test-component"],
+)
+
+fx_test(
+    name = "fidl-service-test",
+    max_log_severity = "ERROR",
+    package = ":fidl-service-test_pkg",
+)
+
+dml_outputs(
+    name = "parent-dml",
+    testonly = True,
+    dml = "meta/parent.dml",
+    driver_name = "parent",
+)
+
+driver_bind_bytecode(
+    name = "parent-driver-bind",
+    testonly = True,
+    dml = ":parent-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "parent-driver",
+    testonly = True,
+    srcs = ["parent-driver.cc"],
+    output_name = "fidl-service-parent",
+    deps = [
+        ":echo_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/lib/component/outgoing/cpp",
+        "//sdk/lib/driver/runtime:driver_runtime_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+        "//zircon/system/ulib/fbl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "parent",
+    testonly = True,
+    component_name = "parent",
+    dml = ":parent-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":parent-driver",
+        ":parent-driver-bind",
+    ],
+)
+
+dml_outputs(
+    name = "child-dml",
+    testonly = True,
+    dml = "meta/child.dml",
+    driver_name = "child",
+)
+
+driver_bind_bytecode(
+    name = "child-driver-bind",
+    testonly = True,
+    dml = ":child-dml",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+deprecated_do_not_use_legacy_dfv1_cc_driver(
+    name = "child-driver",
+    testonly = True,
+    srcs = ["child-driver.cc"],
+    output_name = "fidl-service-child",
+    deps = [
+        ":echo_cpp",
+        "//src/devices/lib/driver",
+        "//src/devices/lib/driver:driver_runtime",
+        "//src/lib/ddk",
+        "//src/lib/ddktl",
+    ],
+)
+
+deprecated_do_not_use_legacy_dfv1_driver_component(
+    name = "child",
+    testonly = True,
+    component_name = "child",
+    dml = ":child-dml",
+    visibility = ["//src/devices/tests:__pkg__"],
+    deps = [
+        ":child-driver",
+        ":child-driver-bind",
+    ],
+)
