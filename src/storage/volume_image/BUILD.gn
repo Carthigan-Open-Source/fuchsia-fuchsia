@@ -5,52 +5,7 @@
 import("//build/components.gni")
 import("//build/test.gni")
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:guid migrate
-source_set("volume-descriptor") {
-  sources = [ "volume_descriptor.cc" ]
-  public = [ "volume_descriptor.h" ]
-  public_deps = [
-    ":options",
-    "utils:guid",
-    "//sdk/lib/fit-promise",
-    "//third_party/rapidjson",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/utils:guid, //src/storage/volume_image/utils:io-interfaces migrate
-source_set("partition") {
-  sources = [ "partition.cc" ]
-  public = [ "partition.h" ]
-  public_deps = [
-    ":address-descriptor",
-    "//src/storage/volume_image:volume-descriptor",
-    "//src/storage/volume_image/utils:io-interfaces",
-  ]
-
-  deps = [ "//third_party/rapidjson" ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/serialization:schema, //src/storage/volume_image/utils:guid, //src/storage/volume_image/utils:io-interfaces migrate
-source_set("volume-descriptor-test") {
-  testonly = true
-  sources = [
-    "address_descriptor_test.cc",
-    "options_test.cc",
-    "partition_test.cc",
-    "volume_descriptor_test.cc",
-  ]
-  deps = [
-    ":address-descriptor",
-    ":partition",
-    ":volume-descriptor",
-    "serialization:schema",
-    "//src/lib/json_parser",
-    "//third_party/googletest:gmock",
-    "//third_party/googletest:gtest",
-  ]
-}
-
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:schema, //src/storage/volume_image/serialization:tests migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:tests migrate
 test("storage-volume-image-test") {
   deps = [
     ":volume-descriptor-test",
@@ -115,7 +70,7 @@ resource("serialization-schemas") {
   outputs = [ "data/schema/{{source_file_part}}" ]
 }
 
-# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:schema, //src/storage/volume_image/serialization:tests migrate
+# TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/storage/volume_image/ftl:tests, //src/storage/volume_image/fvm:fvm-test, //src/storage/volume_image/serialization:tests migrate
 fuchsia_unittest_component("storage-volume-image-test-component") {
   deps = [
     ":serialization-schemas",
@@ -204,5 +159,55 @@ source_set("address-descriptor") {
   public_deps = [
     "//sdk/lib/fit-promise",
     "//zircon/system/ulib/fbl",
+  ]
+}
+
+source_set("volume-descriptor") {
+  sources = [ "volume_descriptor.cc" ]
+  public = [ "volume_descriptor.h" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/fvm:*",
+  ]
+  public_deps = [
+    ":options",
+    "//sdk/lib/fit-promise",
+    "//src/storage/volume_image/utils:guid",
+    "//third_party/rapidjson",
+  ]
+}
+
+source_set("partition") {
+  sources = [ "partition.cc" ]
+  public = [ "partition.h" ]
+  deps = [ "//third_party/rapidjson" ]
+  visibility = [
+    ":*",
+    "//src/storage/volume_image/adapter:*",
+    "//src/storage/volume_image/ftl:*",
+    "//src/storage/volume_image/fvm:*",
+  ]
+  public_deps = [
+    ":address-descriptor",
+    ":volume-descriptor",
+    "//src/storage/volume_image/utils:io-interfaces",
+  ]
+}
+
+source_set("volume-descriptor-test") {
+  testonly = true
+  sources = [
+    "address_descriptor_test.cc",
+    "options_test.cc",
+    "partition_test.cc",
+    "volume_descriptor_test.cc",
+  ]
+  deps = [
+    ":address-descriptor",
+    ":partition",
+    ":volume-descriptor",
+    "//src/lib/json_parser",
+    "//src/storage/volume_image/serialization:schema",
+    "//third_party/googletest:gtest",
   ]
 }
