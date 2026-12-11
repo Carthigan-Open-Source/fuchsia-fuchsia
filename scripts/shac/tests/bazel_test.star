@@ -23,6 +23,7 @@ load(
     "//scripts/shac/bazel.star",
     "_bazel_disallowed_workspace_root_package_labels",
     "_bazel_fuchsia_wrappers",
+    "_bazel_repository_paths",
     "_bazel_target_visibility",
 )  # buildifier: disable=same-origin-load
 
@@ -1084,4 +1085,126 @@ def test_bazel_lint_subrepo_package_default_visibility():
     asserts.eq(
         [(f.filepath, f.level, f.line) for f in res.findings],
         [("broad_subrepo/BUILD.bazel", "error", 1)],
+    )
+
+def test_bazel_lint_framework_subrepo_enforcement():
+    """Tests that subrepo_enforcement overrides enforcement only in subrepos."""
+    check = _make_bazel_lint_check(
+        _FRAMEWORK_TEST_CHECK_NAME,
+        applies_to_globs = _ALL_BAZEL_FILES,
+        enforcement = "all",
+        subrepo_enforcement = "unchanged_lines_warning_only",
+    )
+    files = {
+        _FRAMEWORK_TEST_CHECK_ALLOWLIST: _FRAMEWORK_TEST_EMPTY_ALLOWLIST,
+        "deletion_only/BUILD.bazel": testing.file(
+            content = _FRAMEWORK_TEST_VIOLATION,
+            affected_lines = [],
+        ),
+        "partially_changed/BUILD.bazel": testing.file(
+            content = """
+x = "//:foo/bar"
+y = "//:baz/qux"
+""",
+            affected_lines = [(3, 'y = "//:baz/qux"')],
+        ),
+        "untouched_all_mode/BUILD.bazel": testing.file(
+            content = _FRAMEWORK_TEST_VIOLATION,
+            action = "",
+            affected_lines = [],
+        ),
+    }
+
+    # Workspace root ignores subrepo_enforcement and keeps all findings as errors.
+    root_res = testing.run(check, files = files)
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in root_res.findings],
+        [
+            ("deletion_only/BUILD.bazel", "error", 1),
+            ("partially_changed/BUILD.bazel", "error", 2),
+            ("partially_changed/BUILD.bazel", "error", 3),
+            ("untouched_all_mode/BUILD.bazel", "error", 1),
+        ],
+    )
+
+    # Sub-repository applies subrepo_enforcement = "unchanged_lines_warning_only":
+    # unchanged lines and untouched files downgrade to warnings, while modified
+    # violating lines stay errors.
+    subrepo_res = testing.run(
+        check,
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = files,
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in subrepo_res.findings],
+        [
+            ("deletion_only/BUILD.bazel", "warning", 1),
+            ("partially_changed/BUILD.bazel", "warning", 2),
+            ("partially_changed/BUILD.bazel", "error", 3),
+            ("untouched_all_mode/BUILD.bazel", "warning", 1),
+        ],
+    )
+
+def test_bazel_lint_framework_invalid_subrepo_enforcement():
+    """Tests that invalid subrepo_enforcement values fail validation."""
+    asserts.fails(
+        lambda: _make_bazel_lint_check(
+            _FRAMEWORK_TEST_CHECK_NAME,
+            applies_to_globs = _ALL_BAZEL_FILES,
+            subrepo_enforcement = "invalid_mode",
+        ),
+        "Unsupported subrepo_enforcement mode: invalid_mode",
+    )
+
+def test_bazel_lint_subrepo_repository_paths_enforcement():
+    """Tests bazel_repository_paths enforces all on root and changed lines in subrepos."""
+    files = {
+        "partially_changed/BUILD.bazel": testing.file(
+            content = """
+cc_library(
+    name = "lib",
+    deps = [
+        "@fuchsia_sdk//pkg/existing",
+        "@fuchsia_sdk//pkg/added",
+    ],
+)
+""",
+            affected_lines = [(6, '        "@fuchsia_sdk//pkg/added",')],
+        ),
+        "untouched_all_mode/BUILD.bazel": testing.file(
+            content = 'cc_library(name = "untouched", deps = ["@fuchsia_sdk//pkg/old"])\n',
+            action = "",
+            affected_lines = [],
+        ),
+    }
+
+    root_res = testing.run(
+        _bazel_repository_paths,
+        files = files | {
+            "build/bazel/shac/allowlists/bazel_repository_paths.json": _FRAMEWORK_TEST_EMPTY_ALLOWLIST,
+        },
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in root_res.findings],
+        [
+            ("partially_changed/BUILD.bazel", "error", 5),
+            ("partially_changed/BUILD.bazel", "error", 6),
+            ("untouched_all_mode/BUILD.bazel", "error", 1),
+        ],
+    )
+
+    subrepo_res = testing.run(
+        _bazel_repository_paths,
+        subdir = "vendor/acme",
+        vars = {"fuchsia_dir": "../.."},
+        files = files,
+    )
+    asserts.eq(
+        [(f.filepath, f.level, f.line) for f in subrepo_res.findings],
+        [
+            ("partially_changed/BUILD.bazel", "warning", 5),
+            ("partially_changed/BUILD.bazel", "error", 6),
+            ("untouched_all_mode/BUILD.bazel", "warning", 1),
+        ],
     )

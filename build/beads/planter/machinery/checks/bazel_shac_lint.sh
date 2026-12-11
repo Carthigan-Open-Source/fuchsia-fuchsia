@@ -107,24 +107,62 @@ def git_ok(args):
         return False
 
 
-# Read rules registered with `enforcement = "unchanged_lines_warning_only"` in
-# scripts/shac/bazel.star so unchanged pre-existing lines downgrade to non-blocking
-# `info` notes in Planter (matching shac downgrading them to non-blocking warnings).
+# Read rules whose effective enforcement in scripts/shac/bazel.star is
+# "unchanged_lines_warning_only" for the current repository (`repo_prefix`), so
+# unchanged pre-existing lines downgrade to non-blocking `info` notes in Planter
+# (matching shac downgrading them to non-blocking warnings).
 def load_unchanged_warning_rules():
     rules = set()
     if not os.path.isfile(bazel_star):
         return rules
     try:
-        content = open(bazel_star, encoding="utf-8").read()
-    except OSError:
+        with open(bazel_star, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=bazel_star)
+    except (OSError, SyntaxError):
         return rules
-    for m in re.finditer(
-        r'_make_bazel_lint_check\(\s*"([^"]+)"([^)]*)\)', content, re.S
-    ):
-        if "unchanged_lines_warning_only" in m.group(2) or (
-            "_ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY" in m.group(2)
+
+    consts = {}
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
         ):
-            rules.add(m.group(1))
+            consts[stmt.targets[0].id] = stmt.value.value
+
+    def resolve_str(expr):
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in consts:
+            return consts[expr.id]
+        return None
+
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "_make_bazel_lint_check"
+        ):
+            continue
+        kwargs = {kw.arg: kw.value for kw in node.keywords if kw.arg}
+        name = resolve_str(
+            node.args[0] if node.args else kwargs.get("check_name")
+        )
+        if not name:
+            continue
+        enforcement = resolve_str(kwargs.get("enforcement")) or "all"
+        subrepo_enforcement = resolve_str(kwargs.get("subrepo_enforcement"))
+        effective_enforcement = (
+            subrepo_enforcement
+            if (repo_prefix and subrepo_enforcement is not None)
+            else enforcement
+        )
+        if effective_enforcement == "unchanged_lines_warning_only":
+            rules.add(name)
     return rules
 
 

@@ -3853,6 +3853,172 @@ class BazelTestPatternTest(unittest.TestCase):
             self.assertEqual(undoc[0]["file"], "vendor/acme/foo/BUILD.bazel")
             self.assertEqual(undoc[0]["line"], 5)
 
+    def test_bazel_shac_lint_subrepo_enforcement_alignment(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        shac_lint_sh = os.path.join(checks_dir, "bazel_shac_lint.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            write(
+                tmpdir,
+                "scripts/shac/bazel.star",
+                (
+                    '_ENFORCEMENT_ALL = "all"\n'
+                    '_ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY = "unchanged_lines_warning_only"\n'
+                    "_r1 = _make_bazel_lint_check(\n"
+                    '    "subrepo_only_warn",\n'
+                    '    applies_to_globs = ["BUILD.bazel"],\n'
+                    "    subrepo_enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,\n"
+                    ")\n"
+                    "_r2 = _make_bazel_lint_check(\n"
+                    '    "global_warn_subrepo_all",\n'
+                    '    applies_to_globs = ["BUILD.bazel"],\n'
+                    "    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,\n"
+                    "    subrepo_enforcement = _ENFORCEMENT_ALL,\n"
+                    ")\n"
+                    "_r3 = _make_bazel_lint_check(\n"
+                    '    "global_warn",\n'
+                    '    applies_to_globs = ["BUILD.bazel"],\n'
+                    '    enforcement = "unchanged_lines_warning_only",\n'
+                    ")\n"
+                ),
+            )
+            write(
+                tmpdir,
+                "scripts/shac/bazel_lint/framework.py",
+                (
+                    "REGISTRY = {\n"
+                    '    "subrepo_only_warn": object(),\n'
+                    '    "global_warn_subrepo_all": object(),\n'
+                    '    "global_warn": object(),\n'
+                    "}\n"
+                ),
+            )
+            write(tmpdir, "scripts/shac/bazel_lint/checks/__init__.py", "")
+            write(
+                tmpdir,
+                "scripts/shac/bazel_lint/main.py",
+                (
+                    "import argparse, json, sys\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--check', required=True)\n"
+                    "p.add_argument('--root', required=True)\n"
+                    "p.add_argument('--fuchsia-dir', required=True)\n"
+                    "p.add_argument('--subrepo-prefix', required=True)\n"
+                    "p.add_argument('--json', action='store_true')\n"
+                    "p.add_argument('files', nargs='*')\n"
+                    "a = p.parse_args()\n"
+                    "out = []\n"
+                    "for f in a.files:\n"
+                    "    out.append({'filepath': f, 'line': 1, 'level': 'error', 'message': 'unchanged'})\n"
+                    "    out.append({'filepath': f, 'line': 2, 'level': 'error', 'message': 'changed'})\n"
+                    "print(json.dumps(out))\n"
+                    "sys.exit(42 if out else 0)\n"
+                ),
+            )
+            write(tmpdir, "src/foo/BUILD.bazel", "x = 1\ny = 1\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+            root_base = git(tmpdir, "rev-parse", "HEAD")
+
+            # Edit only line 2 at workspace root.
+            write(tmpdir, "src/foo/BUILD.bazel", "x = 1\ny = 2\n")
+
+            sub_repo = os.path.join(tmpdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "bar/BUILD.bazel", "x = 1\ny = 1\n")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+            sub_base = git(sub_repo, "rev-parse", "HEAD")
+
+            # Edit only line 2 in nested sub-repository.
+            write(sub_repo, "bar/BUILD.bazel", "x = 1\ny = 2\n")
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+
+            # Workspace root (repo_prefix == ""): subrepo_enforcement is ignored,
+            # so subrepo_only_warn keeps unchanged line 1 as error while
+            # global_warn and global_warn_subrepo_all downgrade line 1 to info.
+            root_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="src/foo",
+                PLANTER_CHANGE_BASE=root_base,
+            )
+            root_out = json.loads(
+                subprocess.check_output(
+                    ["bash", shac_lint_sh], env=root_env, text=True
+                )
+            )
+            root_sev = {
+                (f["category"], f["line"]): f["severity"] for f in root_out
+            }
+            self.assertEqual(
+                root_sev,
+                {
+                    ("subrepo_only_warn", 1): "error",
+                    ("subrepo_only_warn", 2): "error",
+                    ("global_warn_subrepo_all", 1): "info",
+                    ("global_warn_subrepo_all", 2): "error",
+                    ("global_warn", 1): "info",
+                    ("global_warn", 2): "error",
+                },
+                root_out,
+            )
+
+            # Nested sub-repository (repo_prefix == "vendor/acme"):
+            # subrepo_enforcement overrides enforcement, so subrepo_only_warn
+            # and global_warn downgrade unchanged line 1 to info while
+            # global_warn_subrepo_all keeps line 1 as error.
+            sub_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="vendor/acme/bar",
+                PLANTER_CHANGE_BASE=sub_base,
+            )
+            sub_out = json.loads(
+                subprocess.check_output(
+                    ["bash", shac_lint_sh], env=sub_env, text=True
+                )
+            )
+            sub_sev = {
+                (f["category"], f["line"]): f["severity"] for f in sub_out
+            }
+            self.assertEqual(
+                sub_sev,
+                {
+                    ("subrepo_only_warn", 1): "info",
+                    ("subrepo_only_warn", 2): "error",
+                    ("global_warn_subrepo_all", 1): "error",
+                    ("global_warn_subrepo_all", 2): "error",
+                    ("global_warn", 1): "info",
+                    ("global_warn", 2): "error",
+                },
+                sub_out,
+            )
+
     def test_rdeps_lib_vendor_visibility_for_public_vs_nested_vg(self) -> None:
         vg = rl.VG_ROOT
         vg_lib = f"{vg}/lib/my_lib"

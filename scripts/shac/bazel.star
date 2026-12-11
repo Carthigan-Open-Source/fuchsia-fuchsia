@@ -98,8 +98,14 @@ def _run_bazel_lint_check(
         *,
         applies_to_globs,
         descendant_trigger_globs = None,
-        enforcement = _ENFORCEMENT_ALL):
+        enforcement = _ENFORCEMENT_ALL,
+        subrepo_enforcement = None):
     """Runs a Python AST Bazel lint rule on affected files in `ctx`."""
+    if enforcement not in _VALID_ENFORCEMENT_MODES:
+        fail("Unsupported enforcement mode: %s" % enforcement)
+    if subrepo_enforcement != None and subrepo_enforcement not in _VALID_ENFORCEMENT_MODES:
+        fail("Unsupported subrepo_enforcement mode: %s" % subrepo_enforcement)
+
     affected = ctx.scm.affected_files(glob = applies_to_globs + _EXCLUDED_GLOBS)
     files = list(affected.keys())
     if descendant_trigger_globs:
@@ -190,6 +196,10 @@ def _run_bazel_lint_check(
     # are needed.
     changed_lines_by_file = {}
 
+    effective_enforcement = (
+        subrepo_enforcement if (subrepo_prefix and subrepo_enforcement != None) else enforcement
+    )
+
     for finding in findings:
         filepath = finding["filepath"]
         line = finding.get("line")
@@ -203,7 +213,7 @@ def _run_bazel_lint_check(
         # check's level to any file modified in git (`meta.action != ""`,
         # including files modified only by deletions), and are downgraded
         # to "warning" on untouched files.
-        if enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
+        if effective_enforcement == _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY and level == "error":
             if filepath not in affected:
                 # Untouched descendant files added by `descendant_trigger_globs`
                 # stay warnings during rollout so races with pre-existing
@@ -251,7 +261,8 @@ def _make_bazel_lint_check(
         *,
         applies_to_globs,
         descendant_trigger_globs = None,
-        enforcement = _ENFORCEMENT_ALL):
+        enforcement = _ENFORCEMENT_ALL,
+        subrepo_enforcement = None):
     """Creates a shac check that runs a Python AST Bazel lint rule.
 
     Args:
@@ -278,6 +289,9 @@ def _make_bazel_lint_check(
           should be noted above the use.
           Findings are downgraded rather than dropped so that pre-existing
           violations stay visible.
+      subrepo_enforcement: Optional enforcement mode override applied only when
+        running inside a sub-repository (`get_subrepo_prefix(ctx)` is non-empty).
+        When `None` (default), sub-repositories inherit `enforcement`.
 
     Upstream third-party source files (!/third_party/**/src/**) and vendored
     upstream Bazel repositories (!/third_party/bazel_vendor/**) are excluded
@@ -287,6 +301,8 @@ def _make_bazel_lint_check(
     """
     if enforcement not in _VALID_ENFORCEMENT_MODES:
         fail("Unsupported enforcement mode: %s" % enforcement)
+    if subrepo_enforcement != None and subrepo_enforcement not in _VALID_ENFORCEMENT_MODES:
+        fail("Unsupported subrepo_enforcement mode: %s" % subrepo_enforcement)
 
     def _impl(ctx):
         _run_bazel_lint_check(
@@ -295,6 +311,7 @@ def _make_bazel_lint_check(
             applies_to_globs = applies_to_globs,
             descendant_trigger_globs = descendant_trigger_globs,
             enforcement = enforcement,
+            subrepo_enforcement = subrepo_enforcement,
         )
 
     return shac.check(_impl, name = check_name, formatter = False)
@@ -591,9 +608,13 @@ _bazel_package_default_visibility = _make_bazel_lint_check(
 
 # Reports an error when Fuchsia Bazel SDK repository paths or `bazel_sdk`
 # label paths are used in platform code.
+# TODO(https://fxbug.dev/595339522): Remove `subrepo_enforcement` (reverting to
+# "all" in sub-repositories) once pre-tqr/1933211 CLs drain and sub-repository
+# policy exemptions are tuned (see also https://fxbug.dev/596082117).
 _bazel_repository_paths = _make_bazel_lint_check(
     "bazel_repository_paths",
     applies_to_globs = _BUILD_AND_BZL_FILES,
+    subrepo_enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
 )
 
 # Reports an error when "//visibility:public" is used on targets outside
