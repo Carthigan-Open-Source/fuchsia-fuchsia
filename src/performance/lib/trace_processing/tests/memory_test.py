@@ -637,3 +637,147 @@ class MemoryTest(unittest.TestCase):
                 }
             },
         )
+
+    def test_process_freeform_metrics_kmem_stats_compression(self) -> None:
+        # Populate every gauge and monotonic counter field emitted under
+        # `kmem_stats_compression` in
+        # `src/memory/attribution/monitor/src/traces/kernel.rs`.
+        compression_events: list[trace_model.Event] = [
+            trace_model.CounterEvent.consume_dict(
+                {
+                    "cat": "memory:kernel",
+                    "name": "kmem_stats_compression",
+                    "pid": 1,
+                    "tid": 2,
+                    "ts": 500000 + sample_index,  # microseconds
+                    "args": {
+                        # Byte gauges.
+                        "uncompressed_storage_bytes": 4000 + 100 * sample_index,
+                        "compressed_storage_bytes": 2000 + 50 * sample_index,
+                        "compressed_fragmentation_bytes": 200
+                        + 10 * sample_index,
+                        # Cumulative duration counters (nanoseconds).
+                        "compression_time": 1000 + 100 * sample_index,
+                        "decompression_time": 2000 + 50 * sample_index,
+                        # Cumulative monotonic page counts.
+                        "total_page_compression_attempts": 500
+                        + 20 * sample_index,
+                        "failed_page_compression_attempts": 10
+                        + 2 * sample_index,
+                        "total_page_decompressions": 300 + 15 * sample_index,
+                        "compressed_page_evictions": 40 + 4 * sample_index,
+                        "eager_page_compressions": 100 + 8 * sample_index,
+                        "memory_pressure_page_compressions": 200
+                        + 6 * sample_index,
+                        "critical_memory_page_compressions": 50 + sample_index,
+                    },
+                }
+            )
+            for sample_index in range(5)
+        ]
+        model = trace_model.Model(
+            (
+                trace_model.Process(
+                    1,
+                    "MemoryData",
+                    [trace_model.Thread(2, "Fake", compression_events)],
+                ),
+            ),
+            {},
+        )
+        processor = memory.MemoryMetricsProcessor()
+
+        freeform_name, freeform_metrics = processor.process_freeform_metrics(
+            model
+        )
+
+        self.assertEqual(freeform_name, processor.FREEFORM_METRICS_FILENAME)
+        self.assertEqual(
+            freeform_metrics,
+            {
+                "kernel": {
+                    # Byte gauges keep standard percentile/min/max/average stats.
+                    "uncompressed_storage_bytes": {
+                        "P5": 4020.0,
+                        "P25": 4100.0,
+                        "P50": 4200.0,
+                        "P75": 4300.0,
+                        "P95": 4380.0,
+                        "Min": 4000,
+                        "Max": 4400,
+                        "Average": 4200,
+                    },
+                    "compressed_storage_bytes": {
+                        "P5": 2010.0,
+                        "P25": 2050.0,
+                        "P50": 2100.0,
+                        "P75": 2150.0,
+                        "P95": 2190.0,
+                        "Min": 2000,
+                        "Max": 2200,
+                        "Average": 2100,
+                    },
+                    "compressed_fragmentation_bytes": {
+                        "P5": 202.0,
+                        "P25": 210.0,
+                        "P50": 220.0,
+                        "P75": 230.0,
+                        "P95": 238.0,
+                        "Min": 200,
+                        "Max": 240,
+                        "Average": 220,
+                    },
+                    # Cumulative compression durations and page counts report
+                    # Delta and Rate (change per nanosecond over the 4000 ns span).
+                    "compression_time": {"Delta": 400, "Rate": 0.1},
+                    "decompression_time": {"Delta": 200, "Rate": 0.05},
+                    "total_page_compression_attempts": {
+                        "Delta": 80,
+                        "Rate": 0.02,
+                    },
+                    "failed_page_compression_attempts": {
+                        "Delta": 8,
+                        "Rate": 0.002,
+                    },
+                    "total_page_decompressions": {
+                        "Delta": 60,
+                        "Rate": 0.015,
+                    },
+                    "compressed_page_evictions": {
+                        "Delta": 16,
+                        "Rate": 0.004,
+                    },
+                    "eager_page_compressions": {
+                        "Delta": 32,
+                        "Rate": 0.008,
+                    },
+                    "memory_pressure_page_compressions": {
+                        "Delta": 24,
+                        "Rate": 0.006,
+                    },
+                    "critical_memory_page_compressions": {
+                        "Delta": 4,
+                        "Rate": 0.001,
+                    },
+                }
+            },
+        )
+        # Verify structured metrics only export the configured structured
+        # compression metrics and are unaffected by freeform-only counts.
+        structured_metrics = processor.process_metrics(model)
+        self.assertSequenceEqual(
+            tuple(structured_metrics),
+            (
+                reporting_metrics.TestCaseResult(
+                    label="Memory/System/CompressionTime",
+                    unit=reporting_metrics.Unit.nanoseconds,
+                    values=(400,),
+                ),
+                reporting_metrics.TestCaseResult(
+                    label="Memory/System/DecompressionTime",
+                    unit=reporting_metrics.Unit.nanoseconds,
+                    values=(200,),
+                ),
+                _NO_MANAGEMENT_TIME,
+            ),
+        )
