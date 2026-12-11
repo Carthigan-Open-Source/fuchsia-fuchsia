@@ -22,6 +22,7 @@ from .models import (
     ALL_TEST_CASES,
     EP0_GENERIC_TESTS,
     LOOPBACK_TESTS,
+    SOURCESINK_TESTS,
     TestParams,
     TestResult,
     TestStatus,
@@ -103,7 +104,9 @@ class TestRunner:
 
                 if self.mode == "both":
                     # Phase 1: Configuration 1 (Source/Sink)
-                    ss_tests = [tid for tid in test_ids if tid <= 31]
+                    ss_tests = [
+                        tid for tid in test_ids if tid in SOURCESINK_TESTS
+                    ]
                     if ss_tests:
                         self.backend.set_configuration(1)
                         if self.verbose and not self.quiet:

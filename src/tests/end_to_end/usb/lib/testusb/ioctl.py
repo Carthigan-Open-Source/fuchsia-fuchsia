@@ -152,7 +152,7 @@ class UsbdevfsUrb(ctypes.Structure):
 
     This is the request passed to USBDEVFS_SUBMITURB for asynchronous
     transfers. The trailing iso_frame_desc[] array is left out because only
-    bulk URBs are used.
+    bulk and interrupt URBs are used.
     """
 
     _fields_ = [
@@ -170,8 +170,6 @@ class UsbdevfsUrb(ctypes.Structure):
         ("usercontext", ctypes.c_void_p),
     ]
 
-
-USBDEVFS_URB_TYPE_BULK = 3
 
 USBDEVFS_CONTROL = _iowr("U", 0, ctypes.sizeof(UsbdevfsCtrltransfer))
 USBDEVFS_BULK = _iowr("U", 2, ctypes.sizeof(UsbdevfsBulktransfer))
@@ -197,6 +195,9 @@ USBDEVFS_CLEAR_HALT = _ior("U", 21, ctypes.sizeof(ctypes.c_uint))
 USBDEVFS_GET_SPEED = _io("U", 31)
 
 USBDEVFS_DISCONNECT_CLAIM_IF_DRIVER = 0x01
+
+USBDEVFS_URB_TYPE_INTERRUPT = 1
+USBDEVFS_URB_TYPE_BULK = 3
 
 USB_DIR_OUT = 0x00
 USB_DIR_IN = 0x80
@@ -511,6 +512,13 @@ class LoopbackTestId(enum.IntEnum):
     INT_VARY = 38
     INT_SHORT = 39
     INT_ZLP = 40
+
+
+class InterruptTestId(enum.IntEnum):
+    """Test IDs for userspace interrupt source/sink and unlink tests."""
+
+    SOURCE_SINK_QUEUED = 41
+    UNLINK_QUEUED = 42
 
 
 class USBTestIoctlBackend(USBTestBackend):
@@ -1295,34 +1303,105 @@ class USBTestIoctlBackend(USBTestBackend):
             if not poller.poll(timeout_ms):
                 return None
 
+    def _cancel_urbs(
+        self,
+        in_flight: collections.abc.Mapping[int, tuple[UsbdevfsUrb, object]],
+        reap_ptr: ctypes.c_void_p,
+        poller: select.poll,
+    ) -> None:
+        """Cancels in-flight URBs and waits for the kernel to return them.
+
+        Discards every URB in `in_flight` (keyed by URB address, mapping to
+        `(urb, keep_alive)`) and reaps them for up to _URB_CANCEL_TIMEOUT_SECS.
+        Only URBs that are still not returned are kept alive in _orphaned_urbs
+        with their own buffer reference.
+        """
+        assert self._fd is not None
+        cdll = _get_libc()
+        remaining = dict(in_flight)
+        try:
+            for urb, _keep_alive in remaining.values():
+                # EINVAL only means that the URB has already completed.
+                cdll.ioctl(self._fd, USBDEVFS_DISCARDURB, ctypes.byref(urb))
+            deadline = time.monotonic() + _URB_CANCEL_TIMEOUT_SECS
+            while remaining:
+                # poll() wakes up as soon as a URB completes, so wait for
+                # whatever is left of the deadline.
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                try:
+                    reaped = self._reap_urb(
+                        reap_ptr, poller, max(remaining_ms, 0)
+                    )
+                except OSError:
+                    break
+                if reaped is None:
+                    break
+                remaining.pop(reaped, None)
+                self._orphaned_urbs.pop(reaped, None)
+        finally:
+            # The kernel writes the status and IN data of URBs that are still
+            # in flight into their buffers when they are reaped, so keep
+            # those buffers alive until then, or until the fd is closed, even
+            # if waiting for them was interrupted.
+            if remaining:
+                _LOGGER.warning(
+                    "%d cancelled URBs were not returned within %.1fs",
+                    len(remaining),
+                    _URB_CANCEL_TIMEOUT_SECS,
+                )
+                for addr, entry in remaining.items():
+                    self._orphaned_urbs[addr] = entry
+
+    @staticmethod
+    def _format_urb_status(status: int) -> str:
+        """Formats a usbdevfs URB status code with errno text when negative."""
+        if status < 0:
+            return f"{status} ({os.strerror(-status)})"
+        return str(status)
+
     def _transfer_pipelined_urbs(
         self,
         params: TestParams,
         ep_out: int | None,
         ep_in: int | None,
         verify: bool,
+        *,
+        urb_type: int = USBDEVFS_URB_TYPE_BULK,
+        max_depth: int = _BULK_PIPELINE_DEPTH,
+        in_length: int | None = None,
+        allow_short_in: bool = False,
+        transfers_per_dir: int | None = None,
     ) -> tuple[int, int, str | None]:
-        """Runs fixed-length bulk transfers with several URBs in flight.
+        """Runs pipelined bulk or interrupt transfers with several URBs in flight.
 
-        Keeps up to _BULK_PIPELINE_DEPTH URBs queued per active direction
-        via USBDEVFS_SUBMITURB and USBDEVFS_REAPURBNDELAY. If `verify` is set
+        Keeps up to `max_depth` URBs queued per active direction via
+        USBDEVFS_SUBMITURB and USBDEVFS_REAPURBNDELAY. If `verify` is set
         (loopback), every received IN buffer is compared against the
         transmitted pattern.
         """
         assert self._fd is not None
-        length = params.length
-        depth = min(params.iterations, _BULK_PIPELINE_DEPTH)
+        out_len = params.length
+        in_len = in_length if in_length is not None else out_len
+        target_transfers = (
+            transfers_per_dir
+            if transfers_per_dir is not None
+            else params.iterations
+        )
+        depth = min(target_transfers, max_depth)
+        label = (
+            "Interrupt" if urb_type == USBDEVFS_URB_TYPE_INTERRUPT else "Bulk"
+        )
 
         period = _LOOPBACK_PATTERN_PERIOD
-        pattern = (bytes(range(period)) * (length // period + 1))[:length]
-        out_buf = ctypes.create_string_buffer(pattern, length)
-        expected = memoryview(out_buf).cast("B")[:length]
+        pattern = (bytes(range(period)) * (out_len // period + 1))[:out_len]
+        out_buf = ctypes.create_string_buffer(pattern, out_len)
+        expected = memoryview(out_buf).cast("B")[:out_len]
         in_bufs: list[ctypes.Array[ctypes.c_char]] = (
-            [ctypes.create_string_buffer(length) for _ in range(depth)]
+            [ctypes.create_string_buffer(in_len) for _ in range(depth)]
             if ep_in is not None
             else []
         )
-        received = [memoryview(buf).cast("B")[:length] for buf in in_bufs]
+        received = [memoryview(buf).cast("B")[:in_len] for buf in in_bufs]
 
         # Queue IN URBs before OUT URBs so the host is ready to receive
         # looped-back data as soon as the device sends it.
@@ -1331,13 +1410,14 @@ class USBTestIoctlBackend(USBTestBackend):
         for is_in, ep in ((True, ep_in), (False, ep_out)):
             if ep is None:
                 continue
+            buf_len = in_len if is_in else out_len
             for slot in range(depth):
                 buf = in_bufs[slot] if is_in else out_buf
                 urb = UsbdevfsUrb(
-                    type=USBDEVFS_URB_TYPE_BULK,
+                    type=urb_type,
                     endpoint=ep,
                     buffer=ctypes.addressof(buf),
-                    buffer_length=length,
+                    buffer_length=buf_len,
                 )
                 addr = ctypes.addressof(urb)
                 urbs[addr] = (is_in, slot, urb)
@@ -1351,6 +1431,7 @@ class USBTestIoctlBackend(USBTestBackend):
         submitted = {is_in: 0 for is_in in active_dirs}
         completed = {is_in: 0 for is_in in active_dirs}
         in_flight: set[int] = set()
+        total_bytes = 0
         cdll = _get_libc()
 
         def submit(addr: int) -> None:
@@ -1377,7 +1458,7 @@ class USBTestIoctlBackend(USBTestBackend):
             for addr in initial_addrs:
                 submit(addr)
 
-            while min(completed.values()) < params.iterations:
+            while min(completed.values()) < target_transfers:
                 reaped = self._reap_urb(reap_ptr, poller, params.timeout_ms)
                 if reaped is None:
                     raise TimeoutError(
@@ -1395,15 +1476,23 @@ class USBTestIoctlBackend(USBTestBackend):
                 is_in, slot, urb = urbs[reaped]
                 direction = "IN" if is_in else "OUT"
                 index = completed[is_in]
+                expected_len = in_len if is_in else out_len
                 if urb.status != 0:
                     raise RuntimeError(
-                        f"Bulk {direction} transfer {index} failed: status "
-                        f"{urb.status} ({os.strerror(-urb.status)})"
+                        f"{label} {direction} transfer {index} failed: status "
+                        f"{self._format_urb_status(urb.status)}"
                     )
-                if urb.actual_length != length:
+                if is_in and allow_short_in:
+                    if urb.actual_length <= 0:
+                        raise RuntimeError(
+                            f"{label} {direction} transfer {index} returned "
+                            f"{urb.actual_length} bytes"
+                        )
+                elif urb.actual_length != expected_len:
                     raise RuntimeError(
-                        f"Bulk {direction} transfer {index} was short: "
-                        f"requested {length} bytes, transferred {urb.actual_length} bytes"
+                        f"{label} {direction} transfer {index} was short: "
+                        f"requested {expected_len} bytes, transferred "
+                        f"{urb.actual_length} bytes"
                     )
                 if verify and is_in and received[slot] != expected:
                     data = bytes(received[slot])
@@ -1417,53 +1506,28 @@ class USBTestIoctlBackend(USBTestBackend):
                         f"{offset}: received {data[offset:offset + 16].hex()} "
                         f"!= sent {pattern[offset:offset + 16].hex()}"
                     )
+                total_bytes += urb.actual_length
                 completed[is_in] += 1
 
-                if submitted[is_in] < params.iterations:
+                if submitted[is_in] < target_transfers:
                     submit(reaped)
         except (OSError, RuntimeError, TimeoutError) as err:
             error_msg = str(err)
         finally:
-            try:
-                for addr in in_flight:
-                    # EINVAL only means that the URB has already completed.
-                    cdll.ioctl(
-                        self._fd,
-                        USBDEVFS_DISCARDURB,
-                        ctypes.byref(urbs[addr][2]),
+            self._cancel_urbs(
+                {
+                    addr: (
+                        urbs[addr][2],
+                        in_bufs[urbs[addr][1]] if urbs[addr][0] else out_buf,
                     )
-                deadline = time.monotonic() + _URB_CANCEL_TIMEOUT_SECS
-                while in_flight:
-                    # poll() wakes up as soon as a URB completes, so wait
-                    # for whatever is left of the deadline.
-                    remaining_ms = int((deadline - time.monotonic()) * 1000)
-                    try:
-                        reaped = self._reap_urb(
-                            reap_ptr, poller, max(remaining_ms, 0)
-                        )
-                    except OSError:
-                        break
-                    if reaped is None:
-                        break
-                    in_flight.discard(reaped)
-                    self._orphaned_urbs.pop(reaped, None)
-            finally:
-                # The kernel writes the status and IN data of URBs that are
-                # still in flight into their buffers when they are reaped, so
-                # keep those buffers alive until then, or until the fd is
-                # closed, even if waiting for them was interrupted.
-                if in_flight:
-                    _LOGGER.warning(
-                        "%d cancelled URBs were not returned within %.1fs",
-                        len(in_flight),
-                        _URB_CANCEL_TIMEOUT_SECS,
-                    )
-                    transfer = (urbs, in_bufs, out_buf)
-                    for addr in in_flight:
-                        self._orphaned_urbs[addr] = transfer
+                    for addr in in_flight
+                },
+                reap_ptr,
+                poller,
+            )
 
         return (
-            sum(completed.values()) * length,
+            total_bytes,
             min(completed.values()),
             error_msg,
         )
@@ -1859,6 +1923,349 @@ class USBTestIoctlBackend(USBTestBackend):
             test_name=test_name,
             ep_out=ep_out,
             ep_in=ep_in,
+        )
+
+    def _ensure_source_sink_interrupt_endpoints(
+        self, test_id: int, test_name: str
+    ) -> tuple[int | None, int | None, int, TestResult | None]:
+        """Activates Config 1 and discovers Interrupt OUT and IN endpoints."""
+        if self.get_configuration() != 1:
+            if not self.set_configuration(1):
+                return (
+                    None,
+                    None,
+                    self.ifnum,
+                    TestResult(
+                        test_id=test_id,
+                        test_name=test_name,
+                        status=TestStatus.FAIL,
+                        duration_secs=0.0,
+                        error_message="Failed to set Configuration 1 for interrupt test",
+                    ),
+                )
+        ep_out, ep_in, disc_if = self._find_endpoints(
+            config_val=1, xfer_type=USB_ENDPOINT_XFER_INT
+        )
+        claim_ifnum = disc_if if disc_if is not None else self.ifnum
+        if ep_out is None or ep_in is None:
+            # usb-zero-function exposes interrupt endpoints only when the
+            # controller has enough of them (e.g. DWC2 boards fall back to
+            # bulk-only), so missing interrupt endpoints are skipped.
+            return (
+                None,
+                None,
+                claim_ifnum,
+                TestResult(
+                    test_id=test_id,
+                    test_name=test_name,
+                    status=TestStatus.SKIP,
+                    duration_secs=0.0,
+                    error_message=(
+                        "Could not discover Interrupt OUT and Interrupt IN endpoints "
+                        "from USB configuration descriptor"
+                    ),
+                ),
+            )
+        return ep_out, ep_in, claim_ifnum, None
+
+    def _unlink_interrupt_urb_batch(
+        self,
+        *,
+        ep_addr: int,
+        xfer_len: int,
+        depth: int,
+        timeout_ms: int,
+        iteration: int,
+        in_flight: dict[int, tuple[UsbdevfsUrb, ctypes.Array[ctypes.c_char]]],
+        reap_ptr: ctypes.c_void_p,
+        poller: select.poll,
+    ) -> tuple[int, str | None]:
+        """Submits, discards, and reaps a batch of interrupt URBs.
+
+        Reaped URBs are removed from `in_flight`; on failure, the URBs left in
+        it are still owned by the kernel and must be passed to _cancel_urbs.
+        """
+        assert self._fd is not None
+        cdll = _get_libc()
+        is_in = bool(ep_addr & USB_DIR_IN)
+        dir_name = "IN" if is_in else "OUT"
+        allowed_unlink_statuses = (0, -errno.ENOENT, -errno.ECONNRESET)
+        submitted: list[UsbdevfsUrb] = []
+        batch_bytes = 0
+
+        for slot in range(depth):
+            buf = ctypes.create_string_buffer(xfer_len)
+            urb = UsbdevfsUrb()
+            urb.type = USBDEVFS_URB_TYPE_INTERRUPT
+            urb.endpoint = ep_addr
+            urb.buffer = ctypes.addressof(buf)
+            urb.buffer_length = xfer_len
+            urb_addr = ctypes.addressof(urb)
+            in_flight[urb_addr] = (urb, buf)
+            res = cdll.ioctl(self._fd, USBDEVFS_SUBMITURB, ctypes.byref(urb))
+            if res < 0:
+                in_flight.pop(urb_addr, None)
+                err = ctypes.get_errno()
+                return (
+                    batch_bytes,
+                    f"Interrupt {dir_name} SUBMITURB (slot {slot}) failed at "
+                    f"iteration {iteration}: errno {err} ({os.strerror(err)})",
+                )
+            submitted.append(urb)
+
+        for urb in reversed(submitted):
+            res = cdll.ioctl(self._fd, USBDEVFS_DISCARDURB, ctypes.byref(urb))
+            if res < 0:
+                err = ctypes.get_errno()
+                if err not in (errno.EINVAL, errno.ENOENT):
+                    return (
+                        batch_bytes,
+                        f"Interrupt {dir_name} DISCARDURB failed at "
+                        f"iteration {iteration}: errno {err} "
+                        f"({os.strerror(err)})",
+                    )
+
+        remaining = len(submitted)
+        while remaining:
+            try:
+                reaped_addr = self._reap_urb(reap_ptr, poller, timeout_ms)
+            except OSError as reap_err:
+                return (
+                    batch_bytes,
+                    f"Interrupt {dir_name} unlink reap failed at "
+                    f"iteration {iteration}: {reap_err}",
+                )
+            if reaped_addr is None:
+                return (
+                    batch_bytes,
+                    f"Interrupt {dir_name} unlink reap timed out after "
+                    f"{timeout_ms}ms at iteration {iteration}",
+                )
+            if self._orphaned_urbs.pop(reaped_addr, None) is not None:
+                # A URB cancelled by an earlier transfer came back late.
+                continue
+            remaining -= 1
+            entry = in_flight.pop(reaped_addr, None)
+            if entry is None:
+                return (
+                    batch_bytes,
+                    f"Interrupt {dir_name} reaped unknown URB "
+                    f"{reaped_addr:#x} at iteration {iteration}",
+                )
+            reaped_urb, _buf = entry
+            if reaped_urb.status not in allowed_unlink_statuses:
+                return (
+                    batch_bytes,
+                    f"Interrupt {dir_name} unlinked URB completed with "
+                    f"unexpected status "
+                    f"{self._format_urb_status(reaped_urb.status)} at "
+                    f"iteration {iteration}",
+                )
+            if reaped_urb.actual_length > 0:
+                batch_bytes += reaped_urb.actual_length
+
+        return batch_bytes, None
+
+    def run_interrupt_source_sink_queued(
+        self,
+        params: TestParams,
+        test_id: int = 41,
+        test_name: str = "Test 41: INT_SOURCE_SINK_QUEUED",
+    ) -> TestResult:
+        """Sustains pipelined async Interrupt OUT and IN URBs in Source/Sink mode."""
+        if not self.is_open or self._fd is None:
+            raise RuntimeError("Backend is not open")
+
+        (
+            ep_out,
+            ep_in,
+            claim_ifnum,
+            err_res,
+        ) = self._ensure_source_sink_interrupt_endpoints(test_id, test_name)
+        if err_res is not None:
+            return err_res
+        assert ep_out is not None
+        assert ep_in is not None
+
+        intr_mps = self._default_maxpacket(USB_ENDPOINT_XFER_INT)
+        depth = min(max(params.sglen, 1), 32)
+        in_len = max(intr_mps, (params.length // intr_mps) * intr_mps)
+
+        start_time = time.perf_counter()
+        completed_ok = False
+        with self.claimed_interface(claim_ifnum):
+            try:
+                (
+                    total_bytes,
+                    completed_per_dir,
+                    error_msg,
+                ) = self._transfer_pipelined_urbs(
+                    params,
+                    ep_out,
+                    ep_in,
+                    verify=False,
+                    urb_type=USBDEVFS_URB_TYPE_INTERRUPT,
+                    max_depth=depth,
+                    in_length=in_len,
+                    allow_short_in=True,
+                    transfers_per_dir=params.iterations * depth,
+                )
+                completed_ok = error_msg is None
+            finally:
+                if not completed_ok:
+                    self._clear_halt(ep_out)
+                    self._clear_halt(ep_in)
+
+        elapsed = time.perf_counter() - start_time
+        iterations_done = completed_per_dir // depth
+        throughput_mbps = (
+            (total_bytes * 8 / 1e6) / elapsed if elapsed > 0 else 0.0
+        )
+        throughput_mbs = (
+            (total_bytes / (1024 * 1024)) / elapsed if elapsed > 0 else 0.0
+        )
+        return TestResult(
+            test_id=test_id,
+            test_name=test_name,
+            status=TestStatus.FAIL
+            if error_msg is not None
+            else TestStatus.PASS,
+            duration_secs=elapsed,
+            error_message=error_msg,
+            iterations_completed=iterations_done,
+            bytes_transferred=total_bytes,
+            throughput_mbps=throughput_mbps,
+            throughput_mbs=throughput_mbs,
+        )
+
+    def run_interrupt_unlink(
+        self,
+        params: TestParams,
+        test_id: int = 42,
+        test_name: str = "Test 42: INT_UNLINK_QUEUED",
+    ) -> TestResult:
+        """Submits queued Interrupt IN/OUT URBs, unlinks them, and verifies recovery."""
+        if not self.is_open or self._fd is None:
+            raise RuntimeError("Backend is not open")
+
+        (
+            ep_out,
+            ep_in,
+            claim_ifnum,
+            err_res,
+        ) = self._ensure_source_sink_interrupt_endpoints(test_id, test_name)
+        if err_res is not None:
+            return err_res
+        assert ep_out is not None
+        assert ep_in is not None
+
+        cdll = _get_libc()
+        intr_mps = self._default_maxpacket(USB_ENDPOINT_XFER_INT)
+        depth = min(max(params.sglen, 2), 16)
+        out_len = params.length
+        in_len = max(intr_mps, (params.length // intr_mps) * intr_mps)
+
+        recovery_buf = ctypes.create_string_buffer(intr_mps)
+        start_time = time.perf_counter()
+        total_bytes = 0
+        iterations_done = 0
+        error_msg: str | None = None
+        in_flight: dict[
+            int, tuple[UsbdevfsUrb, ctypes.Array[ctypes.c_char]]
+        ] = {}
+        reap_ptr = ctypes.c_void_p()
+        poller = select.poll()
+        poller.register(self._fd, select.POLLOUT)
+        completed_ok = False
+
+        with self.claimed_interface(claim_ifnum):
+            try:
+                for i in range(params.iterations):
+                    for ep_addr, xfer_len in (
+                        (ep_in, in_len),
+                        (ep_out, out_len),
+                    ):
+                        (
+                            batch_bytes,
+                            error_msg,
+                        ) = self._unlink_interrupt_urb_batch(
+                            ep_addr=ep_addr,
+                            xfer_len=xfer_len,
+                            depth=depth,
+                            timeout_ms=params.timeout_ms,
+                            iteration=i,
+                            in_flight=in_flight,
+                            reap_ptr=reap_ptr,
+                            poller=poller,
+                        )
+                        total_bytes += batch_bytes
+                        if error_msg is not None:
+                            break
+                    if error_msg is not None:
+                        break
+
+                    # Verify both Interrupt OUT and Interrupt IN rings recover cleanly
+                    for ep_addr, is_in, dir_name in (
+                        (ep_out, False, "OUT"),
+                        (ep_in, True, "IN"),
+                    ):
+                        xfer = UsbdevfsBulktransfer()
+                        xfer.ep = ep_addr
+                        xfer.len = intr_mps
+                        xfer.timeout = params.timeout_ms
+                        xfer.data = ctypes.addressof(recovery_buf)
+                        res = cdll.ioctl(
+                            self._fd, USBDEVFS_BULK, ctypes.byref(xfer)
+                        )
+                        if res < 0:
+                            err = ctypes.get_errno()
+                            error_msg = (
+                                f"Interrupt {dir_name} post-unlink recovery "
+                                f"transfer failed at iteration {i}: errno {err} "
+                                f"({os.strerror(err)})"
+                            )
+                            break
+                        if not is_in and res != intr_mps:
+                            error_msg = (
+                                f"Interrupt OUT post-unlink recovery short "
+                                f"write at iteration {i}: expected {intr_mps}, "
+                                f"got {res}"
+                            )
+                            break
+                        if is_in and res <= 0:
+                            error_msg = (
+                                f"Interrupt IN post-unlink recovery zero read "
+                                f"at iteration {i}: got {res}"
+                            )
+                            break
+                        total_bytes += res
+
+                    if error_msg is not None:
+                        break
+                    iterations_done += 1
+                completed_ok = error_msg is None
+            finally:
+                self._cancel_urbs(
+                    in_flight,
+                    reap_ptr,
+                    poller,
+                )
+                in_flight.clear()
+                if not completed_ok:
+                    self._clear_halt(ep_out)
+                    self._clear_halt(ep_in)
+
+        elapsed = time.perf_counter() - start_time
+        return TestResult(
+            test_id=test_id,
+            test_name=test_name,
+            status=TestStatus.FAIL
+            if error_msg is not None
+            else TestStatus.PASS,
+            duration_secs=elapsed,
+            error_message=error_msg,
+            iterations_completed=iterations_done,
+            bytes_transferred=total_bytes,
         )
 
     def run_control_loopback(
@@ -2392,7 +2799,7 @@ class USBTestIoctlBackend(USBTestBackend):
         test_case = ALL_TEST_CASES.get(test_id)
         test_name = test_case.name if test_case else f"Test {test_id}"
 
-        # Dispatch Loopback tests 32..40 via pattern matching
+        # Dispatch userspace loopback and interrupt tests (32..42) via pattern matching
         match test_id:
             case LoopbackTestId.BULK_FIXED:
                 return self.run_bulk_loopback(
@@ -2453,6 +2860,18 @@ class USBTestIoctlBackend(USBTestBackend):
                 return self.run_interrupt_loopback(
                     params,
                     is_zlp=True,
+                    test_id=test_id,
+                    test_name=test_name,
+                )
+            case InterruptTestId.SOURCE_SINK_QUEUED:
+                return self.run_interrupt_source_sink_queued(
+                    params,
+                    test_id=test_id,
+                    test_name=test_name,
+                )
+            case InterruptTestId.UNLINK_QUEUED:
+                return self.run_interrupt_unlink(
+                    params,
                     test_id=test_id,
                     test_name=test_name,
                 )
