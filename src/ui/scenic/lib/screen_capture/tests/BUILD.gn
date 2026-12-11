@@ -10,6 +10,24 @@ group("tests") {
   public_deps = [ ":unittests" ]
 }
 
+# Mock renderer expectations for the readback fallback, shared with the
+# screen_capture2 tests.
+source_set("fallback_expectations") {
+  testonly = true
+  public = [ "fallback_expectations.h" ]
+  public_deps = [
+    "//sdk/fidl/fuchsia.math:fuchsia.math_cpp",
+    "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp",
+    "//sdk/lib/fit-promise",
+    "//sdk/lib/syslog/cpp",
+    "//src/ui/scenic/lib/allocation",
+    "//src/ui/scenic/lib/flatland/renderer",
+    "//src/ui/scenic/tests:promise",
+    "//third_party/googletest:gmock",
+    "//third_party/googletest:gtest",
+  ]
+}
+
 cc_test_executable("unittests") {
   output_name = "screen_capture_unittests"
 
@@ -25,6 +43,7 @@ cc_test_executable("unittests") {
   ]
 
   deps = [
+    ":fallback_expectations",
     "//sdk/lib/async:async-cpp",
     "//sdk/lib/async-default",
     "//sdk/lib/sys/cpp/testing:cpp",
