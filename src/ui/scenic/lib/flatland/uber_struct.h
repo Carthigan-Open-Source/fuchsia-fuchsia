@@ -197,6 +197,40 @@ struct UberStruct {
   }
 };
 
+// Caches the most recent `InstanceId` -> `const UberStruct*` lookup across iterations of a
+// DFS-ordered topology traversal, where transforms from the same session appear contiguously.
+// The caller must keep `map` alive and unmodified for the lifetime of this cache.
+class UberStructLookupCache {
+ public:
+  explicit UberStructLookupCache(const UberStruct::InstanceMap& map [[clang::lifetimebound]])
+      : map_(map) {}
+  UberStructLookupCache(const UberStruct::InstanceMap&&) = delete;
+
+  UberStructLookupCache(const UberStructLookupCache&) = delete;
+  UberStructLookupCache& operator=(const UberStructLookupCache&) = delete;
+
+  // Returns a non-owning `const UberStruct*` for `instance_id`, or `nullptr` if absent from `map`
+  // or mapped to null. The returned pointer remains valid only while `map` is alive and
+  // unmodified.
+  const UberStruct* Find(TransformHandle::InstanceId instance_id) {
+    if (last_uber_struct_ != nullptr && last_instance_id_ == instance_id) {
+      return last_uber_struct_;
+    }
+    const auto it = map_.find(instance_id);
+    if (it == map_.end()) {
+      return nullptr;
+    }
+    last_instance_id_ = instance_id;
+    last_uber_struct_ = it->second.get();
+    return last_uber_struct_;
+  }
+
+ private:
+  const UberStruct::InstanceMap& map_;
+  TransformHandle::InstanceId last_instance_id_ = 0;
+  const UberStruct* last_uber_struct_ = nullptr;
+};
+
 std::ostream& operator<<(std::ostream& out, const UberStructLayer::ImageModeProperties& image);
 std::ostream& operator<<(std::ostream& out, const UberStructLayer::SolidColorModeProperties& solid);
 std::ostream& operator<<(std::ostream& out, const UberStructLayer& layer);
