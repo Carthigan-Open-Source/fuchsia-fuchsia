@@ -97,5 +97,8 @@ bazel_test_suite("bazel_tests") {
 
 group("e2e_tests") {
   testonly = true
-  deps = [ "block:e2e_tests" ]
+  deps = [
+    "block:e2e_tests",
+    "pci:e2e_tests",
+  ]
 }

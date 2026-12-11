@@ -20,3 +20,8 @@ group("tests") {
     "testing:tests",
   ]
 }
+
+group("e2e_tests") {
+  testonly = true
+  deps = [ "drivers/pci/test/e2e:e2e_tests" ]
+}

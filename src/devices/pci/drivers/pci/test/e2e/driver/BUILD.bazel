@@ -1,0 +1,58 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "pci-qemu-test-driver-dml",
+    dml = "meta/pci-qemu-test-driver.dml",
+    driver_name = "pci-qemu-test-driver",
+    includes = ["//sdk/lib/driver/dml:pci.constants.dml"],
+)
+
+driver_bind_bytecode(
+    name = "pci-qemu-test-driver-bind",
+    bind_output = "pci-qemu-test-driver.bindbc",
+    dml = ":pci-qemu-test-driver-dml",
+    deps = [
+        "//src/devices/bind/fuchsia",
+        "//src/devices/bind/fuchsia.pci",
+    ],
+)
+
+rust_driver(
+    name = "pci-qemu-test-driver-driver",
+    srcs = [
+        "src/checks.rs",
+        "src/lib.rs",
+        "src/pci_testdev.rs",
+    ],
+    edition = "2024",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "pci-qemu-test-driver",
+    deps = [
+        "//sdk/fidl/fuchsia.hardware.pci:fuchsia.hardware.pci_rust_next",
+        "//sdk/lib/driver/component/rust",
+        "//sdk/lib/driver/mmio/rust:mmio",
+        "//sdk/rust/zx",
+        "//src/lib/fidl/rust_next/fidl_next",
+        "//third_party/rust_crates/vendor:bitfield",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+driver_component(
+    name = "pci-qemu-test-driver",
+    component_name = "pci-qemu-test-driver",
+    dml = ":pci-qemu-test-driver-dml",
+    deps = [
+        ":pci-qemu-test-driver-bind",
+        ":pci-qemu-test-driver-driver",
+    ],
+)

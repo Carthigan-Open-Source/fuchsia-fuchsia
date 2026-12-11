@@ -23,6 +23,7 @@ go_library(
     visibility = [
         "//src/bringup/bin/console-launcher/qemu-tests:__pkg__",
         "//src/devices/block/drivers/ufs/test/e2e:__pkg__",
+        "//src/devices/pci/drivers/pci/test/e2e:__pkg__",
         "//src/recovery/simulator:__pkg__",
         "//src/tests:__subpackages__",
         "//zircon/system/ulib/uart/test:__subpackages__",

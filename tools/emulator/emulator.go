@@ -969,7 +969,7 @@ func (i *Instance) checkForLogMessages(b *bufio.Reader, msgs []string) error {
 }
 
 // CaptureLinesContaining returns all the lines that contain the given msg, up until a line
-// containing stop is found.
+// containing stop is found. Each line is printed as it is read.
 func (i *Instance) CaptureLinesContaining(msg string, stop string) ([]string, error) {
 	res := []string{}
 	for {
@@ -978,6 +978,7 @@ func (i *Instance) CaptureLinesContaining(msg string, stop string) ([]string, er
 			i.printStderr()
 			return nil, err
 		}
+		fmt.Print(strings.TrimPrefix(line, emuClearPrefix))
 		if strings.Contains(line, msg) {
 			res = append(res, line)
 		}

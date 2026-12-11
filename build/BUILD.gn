@@ -309,6 +309,7 @@ group("non_hermetic_deps") {
     "//src/developer/ffx/plugins/profile/stacktrack:*",
     "//src/developer/ffx/plugins/target/package/explore/tests:*",
     "//src/developer/ffx/tests/target:*",
+    "//src/devices/pci/drivers/pci/test/e2e/*",
     "//src/lib/elfldltl/test/*",
     "//src/memory/tools/dupefinder/tests/e2e/:*",
     "//src/security/lib/scrutiny/collector/*",
