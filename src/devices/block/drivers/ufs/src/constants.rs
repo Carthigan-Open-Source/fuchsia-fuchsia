@@ -38,8 +38,8 @@ pub const PCI_INSTANCE: &str = "pci";
 /// registered with `CpuElementManager` so the CPU execution state depends on it.
 pub const POWER_LEVEL_ON: u8 = 1;
 /// Idle time with every transfer slot free before the PHY is parked in `LinkIdle`. `PowerWorker`
-/// samples a busy device once per timeout, so the PHY is parked between one and two timeouts
-/// after the last IO.
+/// samples a busy device once per timeout and allows one more check if auto-hibernate has not yet
+/// settled.
 pub const LINK_IDLE_TIMEOUT: zx::MonotonicDuration = zx::MonotonicDuration::from_millis(4);
 /// Multiple of the auto-hibernate idle time (`AHIT`) that the `LinkIdle` timeout must cover.
 ///

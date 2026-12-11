@@ -41,8 +41,8 @@
 //!   and completes finished requests on that thread.
 //! - On the driver's async executor: the IO timeout task, the power worker, the FIDL servers,
 //!   and the stream that serves the PHY driver's DME requests. When idle, the power worker tries
-//!   `LinkIdle` once at `LINK_IDLE_TIMEOUT` (4 ms, or twice `auto_hibernate_timer_us` if longer),
-//!   then waits `RUNTIME_SLEEP_TIMEOUT` (1 s) for `RuntimeSleep`.
+//!   `LinkIdle` up to twice at `LINK_IDLE_TIMEOUT` (4 ms, or twice `auto_hibernate_timer_us` if
+//!   longer), then waits `RUNTIME_SLEEP_TIMEOUT` (1 s) for `RuntimeSleep`.
 //!
 //! # Register Access Rules
 //!
