@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+use fidl_fuchsia_component_runner as fcrunner;
+use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
 use log::{info, warn};
@@ -9,7 +11,6 @@ use test_runners_lib::elf;
 use test_runners_lib::elf::SuiteServer;
 use test_runners_lib::errors::*;
 use thiserror::Error;
-use {fidl_fuchsia_component_runner as fcrunner, fuchsia_async as fasync};
 
 pub fn add_runner_service<F, U, S>(
     get_test_server: F,
@@ -22,21 +23,32 @@ where
 {
     info!("started");
     let mut executor = fasync::LocalExecutorBuilder::new().build();
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-    fuchsia_trace_provider::trace_provider_wait_for_init();
-
-    let mut fs = ServiceFs::new_local();
-    fs.dir("svc").add_fidl_service(move |stream| {
-        fasync::Task::local(async move {
-            start_runner(stream, get_test_server, validate_args)
-                .await
-                .expect("failed to start runner.")
-        })
-        .detach();
-    });
-    fs.take_and_serve_directory_handle()?;
-    executor.run_singlethreaded(fs.collect::<()>());
-    Ok(())
+    executor.run_singlethreaded(async move {
+        let scope_dispatcher = libasync_scope_dispatcher::ScopeDispatcher::new();
+        let trace_provider = fuchsia_trace_provider::TraceProvider::new_with_fdio_wait_for_init(
+            &scope_dispatcher,
+            None,
+        )
+        .await;
+        let result = async {
+            let mut fs = ServiceFs::new_local();
+            fs.dir("svc").add_fidl_service(move |stream| {
+                fasync::Task::local(async move {
+                    start_runner(stream, get_test_server, validate_args)
+                        .await
+                        .expect("failed to start runner.")
+                })
+                .detach();
+            });
+            fs.take_and_serve_directory_handle()?;
+            fs.collect::<()>().await;
+            Ok(())
+        }
+        .await;
+        drop(trace_provider);
+        scope_dispatcher.shutdown().await;
+        result
+    })
 }
 
 /// Error encountered by runner.

@@ -4,6 +4,9 @@
 
 mod test_server;
 
+use fidl_fuchsia_component_runner as fcrunner;
+use fidl_fuchsia_io as fio;
+use fuchsia_async as fasync;
 use fuchsia_component::server::ServiceFs;
 use futures::prelude::*;
 use log::{info, warn};
@@ -12,16 +15,15 @@ use std::path::Path;
 use test_runners_lib::elf;
 use test_server::TestServer;
 use thiserror::Error;
-use {fidl_fuchsia_component_runner as fcrunner, fidl_fuchsia_io as fio, fuchsia_async as fasync};
 
 #[cfg(feature = "gtest")]
-#[fuchsia::main(logging_tags=["gtest_runner"])]
+#[fuchsia::main(logging_tags=["gtest_runner"], tracing_wait_for_init = true)]
 async fn main() -> Result<(), anyhow::Error> {
     main_impl().await
 }
 
 #[cfg(feature = "gunit")]
-#[fuchsia::main(logging_tags=["gunit_runner"])]
+#[fuchsia::main(logging_tags=["gunit_runner"], tracing_wait_for_init = true)]
 async fn main() -> Result<(), anyhow::Error> {
     main_impl().await
 }
@@ -39,8 +41,6 @@ async fn main_impl() -> Result<(), anyhow::Error> {
     info!("started");
 
     let args = argh::from_env::<Args>();
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
-    fuchsia_trace_provider::trace_provider_wait_for_init();
     // We will divide this directory up and pass to  tests as /test_result so that they can write
     // their json output
     let path = Path::new("/data/test_data");
