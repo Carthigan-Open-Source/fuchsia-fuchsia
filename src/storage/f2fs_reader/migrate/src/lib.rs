@@ -19,7 +19,7 @@ use fxfs::object_store::{
     AttributeId, AttributeKey, DataObjectHandle, DirType, Directory, ExtentValue, FSCRYPT_KEY_ID,
     FscryptDirInfo, FscryptPolicyFlags, FsverityMetadata, HandleOptions, MAX_INLINE_SYMLINK_SIZE,
     NewChildStoreOptions, ObjectAttributes, ObjectDescriptor, ObjectKey, ObjectKind, ObjectStore,
-    ObjectValue, PosixAttributes, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
+    ObjectValue, PosixAttributes, StoreObjectHandle, StoreOptions, Timestamp, VOLUME_DATA_KEY_ID,
 };
 use fxfs_crypto::{Crypt, EncryptionKey, MAX_SYMLINK_LEN};
 use std::collections::HashSet;
@@ -566,25 +566,23 @@ pub async fn migrate(
                                     ..extent.physical_block_num + extent.length,
                             );
                         }
-                        let object_attributes = inode_to_object_attributes(&inode, 0);
-                        let value = if dir.dir_type().is_encrypted() {
-                            ObjectValue::encrypted_symlink(
-                                filename,
-                                object_attributes.creation_time,
-                                object_attributes.modification_time,
-                                object_attributes.project_id,
-                            )
+                        let kind = if dir.dir_type().is_encrypted() {
+                            ObjectKind::EncryptedSymlink {
+                                refs: 1,
+                                link: filename.into_boxed_slice(),
+                            }
                         } else {
-                            ObjectValue::symlink(
-                                filename,
-                                object_attributes.creation_time,
-                                object_attributes.modification_time,
-                                object_attributes.project_id,
-                            )
+                            ObjectKind::Symlink { refs: 1, link: filename.into_boxed_slice() }
                         };
                         transaction.add(
                             dir.owner().store_object_id(),
-                            Mutation::insert_object(ObjectKey::object(object_id), value),
+                            Mutation::insert_object(
+                                ObjectKey::object(object_id),
+                                ObjectValue::Object {
+                                    kind,
+                                    attributes: inode_to_object_attributes(&inode, 0),
+                                },
+                            ),
                         );
                     } else {
                         files_to_copy.insert(object_id);
@@ -630,6 +628,32 @@ pub async fn migrate(
         peek_inode_counts(inode_count);
     }
 
+    Ok(())
+}
+
+/// Helper to verify migrated xattrs on `object_id` match `inode`.
+async fn verify_xattrs(
+    inode: &Inode,
+    object_id: u64,
+    store: &Arc<ObjectStore>,
+    filename: &str,
+) -> Result<(), Error> {
+    if inode.xattr.is_empty() {
+        return Ok(());
+    }
+    let handle = StoreObjectHandle::new(store.clone(), object_id, HandleOptions::default(), false);
+    for xattr in &inode.xattr {
+        let prefix: &[u8] = match xattr.index {
+            XattrIndex::User => b"user.",
+            XattrIndex::Security => b"security.",
+            _ => continue,
+        };
+        let mut name = Vec::with_capacity(prefix.len() + xattr.name.len());
+        name.extend_from_slice(prefix);
+        name.extend_from_slice(&xattr.name);
+        let fxfs_xattr_value = handle.get_extended_attribute(name).await.context("xattr read")?;
+        ensure!(&fxfs_xattr_value == xattr.value.as_ref(), "xattr mismatch for {filename}");
+    }
     Ok(())
 }
 
@@ -733,37 +757,11 @@ pub async fn verify(
                 }
             }
 
+            verify_xattrs(&inode, object_id, dir.owner(), &entry.filename).await?;
+
             match entry.file_type {
                 FileType::Directory => {
                     let dir = Directory::open_unchecked(dir.owner().clone(), object_id, dir_type);
-
-                    for xattr in &inode.xattr {
-                        match xattr.index {
-                            XattrIndex::User => {
-                                let mut name: Vec<u8> = b"user.".into();
-                                name.extend_from_slice(&xattr.name);
-                                let fxfs_xattr_value =
-                                    dir.get_extended_attribute(name).await.context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            XattrIndex::Security => {
-                                let fxfs_xattr_value = dir
-                                    .get_extended_attribute("security.selinux".into())
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
 
                     let fxfs_properties = dir.get_properties().await.context("get_properties")?;
                     let object_attributes = inode_to_object_attributes(&inode, 0);
@@ -793,36 +791,6 @@ pub async fn verify(
                         ObjectStore::open_object(&dir.owner(), object_id, HandleOptions::default())
                             .await
                             .context("open object")?;
-
-                    for xattr in &inode.xattr {
-                        match xattr.index {
-                            XattrIndex::User => {
-                                let mut name: Vec<u8> = b"user.".into();
-                                name.extend_from_slice(&xattr.name);
-                                let fxfs_xattr_value = handle
-                                    .get_extended_attribute(name)
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            XattrIndex::Security => {
-                                let fxfs_xattr_value = dir
-                                    .get_extended_attribute("security.selinux".into())
-                                    .await
-                                    .context("xattr read")?;
-                                ensure!(
-                                    &fxfs_xattr_value == xattr.value.as_ref(),
-                                    "xattr mismatch for {}",
-                                    entry.filename
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
 
                     let fxfs_properties =
                         handle.get_properties().await.context("get properties")?;
@@ -924,6 +892,67 @@ pub async fn verify(
                     }
                 }
                 FileType::Symlink => {
+                    let raw_link = f2fs.read_raw_symlink(&inode).await?;
+                    let is_inline = raw_link.len() <= MAX_INLINE_SYMLINK_SIZE;
+                    let f2fs_allocated_size = if is_inline { 0 } else { F2FS_BLOCK_SIZE as u64 };
+                    let expected_attributes =
+                        inode_to_object_attributes(&inode, f2fs_allocated_size);
+
+                    let fxfs_value = dir
+                        .store()
+                        .tree()
+                        .find_value(&ObjectKey::object(object_id))
+                        .await
+                        .context("read fxfs symlink object")?;
+                    let (fxfs_refs, fxfs_attributes) = match fxfs_value {
+                        Some(ObjectValue::Object { kind, attributes }) => {
+                            let refs = match kind {
+                                ObjectKind::EncryptedSymlink { refs, link }
+                                    if is_inline && dir.dir_type().is_encrypted() =>
+                                {
+                                    ensure!(
+                                        link.as_ref() == raw_link.as_slice(),
+                                        "inline encrypted symlink target mismatch for {}",
+                                        entry.filename
+                                    );
+                                    refs
+                                }
+                                ObjectKind::Symlink { refs, link }
+                                    if is_inline && !dir.dir_type().is_encrypted() =>
+                                {
+                                    ensure!(
+                                        link.as_ref() == raw_link.as_slice(),
+                                        "inline symlink target mismatch for {}",
+                                        entry.filename
+                                    );
+                                    refs
+                                }
+                                ObjectKind::NonInlineSymlink { refs } if !is_inline => refs,
+                                other => bail!(
+                                    "unexpected fxfs symlink kind for {}: {other:?}",
+                                    entry.filename
+                                ),
+                            };
+                            (refs, attributes)
+                        }
+                        other => bail!(
+                            "unexpected fxfs object value for symlink {}: {other:?}",
+                            entry.filename
+                        ),
+                    };
+                    let expected_refs = inode.header.links as u64;
+                    ensure!(
+                        fxfs_refs == expected_refs,
+                        "refs mismatch for {}: fxfs {fxfs_refs}, f2fs {expected_refs}",
+                        entry.filename
+                    );
+                    ensure!(
+                        fxfs_attributes == expected_attributes,
+                        "attributes mismatch for {}: fxfs {fxfs_attributes:?}, f2fs \
+                         {expected_attributes:?}",
+                        entry.filename
+                    );
+
                     if check_file_contents {
                         let f2fs_link = f2fs.read_symlink(&inode).await?;
                         let fxfs_link = dir
