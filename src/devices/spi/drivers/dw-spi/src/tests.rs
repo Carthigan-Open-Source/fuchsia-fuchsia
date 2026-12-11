@@ -2598,3 +2598,63 @@ async fn test_power_up_latency_stats() {
 
     drv.stop().await;
 }
+
+#[fuchsia::test]
+async fn test_overflow_interrupt_recovers_controller() {
+    let mut env = RuntimePmEnv::new(InterruptControllerParent::Absent);
+    let drv = env.start().await;
+
+    // Start a transfer so IMR is unmasked and the driver waits for the follow-up interrupt.
+    write_reg(&drv.mapping, 0x20, 0x0); // TXFLR
+    write_reg(&drv.mapping, 0x24, 0x0); // RXFLR
+    write_reg(&drv.mapping, 0x30, 0x01); // ISR.TXEIS
+    drv.env.irq.trigger(zx::BootInstant::from_nanos(1)).expect("Failed to trigger initial IRQ");
+
+    let result = {
+        let recv_future = std::pin::pin!(drv.client.receive_vector(0, 16));
+        let untriggered = std::pin::pin!(fasync::OnSignals::new(
+            &drv.env.irq,
+            zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED,
+        ));
+        let recv_future = match future::select(recv_future, untriggered).await {
+            Either::Left((res, _)) => panic!("receive_vector completed prematurely: {:?}", res),
+            Either::Right((res, rem)) => {
+                res.expect("Failed to wait for untriggered signal");
+                rem
+            }
+        };
+
+        // Deliver a latched TXOIS | RXOIS | RXFIS (0x1a) overflow interrupt mid-transfer.
+        write_reg(&drv.mapping, 0x30, 0x1a); // ISR
+        drv.env
+            .irq
+            .trigger(zx::BootInstant::from_nanos(2))
+            .expect("Failed to trigger overflow IRQ");
+
+        recv_future.await.expect("FIDL call failed")
+    };
+    assert_eq!(result.unwrap_err(), zx::Status::IO);
+
+    // Recovery masked interrupts, re-enabled the controller (flushing FIFOs), cleared SER,
+    // drained the pending interrupt, and deasserted chip select.
+    assert_eq!(read_reg(&drv.mapping, 0x2c), 0x0); // IMR
+    assert_eq!(read_reg(&drv.mapping, 0x08), 0x1); // SSIENR
+    assert_eq!(read_reg(&drv.mapping, 0x10), 0x0); // SER
+    assert_eq!(drv.gpio.buffer_mode(), fgpio::BufferMode::OutputHigh);
+    assert!(drv.is_powered().await);
+    fasync::OnSignals::new(&drv.env.irq, zx::Signals::VIRTUAL_INTERRUPT_UNTRIGGERED)
+        .on_timeout(zx::MonotonicDuration::from_seconds(1), || {
+            panic!("overflow interrupt was not drained on recovery")
+        })
+        .await
+        .expect("Failed to observe untriggered signal");
+
+    // A subsequent normal transfer succeeds.
+    drv.transfer().await;
+
+    // The controller still runtime suspends once the bus is idle.
+    drv.force_runtime_suspend().await;
+    assert!(!drv.powerdomain.enabled());
+
+    drv.stop().await;
+}

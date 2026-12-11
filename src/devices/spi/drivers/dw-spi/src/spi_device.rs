@@ -858,6 +858,21 @@ impl DwSpiDeviceInner {
         });
     }
 
+    /// Returns the controller to an idle state after a failed transfer. Masks all interrupts,
+    /// flushes both FIFOs by disabling the controller, clears `SER`, and clears latched overflow
+    /// and underflow interrupts, which would otherwise be reported again by every later transfer.
+    fn recover_from_failed_transfer(&mut self) {
+        self.mmio.imr_mut().write(registers::Imr::from_raw(0));
+        self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
+        self.mmio.ser_mut().write(registers::Ser::from_raw(0));
+        let _ = self.mmio.icr().read();
+        self.mmio.ssi_enr_mut().write({
+            let mut ssi_enr = registers::SsiEnr::from_raw(0);
+            ssi_enr.set_ssi_en(true);
+            ssi_enr
+        });
+    }
+
     async fn exchange_pio_loop(
         &mut self,
         mut txdata: &[u8],
@@ -890,6 +905,8 @@ impl DwSpiDeviceInner {
 
             if isr.txois() || isr.rxuis() || isr.rxois() {
                 warn!("Unexpected interrupt {:#02x}", isr.to_raw());
+                self.recover_from_failed_transfer();
+                self.drain_interrupts();
                 return Err(Status::IO);
             }
             if !isr.txeis() && !isr.rxfis() {
@@ -957,15 +974,7 @@ impl DwSpiDeviceInner {
             }
 
             if let Err(status) = self.wait_for_interrupt().await {
-                self.mmio.imr_mut().write(registers::Imr::from_raw(0));
-                // Flush both FIFOs so stale data does not leak into the next transfer, and drop
-                // any interrupt that arrives late.
-                self.mmio.ssi_enr_mut().write(registers::SsiEnr::from_raw(0));
-                self.mmio.ssi_enr_mut().write({
-                    let mut ssi_enr = registers::SsiEnr::from_raw(0);
-                    ssi_enr.set_ssi_en(true);
-                    ssi_enr
-                });
+                self.recover_from_failed_transfer();
                 self.drain_interrupts();
                 return Err(status);
             }
