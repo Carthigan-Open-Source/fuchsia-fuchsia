@@ -2,44 +2,8 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/components.gni")
-import("//build/components/fuchsia_unittest_package.gni")
-import("//build/rust/rustc_test.gni")
-
 group("rust") {
   public_deps = [ ":gpt" ]
-}
-
-# Kept in GN because it depends on //src/storage/gpt:golden_images.
-rustc_test("gpt_test") {
-  edition = "2024"
-  deps = [
-    "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
-    "//sdk/rust/zx",
-    "//src/lib/fidl/rust/fidl",
-    "//src/lib/fuchsia",
-    "//src/lib/fuchsia-async",
-    "//src/lib/fuchsia-sync",
-    "//src/storage/gpt:golden_images",
-    "//src/storage/lib/block_client/rust",
-    "//src/storage/lib/block_server",
-    "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
-    "//third_party/rust_crates:anyhow",
-    "//third_party/rust_crates:crc",
-    "//third_party/rust_crates:log",
-    "//third_party/rust_crates:thiserror",
-    "//third_party/rust_crates:uuid",
-    "//third_party/rust_crates:zerocopy",
-  ]
-  sources = [
-    "src/format.rs",
-    "src/lib.rs",
-  ]
-}
-
-fuchsia_unittest_package("gpt-rust-test") {
-  deps = [ ":gpt_test" ]
-  data_deps = [ "//src/storage/gpt:golden_images" ]
 }
 
 group("tests") {
@@ -93,5 +57,42 @@ rustc_library("gpt") {
     "//third_party/rust_crates:thiserror",
     "//third_party/rust_crates:uuid",
     "//third_party/rust_crates:zerocopy",
+  ]
+}
+if (is_fuchsia) {
+  rustc_test("gpt_test") {
+    sources = [
+      "src/format.rs",
+      "src/lib.rs",
+    ]
+    edition = "2024"
+    deps = [
+             "//sdk/rust/zx",
+             "//src/lib/fuchsia-sync",
+             "//src/storage/lib/block_client/rust:block-client",
+             "//src/storage/lib/block_server",
+             "//third_party/rust_crates:anyhow",
+             "//third_party/rust_crates:crc",
+             "//third_party/rust_crates:log",
+             "//third_party/rust_crates:thiserror",
+             "//third_party/rust_crates:uuid",
+             "//third_party/rust_crates:zerocopy",
+           ] + [
+             "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+             "//src/lib/fidl/rust/fidl",
+             "//src/lib/fuchsia",
+             "//src/lib/fuchsia-async",
+             "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+           ]
+    non_rust_deps = [ "//src/storage/gpt:golden_images" ]
+  }
+}
+
+fuchsia_unittest_package("gpt-rust-test") {
+  package_name = "gpt-rust-test-gn"
+  component_name = "gpt-rust-test"
+  deps = [
+    ":gpt_test",
+    "//src/storage/gpt:golden_images",
   ]
 }

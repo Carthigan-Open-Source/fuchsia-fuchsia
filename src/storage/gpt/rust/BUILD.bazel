@@ -3,6 +3,11 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_package.bzl",
+    "fx_unittest_package",
+)
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -26,4 +31,25 @@ rustc_library(
         "//third_party/rust_crates/vendor:uuid",
         "//third_party/rust_crates/vendor:zerocopy",
     ],
+)
+
+rustc_test(
+    name = "gpt_test",
+    crate = ":gpt",
+    data = ["//src/storage/gpt:golden_images"],
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.storage.block:fuchsia.storage.block_rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/storage/lib/block_server/vmo_backed:test_vmo_backed_block_server",
+    ],
+)
+
+fx_unittest_package(
+    name = "gpt-rust-test",
+    resources = ["//src/storage/gpt:golden_images"],
+    unit_tests = [":gpt_test"],
 )
