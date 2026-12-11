@@ -1,0 +1,115 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/drivers:cc_driver.bzl", "cc_driver")
+load("//build/bazel/rules/drivers:dml_outputs.bzl", "dml_outputs")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
+
+package(default_applicable_licenses = ["//:license"])
+
+dml_outputs(
+    name = "usb_video-dml",
+    dml = "meta/usb_video.dml",
+    driver_name = "usb_video",
+    includes = ["//sdk/lib/driver/dml:usb_constants"],
+)
+
+driver_bind_bytecode(
+    name = "usb_video_bind",
+    bind_output = "usb_video.bindbc",
+    dml = ":usb_video-dml",
+    deps = ["//src/devices/bind/fuchsia.usb"],
+)
+
+fx_cc_library(
+    name = "lib",
+    srcs = [
+        "descriptors.cc",
+        "usb_state.cc",
+        "usb_video_stream.cc",
+        "video_frame.cc",
+    ],
+    hdrs = [
+        "descriptors.h",
+        "usb_state.h",
+        "usb_video_stream.h",
+        "video_frame.h",
+    ],
+    implementation_deps = [
+        "//sdk/fidl/fuchsia.sysmem2:fuchsia.sysmem2_cpp_hlcpp_conversion",
+        "//sdk/lib/driver/logging/cpp",
+        "//src/lib/listnode",
+        "//zircon/system/ulib/affine",
+        "//zircon/system/ulib/zircon-internal",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_c",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.camera:fuchsia.camera_hlcpp",
+        "//sdk/fidl/fuchsia.hardware.camera:fuchsia.hardware.camera_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/async-default",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/component/cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:video",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/fzl",
+        "//zircon/system/ulib/sysmem-version",
+    ],
+    alwayslink = True,
+)
+
+cc_driver(
+    name = "fuchsia_driver",
+    output_name = "usb_video",
+    deps = [":lib"],
+)
+
+driver_component(
+    name = "driver",
+    dml = ":usb_video-dml",
+    visibility = ["//src/camera:__pkg__"],
+    deps = [
+        ":fuchsia_driver",
+        ":usb_video_bind",
+    ],
+)
+
+fx_package(
+    name = "usb_video",
+    components = [":driver"],
+    visibility = ["//build/bazel/rules/drivers:__pkg__"],
+)
+
+fx_cc_test_binary(
+    name = "usb_video_test_bin",
+    srcs = ["usb_video_test.cc"],
+    deps = [
+        ":lib",
+        "//sdk/banjo/fuchsia.hardware.usb:fuchsia.hardware.usb_banjo_cpp",
+        "//sdk/fidl/fuchsia.hardware.usb.descriptor:fuchsia.hardware.usb.descriptor_cpp",
+        "//sdk/lib/driver/compat/cpp",
+        "//sdk/lib/driver/testing/cpp",
+        "//src/devices/usb/lib/usb:usb-dfv2-compat-logging",
+        "//src/devices/usb/lib/usb:video",
+        "//src/lib/fxl/test:gtest_main",
+        "//zircon/system/ulib/zx",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+fx_unittest_package(
+    name = "usb_video_test",
+    max_log_severity = "ERROR",
+    unit_tests = [":usb_video_test_bin"],
+)
