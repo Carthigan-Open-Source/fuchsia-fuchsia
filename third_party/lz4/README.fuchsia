@@ -6,3 +6,8 @@ Security Critical: yes
 
 License: BSD-2-Clause
 License File: src/lib/LICENSE
+
+Local Modifications:
+  - Added Rust FFI bindings and wrapper crate under `rust/` and `rust/sys/`.
+  - Added a pure-Rust single-page LZ4-style codec derived from `src/lib/lz4.c`
+    for Zircon kernel VM page compression under `rust/page_codec/`.
