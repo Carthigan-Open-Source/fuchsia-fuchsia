@@ -113,7 +113,7 @@ def rec_vis(rset, is_test_support=False, target_name=None):
 
 print(json.dumps({
     "target_package": f"//{target_pkg}",
-    "true_rdep_packages": sorted({f"//{rl.sanitize_rdep_pkg(p)}" for p in true_rdep_packages}),
+    "true_rdep_packages": sorted({f"//{rl.sanitize_rdep_pkg(p, target_pkg)}" for p in true_rdep_packages}),
     "distinct_rdep_areas": rl.get_distinct_areas(true_rdep_packages, target_pkg, with_slash_prefix=True),
     "is_globally_used": rl.is_globally_used_target(true_rdep_packages, target_pkg),
     "recommended_visibility": rec_vis(
@@ -124,7 +124,7 @@ print(json.dumps({
         else None,
     ),
     "per_target_rdeps": {
-        t: sorted({f"//{rl.sanitize_rdep_pkg(p)}" for p in rset})
+        t: sorted({f"//{rl.sanitize_rdep_pkg(p, target_pkg)}" for p in rset})
         for t, rset in per_target_rdeps.items()
     },
     "per_target_is_globally_used": {
@@ -151,7 +151,7 @@ print(json.dumps({
         for t, rset in per_target_rdeps.items()
     },
     "excluded_visibility_allowlist_packages": sorted(
-        {f"//{rl.sanitize_rdep_pkg(p)}" for p in visibility_only_packages}
+        {f"//{rl.sanitize_rdep_pkg(p, target_pkg)}" for p in visibility_only_packages}
     ),
     "excluded_gn_only_or_verification_references": sorted(excluded_gn_only_references),
 }, indent=2))

@@ -269,10 +269,12 @@ _GN_SCALAR_NAME_ATTR_RE = re.compile(
 )
 
 
-def get_pkg_area(p):
+def get_pkg_area(p, in_vendor=False):
     parts = p.strip("/").split("/")
     if not parts or not parts[0]:
         return ""
+    if in_vendor and is_vg_pkg(p):
+        return "/".join(parts[:3]) if len(parts) >= 3 else VG_ROOT
     if parts[0] in ("src", "sdk") and len(parts) >= 2:
         return f"{parts[0]}/{parts[1]}"
     return parts[0]
@@ -280,6 +282,7 @@ def get_pkg_area(p):
 
 def get_distinct_areas(rdep_pkgs, pkg_path="", with_slash_prefix=False):
     pkg_norm = (pkg_path or "").strip("/")
+    in_vg = is_vg_pkg(pkg_norm)
     pkgs = sorted(
         {
             p.strip("/")
@@ -288,14 +291,26 @@ def get_distinct_areas(rdep_pkgs, pkg_path="", with_slash_prefix=False):
         }
     )
     if with_slash_prefix:
-        return sorted({f"//{get_pkg_area(p)}" for p in pkgs if get_pkg_area(p)})
-    return sorted({get_pkg_area(p) for p in pkgs if get_pkg_area(p)})
+        return sorted(
+            {
+                f"//{get_pkg_area(p, in_vendor=in_vg)}"
+                for p in pkgs
+                if get_pkg_area(p, in_vendor=in_vg)
+            }
+        )
+    return sorted(
+        {
+            get_pkg_area(p, in_vendor=in_vg)
+            for p in pkgs
+            if get_pkg_area(p, in_vendor=in_vg)
+        }
+    )
 
 
-def sanitize_rdep_pkg(p):
+def sanitize_rdep_pkg(p, pkg_path=""):
     p = p.strip("/")
     if is_vg_pkg(p):
-        return VG_ROOT
+        return p if is_vg_pkg(pkg_path) else VG_ROOT
     if is_other_vendor_pkg(p):
         return VENDOR_ROOT
     return p
@@ -313,8 +328,13 @@ def is_test_support_package(pkg_path):
     )
 
 
+def _min_subpkg_depth(p):
+    return 4 if is_vg_pkg(p) else 3
+
+
 def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
     pkg_norm = (pkg_path or "").strip("/")
+    in_vg = is_vg_pkg(pkg_norm)
     raw_pkgs = sorted(
         {
             p.strip("/")
@@ -325,8 +345,13 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
     if not raw_pkgs:
         return []
     has_other_vendor = any(is_other_vendor_pkg(p) for p in raw_pkgs)
-    has_vg = any(is_vg_pkg(p) for p in raw_pkgs)
-    pkgs = [p for p in raw_pkgs if not is_any_vendor_pkg(p)]
+    has_vg = (not in_vg) and any(is_vg_pkg(p) for p in raw_pkgs)
+    pkgs = [
+        p
+        for p in raw_pkgs
+        if not is_other_vendor_pkg(p)
+        and ((in_vg and not has_other_vendor) or not is_vg_pkg(p))
+    ]
     vendor_entries = (
         [VENDOR_SUBPKGS]
         if has_other_vendor
@@ -343,27 +368,29 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
             if any(
                 p != o and p.startswith(o + "/")
                 for o in pkgs
-                if len(o.split("/")) >= 3
+                if len(o.split("/")) >= _min_subpkg_depth(o)
             ):
                 continue
             has_child = any(o != p and o.startswith(p + "/") for o in pkgs)
             result.append(
                 f"//{p}:__subpackages__"
-                if (has_child and len(p.split("/")) >= 3)
+                if (has_child and len(p.split("/")) >= _min_subpkg_depth(p))
                 else f"//{p}:__pkg__"
             )
         return sorted(set(result))
 
-    by_d3 = {}
+    by_min_depth = {}
     for p in pkgs:
         parts = p.split("/")
-        by_d3.setdefault(
-            p if len(parts) < 3 else "/".join(parts[:3]), []
+        min_depth = _min_subpkg_depth(p)
+        by_min_depth.setdefault(
+            p if len(parts) < min_depth else "/".join(parts[:min_depth]), []
         ).append(p)
 
     result = set(vendor_entries)
-    for d3, group in sorted(by_d3.items()):
-        if len(d3.split("/")) < 3:
+    for bucket, group in sorted(by_min_depth.items()):
+        min_depth = _min_subpkg_depth(bucket)
+        if len(bucket.split("/")) < min_depth:
             for p in group:
                 result.add(
                     "//bundles/assembly:__subpackages__"
@@ -380,13 +407,13 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
                 lca_len = i + 1
             else:
                 break
-        lca = "/".join(split_group[0][: max(3, lca_len)])
+        lca = "/".join(split_group[0][: max(min_depth, lca_len)])
         lca_depth = len(lca.split("/"))
 
         if (
-            (lca in group and len(group) >= 2)
-            or (lca_depth >= 4 and len(group) >= 3)
-            or (lca_depth == 3 and len(group) >= 4)
+            (lca in group and len(group) >= 2 and lca_depth >= min_depth)
+            or (lca_depth >= min_depth + 1 and len(group) >= 3)
+            or (lca_depth == min_depth and len(group) >= 4)
         ):
             result.add(f"//{lca}:__subpackages__")
         else:
@@ -394,13 +421,13 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
                 if any(
                     p != o and p.startswith(o + "/")
                     for o in group
-                    if len(o.split("/")) >= 3
+                    if len(o.split("/")) >= _min_subpkg_depth(o)
                 ):
                     continue
                 has_child = any(o != p and o.startswith(p + "/") for o in group)
                 result.add(
                     f"//{p}:__subpackages__"
-                    if (has_child and len(p.split("/")) >= 3)
+                    if (has_child and len(p.split("/")) >= _min_subpkg_depth(p))
                     else f"//{p}:__pkg__"
                 )
 
@@ -409,6 +436,7 @@ def recommend_narrow_visibility(rdep_pkgs, pkg_path=""):
 
 def recommend_area_rollup_visibility(rdep_pkgs, pkg_path=""):
     pkg_norm = (pkg_path or "").strip("/")
+    in_vg = is_vg_pkg(pkg_norm)
     raw_pkgs = sorted(
         {
             p.strip("/")
@@ -419,22 +447,30 @@ def recommend_area_rollup_visibility(rdep_pkgs, pkg_path=""):
     if not raw_pkgs:
         return []
     has_other_vendor = any(is_other_vendor_pkg(p) for p in raw_pkgs)
-    has_vg = any(is_vg_pkg(p) for p in raw_pkgs)
-    pkgs = [p for p in raw_pkgs if not is_any_vendor_pkg(p)]
+    has_vg = (not in_vg) and any(is_vg_pkg(p) for p in raw_pkgs)
+    pkgs = [
+        p
+        for p in raw_pkgs
+        if not is_other_vendor_pkg(p)
+        and ((in_vg and not has_other_vendor) or not is_vg_pkg(p))
+    ]
     by_area = {}
     for p in pkgs:
-        by_area.setdefault(get_pkg_area(p), []).append(p)
+        by_area.setdefault(get_pkg_area(p, in_vendor=in_vg), []).append(p)
     result = (
         {VENDOR_SUBPKGS}
         if has_other_vendor
         else ({VG_SUBPKGS} if has_vg else set())
     )
     for area, group in sorted(by_area.items()):
-        if area in BANNED_UMBRELLA_SUBPKGS:
+        if in_vg and area == VG_ROOT:
+            result.add(f"//{VG_ROOT}:__pkg__")
+        elif area in BANNED_UMBRELLA_SUBPKGS:
             result.update(recommend_narrow_visibility(group, pkg_norm))
         elif "/" in area:
+            area_depth = len(area.split("/"))
             if len(group) >= 2 or any(
-                g != area and len(g.split("/")) > 2 for g in group
+                g != area and len(g.split("/")) > area_depth for g in group
             ):
                 result.add(f"//{area}:__subpackages__")
             else:
@@ -503,12 +539,14 @@ def is_test_or_bench_caller_pkg(pkg):
 
 def has_only_test_or_bench_rdeps(rdep_pkgs, pkg_path=""):
     pkg_norm = (pkg_path or "").strip("/")
+    in_vg = is_vg_pkg(pkg_norm)
     pkgs = [
         p.strip("/")
         for p in rdep_pkgs
         if p.strip("/")
         and p.strip("/") != pkg_norm
-        and not is_any_vendor_pkg(p.strip("/"))
+        and not is_other_vendor_pkg(p.strip("/"))
+        and (in_vg or not is_vg_pkg(p.strip("/")))
     ]
     return bool(pkgs) and all(is_test_or_bench_caller_pkg(p) for p in pkgs)
 
@@ -557,13 +595,19 @@ def get_orig_gn_visibility_scopes(workdir, pkg_path, change_base=None):
         return scopes
 
     out = {}
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[pkg_norm] if pkg_norm else None
+    )
+    gn_repo_rel = pcl.to_repo_path(gn_rel, repo_prefix)
+    if not gn_repo_rel:
+        return out
     target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     for ref in dict.fromkeys(["origin/main", "HEAD~1", eff_base, "HEAD"]):
         if not ref:
             continue
         try:
             gn_src = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{gn_rel}"],
+                ["git", "-C", git_root, "show", f"{ref}:{gn_repo_rel}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
@@ -693,13 +737,19 @@ def get_orig_gn_unrestricted_targets(workdir, pkg_path, change_base=None):
         workdir, pkg_norm, change_base=change_base
     )
     unrestricted = set()
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[pkg_norm] if pkg_norm else None
+    )
+    gn_repo_rel = pcl.to_repo_path(gn_rel, repo_prefix)
+    if not gn_repo_rel:
+        return unrestricted
     target_re = re.compile(r'\b([A-Za-z_]\w*)\(\s*"([^"$]+)"\s*\)\s*\{')
     for ref in dict.fromkeys(["origin/main", "HEAD~1", eff_base, "HEAD"]):
         if not ref:
             continue
         try:
             gn_src = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{gn_rel}"],
+                ["git", "-C", git_root, "show", f"{ref}:{gn_repo_rel}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
@@ -777,6 +827,7 @@ def get_preserved_gn_visibility(
     if not gn_scopes:
         return None
     pkg_norm = (pkg_path or "").strip("/")
+    in_vg = is_vg_pkg(pkg_norm)
     pkgs = sorted(
         {
             p.strip("/")
@@ -785,17 +836,19 @@ def get_preserved_gn_visibility(
         }
     )
     has_other_vendor = any(is_other_vendor_pkg(p) for p in pkgs)
-    has_vg = any(is_vg_pkg(p) for p in pkgs)
+    has_vg = (not in_vg) and any(is_vg_pkg(p) for p in pkgs)
     valid_scopes = []
     for sp, kind in gn_scopes:
         if sp == pkg_norm and kind == "pkg":
             continue
-        if is_vg_pkg(sp):
+        if is_vg_pkg(sp) and not in_vg:
             if has_other_vendor:
                 valid_scopes.append((VENDOR_ROOT, "subpackages"))
             elif has_vg:
                 valid_scopes.append((VG_ROOT, "subpackages"))
             continue
+        if in_vg and sp == VENDOR_ROOT and kind == "subpackages":
+            return None
         if is_other_vendor_pkg(sp):
             if has_other_vendor or has_vg:
                 valid_scopes.append((VENDOR_ROOT, "subpackages"))
@@ -805,14 +858,14 @@ def get_preserved_gn_visibility(
                 not sp
                 or sp in BANNED_TOP_LEVEL_SUBPKGS
                 or sp in BANNED_UMBRELLA_SUBPKGS
+                or (in_vg and sp in (VG_ROOT, VENDOR_ROOT))
             ):
                 return None
             parts = sp.split("/")
             if (
-                len(parts) == 2
-                and parts[0] in ("src", "sdk")
-                and not (pkg_norm == sp or pkg_norm.startswith(sp + "/"))
-            ):
+                (len(parts) == 2 and parts[0] in ("src", "sdk"))
+                or (len(parts) == 3 and is_vg_pkg(sp))
+            ) and not (pkg_norm == sp or pkg_norm.startswith(sp + "/")):
                 return None
             if not os.path.isdir(os.path.join(workdir, sp)):
                 continue
@@ -859,6 +912,30 @@ def get_preserved_gn_visibility(
     ]
     if uncovered:
         preserved.update(recommend_narrow_visibility(uncovered, pkg_norm))
+    preserved_sub_roots = {
+        e[2 : -len(":__subpackages__")].strip("/")
+        for e in preserved
+        if e.startswith("//") and e.endswith(":__subpackages__")
+    }
+    if preserved_sub_roots:
+        pruned = set()
+        for entry in preserved:
+            if entry.startswith("//") and entry.endswith(":__subpackages__"):
+                sp = entry[2 : -len(":__subpackages__")].strip("/")
+                if any(
+                    sp != o and (o == "" or sp.startswith(o + "/"))
+                    for o in preserved_sub_roots
+                ):
+                    continue
+            elif entry.startswith("//") and entry.endswith(":__pkg__"):
+                sp = entry[2 : -len(":__pkg__")].strip("/")
+                if any(
+                    sp == o or o == "" or sp.startswith(o + "/")
+                    for o in preserved_sub_roots
+                ):
+                    continue
+            pruned.add(entry)
+        preserved = pruned
     if not preserved or len(preserved) > 15:
         return None
     return sorted(preserved)
@@ -1423,9 +1500,15 @@ def get_upstream_only_file_filter(repo, change_base=None):
         upstream_only = {
             line.strip() for line in up_out.splitlines() if line.strip()
         } - local_changed
-        fn = lambda rel_p, u=upstream_only: rel_p in u
+
+        def fn(rel_p, u=upstream_only):
+            return rel_p in u
+
     except Exception:
-        fn = lambda rel_p, lc=local_changed: rel_p not in lc
+
+        def fn(rel_p, lc=local_changed):
+            return rel_p not in lc
+
     _upstream_only_files_cache[repo] = fn
     return fn
 
@@ -3541,18 +3624,24 @@ def extract_list_entries(expr, var_table, default_lineno):
 
 def get_preexisting_vis_info(workdir, rel_path, change_base="HEAD"):
     """Returns (vis_strings, no_vis_targets, has_pkg_default_vis) from change_base."""
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[os.path.dirname(rel_path)] if rel_path else None
+    )
+    repo_rel = pcl.to_repo_path(rel_path, repo_prefix)
+    if not repo_rel:
+        return set(), set(), False
     wt_diff = False
     try:
         wt_out = subprocess.check_output(
             [
                 "git",
                 "-C",
-                workdir,
+                git_root,
                 "diff",
                 "--name-only",
                 "HEAD",
                 "--",
-                rel_path,
+                repo_rel,
             ],
             stderr=subprocess.DEVNULL,
             text=True,
@@ -3568,7 +3657,7 @@ def get_preexisting_vis_info(workdir, rel_path, change_base="HEAD"):
     for ref in dict.fromkeys(refs):
         try:
             prev_src = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{rel_path}"],
+                ["git", "-C", git_root, "show", f"{ref}:{repo_rel}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )

@@ -14,18 +14,34 @@ set -euo pipefail
 #    while allowing non-personal GCP IAM service account identifiers and
 #    non-confidential string literals ported from existing GN files.
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKDIR="${PLANTER_WORKDIR:-.}"
-CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-HEAD}}"
+TARGET_DIR="${PLANTER_TARGET_DIR:-}"
+TARGET_DIRS="${PLANTER_TARGET_DIRS:-$TARGET_DIR}"
+CHANGE_BASE="${PLANTER_RESOLVED_CHANGE_BASE:-${PLANTER_CHANGE_BASE:-}}"
 
-python3 - "$WORKDIR" "$CHANGE_BASE" <<'PYEOF'
+python3 - "$SCRIPT_DIR" "$WORKDIR" "$CHANGE_BASE" "$TARGET_DIRS" <<'PYEOF'
 import json
 import os
 import re
 import subprocess
 import sys
 
-workdir = os.path.abspath(sys.argv[1])
-change_base = sys.argv[2].strip() or "HEAD"
+sys.path.insert(0, os.path.abspath(sys.argv[1]))
+import planter_check_lib as pcl
+
+workdir = os.path.abspath(sys.argv[2])
+raw_change_base = sys.argv[3].strip()
+target_dirs = pcl.parse_target_dirs(sys.argv[4], workdir)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
+if repo_prefix == "vendor" or repo_prefix.startswith("vendor/"):
+    print("[]")
+    sys.exit(0)
+change_base = pcl.resolve_change_base(
+    workdir, raw_change_base or None, target_dirs=target_dirs or None
+)
 
 # Construct patterns dynamically so this file itself contains no banned tokens.
 v_prefix = "//" + "vendor/"
@@ -115,7 +131,7 @@ PLACEHOLDER_NAME_RE = re.compile(r"\b(" + "Al" + "ice" + r")\b")
 def git_output(args):
     try:
         return subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
+            ["git", "-C", git_root] + args, stderr=subprocess.DEVNULL, text=True
         )
     except Exception:
         return ""
@@ -128,14 +144,18 @@ base_gn_code_cache = {}
 def get_base_gn_code_text(pkg_dir):
     if pkg_dir in base_gn_code_cache:
         return base_gn_code_cache[pkg_dir]
-    tree_spec = f"{change_base}:{pkg_dir}" if pkg_dir else change_base
+    repo_pkg_dir = pcl.to_repo_path(pkg_dir, repo_prefix) if pkg_dir else ""
+    if pkg_dir and repo_pkg_dir is None:
+        base_gn_code_cache[pkg_dir] = ""
+        return ""
+    tree_spec = f"{change_base}:{repo_pkg_dir}" if repo_pkg_dir else change_base
     entries = git_output(["ls-tree", "--name-only", tree_spec]).splitlines()
     code_lines = []
     for name in entries:
         name = name.strip()
         if not name.endswith((".gn", ".gni")):
             continue
-        rel_gn = f"{pkg_dir}/{name}" if pkg_dir else name
+        rel_gn = f"{repo_pkg_dir}/{name}" if repo_pkg_dir else name
         content = git_output(["show", f"{change_base}:{rel_gn}"])
         for raw_line in content.splitlines():
             stripped = raw_line.strip()
@@ -165,16 +185,24 @@ def is_allowed_email_identifier(email_str, rel_path, line):
 
 env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
 if env_changed:
-    changed = {line.strip() for line in env_changed.splitlines() if line.strip()}
+    changed = {
+        pcl.normalize_workspace_path(
+            line.strip(), workdir, git_root=git_root, repo_prefix=repo_prefix
+        )
+        for line in env_changed.splitlines()
+        if line.strip()
+    }
 else:
     changed = set()
     for cmd in (
         ["diff", "--name-only", change_base],
         ["ls-files", "--others", "--exclude-standard"],
     ):
-        for line in git_output(cmd).splitlines():
-            if line.strip():
-                changed.add(line.strip())
+        for line in pcl.translate_repo_paths(
+            git_output(cmd).splitlines(), repo_prefix
+        ):
+            if line:
+                changed.add(line)
 
 findings = []
 
@@ -254,7 +282,10 @@ for rel in sorted(changed):
     full = os.path.join(workdir, rel)
     if not os.path.isfile(full):
         continue
-    diff_out = git_output(["diff", "-U0", change_base, "--", rel])
+    repo_rel = pcl.to_repo_path(rel, repo_prefix)
+    if not repo_rel:
+        continue
+    diff_out = git_output(["diff", "-U0", change_base, "--", repo_rel])
     added_lines = []
     for l in diff_out.splitlines():
         if l.startswith("+") and not l.startswith("+++"):

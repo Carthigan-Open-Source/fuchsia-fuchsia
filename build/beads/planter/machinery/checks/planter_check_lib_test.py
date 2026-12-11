@@ -3853,6 +3853,836 @@ class BazelTestPatternTest(unittest.TestCase):
             self.assertEqual(undoc[0]["file"], "vendor/acme/foo/BUILD.bazel")
             self.assertEqual(undoc[0]["line"], 5)
 
+    def test_rdeps_lib_vendor_visibility_for_public_vs_nested_vg(self) -> None:
+        vg = rl.VG_ROOT
+        vg_lib = f"{vg}/lib/my_lib"
+        vg_app = f"{vg}/bin/app"
+        vg_cast = f"{vg}/bin/cast"
+        vg_cast_tests = f"{vg}/bin/cast/tests"
+        vg_bin = f"{vg}/bin"
+
+        # Public fuchsia.git target still collapses VG callers to VG_SUBPKGS.
+        self.assertEqual(
+            rl.recommend_narrow_visibility(
+                [vg_app, "src/sys/foo"], "src/lib/my_lib"
+            ),
+            ["//src/sys/foo:__pkg__", rl.VG_SUBPKGS],
+        )
+        self.assertEqual(
+            rl.recommend_area_rollup_visibility(
+                [vg_app, f"{vg}/sub/drv", "src/sys/a", "src/sys/b"],
+                "src/lib/my_lib",
+            ),
+            ["//src/sys:__subpackages__", rl.VG_SUBPKGS],
+        )
+        self.assertEqual(rl.sanitize_rdep_pkg(vg_app, "src/lib/my_lib"), vg)
+
+        # Nested VG target gets narrow package/subsystem visibility, never VG_SUBPKGS.
+        self.assertEqual(
+            rl.recommend_narrow_visibility([vg_app], vg_lib),
+            [f"//{vg_app}:__pkg__"],
+        )
+        self.assertEqual(
+            rl.recommend_narrow_visibility([vg_bin, vg_app], vg_lib),
+            [f"//{vg_app}:__pkg__", f"//{vg_bin}:__pkg__"],
+        )
+        self.assertEqual(
+            rl.recommend_narrow_visibility([vg_cast, vg_cast_tests], vg_lib),
+            [f"//{vg_cast}:__subpackages__"],
+        )
+        self.assertEqual(
+            rl.recommend_narrow_visibility([vg, vg_app], vg_lib),
+            [f"//{vg_app}:__pkg__", f"//{vg}:__pkg__"],
+        )
+        self.assertEqual(rl.sanitize_rdep_pkg(vg_app, vg_lib), vg_app)
+
+        # When a primary vendor target also has other-vendor callers, narrow
+        # vendor entries are pruned against //vendor:__subpackages__.
+        other_vendor_caller = "vendor/acme/bar"
+        self.assertEqual(
+            rl.recommend_narrow_visibility(
+                [vg_app, other_vendor_caller, "src/sys/foo"], vg_lib
+            ),
+            ["//src/sys/foo:__pkg__", rl.VENDOR_SUBPKGS],
+        )
+        self.assertEqual(
+            rl.recommend_area_rollup_visibility(
+                [
+                    vg_app,
+                    f"{vg}/sub_a/p1",
+                    other_vendor_caller,
+                    "src/sys/a",
+                    "src/sys/b",
+                ],
+                vg_lib,
+            ),
+            ["//src/sys:__subpackages__", rl.VENDOR_SUBPKGS],
+        )
+
+        # >5 callers inside VG: bucket by _min_subpkg_depth (depth 4), roll up
+        # 4 callers in one depth-4 subsystem + 1 sibling, without collapsing
+        # depth-3 vendor areas.
+        audio_callers = [f"{vg}/sub/audio/a{i}" for i in range(4)]
+        self.assertEqual(
+            rl.recommend_narrow_visibility(
+                audio_callers + [f"{vg}/sub/camera", f"{vg}/other/x"], vg_lib
+            ),
+            [
+                f"//{vg}/other/x:__pkg__",
+                f"//{vg}/sub/audio:__subpackages__",
+                f"//{vg}/sub/camera:__pkg__",
+            ],
+        )
+        # 4 callers across 4 distinct depth-4 packages in one depth-3 area
+        # must NOT collapse to a depth-3 area wildcard.
+        wide_area_callers = [f"{vg}/sub/p{i}" for i in range(4)] + [
+            f"{vg}/other/q0",
+            f"{vg}/other/q1",
+        ]
+        self.assertEqual(
+            rl.recommend_narrow_visibility(wide_area_callers, vg_lib),
+            sorted(f"//{p}:__pkg__" for p in wide_area_callers),
+        )
+        # 3 callers sharing a depth-5 LCA (min_depth + 1) roll up to depth 5.
+        dsp_callers = [f"{vg}/sub/audio/dsp/c{i}" for i in range(3)]
+        self.assertEqual(
+            rl.recommend_narrow_visibility(
+                dsp_callers
+                + [f"{vg}/other/q0", f"{vg}/other/q1", f"{vg}/other/q2"],
+                vg_lib,
+            ),
+            [
+                f"//{vg}/other/q0:__pkg__",
+                f"//{vg}/other/q1:__pkg__",
+                f"//{vg}/other/q2:__pkg__",
+                f"//{vg}/sub/audio/dsp:__subpackages__",
+            ],
+        )
+
+        # Area rollup inside VG uses subsystem subtrees, never VG_SUBPKGS.
+        many_vg = [f"{vg}/sub_a/p{i}" for i in range(5)] + [
+            f"{vg}/sub_b/q{i}" for i in range(5)
+        ]
+        self.assertEqual(
+            rl.get_distinct_areas(many_vg, vg_lib),
+            [f"{vg}/sub_a", f"{vg}/sub_b"],
+        )
+        self.assertEqual(
+            rl.recommend_area_rollup_visibility(many_vg + [vg], vg_lib),
+            [
+                f"//{vg}/sub_a:__subpackages__",
+                f"//{vg}/sub_b:__subpackages__",
+                f"//{vg}:__pkg__",
+            ],
+        )
+
+        # Preserved GN visibility: public collapses VG scopes; nested VG preserves
+        # narrow subsystem scopes, rejects repo-wide VG/VENDOR_ROOT and cross-area
+        # depth-3 wildcards, and prunes vendor entries covered by VENDOR_SUBPKGS.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for d in (vg_app, f"{vg}/lib", vg_bin):
+                os.makedirs(os.path.join(tmpdir, d), exist_ok=True)
+            with open(
+                os.path.join(tmpdir, vg_app, "BUILD.bazel"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write("# empty\n")
+
+            self.assertEqual(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app],
+                    "src/lib/my_lib",
+                    {"my_lib": [(vg_app, "subpackages")]},
+                ),
+                [rl.VG_SUBPKGS],
+            )
+            self.assertEqual(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app],
+                    vg_lib,
+                    {"my_lib": [(vg_app, "subpackages")]},
+                ),
+                [f"//{vg_app}:__subpackages__"],
+            )
+            self.assertEqual(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app],
+                    vg_lib,
+                    {"my_lib": [(vg_app, "pkg")]},
+                ),
+                [f"//{vg_app}:__pkg__"],
+            )
+            self.assertIsNone(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app],
+                    vg_lib,
+                    {"my_lib": [(vg, "subpackages")]},
+                )
+            )
+            # VENDOR_ROOT subpackages inside VG returns None even with other-vendor rdeps.
+            self.assertIsNone(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app, other_vendor_caller],
+                    vg_lib,
+                    {"my_lib": [(rl.VENDOR_ROOT, "subpackages")]},
+                )
+            )
+            # Cross-area depth-3 primary vendor scope returns None; same-area is preserved.
+            self.assertIsNone(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app],
+                    vg_lib,
+                    {"my_lib": [(vg_bin, "subpackages")]},
+                )
+            )
+            self.assertEqual(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [f"{vg}/lib/consumer"],
+                    vg_lib,
+                    {"my_lib": [(f"{vg}/lib", "subpackages")]},
+                ),
+                [f"//{vg}/lib:__subpackages__"],
+            )
+            # Uncovered other-vendor caller adds VENDOR_SUBPKGS and prunes covered VG entry.
+            self.assertEqual(
+                rl.get_preserved_gn_visibility(
+                    tmpdir,
+                    "my_lib",
+                    [vg_app, other_vendor_caller],
+                    vg_lib,
+                    {"my_lib": [(vg_app, "pkg")]},
+                ),
+                [rl.VENDOR_SUBPKGS],
+            )
+
+    def test_visibility_audit_nested_vg_repo(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        vis_audit_sh = os.path.join(checks_dir, "visibility_audit.sh")
+        vg = rl.VG_ROOT
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, vg)
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(
+                sub_repo,
+                "lib/foo/BUILD.gn",
+                'source_set("foo") {\n'
+                f'  visibility = [ "//{vg}/bin/app:*" ]\n'
+                '  sources = [ "foo.cc" ]\n'
+                "}\n",
+            )
+            write(
+                sub_repo,
+                "bin/app/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_binary")\n'
+                "cc_binary(\n"
+                '    name = "app",\n'
+                '    srcs = ["main.cc"],\n'
+                f'    deps = ["//{vg}/lib/foo:foo"],\n'
+                ")\n",
+            )
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+
+            # Verify rdeps_lib GN scope lookup works via nested git root.
+            gn_scopes = rl.get_orig_gn_visibility_scopes(
+                tmpdir, f"{vg}/lib/foo", change_base="HEAD"
+            )
+            self.assertEqual(gn_scopes.get("foo"), [(f"{vg}/bin/app", "pkg")])
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+            env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=f"{vg}/lib/foo",
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+
+            # 1. Repo-wide VG_SUBPKGS inside VG is flagged as overbroad.
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                f'    visibility = ["{rl.VG_SUBPKGS}"],\n'
+                ")\n",
+            )
+            broad_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            broad_hits = [
+                f
+                for f in broad_out
+                if f["category"] == "overbroad_top_level_subpackages_visibility"
+            ]
+            self.assertEqual(len(broad_hits), 1, broad_out)
+            self.assertIn(
+                f"//{vg}/bin/app:__pkg__", broad_hits[0]["remediation"]
+            )
+
+            # 2. Narrow VG package visibility passes cleanly.
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                f'    visibility = ["//{vg}/bin/app:__pkg__"],\n'
+                ")\n",
+            )
+            narrow_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(
+                [f for f in narrow_out if f.get("severity") == "error"],
+                [],
+                narrow_out,
+            )
+
+            # 3. False-positive VG package visibility is flagged.
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                "    visibility = [\n"
+                f'        "//{vg}/bin/app:__pkg__",\n'
+                f'        "//{vg}/bin/unused:__pkg__",\n'
+                "    ],\n"
+                ")\n",
+            )
+            fp_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            fp_hits = [
+                f
+                for f in fp_out
+                if f["category"] == "false_positive_rdep_visibility"
+            ]
+            self.assertEqual(len(fp_hits), 1, fp_out)
+            self.assertIn(f"//{vg}/bin/unused:__pkg__", fp_hits[0]["message"])
+
+            # 4. find_rdeps.sh passes target_pkg to sanitize_rdep_pkg so primary
+            # vendor caller lists stay narrow instead of collapsing to //vg.
+            find_rdeps_sh = os.path.join(
+                checks_dir, "..", "tools", "find_rdeps.sh"
+            )
+            write(
+                sub_repo,
+                "bin/vis_only/visibility.gni",
+                f'my_visibility = [ "//{vg}/lib/foo:foo" ]\n',
+            )
+            rdeps_out = json.loads(
+                subprocess.check_output(
+                    ["bash", find_rdeps_sh, f"{vg}/lib/foo"],
+                    env=env,
+                    text=True,
+                )
+            )
+            self.assertEqual(
+                rdeps_out["true_rdep_packages"], [f"//{vg}/bin/app"]
+            )
+            self.assertEqual(
+                rdeps_out["per_target_rdeps"].get("foo"), [f"//{vg}/bin/app"]
+            )
+            self.assertEqual(
+                rdeps_out["excluded_visibility_allowlist_packages"],
+                [f"//{vg}/bin/vis_only"],
+            )
+
+            # 5. Depth-3 cross-area wildcard //vg/bin:__subpackages__ from
+            # //vg/lib/foo is flagged as overbroad_subpackages_visibility.
+            write(
+                sub_repo,
+                "bin/other/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_binary")\n'
+                "cc_binary(\n"
+                '    name = "other",\n'
+                '    srcs = ["other.cc"],\n'
+                f'    deps = ["//{vg}/lib/foo:foo"],\n'
+                ")\n",
+            )
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                f'    visibility = ["//{vg}/bin:__subpackages__"],\n'
+                ")\n",
+            )
+            cross_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            cross_hits = [
+                f
+                for f in cross_out
+                if f["category"] == "overbroad_subpackages_visibility"
+            ]
+            self.assertEqual(len(cross_hits), 1, cross_out)
+            self.assertIn(
+                f"//{vg}/bin:__subpackages__", cross_hits[0]["message"]
+            )
+
+            # 6. 3 callers across 3 VG areas (allow_broad_rollup=True) must
+            # STILL reject VG_SUBPKGS on a normal target; testonly target
+            # (allow_broad_test_vis=True) accepts VG_SUBPKGS but rejects
+            # VENDOR_SUBPKGS when no other-vendor callers exist (suggesting VG_SUBPKGS).
+            for sub_pkg in ("sub_a/p1", "sub_b/p2"):
+                write(
+                    sub_repo,
+                    f"{sub_pkg}/BUILD.bazel",
+                    'load("@rules_cc//cc:defs.bzl", "cc_binary")\n'
+                    "cc_binary(\n"
+                    '    name = "app",\n'
+                    '    srcs = ["main.cc"],\n'
+                    f'    deps = ["//{vg}/lib/foo:foo"],\n'
+                    ")\n",
+                )
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                f'    visibility = ["{rl.VG_SUBPKGS}"],\n'
+                ")\n",
+            )
+            three_area_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(
+                len(
+                    [
+                        f
+                        for f in three_area_out
+                        if f["category"]
+                        == "overbroad_top_level_subpackages_visibility"
+                    ]
+                ),
+                1,
+                three_area_out,
+            )
+
+            # testonly=True (allow_broad_test_vis=True) + VENDOR_SUBPKGS without
+            # other-vendor callers flags VENDOR_SUBPKGS and suggests [VG_SUBPKGS].
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                "    testonly = True,\n"
+                f'    visibility = ["{rl.VENDOR_SUBPKGS}"],\n'
+                ")\n",
+            )
+            vendor_test_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            vendor_test_hits = [
+                f
+                for f in vendor_test_out
+                if f["category"] == "overbroad_top_level_subpackages_visibility"
+            ]
+            self.assertEqual(len(vendor_test_hits), 1, vendor_test_out)
+            self.assertIn(
+                json.dumps([rl.VG_SUBPKGS]), vendor_test_hits[0]["remediation"]
+            )
+
+            # Same testonly target with VG_SUBPKGS is allowed.
+            write(
+                sub_repo,
+                "lib/foo/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "foo",\n'
+                '    srcs = ["foo.cc"],\n'
+                "    testonly = True,\n"
+                f'    visibility = ["{rl.VG_SUBPKGS}"],\n'
+                ")\n",
+            )
+            vg_test_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=env, text=True
+                )
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in vg_test_out
+                    if f["category"]
+                    == "overbroad_top_level_subpackages_visibility"
+                ],
+                [],
+                vg_test_out,
+            )
+
+            # 7. IFTTT paired GN block inside nested git repo is detected via
+            # nested git root + pcl.to_repo_path.
+            write(
+                sub_repo,
+                "lib/ifttt/BUILD.gn",
+                "# LINT.IfChange(foo_ifttt)\n"
+                'source_set("ifttt") {\n'
+                '  sources = [ "a.cc" ]\n'
+                "}\n"
+                "# LINT.ThenChange(BUILD.bazel:foo_ifttt)\n",
+            )
+            write(
+                sub_repo,
+                "lib/ifttt/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "# LINT.IfChange(foo_ifttt)\n"
+                "cc_library(\n"
+                '    name = "ifttt",\n'
+                '    srcs = ["a.cc"],\n'
+                ")\n"
+                "# LINT.ThenChange(BUILD.gn:foo_ifttt)\n",
+            )
+            git(sub_repo, "add", "lib/ifttt")
+            git(sub_repo, "commit", "-q", "-m", "add ifttt pair")
+            write(
+                sub_repo,
+                "lib/ifttt/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "# LINT.IfChange(foo_ifttt)\n"
+                "cc_library(\n"
+                '    name = "ifttt",\n'
+                '    srcs = ["a.cc", "b.cc"],\n'
+                ")\n"
+                "# LINT.ThenChange(BUILD.gn:foo_ifttt)\n",
+            )
+            ifttt_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=f"{vg}/lib/ifttt",
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            ifttt_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=ifttt_env, text=True
+                )
+            )
+            ifttt_hits = [
+                f for f in ifttt_out if "ifttt" in f.get("category", "")
+            ]
+            self.assertEqual(len(ifttt_hits), 1, ifttt_out)
+
+            # 8. Target in another vendor repo is audited rather than skipped
+            # by both confidentiality_check and visibility_audit.
+            acme_root = f"{rl.VENDOR_ROOT}/acme"
+            other_repo = os.path.join(tmpdir, rl.VENDOR_ROOT, "acme")
+            os.makedirs(other_repo)
+            git(other_repo, "init", "-q")
+            git(other_repo, "config", "user.email", "test-user")
+            git(other_repo, "config", "user.name", "Test")
+            write(other_repo, "lib/bar/BUILD.gn", 'source_set("bar") {}\n')
+            git(other_repo, "add", ".")
+            git(other_repo, "commit", "-q", "-m", "acme base")
+            write(
+                other_repo,
+                "lib/bar/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "bar",\n'
+                '    srcs = ["bar.cc"],\n'
+                f'    visibility = ["//{acme_root}/bin/unused:__pkg__"],\n'
+                ")\n",
+            )
+            acme_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=f"{acme_root}/lib/bar",
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            acme_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=acme_env, text=True
+                )
+            )
+            acme_fp = [
+                f
+                for f in acme_out
+                if f["category"] == "false_positive_rdep_visibility"
+            ]
+            self.assertEqual(len(acme_fp), 1, acme_out)
+            self.assertIn(
+                f"//{acme_root}/bin/unused:__pkg__", acme_fp[0]["message"]
+            )
+
+            # 9. discover_cml_shard_rdeps uses rl.grep_checkout_files to find
+            # .cml callers across nested vendor sub-repositories.
+            write(
+                sub_repo,
+                "bin/app/app.cml",
+                '{\n    include: [ "//src/lib/shard/foo.shard.cml" ],\n}\n',
+            )
+            write(
+                tmpdir,
+                "src/lib/shard/BUILD.bazel",
+                'load("//build/bazel/rules/components:cml_shard.bzl", "cml_shard")\n'
+                "cml_shard(\n"
+                '    name = "foo.shard",\n'
+                '    shard = "foo.shard.cml",\n'
+                f'    visibility = ["{rl.VG_SUBPKGS}"],\n'
+                ")\n",
+            )
+            shard_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="src/lib/shard",
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            shard_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=shard_env, text=True
+                )
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in shard_out
+                    if f["category"] == "false_positive_rdep_visibility"
+                ],
+                [],
+                shard_out,
+            )
+
+            # 10. Macro-injected rdeps (has_macro_injected_rdeps=True) exempt
+            # repo-wide VG_SUBPKGS inside VG from false errors.
+            write(
+                tmpdir,
+                "build/macros/inject.bzl",
+                f'_INJECTED_DEP = "//{vg}/lib/macro_lib:macro_lib"\n',
+            )
+            write(
+                sub_repo,
+                "lib/macro_lib/BUILD.bazel",
+                'load("@rules_cc//cc:defs.bzl", "cc_library")\n'
+                "cc_library(\n"
+                '    name = "macro_lib",\n'
+                '    srcs = ["macro_lib.cc"],\n'
+                f'    visibility = ["{rl.VG_SUBPKGS}"],\n'
+                ")\n",
+            )
+            macro_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=f"{vg}/lib/macro_lib",
+                PLANTER_CHANGE_BASE="HEAD",
+                PLANTER_SKIP_DIFF_COVERAGE="1",
+            )
+            macro_out = json.loads(
+                subprocess.check_output(
+                    ["bash", vis_audit_sh], env=macro_env, text=True
+                )
+            )
+            self.assertEqual(
+                [
+                    f
+                    for f in macro_out
+                    if f["category"]
+                    in (
+                        "overbroad_top_level_subpackages_visibility",
+                        "false_positive_rdep_visibility",
+                    )
+                ],
+                [],
+                macro_out,
+            )
+
+    def test_confidentiality_check_public_vs_nested_vendor_repo(self) -> None:
+        checks_dir = os.path.dirname(os.path.abspath(__file__))
+        conf_sh = os.path.join(checks_dir, "confidentiality_check.sh")
+        vg = rl.VG_ROOT
+        internal_dom = "cor" + "p." + "goo" + "gle.com"
+        sample_email = "dev" + "@" + "example.com"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+
+            def git(repo: str, *args: str) -> str:
+                return subprocess.check_output(
+                    ["git", "-C", repo, *args], text=True
+                ).strip()
+
+            def write(root: str, rel: str, content: str) -> None:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+
+            git(tmpdir, "init", "-q")
+            git(tmpdir, "config", "user.email", "test-user")
+            git(tmpdir, "config", "user.name", "Test")
+            write(tmpdir, ".gitignore", "/vendor/\n")
+            write(tmpdir, "src/foo/BUILD.bazel", "# base\n")
+            git(tmpdir, "add", ".")
+            git(tmpdir, "commit", "-q", "-m", "root base")
+
+            sub_repo = os.path.join(tmpdir, vg)
+            os.makedirs(sub_repo)
+            git(sub_repo, "init", "-q")
+            git(sub_repo, "config", "user.email", "test-user")
+            git(sub_repo, "config", "user.name", "Test")
+            write(sub_repo, "bin/app/BUILD.bazel", "# base\n")
+            git(sub_repo, "add", ".")
+            git(sub_repo, "commit", "-q", "-m", "sub base")
+
+            # Modify public fuchsia.git file with internal path + domain + email.
+            write(
+                tmpdir,
+                "src/foo/BUILD.bazel",
+                f"# base\n# see //{vg}/secret/pkg and {internal_dom} ({sample_email})\n",
+            )
+            # Modify nested internal vendor repo file with VG subpath + domain + email.
+            write(
+                sub_repo,
+                "bin/app/BUILD.bazel",
+                f"# base\n# //{vg}/lib/foo:__pkg__ {internal_dom} {sample_email}\n",
+            )
+
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith("PLANTER_")
+            }
+
+            # Public fuchsia.git still enforces confidentiality strictly.
+            pub_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="src/foo",
+                PLANTER_CHANGE_BASE="HEAD",
+            )
+            pub_out = json.loads(
+                subprocess.check_output(
+                    ["bash", conf_sh], env=pub_env, text=True
+                )
+            )
+            pub_cats = [f["category"] for f in pub_out]
+            self.assertIn("confidentiality_violation", pub_cats, pub_out)
+            self.assertGreaterEqual(len(pub_out), 2, pub_out)
+
+            # Nested vendor repo emits [] and exits 0 (via PLANTER_TARGET_DIR).
+            vg_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR=f"{vg}/bin/app",
+                PLANTER_CHANGE_BASE="HEAD",
+            )
+            vg_out = json.loads(
+                subprocess.check_output(
+                    ["bash", conf_sh], env=vg_env, text=True
+                )
+            )
+            self.assertEqual(vg_out, [])
+
+            # Nested vendor repo also emits [] via PLANTER_GIT_ROOT without TARGET_DIR.
+            vg_root_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_GIT_ROOT=sub_repo,
+                PLANTER_CHANGE_BASE="HEAD",
+            )
+            vg_root_out = json.loads(
+                subprocess.check_output(
+                    ["bash", conf_sh], env=vg_root_env, text=True
+                )
+            )
+            self.assertEqual(vg_root_out, [])
+
+            # Standalone run without PLANTER_CHANGE_BASE resolves HEAD~1 on a
+            # committed public change and catches both diff and COMMIT_MSG leaks.
+            git(tmpdir, "update-ref", "refs/remotes/origin/main", "HEAD")
+            git(tmpdir, "add", "src/foo/BUILD.bazel")
+            git(
+                tmpdir,
+                "commit",
+                "-q",
+                "-m",
+                f"[bazel_migration] //src/foo\n\nRefs {internal_dom}",
+            )
+            standalone_env = dict(
+                base_env,
+                PLANTER_WORKDIR=tmpdir,
+                PLANTER_TARGET_DIR="src/foo",
+            )
+            standalone_out = json.loads(
+                subprocess.check_output(
+                    ["bash", conf_sh], env=standalone_env, text=True
+                )
+            )
+            standalone_files = {f["file"] for f in standalone_out}
+            self.assertIn(
+                "src/foo/BUILD.bazel", standalone_files, standalone_out
+            )
+            self.assertIn("COMMIT_MSG", standalone_files, standalone_out)
+
 
 if __name__ == "__main__":
     unittest.main()

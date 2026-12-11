@@ -35,6 +35,9 @@ target_dirs = [
     for d in re.split(r"[\s,]+", f"{sys.argv[4]} {target_dir}")
     if rl.normalize_target_dir(d, workdir)
 ]
+git_root, _repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
+)
 target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 
 
@@ -42,18 +45,24 @@ target_bazel_files = {os.path.join(d, "BUILD.bazel") for d in target_dirs}
 # merge-base(HEAD, origin/main). Upstream edits to a shared visibility list
 # (often widening it) make a local entry both redundant and a rebase conflict.
 def changed_upstream(rel):
-    abs_path = os.path.join(workdir, rel)
+    rel_dir = os.path.dirname(rel).strip("/")
+    repo_root, prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[rel_dir] if rel_dir else (target_dirs or None)
+    )
+    repo_rel = pcl.to_repo_path(rel, prefix)
+    if not repo_rel:
+        return False
     try:
         proc = subprocess.run(
             [
                 "git",
                 "-C",
-                os.path.dirname(abs_path),
+                repo_root,
                 "diff",
                 "--quiet",
                 "HEAD...origin/main",
                 "--",
-                os.path.basename(abs_path),
+                repo_rel,
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -154,8 +163,10 @@ def is_bridge_stub_bazel_file(workdir, rel_bazel, changed_set, target_bazel_file
     return saw_entry
 
 
-change_base = pcl.resolve_change_base(workdir)
-changed_set = set(pcl.changed_files(workdir, change_base))
+change_base = pcl.resolve_change_base(workdir, target_dirs=target_dirs or None)
+changed_set = set(
+    pcl.changed_files(workdir, change_base, target_dirs=target_dirs or None)
+)
 for line in sorted(changed_set):
     if (
         line.endswith("BUILD.bazel")
@@ -200,30 +211,18 @@ def discover_cml_shard_rdeps(node, target_name, pkg_path):
     )
     callers = set()
     try:
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                workdir,
-                "grep",
-                "--untracked",
-                "-l",
-                "--fixed-strings",
-                "-e",
-                inc_label,
-                "--",
-                "*.cml",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        for raw_line in proc.stdout.splitlines():
-            cml_rel = raw_line.strip().strip("/")
-            if not cml_rel:
+        for abs_p in rl.grep_checkout_files(
+            workdir, ["-e", inc_label], ("*.cml",)
+        ):
+            try:
+                cml_rel = (
+                    os.path.relpath(abs_p, workdir)
+                    .replace(os.sep, "/")
+                    .strip("/")
+                )
+            except ValueError:
+                continue
+            if not cml_rel or cml_rel == "." or cml_rel.startswith(".."):
                 continue
             cur_dir = os.path.dirname(cml_rel)
             while cur_dir:
@@ -837,18 +836,24 @@ def collect_exports_files_vis_scopes(tree, var_table, pkg_path):
 
 # Collect rule target names that already had an explicit narrow visibility list at change_base.
 def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
+    c_git_root, c_repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[os.path.dirname(rel_path)] if rel_path else None
+    )
+    repo_rel = pcl.to_repo_path(rel_path, c_repo_prefix)
+    if not repo_rel:
+        return set()
     wt_diff = False
     try:
         wt_out = subprocess.check_output(
             [
                 "git",
                 "-C",
-                workdir,
+                c_git_root,
                 "diff",
                 "--name-only",
                 "HEAD",
                 "--",
-                rel_path,
+                repo_rel,
             ],
             stderr=subprocess.DEVNULL,
             text=True,
@@ -864,7 +869,7 @@ def collect_preexisting_narrow_vis_targets(workdir, rel_path, change_base):
     for ref in dict.fromkeys(refs):
         try:
             prev_src = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{ref}:{rel_path}"],
+                ["git", "-C", c_git_root, "show", f"{ref}:{repo_rel}"],
                 stderr=subprocess.DEVNULL,
                 text=True,
             )
@@ -1081,16 +1086,33 @@ def parse_ifttt_blocks(src_text):
     return blocks
 
 
-# Resolve the base revision and base text for a modified BUILD.bazel file.
+# Resolve the base revision, base text, and owning git root for a modified BUILD.bazel file.
 def _resolve_base_for_changed_bazel(rel_bz, cur_bz_src):
-    base_ref = change_base
-    base_bz_src = pcl._git_out(workdir, ["show", f"{base_ref}:{rel_bz}"])
+    rel_dir = os.path.dirname(rel_bz).strip("/")
+    bz_git_root, bz_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=[rel_dir] if rel_dir else (target_dirs or None)
+    )
+    bz_repo_rel = pcl.to_repo_path(rel_bz, bz_prefix)
+    base_ref = (
+        change_base
+        if bz_git_root == git_root
+        else pcl.resolve_change_base(
+            workdir, target_dirs=[rel_dir] if rel_dir else None
+        )
+    )
+    if not bz_repo_rel:
+        return base_ref, "", bz_git_root
+    base_bz_src = pcl._git_out(
+        bz_git_root, ["show", f"{base_ref}:{bz_repo_rel}"]
+    )
     if base_bz_src == cur_bz_src:
-        alt_bz_src = pcl._git_out(workdir, ["show", f"HEAD~1:{rel_bz}"])
+        alt_bz_src = pcl._git_out(
+            bz_git_root, ["show", f"HEAD~1:{bz_repo_rel}"]
+        )
         if alt_bz_src and alt_bz_src != cur_bz_src:
             base_ref = "HEAD~1"
             base_bz_src = alt_bz_src
-    return base_ref, base_bz_src
+    return base_ref, base_bz_src, bz_git_root
 
 
 # Convert Bazel visibility entries on a target to equivalent GN visibility patterns.
@@ -1461,7 +1483,9 @@ def check_ifttt_paired_gn_blocks(changed_paths):
         cur_blocks = parse_ifttt_blocks(cur_bz_src)
         if not cur_blocks:
             continue
-        base_ref, base_bz_src = _resolve_base_for_changed_bazel(rel_bz, cur_bz_src)
+        base_ref, base_bz_src, bz_git_root = _resolve_base_for_changed_bazel(
+            rel_bz, cur_bz_src
+        )
         base_blocks = parse_ifttt_blocks(base_bz_src)
         if not base_blocks:
             continue
@@ -1536,9 +1560,27 @@ def check_ifttt_paired_gn_blocks(changed_paths):
                 except Exception:
                     continue
                 cur_gn_blocks = parse_ifttt_blocks(cur_gn_src)
-                base_gn_blocks = parse_ifttt_blocks(
-                    pcl._git_out(workdir, ["show", f"{base_ref}:{gn_rel}"])
+                gn_dir = os.path.dirname(gn_rel).strip("/")
+                gn_git_root, gn_prefix = pcl.resolve_git_context(
+                    workdir,
+                    target_dirs=[gn_dir] if gn_dir else (target_dirs or None),
                 )
+                gn_repo_rel = pcl.to_repo_path(gn_rel, gn_prefix)
+                gn_base_ref = (
+                    base_ref
+                    if gn_git_root == bz_git_root
+                    else pcl.resolve_change_base(
+                        workdir, target_dirs=[gn_dir] if gn_dir else None
+                    )
+                )
+                base_gn_src = (
+                    pcl._git_out(
+                        gn_git_root, ["show", f"{gn_base_ref}:{gn_repo_rel}"]
+                    )
+                    if gn_repo_rel
+                    else ""
+                )
+                base_gn_blocks = parse_ifttt_blocks(base_gn_src)
                 gn_blk = next(
                     (
                         gb
@@ -2198,7 +2240,7 @@ for rel_path in sorted(candidate_files):
                         uncovered.add(caller)
             if uncovered:
                 shown = sorted(
-                    {f"//{rl.sanitize_rdep_pkg(c)}" for c in uncovered}
+                    {f"//{rl.sanitize_rdep_pkg(c, pkg_path)}" for c in uncovered}
                 )
                 add_entries = rl.recommend_narrow_visibility(uncovered, pkg_path)
                 emit_finding(
@@ -2517,9 +2559,13 @@ for rel_path in sorted(candidate_files):
                         disguised_rem,
                     )
             else:
-                if val.startswith("//" + rl.VG_ROOT + "/") or (
-                    val.startswith("//" + rl.VENDOR_ROOT + "/")
-                    and val != rl.VG_SUBPKGS
+                in_vg_pkg = rl.is_vg_pkg(pkg_path)
+                if not rl.is_any_vendor_pkg(pkg_path) and (
+                    val.startswith("//" + rl.VG_ROOT + "/")
+                    or (
+                        val.startswith("//" + rl.VENDOR_ROOT + "/")
+                        and val != rl.VG_SUBPKGS
+                    )
                 ):
                     # confidentiality_check reports internal vendor subpaths
                     # (confidentiality_violation); skip the narrowing checks.
@@ -2546,7 +2592,68 @@ for rel_path in sorted(candidate_files):
                             TEST_VISIBILITY_REMEDIATION.format(target_name=target_name),
                         )
                         continue
-                    if prefix == rl.VG_ROOT:
+                    if prefix == rl.VG_ROOT or (
+                        in_vg_pkg
+                        and prefix == rl.VENDOR_ROOT
+                        and not any(
+                            rl.is_other_vendor_pkg(r) for r in target_rdeps
+                        )
+                    ):
+                        if in_vg_pkg:
+                            covered_rdeps = sorted(
+                                r
+                                for r in target_rdeps
+                                if r == prefix or r.startswith(prefix + "/")
+                            )
+                            replacement = rl.recommend_narrow_visibility(
+                                covered_rdeps, pkg_path
+                            )
+                            allow_repo_wide = (
+                                has_macro_injected_rdeps
+                                or (
+                                    prefix == rl.VG_ROOT
+                                    and (
+                                        is_globally_used
+                                        or allow_broad_test_vis
+                                    )
+                                )
+                            )
+                            if not allow_repo_wide:
+                                rem_entries = (
+                                    [rl.VG_SUBPKGS]
+                                    if prefix == rl.VENDOR_ROOT
+                                    and covered_rdeps
+                                    and (
+                                        is_globally_used
+                                        or allow_broad_test_vis
+                                    )
+                                    else replacement
+                                )
+                                emit_finding(
+                                    "overbroad_top_level_subpackages_visibility",
+                                    "error",
+                                    rel_path,
+                                    lineno,
+                                    f"Target '{target_name}' grants repo-wide wildcard '{val}' in visibility ('All of //{prefix} is too wide inside //{rl.VG_ROOT}').",
+                                    (
+                                        f"Replace '{val}' with tightly-scoped package/subsystem entries: {json.dumps(rem_entries)}."
+                                        if rem_entries
+                                        else f"Remove '{val}' from visibility (no true reverse dependencies exist under '//{prefix}')."
+                                    ),
+                                )
+                            elif (
+                                len(covered_rdeps) == 0
+                                and not has_macro_injected_rdeps
+                            ):
+                                emit_finding(
+                                    "false_positive_rdep_visibility",
+                                    "error",
+                                    rel_path,
+                                    lineno,
+                                    f"Target '{target_name}' grants visibility to '{val}', but no package under '//{prefix}' actually depends on '{target_name}'.",
+                                    f"Remove '{val}' from visibility.",
+                                )
+                            continue
                         has_vg_rdep = any(
                             r == rl.VG_ROOT or r.startswith(rl.VG_ROOT + "/") for r in target_rdeps
                         )
@@ -2638,18 +2745,23 @@ for rel_path in sorted(candidate_files):
                     if allow_broad_rollup:
                         continue
 
-                    if depth == 2 and parts[0] in ("src", "sdk"):
+                    if (depth == 2 and parts[0] in ("src", "sdk")) or (
+                        depth == 3 and rl.is_vg_pkg(prefix)
+                    ):
                         same_area = pkg_path == prefix or pkg_path.startswith(prefix + "/")
                         if not same_area:
-                            d3_subtrees = {
-                                "/".join(r.split("/")[:3]) for r in covered_rdeps if len(r.split("/")) >= 3
+                            subcomp_depth = depth + 1
+                            subtrees = {
+                                "/".join(r.split("/")[:subcomp_depth])
+                                for r in covered_rdeps
+                                if len(r.split("/")) >= subcomp_depth
                             }
                             emit_finding(
                                 "overbroad_subpackages_visibility",
                                 "error",
                                 rel_path,
                                 lineno,
-                                f"Target '{target_name}' (in '//{pkg_path}') grants cross-area wildcard '{val}' ('//{prefix} seems too wide'; only {len(covered_rdeps)} caller package(s) across {len(d3_subtrees)} subcomponent(s) depend on '{target_name}').",
+                                f"Target '{target_name}' (in '//{pkg_path}') grants cross-area wildcard '{val}' ('//{prefix} seems too wide'; only {len(covered_rdeps)} caller package(s) across {len(subtrees)} subcomponent(s) depend on '{target_name}').",
                                 f"Replace '{val}' with narrower package/subcomponent visibility entries: {json.dumps(replacement)}.",
                             )
                             continue
