@@ -57,6 +57,7 @@ fuchsia_rust_driver("pci-qemu-test-driver-driver") {
     "src/checks.rs",
     "src/lib.rs",
     "src/pci_testdev.rs",
+    "src/virtio_balloon.rs",
   ]
   edition = "2024"
   lint_config = "//build/config/rust/lints:clippy_warn_all"

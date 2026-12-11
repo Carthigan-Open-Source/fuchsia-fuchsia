@@ -83,7 +83,7 @@ The integration test uses the `TestFixture` struct to manage DriverTestRealm lif
 * **Build Target**: `//src/devices/pci/drivers/pci/test/e2e:e2e_tests` (enabled with `--with //src/devices/pci:e2e_tests`)
 * **Framework**: Host Go test (`tools/emulator/emulatortest`) + Rust DFv2 test driver
 
-Boots a bootstrap `eng` Fuchsia image in QEMU with emulated PCI devices (`pci-testdev` at `00:10.0`) and a test driver (`pci-qemu-test-driver`) in bootfs. Production `bus-pci` enumerates the emulated devices, binds `pci-qemu-test-driver` to them, and the driver checks `fuchsia.hardware.pci.Device` against live QEMU hardware state before logging `PCI_QEMU_TEST` pass/fail lines. The host test waits for each device's `DONE` summary, fails on any `FAIL` line, and compares the BAR addresses logged by the driver against `lspci -v` output.
+Boots a bootstrap `eng` Fuchsia image in QEMU with emulated PCI devices (`pci-testdev` at `00:10.0`, `virtio-balloon` at `00:11.0`) and a test driver (`pci-qemu-test-driver`) in bootfs. Production `bus-pci` enumerates the emulated devices, binds `pci-qemu-test-driver` to them, and the driver checks `fuchsia.hardware.pci.Device` against live QEMU hardware state before logging `PCI_QEMU_TEST` pass/fail lines. The host test waits for each device's `DONE` summary, fails on any `FAIL` line, and compares the BAR addresses logged by the driver against `lspci -v` output.
 
 ---
 

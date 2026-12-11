@@ -10,6 +10,7 @@
     constants: {
         PCI_TESTDEV_VID: 0x1b36,
         PCI_TESTDEV_DID: 0x0005,
+        VIRTIO_BALLOON_DID: 0x1045,
     },
     use: [
         {
@@ -18,8 +19,14 @@
             primary: true,
             bind: {
                 pci: {
-                    vid: [ "PCI_TESTDEV_VID" ],
-                    did: [ "PCI_TESTDEV_DID" ],
+                    vid: [
+                        "PCI_TESTDEV_VID",
+                        "pci.VID.VIRTIO",
+                    ],
+                    did: [
+                        "PCI_TESTDEV_DID",
+                        "VIRTIO_BALLOON_DID",
+                    ],
                 },
             },
         },

@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	driverBarRe = regexp.MustCompile(`PCI_QEMU_TEST 00:10\.0 pci-testdev bar(\d+) addr=0x([0-9a-fA-F]+)`)
+	driverBarRe = regexp.MustCompile(`PCI_QEMU_TEST (\S+) \S+ bar(\d+) addr=0x([0-9a-fA-F]+)`)
 	lspciBarRe  = regexp.MustCompile(`Region\s+(\d+):\s+.*\bat\s+0x([0-9a-fA-F]+)`)
 )
 
@@ -49,62 +49,95 @@ func TestPciQemu(t *testing.T) {
 	// Flush early kernel logs before userspace starts so they do not interleave with serial commands.
 	device.KernelArgs = append(device.KernelArgs, "kernel.bypass-debuglog=true")
 
-	emu := distro.NewInstance(t.Context(), device, emulator.WithArgs("-device", "pci-testdev,addr=10.0,membar=1M,membar-backed=on"))
+	devices := []struct {
+		bdf  string
+		name string
+	}{
+		{bdf: "00:10.0", name: "pci-testdev"},
+		{bdf: "00:11.0", name: "virtio-balloon"},
+	}
+
+	emu := distro.NewInstance(
+		t.Context(),
+		device,
+		emulator.WithArgs(
+			"-device", "pci-testdev,addr=10.0,membar=1M,membar-backed=on",
+			"-device", "virtio-balloon-pci,addr=11.0,disable-legacy=on,vectors=4",
+		),
+	)
 	emu.Start()
 
-	lines := emu.CaptureLinesContaining("", "PCI_QEMU_TEST 00:10.0 pci-testdev DONE")
-
 	shellReady := false
-	driverBars := make(map[int]uint64)
-	for _, line := range lines {
-		if strings.Contains(line, "console.shell: enabled") {
-			shellReady = true
-		}
-		if !strings.Contains(line, "PCI_QEMU_TEST ") {
-			continue
-		}
-		if strings.Contains(line, " FAIL ") {
-			t.Errorf("driver check failed: %s", strings.TrimSpace(line))
-		}
-		if strings.Contains(line, "PCI_QEMU_TEST 00:10.0 pci-testdev DONE") && !strings.HasSuffix(strings.TrimSpace(line), " fail=0") {
-			t.Errorf("driver reported nonzero failures: %s", strings.TrimSpace(line))
-		}
-		if m := driverBarRe.FindStringSubmatch(line); m != nil {
-			bar, err := strconv.Atoi(m[1])
-			if err != nil {
-				t.Fatalf("invalid BAR index in %q: %v", line, err)
+	seenDone := make(map[string]bool)
+	driverBars := make(map[string]map[int]uint64)
+	for len(seenDone) < len(devices) {
+		batch := emu.CaptureLinesContaining("", "PCI_QEMU_TEST ")
+		for _, line := range batch {
+			if strings.Contains(line, "console.shell: enabled") {
+				shellReady = true
 			}
-			addr, err := strconv.ParseUint(m[2], 16, 64)
-			if err != nil {
-				t.Fatalf("invalid BAR address in %q: %v", line, err)
+			if !strings.Contains(line, "PCI_QEMU_TEST ") {
+				continue
 			}
-			driverBars[bar] = addr
+			if strings.Contains(line, " FAIL ") {
+				t.Errorf("driver check failed: %s", strings.TrimSpace(line))
+			}
+			for _, dev := range devices {
+				donePrefix := fmt.Sprintf("PCI_QEMU_TEST %s %s DONE", dev.bdf, dev.name)
+				if strings.Contains(line, donePrefix) {
+					seenDone[dev.bdf] = true
+					if !strings.HasSuffix(strings.TrimSpace(line), " fail=0") {
+						t.Errorf("driver reported nonzero failures: %s", strings.TrimSpace(line))
+					}
+				}
+			}
+			if m := driverBarRe.FindStringSubmatch(line); m != nil {
+				bdf := m[1]
+				bar, err := strconv.Atoi(m[2])
+				if err != nil {
+					t.Fatalf("invalid BAR index in %q: %v", line, err)
+				}
+				addr, err := strconv.ParseUint(m[3], 16, 64)
+				if err != nil {
+					t.Fatalf("invalid BAR address in %q: %v", line, err)
+				}
+				if driverBars[bdf] == nil {
+					driverBars[bdf] = make(map[int]uint64)
+				}
+				driverBars[bdf][bar] = addr
+			}
 		}
-	}
-	if len(driverBars) == 0 {
-		t.Fatal("driver logged no BAR addresses for 00:10.0")
 	}
 
 	if !shellReady {
 		emu.WaitForLogMessage("console.shell: enabled")
 	}
-	emu.RunCommand(`lspci -v 00:10.0; echo "LSPCI_"DONE`)
-	lspciLines := emu.CaptureLinesContaining("", "LSPCI_DONE")
-	lspciBars, err := parseLspciBars(lspciLines)
-	if err != nil {
-		t.Fatalf("parseLspciBars failed: %v", err)
-	}
-	if len(lspciBars) != len(driverBars) {
-		t.Fatalf("BAR count mismatch: driver logged %v, lspci reported %v", driverBars, lspciBars)
-	}
-	for bar, driverAddr := range driverBars {
-		lspciAddr, ok := lspciBars[bar]
-		if !ok {
-			t.Errorf("BAR %d logged by driver (%#x) missing from lspci output", bar, driverAddr)
+	for _, dev := range devices {
+		bars := driverBars[dev.bdf]
+		if len(bars) == 0 {
+			t.Errorf("driver logged no BAR addresses for %s", dev.bdf)
 			continue
 		}
-		if lspciAddr != driverAddr {
-			t.Errorf("BAR %d address mismatch: driver=%#x lspci=%#x", bar, driverAddr, lspciAddr)
+		emu.RunCommand(fmt.Sprintf(`lspci -v %s; echo "LSPCI_"DONE`, dev.bdf))
+		lspciLines := emu.CaptureLinesContaining("", "LSPCI_DONE")
+		lspciBars, err := parseLspciBars(lspciLines)
+		if err != nil {
+			t.Errorf("parseLspciBars(%s) failed: %v", dev.bdf, err)
+			continue
+		}
+		if len(lspciBars) != len(bars) {
+			t.Errorf("%s BAR count mismatch: driver logged %v, lspci reported %v", dev.bdf, bars, lspciBars)
+			continue
+		}
+		for bar, driverAddr := range bars {
+			lspciAddr, ok := lspciBars[bar]
+			if !ok {
+				t.Errorf("%s BAR %d logged by driver (%#x) missing from lspci output", dev.bdf, bar, driverAddr)
+				continue
+			}
+			if lspciAddr != driverAddr {
+				t.Errorf("%s BAR %d address mismatch: driver=%#x lspci=%#x", dev.bdf, bar, driverAddr, lspciAddr)
+			}
 		}
 	}
 }
