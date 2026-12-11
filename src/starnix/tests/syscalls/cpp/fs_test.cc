@@ -3337,6 +3337,31 @@ TEST_P(FsCasefoldTest, SetCasefoldRequiresInodeOwnerOrCapFowner) {
   ASSERT_TRUE(helper.WaitForChildren());
 }
 
+TEST_P(FsCasefoldTest, SetFlagsOnReadOnlyBindMount) {
+  std::string source_dir = base_dir() + "/ro_flags_source";
+  ASSERT_THAT(mkdir(source_dir.c_str(), 0755), SyscallSucceeds());
+
+  test_helper::ScopedTempDir ro_parent;
+  std::string ro_mount_path = ro_parent.path() + "/mnt";
+  auto ro_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::CreateDirAndMount(source_dir, ro_mount_path, "", MS_BIND));
+  ASSERT_THAT(
+      mount(nullptr, ro_mount_path.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+      SyscallSucceeds());
+
+  fbl::unique_fd dir_fd(open(ro_mount_path.c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(dir_fd.get(), SyscallSucceeds());
+
+  // Reading the userspace argument precedes the read-only mount check.
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, nullptr), SyscallFailsWithErrno(EFAULT));
+
+  uint32_t flags = 0;
+  ASSERT_THAT(ioctl(dir_fd.get(), FS_IOC_GETFLAGS, &flags), SyscallSucceeds());
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallFailsWithErrno(EROFS));
+  flags |= FS_CASEFOLD_FL;
+  EXPECT_THAT(ioctl(dir_fd.get(), FS_IOC_SETFLAGS, &flags), SyscallFailsWithErrno(EROFS));
+}
+
 TEST_P(FsCasefoldTest, UnicodeCanonicalEquivalenceWithMultiByteExpansion) {
   // Construct an unexpanded 160-byte name (80 repetitions of Latin Capital Letter I with Dot Above,
   // U+0130, "\xC4\xB0", 2 bytes each).

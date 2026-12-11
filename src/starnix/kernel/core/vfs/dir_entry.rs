@@ -596,14 +596,15 @@ impl DirEntry {
     ) -> Result<DirEntryHandle, Errno> {
         let (entry, status) =
             self.create_entry_internal(current_task, mount, name, create_node_fn)?;
-        if status == CreationStatus::Existed {
+        if matches!(status, CreationStatus::Existed) {
             return error!(EEXIST);
         }
         Ok(entry)
     }
 
     /// Creates a new DirEntry. Works just like create_entry, except if the entry already exists,
-    /// it is returned. Also returns whether the entry was created.
+    /// it is returned together with the [`CreationStatus`] (which carries any [`MountWriteGuard`]
+    /// acquired when a new entry is created).
     pub fn get_or_create_entry(
         self: &DirEntryHandle,
         current_task: &CurrentTask,
@@ -635,26 +636,32 @@ impl DirEntry {
             LookupMode::Create,
             |d, mount, name, known_absent| {
                 if known_absent {
+                    let guard = mount.try_add_writer()?;
                     match create_node_fn(&d.node, mount, name) {
-                        Ok(node) => Ok((node, CreationStatus::Created)),
-                        Err(e) if e == EEXIST => Ok((
-                            d.node.ops().lookup(d, current_task, name)?,
-                            CreationStatus::Existed,
-                        )),
+                        Ok(node) => Ok((node, CreationStatus::Created(guard))),
+                        Err(e) if e == EEXIST => {
+                            drop(guard);
+                            Ok((
+                                d.node.ops().lookup(d, current_task, name)?,
+                                CreationStatus::Existed,
+                            ))
+                        }
                         Err(e) => Err(e),
                     }
                 } else {
                     match d.node.ops().lookup(d, current_task, name) {
                         Ok(node) => Ok((node, CreationStatus::Existed)),
                         Err(e) if e == ENOENT => {
-                            Ok((create_node_fn(&d.node, mount, name)?, CreationStatus::Created))
+                            let guard = mount.try_add_writer()?;
+                            let node = create_node_fn(&d.node, mount, name)?;
+                            Ok((node, CreationStatus::Created(guard)))
                         }
                         Err(e) => Err(e),
                     }
                 }
             },
         )?;
-        if status == CreationStatus::Created {
+        if matches!(status, CreationStatus::Created(_)) {
             // An entry was created. Update the ctime and mtime of this directory.
             self.node.update_ctime_mtime();
             entry.notify_creation();
@@ -775,6 +782,7 @@ impl DirEntry {
             return error!(ENOENT);
         }
 
+        let _mount_write_guard = mount.try_add_writer()?;
         self.node.unlink(current_task, mount, name, &child_to_unlink.node)?;
         if self.can_use_negative_cache(current_task) {
             self_children.seed_negative(name, &mut negative_purge);
@@ -946,6 +954,8 @@ impl DirEntry {
             }
             return Ok(());
         }
+
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // This task must have write access to the old and new parent nodes.
         old_parent.node.check_access(
@@ -1989,10 +1999,11 @@ struct DirEntryLockedChildren<'a> {
 
 /// Represents whether a node was freshly created or already existed on the underlying
 /// filesystem.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum CreationStatus {
-    /// The node was newly created. Updates directory ctime/mtime.
-    Created,
+    /// The node was newly created. Updates directory ctime/mtime and carries any
+    /// [`MountWriteGuard`] acquired during creation.
+    Created(Option<MountWriteGuard>),
     /// The node already existed (e.g., found in the cache, or resolved via lookup or pipelined
     /// lookup).
     Existed,
@@ -2148,7 +2159,9 @@ impl<'a> DirEntryLockedChildren<'a> {
         if parent_evicted {
             child.raise_flags(DirEntryFlags::IS_EVICTED);
         }
-        if !parent_unlocked_before || (status == CreationStatus::Existed && !parent_unlocked) {
+        if !parent_unlocked_before
+            || (matches!(status, CreationStatus::Existed) && !parent_unlocked)
+        {
             child.raise_flags(DirEntryFlags::NO_KEY);
         } else {
             child.lower_flags(DirEntryFlags::NO_KEY);

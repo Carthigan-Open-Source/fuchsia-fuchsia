@@ -2637,4 +2637,99 @@ mod fscrypt_test {
         std::fs::remove_dir(&dir_path).expect("rmdir locked dir failed");
         assert!(!dir_path.exists());
     }
+
+    #[test]
+    #[serial]
+    fn set_encryption_policy_on_readonly_bind_mount_returns_erofs() {
+        let Some(root_path) = get_root_path() else { return };
+        let root_dir = std::fs::File::open(&root_path).expect("open root failed");
+        let base_dir = std::path::Path::new(&root_path).join("ro_set_policy_test");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let target_dir = base_dir.join("target");
+        let mount_target = base_dir.join("bind_target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&mount_target).unwrap();
+
+        let src_c = std::ffi::CString::new(target_dir.as_os_str().as_bytes()).unwrap();
+        let dst_c = std::ffi::CString::new(mount_target.as_os_str().as_bytes()).unwrap();
+        struct Cleanup {
+            root_dir: std::fs::File,
+            key_identifier: Option<[u8; 16]>,
+            mounted: bool,
+            mount_target: std::ffi::CString,
+            base_dir: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                if self.mounted {
+                    // SAFETY: `self.mount_target` is a valid NUL-terminated CString.
+                    unsafe { libc::umount2(self.mount_target.as_ptr(), libc::MNT_DETACH) };
+                }
+                let _ = std::fs::remove_dir_all(&self.base_dir);
+                if let Some(identifier) = self.key_identifier {
+                    let _ = remove_encryption_key(&self.root_dir, identifier);
+                }
+            }
+        }
+        let mut cleanup = Cleanup {
+            root_dir: root_dir.try_clone().expect("clone root_dir"),
+            key_identifier: None,
+            mounted: false,
+            mount_target: dst_c.clone(),
+            base_dir: base_dir.clone(),
+        };
+
+        let (ret, arg_vec) = add_encryption_key(&root_dir);
+        assert_eq!(ret, 0, "add encryption key failed: {:?}", std::io::Error::last_os_error());
+        let (arg_struct_bytes, _) = arg_vec.split_at(std::mem::size_of::<fscrypt_add_key_arg>());
+        let arg_struct = fscrypt_add_key_arg::read_from_bytes(arg_struct_bytes).unwrap();
+        // SAFETY: `add_encryption_key` populates the `identifier` union variant.
+        let identifier = unsafe { arg_struct.key_spec.u.identifier.value };
+        cleanup.key_identifier = Some(identifier);
+
+        // SAFETY: `src_c` and `dst_c` are valid NUL-terminated CStrings.
+        let bind_ret = unsafe {
+            libc::mount(
+                src_c.as_ptr(),
+                dst_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(bind_ret, 0, "bind mount failed: {:?}", std::io::Error::last_os_error());
+        cleanup.mounted = true;
+
+        // SAFETY: `dst_c` is a valid NUL-terminated CString.
+        let ro_ret = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                dst_c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(ro_ret, 0, "ro bind remount failed: {:?}", std::io::Error::last_os_error());
+
+        let ro_dir = std::fs::File::open(&mount_target).expect("open ro bind target");
+
+        // Argument read and policy flag validation precede EROFS.
+        // SAFETY: passing null pointer intentionally tests EFAULT handling.
+        let fault_ret = unsafe {
+            libc::ioctl(
+                ro_dir.as_raw_fd(),
+                FS_IOC_SET_ENCRYPTION_POLICY.try_into().unwrap(),
+                std::ptr::null::<fscrypt_policy_v2>(),
+            )
+        };
+        assert_eq!(fault_ret, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EFAULT));
+
+        assert_eq!(set_encryption_policy_with_flags(&ro_dir, identifier, 0xff), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+
+        assert_eq!(set_encryption_policy(&ro_dir, identifier), -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EROFS));
+    }
 }

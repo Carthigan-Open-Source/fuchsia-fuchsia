@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -20,16 +21,21 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/un.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <latch>
+#include <thread>
 
 #include <fbl/unique_fd.h>
 #include <gtest/gtest.h>
 #include <linux/capability.h>
+#include <linux/fscrypt.h>
 #include <linux/loop.h>
 
 #include "src/lib/files/file.h"
@@ -847,6 +853,157 @@ TEST_F(MountTest, OverlayUpperRemountReadOnlyWithOpenOverlayWriter) {
               SyscallSucceeds());
   EXPECT_THAT(fbl::unique_fd(open(TestPath("merged/file").c_str(), O_RDWR)).get(),
               SyscallFailsWithErrno(EROFS));
+}
+
+TEST_F(MountTest, ReadOnlyErrnoPrecedence) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  auto dir = TestPath("a");
+  ASSERT_THAT(mount(nullptr, dir.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+
+  ASSERT_THAT(MakeFile("a/file").get(), SyscallSucceeds());
+  ASSERT_SUCCESS(MakeDir("a/sub"));
+  ASSERT_THAT(mkfifo(TestPath("a/fifo").c_str(), 0666), SyscallSucceeds());
+
+  ASSERT_THAT(mount(nullptr, dir.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  // Missing files without O_CREAT return ENOENT rather than EROFS.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/missing").c_str(), O_WRONLY)).get(),
+              SyscallFailsWithErrno(ENOENT));
+  // Writable opens of directories return EISDIR rather than EROFS.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/sub").c_str(), O_WRONLY)).get(),
+              SyscallFailsWithErrno(EISDIR));
+  // O_CREAT | O_RDONLY on an existing file succeeds even on a read-only mount.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/file").c_str(), O_CREAT | O_RDONLY, 0644)).get(),
+              SyscallSucceeds());
+  // O_CREAT | O_RDONLY on a missing file fails with EROFS.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/missing").c_str(), O_CREAT | O_RDONLY, 0644)).get(),
+              SyscallFailsWithErrno(EROFS));
+  // O_RDONLY | O_TRUNC fails with EROFS on a read-only mount.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/file").c_str(), O_RDONLY | O_TRUNC)).get(),
+              SyscallFailsWithErrno(EROFS));
+  // O_TMPFILE on a non-directory returns ENOTDIR rather than EROFS.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/file").c_str(), O_TMPFILE | O_RDWR, 0644)).get(),
+              SyscallFailsWithErrno(ENOTDIR));
+  // O_TMPFILE on a directory on a read-only mount returns EROFS.
+  EXPECT_THAT(fbl::unique_fd(open(TestPath("a/sub").c_str(), O_TMPFILE | O_RDWR, 0644)).get(),
+              SyscallFailsWithErrno(EROFS));
+  // truncate(2) on a directory returns EISDIR rather than EROFS.
+  EXPECT_THAT(truncate(TestPath("a/sub").c_str(), 0), SyscallFailsWithErrno(EISDIR));
+  // xattr mutations return EROFS before prefix-specific checks (such as EPERM for user.* on a FIFO
+  // or unprivileged trusted.* access).
+  EXPECT_THAT(setxattr(TestPath("a/fifo").c_str(), "user.foo", "bar", 3, 0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(TestPath("a/fifo").c_str(), "user.foo"), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(setxattr(TestPath("a/file").c_str(), "trusted.foo", "bar", 3, 0),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(removexattr(TestPath("a/file").c_str(), "trusted.foo"), SyscallFailsWithErrno(EROFS));
+
+  test_helper::ForkHelper helper;
+  helper.RunInForkedProcess([&] {
+    test_helper::UnsetCapabilityEffective(CAP_SYS_ADMIN);
+    EXPECT_THAT(setxattr(TestPath("a/file").c_str(), "trusted.foo", "bar", 3, 0),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(removexattr(TestPath("a/file").c_str(), "trusted.foo"),
+                SyscallFailsWithErrno(EROFS));
+  });
+  ASSERT_TRUE(helper.WaitForChildren());
+
+  // Filesystems without fscrypt support (such as tmpfs) reject FS_IOC_SET_ENCRYPTION_POLICY as
+  // unsupported (ENOTTY on Linux, ENOTSUP on Starnix) rather than EROFS.
+  fbl::unique_fd sub_fd(open(TestPath("a/sub").c_str(), O_RDONLY | O_DIRECTORY));
+  ASSERT_THAT(sub_fd.get(), SyscallSucceeds());
+  fscrypt_policy_v2 policy = {
+      .version = FSCRYPT_POLICY_V2,
+      .contents_encryption_mode = FSCRYPT_MODE_AES_256_XTS,
+      .filenames_encryption_mode = FSCRYPT_MODE_AES_256_CTS,
+      .flags = FSCRYPT_POLICY_FLAGS_PAD_16,
+  };
+  EXPECT_THAT(ioctl(sub_fd.get(), FS_IOC_SET_ENCRYPTION_POLICY, &policy),
+              SyscallFailsWithErrno(::testing::AnyOf(ENOTSUP, ENOTTY)));
+}
+
+TEST_F(MountTest, ConcurrentRemountReadOnlyAndWriters) {
+  ASSERT_SUCCESS(MakeDir("a"));
+  ASSERT_SUCCESS(MakeDir("b"));
+  auto base = TestPath("a");
+  auto bind = TestPath("b");
+  ASSERT_THAT(mount(nullptr, base.c_str(), "tmpfs", 0, nullptr), SyscallSucceeds());
+  ASSERT_THAT(mount(base.c_str(), bind.c_str(), nullptr, MS_BIND, nullptr), SyscallSucceeds());
+
+  ASSERT_THAT(MakeFile("a/existing").get(), SyscallSucceeds());
+
+  const std::string writer_file = TestPath("b/file");
+  const std::string existing_file = TestPath("b/existing");
+  const std::string subdir = TestPath("b/dir");
+  const std::string probe_file = TestPath("b/probe");
+
+  std::latch ready(1);
+  std::atomic<bool> stop{false};
+
+  std::thread writer([&] {
+    const char byte = 'x';
+    ready.count_down();
+    while (!stop.load(std::memory_order_relaxed)) {
+      fbl::unique_fd fd(open(writer_file.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644));
+      if (fd.is_valid()) {
+        // Neither the bind mount nor its backing superblock may become read-only while `fd` holds
+        // an active writer reference.
+        struct statfs64 st{};
+        ASSERT_THAT(fstatfs64(fd.get(), &st), SyscallSucceeds());
+        ASSERT_EQ(static_cast<uint64_t>(st.f_flags) & ST_RDONLY, 0u);
+        ASSERT_THAT(write(fd.get(), &byte, 1), SyscallSucceedsWithValue(1));
+      } else {
+        ASSERT_THAT(fd.get(), SyscallFailsWithErrno(EROFS));
+      }
+
+      ASSERT_THAT(chmod(existing_file.c_str(), 0644),
+                  ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EROFS)));
+      ASSERT_THAT(utimensat(AT_FDCWD, existing_file.c_str(), nullptr, 0),
+                  ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EROFS)));
+      ASSERT_THAT(mkdir(subdir.c_str(), 0755),
+                  ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EROFS),
+                                   SyscallFailsWithErrno(EEXIST)));
+      ASSERT_THAT(rmdir(subdir.c_str()),
+                  ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EROFS),
+                                   SyscallFailsWithErrno(ENOENT)));
+
+      fbl::unique_fd trunc_fd(open(existing_file.c_str(), O_RDONLY | O_TRUNC));
+      ASSERT_THAT(trunc_fd.get(),
+                  ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EROFS)));
+    }
+  });
+  auto join_writer = fit::defer([&] {
+    stop.store(true, std::memory_order_relaxed);
+    writer.join();
+  });
+
+  ready.wait();
+
+  for (int i = 0; i < 200; ++i) {
+    const bool bind_only = (i % 2) == 0;
+    const char *target = bind_only ? bind.c_str() : base.c_str();
+    const uint64_t ro_flags =
+        bind_only ? (MS_BIND | MS_REMOUNT | MS_RDONLY) : (MS_REMOUNT | MS_RDONLY);
+    const uint64_t rw_flags = bind_only ? (MS_BIND | MS_REMOUNT) : MS_REMOUNT;
+
+    if (int rc = mount(nullptr, target, nullptr, ro_flags, nullptr); rc == 0) {
+      // Once read-only remount succeeds, no new writers may succeed until remounted read-write.
+      EXPECT_THAT(fbl::unique_fd(open(probe_file.c_str(), O_CREAT | O_RDWR, 0644)).get(),
+                  SyscallFailsWithErrno(EROFS));
+      ASSERT_THAT(mount(nullptr, target, nullptr, rw_flags, nullptr), SyscallSucceeds());
+    } else {
+      EXPECT_THAT(rc, SyscallFailsWithErrno(EBUSY));
+    }
+  }
+
+  join_writer.call();
+
+  // Confirm no writer references leaked on either the bind mount or its backing superblock.
+  ASSERT_THAT(mount(nullptr, bind.c_str(), nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  ASSERT_THAT(mount(nullptr, base.c_str(), nullptr, MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
 }
 
 // Test that we can successfully mount ext4 images backed files in an fs that returns resizable

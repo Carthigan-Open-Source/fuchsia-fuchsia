@@ -1752,12 +1752,12 @@ pub fn default_vfs_ioctl(
         }
         uapi::FS_IOC_SETFLAGS => {
             track_stub!(TODO("https://fxbug.dev/322875367"), "FS_IOC_SETFLAGS");
+            let arg = UserRef::<u32>::from(arg);
+            let flags: u32 = current_task.read_object(arg)?;
             // In Linux, FS_IOC_SETFLAGS operates on the mount and inode ownership rather than
             // requiring an FD opened for writing (directories can only be opened O_RDONLY) or
             // checking DAC write permissions on the file mode.
-            file.name.mount.check_readonly_filesystem()?;
-            let arg = UserRef::<u32>::from(arg);
-            let flags: u32 = current_task.read_object(arg)?;
+            let _mount_write_guard = file.name.mount.try_add_writer()?;
             let new_casefold = flags & FS_CASEFOLD_FL != 0;
             file.name.entry.set_casefold(current_task, new_casefold)?;
 
@@ -1796,26 +1796,6 @@ pub fn default_vfs_ioctl(
                     policy.filenames_encryption_mode
                 );
             }
-            let user_id = current_task.current_creds().uid;
-            if user_id != file.node().info().uid {
-                security::check_task_capable(current_task, CAP_FOWNER)
-                    .map_err(|_| errno!(EACCES))?;
-            }
-
-            if let Some(users) =
-                crypt_service.get_users_for_key(EncryptionKeyId::from(policy.master_key_identifier))
-            {
-                if !users.contains(&user_id) {
-                    return error!(ENOKEY);
-                }
-            } else {
-                track_stub!(
-                    TODO("https://fxbug.dev/375067633"),
-                    "users with CAP_FOWNER can set encryption policies with unadded keys"
-                );
-                return error!(ENOKEY);
-            }
-
             // Like Linux, reject flags that aren't defined rather than silently ignoring them.
             let flags =
                 FscryptPolicyFlags::from_bits(policy.flags).ok_or_else(|| errno!(EINVAL))?;
@@ -1836,6 +1816,28 @@ pub fn default_vfs_ioctl(
             {
                 return error!(EINVAL);
             }
+
+            let user_id = current_task.current_creds().uid;
+            if user_id != file.node().info().uid {
+                security::check_task_capable(current_task, CAP_FOWNER)
+                    .map_err(|_| errno!(EACCES))?;
+            }
+
+            let _mount_write_guard = file.name.mount.try_add_writer()?;
+            if let Some(users) =
+                crypt_service.get_users_for_key(EncryptionKeyId::from(policy.master_key_identifier))
+            {
+                if !users.contains(&user_id) {
+                    return error!(ENOKEY);
+                }
+            } else {
+                track_stub!(
+                    TODO("https://fxbug.dev/375067633"),
+                    "users with CAP_FOWNER can set encryption policies with unadded keys"
+                );
+                return error!(ENOKEY);
+            }
+
             let new_policy = crate::vfs::FscryptNodePolicy {
                 key_identifier: policy.master_key_identifier,
                 flags,

@@ -4380,9 +4380,9 @@ mod test {
                 .expect("new_fs failed");
 
                 let ns = Namespace::new_with_flags(fs, MountpointFlags::RELATIME);
-                let (child, _status) = ns
+                let child = ns
                     .root()
-                    .open_create_node(
+                    .create_node(
                         &current_task,
                         TEST_FILE.into(),
                         FileMode::ALLOW_ALL.with_type(FileMode::IFREG),

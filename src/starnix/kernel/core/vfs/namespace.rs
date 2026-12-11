@@ -1630,14 +1630,13 @@ impl NamespaceNode {
         )
     }
 
-    /// Create or open a node in the file system.
+    /// Creates or opens a node in the file system, returning the existing node if there is one and
+    /// its [`CreationStatus`] (carrying any [`MountWriteGuard`] acquired on creation so callers
+    /// can keep the mount writable across subsequent open steps).
     ///
-    /// Works for any type of node other than a symlink.
-    ///
-    /// Returns the existing node if there is one, and whether the node was created. The existence
-    /// check and the creation happen atomically with respect to other VFS operations on this
-    /// directory.
-    pub fn open_create_node(
+    /// Works for any type of node other than a symlink. The existence check and creation happen
+    /// atomically with respect to other VFS operations on this directory.
+    pub(crate) fn open_create_node(
         &self,
         current_task: &CurrentTask,
         name: &FsStr,
@@ -2367,6 +2366,7 @@ impl NamespaceNode {
     /// `file { open }`. Acquires a [`FileWriteGuardMode::WriteFile`] reservation for the duration
     /// of the truncation so actively executing files fail with `ETXTBSY`.
     pub(crate) fn truncate_after_open(&self, current_task: &CurrentTask) -> Result<(), Errno> {
+        let _mount_write_guard = self.mount.try_add_writer()?;
         self.entry.node.truncate_after_open(current_task)?;
         self.entry.notify_ignoring_excl_unlink(InotifyMask::MODIFY);
         Ok(())

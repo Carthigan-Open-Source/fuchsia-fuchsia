@@ -1368,13 +1368,13 @@ mod tests {
             // Create a file as root.
             let ns = Namespace::new(fs);
             ns.root()
-                .open_create_node(
+                .create_node(
                     current_task,
                     "test".into(),
                     FileMode::from_bits(0o600) | FileMode::IFREG,
                     DeviceId::NONE,
                 )
-                .expect("open_create_node failed");
+                .expect("create_node failed");
 
             let mut creds = Credentials::with_ids(0, 0);
             creds.fsuid = 1;
@@ -1428,13 +1428,13 @@ mod tests {
             for i in 0..500 {
                 let name = format!("file_{:03}", i);
                 ns.root()
-                    .open_create_node(
+                    .create_node(
                         current_task,
                         name.as_str().into(),
                         FileMode::from_bits(0o600) | FileMode::IFREG,
                         DeviceId::NONE,
                     )
-                    .expect("open_create_node failed");
+                    .expect("create_node failed");
                 expected_files.push(name.into_bytes());
             }
 

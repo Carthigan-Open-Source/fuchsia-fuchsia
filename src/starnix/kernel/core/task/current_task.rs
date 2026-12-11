@@ -1016,7 +1016,9 @@ impl CurrentTask {
     /// and `creation_mode` is `OpenCreationMode::Create`, a new node is created at the location
     /// of the final path component.
     ///
-    /// This returns the resolved node and its [`CreationStatus`].
+    /// Returns the resolved node together with its [`CreationStatus`] (`CreationStatus::Created`
+    /// carries any mount write guard acquired during creation so callers can keep the mount
+    /// writable through opening the node).
     fn resolve_open_path(
         &self,
         context: &mut LookupContext,
@@ -1050,9 +1052,9 @@ impl CurrentTask {
                 mode.with_type(FileMode::IFREG),
                 DeviceId::NONE,
             ) {
-                Ok((child, CreationStatus::Created)) => {
+                Ok((child, status @ CreationStatus::Created(_))) => {
                     confirm_fs_syscall_trace_if(|| child.entry.node.fs().is_storage_backed());
-                    return Ok((child, CreationStatus::Created));
+                    return Ok((child, status));
                 }
                 Ok((child, CreationStatus::Existed)) => {
                     // The child already exists. Resolve the node that was found rather than looking it
@@ -1231,9 +1233,13 @@ impl CurrentTask {
                 Ok((name, CreationStatus::Existed))
                     if creation_mode == OpenCreationMode::Tmpfile =>
                 {
+                    if !name.entry.node.is_dir() {
+                        return error!(ENOTDIR);
+                    }
+                    let write_guard = name.mount.try_add_writer()?;
                     (
                         name.create_tmpfile(self, mode.with_type(FileMode::IFREG), flags)?,
-                        CreationStatus::Created,
+                        CreationStatus::Created(write_guard),
                     )
                 }
                 Ok(resolved) => resolved,
@@ -1250,8 +1256,8 @@ impl CurrentTask {
         // before `ETXTBSY` and `security::file_open()` checks complete; truncation is performed
         // explicitly below via `truncate_after_open()`.
         let open_flags = flags - OpenFlags::TRUNC;
-        let (open_access_check, should_truncate) = match creation_status {
-            CreationStatus::Created => {
+        let (open_access_check, should_truncate, _open_write_guard) = match creation_status {
+            CreationStatus::Created(write_guard) => {
                 // Both `O_CREAT` (when a new node is created) and `O_TMPFILE` create a new empty
                 // regular file, so existing-node type/symlink checks, truncation, and open-time
                 // access checks do not apply:
@@ -1260,7 +1266,7 @@ impl CurrentTask {
                 // > Note that mode applies only to future accesses of the newly created file; the
                 // > open() call that creates a read-only file may well return a read/write file
                 // > descriptor.
-                (OpenAccessCheck::skip(open_flags), false)
+                (OpenAccessCheck::skip(open_flags), false, write_guard)
             }
             CreationStatus::Existed => {
                 let mode = name.entry.node.info().mode;
@@ -1304,7 +1310,7 @@ impl CurrentTask {
                     }
                     None => OpenAccessCheck::skip(open_flags),
                 };
-                (open_access_check, should_truncate)
+                (open_access_check, should_truncate, None)
             }
         };
         let file = name.open(self, open_access_check)?;

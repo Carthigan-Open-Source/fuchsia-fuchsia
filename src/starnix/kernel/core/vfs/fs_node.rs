@@ -1841,6 +1841,7 @@ impl FsNode {
             "create_node with missing or symlink node type"
         );
 
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -1902,6 +1903,7 @@ impl FsNode {
         name: &FsStr,
         target: &FsStr,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2030,6 +2032,7 @@ impl FsNode {
         link_behavior: FsNodeLinkBehavior,
         apply_umask: bool,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2080,6 +2083,7 @@ impl FsNode {
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<FsNodeHandle, Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2155,6 +2159,7 @@ impl FsNode {
         name: &FsStr,
         child: &FsNodeHandle,
     ) -> Result<(), Errno> {
+        let _mount_write_guard = mount.try_add_writer()?;
         // The user must be able to write to the directory; search permission was already
         // verified when looking up `child`.
         self.check_access(
@@ -2234,6 +2239,7 @@ impl FsNode {
         if !self.is_reg() {
             return error!(EINVAL);
         }
+        let _mount_write_guard = mount.try_add_writer()?;
         self.check_access(
             current_task,
             mount,
@@ -2729,7 +2735,7 @@ impl FsNode {
         mount: &MountInfo,
         mode: FileMode,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
         self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             check_owner_or_fowner(current_task, info)?;
             apply_chmod_unchecked(current_task, info, mode);
@@ -2745,7 +2751,7 @@ impl FsNode {
         owner: Option<uid_t>,
         group: Option<gid_t>,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
         self.update_attributes(current_task, FsNodeAttrFlags::empty(), |info| {
             apply_chown(current_task, info, owner, group)
         })?;
@@ -2789,7 +2795,7 @@ impl FsNode {
         if owner == Some(u32::MAX) || group == Some(u32::MAX) {
             return error!(EINVAL);
         }
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Pass all explicitly requested flags to `update_attributes` so `check_setattr_access`,
         // `time_status_change`, and `FsNodeOps::update_attributes` run even for no-op updates;
@@ -3161,7 +3167,7 @@ impl FsNode {
         value: &[u8],
         op: XattrOp,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
@@ -3189,7 +3195,7 @@ impl FsNode {
         mount: &MountInfo,
         name: &FsStr,
     ) -> Result<(), Errno> {
-        mount.check_readonly_filesystem()?;
+        let _mount_write_guard = mount.try_add_writer()?;
 
         // Perform discretionary capability & access checks appropriate to the xattr prefix.
         self.check_xattr_access(current_task, mount, name, Access::WRITE)?;
@@ -3386,8 +3392,8 @@ impl FsNode {
         atime: TimeUpdateType,
         mtime: TimeUpdateType,
     ) -> Result<(), Errno> {
-        // If the filesystem is read-only, this always fail.
-        mount.check_readonly_filesystem()?;
+        // If the filesystem is read-only, this always fails.
+        let _mount_write_guard = mount.try_add_writer()?;
 
         let now = matches!((atime, mtime), (TimeUpdateType::Now, TimeUpdateType::Now));
         self.check_access(
