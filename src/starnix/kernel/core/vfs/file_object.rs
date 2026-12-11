@@ -426,12 +426,14 @@ type AsyncWriteCallback = Box<dyn FnOnce(Result<usize, Errno>) + Send + Sync + '
 /// Implementers must not hold internal `FileOps` or `LockDepMutex` locks across [`Self::complete`],
 /// [`Self::disarm`], or [`Drop`]: completion callbacks synchronously acquire VFS/inotify and
 /// caller locks, [`Self::disarm`] drops the caller's callback immediately (which may run caller
-/// destructors or drop a captured `FileHandle`), and an undisarmed [`Drop`] may acquire
-/// `Terminal(AsyncCompleterLock)` even before submission returns. Callers may also retain a strong
-/// `FileHandle` inside the callback across implicit context teardown, so accepted completers must
-/// always complete or drop independently of [`FileOps::close`] to avoid `FileObject` <->
-/// `AsyncWriteCompleter` reference cycles, and all completion, disarm, or drop paths must run on a
-/// thread that flushes `DelayedReleaser`.
+/// destructors), and an undisarmed [`Drop`] may acquire `Terminal(AsyncCompleterLock)` even before
+/// submission returns. Callers release their `FileHandle` on teardown (explicit teardown cancels
+/// via [`AsyncIoCanceler::cancel`], while implicit teardown detaches by dropping
+/// [`AsyncIoCanceler`] uninvoked), so [`FileOps::close`] may run while an accepted write is still
+/// in flight. Implementations must settle pending completers from [`FileOps::close`] or
+/// transport lifecycle in bounded time, keep their own internal references for any state that
+/// must survive close, and invoke completion, disarm, or drop on a thread that flushes
+/// `DelayedReleaser`.
 pub struct AsyncWriteCompleter {
     inner: Option<CompleterInner<AsyncWriteCallback>>,
 }
@@ -604,14 +606,15 @@ pub trait FileOps: Send + Sync + AsAny + 'static {
     ///   the caller's callback immediately (which may drop a captured `FileHandle` or run caller
     ///   destructors), and an undisarmed `Drop` acquires `Terminal(AsyncCompleterLock)` even
     ///   before `async_write` returns.
-    /// - Ensure accepted completers always complete or drop independently of [`Self::close`]:
-    ///   callers may retain a strong `FileHandle` inside `AsyncWriteCompleter` across implicit
-    ///   context teardown, so waiting for [`Self::close`] to drop a completer would create a
-    ///   reference cycle.
+    /// - Release or settle accepted completers from [`Self::close`] or transport lifecycle in
+    ///   bounded time: callers release their `FileHandle` on teardown (explicit teardown cancels
+    ///   via [`AsyncIoCanceler::cancel`], while implicit teardown detaches by dropping
+    ///   [`AsyncIoCanceler`] uninvoked), so [`Self::close`] may run while an accepted write is
+    ///   still draining. Backends that allow accepted writes to outlive [`Self::close`] must
+    ///   retain their own internal references rather than relying on the caller's `FileHandle`.
     /// - Invoke, disarm, or drop completers on a thread that flushes the thread-local
     ///   `DelayedReleaser` (such as a Starnix task thread or a future spawned via
-    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`), as completion or disarm may drop
-    ///   the final `FileHandle` for the operation.
+    ///   `KernelThreads::spawn_future` / `DynamicThreadSpawner`).
     /// - Call [`AsyncWriteCompleter::disarm`] before dropping `completer` when returning
     ///   `Ok(None)` or `Err(_)` so direct callers do not observe a spurious `ECANCELED`.
     fn async_write(
@@ -3218,7 +3221,30 @@ impl FileObject {
         current_task: &CurrentTask,
         offset: Option<usize>,
         max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_read_inner(current_task, offset, max_len, completer, true)
+    }
+
+    /// Dispatches an asynchronous read after the caller has already verified
+    /// `security::file_permission(..., READ)`.
+    pub(super) fn async_read_checked(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
+        completer: AsyncReadCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_read_inner(current_task, offset, max_len, completer, false)
+    }
+
+    fn async_read_inner(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        max_len: usize,
         mut completer: AsyncReadCompleter,
+        check_security: bool,
     ) -> Result<Option<AsyncIoCanceler>, Errno> {
         if !self.supports_async_io() {
             completer.disarm();
@@ -3228,7 +3254,11 @@ impl FileObject {
             if offset.is_some() && !self.ops().is_seekable() {
                 return error!(ESPIPE);
             }
-            self.check_read_permissions(current_task)?;
+            if check_security {
+                self.check_read_permissions(current_task)?;
+            } else if !self.can_read() {
+                return error!(EBADF);
+            }
             self.validate_async_offset(offset, max_len)
         })();
         let effective_offset = match check_res {
@@ -3277,7 +3307,30 @@ impl FileObject {
         current_task: &CurrentTask,
         offset: Option<usize>,
         data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_write_inner(current_task, offset, data, completer, true)
+    }
+
+    /// Dispatches an asynchronous write after the caller has already verified
+    /// `security::file_permission(..., WRITE)`.
+    pub(super) fn async_write_checked(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
+        completer: AsyncWriteCompleter,
+    ) -> Result<Option<AsyncIoCanceler>, Errno> {
+        self.async_write_inner(current_task, offset, data, completer, false)
+    }
+
+    fn async_write_inner(
+        &self,
+        current_task: &CurrentTask,
+        offset: Option<usize>,
+        data: &mut dyn InputBuffer,
         mut completer: AsyncWriteCompleter,
+        check_security: bool,
     ) -> Result<Option<AsyncIoCanceler>, Errno> {
         if !self.supports_async_io() {
             completer.disarm();
@@ -3287,7 +3340,11 @@ impl FileObject {
             if offset.is_some() && !self.ops().is_seekable() {
                 return error!(ESPIPE);
             }
-            self.check_write_permissions(current_task)?;
+            if check_security {
+                self.check_write_permissions(current_task)?;
+            } else if !self.can_write() {
+                return error!(EBADF);
+            }
             let effective_offset = self.validate_async_offset(offset, data.available())?;
             if data.available() > 0 {
                 self.node().clear_privilege_bits(current_task)?;
