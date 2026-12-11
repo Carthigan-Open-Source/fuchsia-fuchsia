@@ -5,8 +5,10 @@
 #include <fcntl.h>
 #include <lib/fit/defer.h>
 #include <lib/fit/function.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -528,6 +530,143 @@ TEST(AioTest, PReadVNullIovecHandling) {
   EXPECT_EQ(good_ev.data, 0x3003u);
   EXPECT_EQ(good_ev.res, static_cast<int64_t>(kPayload.size()));
   EXPECT_EQ(out, kPayload);
+
+  EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
+}
+
+TEST(AioTest, EventfdNotificationOnCompletion) {
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd.is_valid());
+  fbl::unique_fd efd(eventfd(0, EFD_NONBLOCK));
+  ASSERT_TRUE(efd.is_valid());
+
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+
+  const std::string payload = "aio-eventfd-notification";
+  struct iocb write_cb = {};
+  write_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  write_cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+  write_cb.aio_buf = ToAioBuf(payload.data());
+  write_cb.aio_nbytes = payload.size();
+  write_cb.aio_offset = 0;
+  write_cb.aio_data = 0x4001;
+  write_cb.aio_flags = IOCB_FLAG_RESFD;
+  write_cb.aio_resfd = static_cast<uint32_t>(efd.get());
+  struct iocb* w_ptrs[1] = {&write_cb};
+  ASSERT_THAT(io_submit(ctx, 1, w_ptrs), SyscallSucceedsWithValue(1));
+
+  struct pollfd pfd = {
+      .fd = efd.get(),
+      .events = POLLIN,
+      .revents = 0,
+  };
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, -1)), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN);
+
+  uint64_t counter = 0;
+  ASSERT_THAT(read(efd.get(), &counter, sizeof(counter)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(counter))));
+  EXPECT_EQ(counter, 1u);
+
+  struct io_event w_ev = {};
+  ASSERT_THAT(io_getevents(ctx, 0, 1, &w_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(w_ev.data, 0x4001u);
+  EXPECT_EQ(w_ev.res, static_cast<int64_t>(payload.size()));
+
+  std::string read_buf(payload.size(), '\0');
+  struct iocb read_cb = {};
+  read_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  read_cb.aio_lio_opcode = IOCB_CMD_PREAD;
+  read_cb.aio_buf = ToAioBuf(read_buf.data());
+  read_cb.aio_nbytes = read_buf.size();
+  read_cb.aio_offset = 0;
+  read_cb.aio_data = 0x4002;
+  read_cb.aio_flags = IOCB_FLAG_RESFD;
+  read_cb.aio_resfd = static_cast<uint32_t>(efd.get());
+  struct iocb* r_ptrs[1] = {&read_cb};
+  ASSERT_THAT(io_submit(ctx, 1, r_ptrs), SyscallSucceedsWithValue(1));
+
+  pfd.revents = 0;
+  ASSERT_THAT(HANDLE_EINTR(poll(&pfd, 1, -1)), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN);
+
+  counter = 0;
+  ASSERT_THAT(read(efd.get(), &counter, sizeof(counter)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(counter))));
+  EXPECT_EQ(counter, 1u);
+
+  struct io_event r_ev = {};
+  ASSERT_THAT(io_getevents(ctx, 0, 1, &r_ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(r_ev.data, 0x4002u);
+  EXPECT_EQ(r_ev.res, static_cast<int64_t>(payload.size()));
+  EXPECT_EQ(read_buf, payload);
+
+  EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
+}
+
+TEST(AioTest, EventfdNotificationOverflowSaturates) {
+  test_helper::ScopedTempFD temp_fd;
+  ASSERT_TRUE(temp_fd.is_valid());
+  fbl::unique_fd efd(eventfd(0, EFD_NONBLOCK));
+  ASSERT_TRUE(efd.is_valid());
+
+  uint64_t initial = UINT64_MAX - 1;
+  ASSERT_THAT(write(efd.get(), &initial, sizeof(initial)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(initial))));
+
+  aio_context_t ctx = 0;
+  ASSERT_THAT(io_setup(4, &ctx), SyscallSucceeds());
+
+  const std::string payload = "aio-eventfd-overflow";
+  struct iocb write_cb = {};
+  write_cb.aio_fildes = static_cast<uint32_t>(temp_fd.fd());
+  write_cb.aio_lio_opcode = IOCB_CMD_PWRITE;
+  write_cb.aio_buf = ToAioBuf(payload.data());
+  write_cb.aio_nbytes = payload.size();
+  write_cb.aio_offset = 0;
+  write_cb.aio_data = 0x4010;
+  write_cb.aio_flags = IOCB_FLAG_RESFD;
+  write_cb.aio_resfd = static_cast<uint32_t>(efd.get());
+  struct iocb* ptrs[1] = {&write_cb};
+  ASSERT_THAT(io_submit(ctx, 1, ptrs), SyscallSucceedsWithValue(1));
+
+  // Wait for `POLLERR` directly because `POLLIN` is already set at `UINT64_MAX - 1` and
+  // `io_getevents` can observe the completed event before `eventfd` is signaled.
+  struct pollfd err_pfd = {
+      .fd = efd.get(),
+      .events = 0,
+      .revents = 0,
+  };
+  ASSERT_THAT(HANDLE_EINTR(poll(&err_pfd, 1, -1)), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(err_pfd.revents, POLLERR);
+
+  struct io_event ev = {};
+  ASSERT_THAT(io_getevents(ctx, 0, 1, &ev, nullptr), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.data, 0x4010u);
+  EXPECT_EQ(ev.res, static_cast<int64_t>(payload.size()));
+
+  struct pollfd pfd = {
+      .fd = efd.get(),
+      .events = POLLIN | POLLOUT,
+      .revents = 0,
+  };
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN | POLLERR);
+
+  uint64_t zero = 0;
+  EXPECT_THAT(write(efd.get(), &zero, sizeof(zero)), SyscallFailsWithErrno(EAGAIN));
+  uint64_t one = 1;
+  EXPECT_THAT(write(efd.get(), &one, sizeof(one)), SyscallFailsWithErrno(EAGAIN));
+
+  uint64_t counter = 0;
+  ASSERT_THAT(read(efd.get(), &counter, sizeof(counter)),
+              SyscallSucceedsWithValue(static_cast<ssize_t>(sizeof(counter))));
+  EXPECT_EQ(counter, UINT64_MAX);
+
+  pfd.revents = 0;
+  ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
 
   EXPECT_THAT(io_destroy(ctx), SyscallSucceeds());
 }

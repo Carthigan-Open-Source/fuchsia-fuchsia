@@ -26,7 +26,6 @@ use starnix_uapi::{
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock, Weak};
-use zerocopy::IntoBytes;
 
 /// From aio.go in gVisor.
 const AIO_RING_SIZE: usize = 32;
@@ -140,6 +139,14 @@ impl WorkerCompletion {
         debug_assert!(!self.is_current_thread());
         if !self.is_current_thread() {
             let _ = self.done.wait_one(zx::Signals::USER_0, zx::MonotonicInstant::INFINITE);
+        }
+    }
+}
+
+fn signal_eventfd(eventfd: Option<WeakFileHandle>) {
+    if let Some(eventfd) = eventfd.and_then(|w| w.upgrade()) {
+        if let Some(eventfd_obj) = eventfd.downcast_file::<EventFdFileObject>() {
+            eventfd_obj.signal(1);
         }
     }
 }
@@ -260,11 +267,7 @@ impl AioContextInner {
             }
             if let Some(result) = result {
                 self.results.enqueue(op.complete(result));
-
-                if let Some(eventfd) = op.eventfd.as_ref().and_then(Weak::upgrade) {
-                    let mut input_buffer = VecInputBuffer::new(1u64.as_bytes());
-                    let _ = eventfd.write(current_task, &mut input_buffer);
-                }
+                signal_eventfd(op.eventfd.clone());
             }
             drop(op);
             // Release closed files immediately instead of waiting for the worker thread to exit.
