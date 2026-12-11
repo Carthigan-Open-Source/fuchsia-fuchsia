@@ -1,0 +1,32 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/host_tests:host_cc_test.bzl", "host_cc_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+# LINT.IfChange(sparse)
+# Keep BUILD.gn manual: sdk_source_set("sparse") uses
+# category = "firmware_sdk" (https://fxbug.dev/331991540), which bazel2gn does
+# not generate, and adds kernel-only deps when is_kernel is true.
+# TODO(https://fxbug.dev/331991540): Determine an appropriate solution for building firmware SDK.
+# @bazel2gn:skip
+fx_cc_library(
+    name = "sparse",
+    srcs = ["sparse.c"],
+    hdrs = ["sparse.h"],
+    deps = ["//third_party/android/platform/system:sparse_format"],
+)
+# LINT.ThenChange(//src/storage/lib/sparse/c/BUILD.gn:sparse)
+
+host_cc_test(
+    name = "sparse_test",
+    srcs = ["sparse_test.cc"],
+    deps = [
+        ":sparse",
+        "//sdk/lib/fit",
+        "//src/lib/fxl/test:gtest_main",
+    ],
+)
