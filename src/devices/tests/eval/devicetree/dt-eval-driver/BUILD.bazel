@@ -1,0 +1,43 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/bind:driver_bind_bytecode.bzl", "driver_bind_bytecode")
+load("//build/bazel/rules/drivers:driver_component.bzl", "driver_component")
+load("//build/bazel/rules/drivers:rust_driver.bzl", "rust_driver")
+
+package(default_applicable_licenses = ["//:license"])
+
+driver_bind_bytecode(
+    name = "dt-eval-driver-bind",
+    testonly = True,
+    src = "meta/dt-eval-driver.bind",
+    deps = ["//src/devices/bind/fuchsia"],
+)
+
+rust_driver(
+    name = "dt-eval-driver-driver",
+    testonly = True,
+    srcs = ["src/lib.rs"],
+    edition = "2024",
+    output_name = "dt_eval_driver",
+    deps = [
+        "//sdk/lib/driver/component/rust",
+        "//src/devices/tests/fidl-service:echo_rust",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//third_party/rust_crates/vendor:futures",
+    ],
+)
+
+driver_component(
+    name = "dt-eval-driver-component",
+    testonly = True,
+    component_name = "dt-eval-driver",
+    manifest = "meta/dt-eval-driver.cml",
+    visibility = ["//src/devices/tests/eval/devicetree:__pkg__"],
+    deps = [
+        ":dt-eval-driver-bind",
+        ":dt-eval-driver-driver",
+    ],
+)
