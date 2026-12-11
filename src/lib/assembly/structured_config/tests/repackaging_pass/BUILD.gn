@@ -3,7 +3,6 @@
 # found in the LICENSE file.
 
 import("//build/components.gni")
-import("//build/host.gni")
 import("//build/rust/rustc_test.gni")
 
 fuchsia_component("pass_with_config") {
@@ -15,17 +14,6 @@ fuchsia_component("pass_with_config") {
 fuchsia_structured_config_values("pass_with_config_values") {
   cm_label = ":pass_with_config"
   values_source = "meta/test_with_config_values.json5"
-  visibility = [ ":*" ]
-}
-
-fuchsia_component("fail_missing_config") {
-  manifest = "meta/test_with_config.cml"
-  deps = [ ":empty_bin" ]
-  visibility = [ ":*" ]
-}
-
-fuchsia_component("pass_without_config") {
-  manifest = "meta/test_without_config.cml"
   visibility = [ ":*" ]
 }
 
@@ -134,5 +122,28 @@ rustc_binary("empty_bin") {
   sources = [ "empty_bin.rs" ]
   source_root = "empty_bin.rs"
   edition = "2024"
+  visibility = [ ":*" ]
+}
+
+fuchsia_component_manifest("fail_missing_config_manifest") {
+  component_name = "fail_missing_config"
+  manifest = "meta/test_with_config.cml"
+  visibility = [ ":*" ]
+}
+
+fuchsia_component("fail_missing_config") {
+  cm_label = ":fail_missing_config_manifest"
+  visibility = [ ":*" ]
+  deps = [ ":empty_bin" ]
+}
+
+fuchsia_component_manifest("pass_without_config_manifest") {
+  component_name = "pass_without_config"
+  manifest = "meta/test_without_config.cml"
+  visibility = [ ":*" ]
+}
+
+fuchsia_component("pass_without_config") {
+  cm_label = ":pass_without_config_manifest"
   visibility = [ ":*" ]
 }
