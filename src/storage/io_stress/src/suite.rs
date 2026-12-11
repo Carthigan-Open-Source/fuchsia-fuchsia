@@ -6,8 +6,8 @@ use anyhow::Result;
 use argh::FromArgs;
 use io_stress::stress::{self, MemoryPressureStats, watch_memory_pressure};
 use io_stress::workloads::{
-    RandomArgs, SequentialArgs, TransferArgs, WorkloadSubcommand, compute_streaming_file_size,
-    query_data_free_bytes, run_workloads,
+    MB, RandomArgs, SequentialArgs, TransferArgs, WorkloadSpec, WorkloadSubcommand,
+    compute_streaming_file_size, query_data_free_bytes, run_workloads,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -259,6 +259,22 @@ async fn run_orchestrated_suite(
             .await?,
         );
         stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
+
+        println!("------------------------------------------------------------------------");
+        println!("Run 4.3: Streaming (Paced) - Unthrottled Sequential Writer + Paced 4 MiB Writer");
+        println!("------------------------------------------------------------------------");
+        let run_4_3_subs = make_streaming_paced()?;
+        all_perf_results.extend(
+            run_workloads(
+                "streaming_paced",
+                run_4_3_subs,
+                duration_secs,
+                mem_stats.clone(),
+                timeseries_csv,
+            )
+            .await?,
+        );
+        stress::wait_for_cooldown(&mem_stats, Duration::from_secs(60)).await?;
     }
 
     if let Some(out_path) = output_fuchsiaperf {
@@ -282,71 +298,104 @@ fn get_file_sizes() -> (u64, u64) {
     }
 }
 
-fn db_worker(size: u64, rate: u64, read_pct: u32) -> WorkloadSubcommand {
-    WorkloadSubcommand::Random(RandomArgs {
-        op_size_bytes: 4096,
-        file_size_bytes: size,
-        read_percentage: read_pct,
-        fsync_every_n_ops: 16,
-        rate_mibs: rate,
-        seed: 0,
-    })
+fn db_worker(size: u64, rate: u64, read_pct: u32) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Database",
+        WorkloadSubcommand::Random(RandomArgs {
+            op_size_bytes: 4096,
+            file_size_bytes: size,
+            read_percentage: read_pct,
+            fsync_every_n_ops: 16,
+            rate_mibs: rate,
+            seed: 0,
+        }),
+    )
 }
 
 const DOWNLOAD_OP_SIZE: u64 = 131_072;
+const PACED_WRITER_OP_SIZE: u64 = 4 * MB;
+const PACED_WRITER_RATE_MIBS: u64 = 16;
 
-fn download_worker(size: u64, rate: u64) -> WorkloadSubcommand {
-    WorkloadSubcommand::Sequential(SequentialArgs {
-        op_size_bytes: DOWNLOAD_OP_SIZE,
-        file_size_bytes: size,
-        rate_mibs: rate,
-        fsync_every_n_ops: 0,
-        read: false,
-    })
+fn download_worker(size: u64, rate: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Download",
+        WorkloadSubcommand::Sequential(SequentialArgs {
+            op_size_bytes: DOWNLOAD_OP_SIZE,
+            file_size_bytes: size,
+            rate_mibs: rate,
+            fsync_every_n_ops: 0,
+            read: false,
+        }),
+    )
 }
 
-fn media_worker(size: u64, rate: u64) -> WorkloadSubcommand {
-    WorkloadSubcommand::Sequential(SequentialArgs {
-        op_size_bytes: 131072,
-        file_size_bytes: size,
-        rate_mibs: rate,
-        fsync_every_n_ops: 512,
-        read: false,
-    })
+fn paced_writer(size: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "PacedWriter",
+        WorkloadSubcommand::Sequential(SequentialArgs {
+            op_size_bytes: PACED_WRITER_OP_SIZE,
+            file_size_bytes: size,
+            rate_mibs: PACED_WRITER_RATE_MIBS,
+            fsync_every_n_ops: 0,
+            read: false,
+        }),
+    )
 }
 
-fn copy_worker(size: u64, rate: u64) -> WorkloadSubcommand {
-    WorkloadSubcommand::Transfer(TransferArgs {
-        op_size_bytes: 131072,
-        file_size_bytes: size,
-        xor_transform: false,
-        fsync_every_n_ops: 0,
-        rate_mibs: rate,
-    })
+fn media_worker(size: u64, rate: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Media",
+        WorkloadSubcommand::Sequential(SequentialArgs {
+            op_size_bytes: 131072,
+            file_size_bytes: size,
+            rate_mibs: rate,
+            fsync_every_n_ops: 512,
+            read: false,
+        }),
+    )
 }
 
-fn compress_worker(size: u64, rate: u64) -> WorkloadSubcommand {
-    WorkloadSubcommand::Transfer(TransferArgs {
-        op_size_bytes: 131072,
-        file_size_bytes: size,
-        xor_transform: true,
-        fsync_every_n_ops: 0,
-        rate_mibs: rate,
-    })
+fn copy_worker(size: u64, rate: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Copy",
+        WorkloadSubcommand::Transfer(TransferArgs {
+            op_size_bytes: 131072,
+            file_size_bytes: size,
+            xor_transform: false,
+            fsync_every_n_ops: 0,
+            rate_mibs: rate,
+        }),
+    )
 }
 
-fn app_launch_worker(size: u64) -> WorkloadSubcommand {
-    WorkloadSubcommand::Random(RandomArgs {
-        op_size_bytes: 4096,
-        file_size_bytes: size,
-        read_percentage: 50,
-        fsync_every_n_ops: 0,
-        rate_mibs: 0,
-        seed: 0,
-    })
+fn compress_worker(size: u64, rate: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "Compress",
+        WorkloadSubcommand::Transfer(TransferArgs {
+            op_size_bytes: 131072,
+            file_size_bytes: size,
+            xor_transform: true,
+            fsync_every_n_ops: 0,
+            rate_mibs: rate,
+        }),
+    )
 }
 
-fn make_fairness_light(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSubcommand> {
+fn app_launch_worker(size: u64) -> WorkloadSpec {
+    WorkloadSpec::new(
+        "AppLaunch",
+        WorkloadSubcommand::Random(RandomArgs {
+            op_size_bytes: 4096,
+            file_size_bytes: size,
+            read_percentage: 50,
+            fsync_every_n_ops: 0,
+            rate_mibs: 0,
+            seed: 0,
+        }),
+    )
+}
+
+fn make_fairness_light(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSpec> {
     let (seq_size, rand_size) = get_file_sizes();
     vec![
         download_worker(seq_size, seq_rate),
@@ -355,7 +404,7 @@ fn make_fairness_light(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSubcommand>
     ]
 }
 
-fn make_fairness_heavy(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSubcommand> {
+fn make_fairness_heavy(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSpec> {
     let (seq_size, rand_size) = get_file_sizes();
     vec![
         db_worker(rand_size, rand_rate, 0),
@@ -369,7 +418,7 @@ fn make_fairness_heavy(seq_rate: u64, rand_rate: u64) -> Vec<WorkloadSubcommand>
     ]
 }
 
-fn make_correctness_light() -> Vec<WorkloadSubcommand> {
+fn make_correctness_light() -> Vec<WorkloadSpec> {
     let (seq_size, rand_size) = get_file_sizes();
     vec![
         app_launch_worker(rand_size),
@@ -379,7 +428,7 @@ fn make_correctness_light() -> Vec<WorkloadSubcommand> {
     ]
 }
 
-fn make_correctness_heavy() -> Vec<WorkloadSubcommand> {
+fn make_correctness_heavy() -> Vec<WorkloadSpec> {
     let (seq_size, rand_size) = get_file_sizes();
     vec![
         app_launch_worker(rand_size),
@@ -420,12 +469,12 @@ fn get_streaming_file_size() -> Result<u64> {
     }
 }
 
-fn make_streaming_max() -> Result<Vec<WorkloadSubcommand>> {
+fn make_streaming_max() -> Result<Vec<WorkloadSpec>> {
     let stream_size = get_streaming_file_size()?;
     Ok(vec![download_worker(stream_size, 0)])
 }
 
-fn make_streaming_contended() -> Result<Vec<WorkloadSubcommand>> {
+fn make_streaming_contended() -> Result<Vec<WorkloadSpec>> {
     let (_, rand_size) = get_file_sizes();
     let stream_size = get_streaming_file_size()?;
     Ok(vec![
@@ -433,4 +482,19 @@ fn make_streaming_contended() -> Result<Vec<WorkloadSubcommand>> {
         db_worker(rand_size, 1, 0),
         db_worker(rand_size, 1, 100),
     ])
+}
+
+fn make_streaming_paced() -> Result<Vec<WorkloadSpec>> {
+    let (default_seq, _) = get_file_sizes();
+    let stream_size = get_streaming_file_size()?;
+    let paced_size = std::cmp::min(default_seq, (stream_size / 4) & !(PACED_WRITER_OP_SIZE - 1));
+    if paced_size < PACED_WRITER_OP_SIZE {
+        anyhow::bail!(
+            "Streaming budget ({} B) too small for paced writer ({} B op size)",
+            stream_size,
+            PACED_WRITER_OP_SIZE
+        );
+    }
+    let bulk_size = stream_size.saturating_sub(paced_size);
+    Ok(vec![download_worker(bulk_size, 0), paced_writer(paced_size)])
 }
