@@ -4,6 +4,7 @@
 
 #include <zircon/errors.h>
 
+#include <algorithm>
 #include <thread>
 
 #include "src/connectivity/wlan/drivers/third_party/broadcom/brcmfmac/bcdc.h"
@@ -144,6 +145,28 @@ TEST_F(IovarTest, CheckFilIovarFuncs) {
     char caps[500];
     status = brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps), nullptr);
     EXPECT_EQ(status, ZX_OK);
+  });
+}
+
+// A request larger than BCDC_TX_IOCTL_MAX_MSG_SIZE is truncated on transmit, and the simulated
+// firmware returns only as many bytes as it received. Verify those are copied and the rest zeroed.
+TEST_F(IovarTest, CheckIovarShortResponseZeroesTail) {
+  Init();
+  ASSERT_EQ(StartInterface(wlan_common::WlanMacRole::kClient, &client_ifc_), ZX_OK);
+  WithSimDevice([&](brcmfmac::SimDevice* device) {
+    brcmf_simdev* sim = device->GetSim();
+    struct brcmf_if* ifp = brcmf_get_ifp(sim->drvr, client_ifc_.iface_id_);
+
+    char expected[500] = {};
+    ASSERT_EQ(brcmf_fil_iovar_data_get(ifp, "cap", expected, sizeof(expected), nullptr), ZX_OK);
+    ASSERT_STRNE(expected, "");
+
+    char caps[BCDC_TX_IOCTL_MAX_MSG_SIZE + 32];
+    memset(caps, 0xff, sizeof(caps));
+    EXPECT_EQ(brcmf_fil_iovar_data_get(ifp, "cap", caps, sizeof(caps), nullptr), ZX_OK);
+    EXPECT_STREQ(caps, expected);
+    EXPECT_TRUE(std::all_of(caps + BCDC_TX_IOCTL_MAX_MSG_SIZE, caps + sizeof(caps),
+                            [](char c) { return c == 0; }));
   });
 }
 

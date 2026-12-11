@@ -106,7 +106,7 @@ static zx_status_t brcmf_proto_bcdc_msg(struct brcmf_pub* drvr, int ifidx, uint 
 }
 
 static zx_status_t brcmf_proto_bcdc_cmplt(struct brcmf_pub* drvr, uint32_t id, uint32_t len,
-                                          int* rxbuflen) {
+                                          uint32_t* rxbuflen) {
   zx_status_t ret;
   if (drvr->proto == nullptr || drvr->proto->pd == nullptr) {
     return ZX_ERR_BAD_STATE;
@@ -126,10 +126,11 @@ static zx_status_t brcmf_proto_bcdc_cmplt(struct brcmf_pub* drvr, uint32_t id, u
   } while (BCDC_DCMD_ID(bcdc->msg.flags) != id);
 
   if (rxbuflen) {
-    *rxbuflen = std::max(0, rxlen_out - static_cast<int>(sizeof(struct brcmf_proto_bcdc_dcmd)));
+    *rxbuflen = static_cast<uint32_t>(
+        std::max(0, rxlen_out - static_cast<int>(sizeof(struct brcmf_proto_bcdc_dcmd))));
 
-    if (*rxbuflen < static_cast<int>(len)) {
-      BRCMF_DBG(BCDC, "brcmf_bus_rxctl only overwrote the first %d bytes of bcdc->buf (%u bytes)",
+    if (*rxbuflen < len) {
+      BRCMF_DBG(BCDC, "brcmf_bus_rxctl only overwrote the first %u bytes of bcdc->buf (%u bytes)",
                 *rxbuflen, len);
     }
   }
@@ -150,7 +151,7 @@ static zx_status_t brcmf_proto_bcdc_query_dcmd(struct brcmf_pub* drvr, int ifidx
   void* info;
   zx_status_t ret = ZX_OK;
   int retries = 0;
-  int rxbuflen;
+  uint32_t rxbuflen;
   uint32_t id, flags;
 
   BRCMF_DBG(BCDC, "Enter, cmd %d len %d", cmd, len);
@@ -187,7 +188,8 @@ retry:
 
   /* Copy info buffer */
   if (buf) {
-    if (rxbuflen < static_cast<int>(len)) {
+    if (rxbuflen < len) {
+      memset(static_cast<uint8_t*>(buf) + rxbuflen, 0, len - rxbuflen);
       len = rxbuflen;
     }
     memcpy(buf, info, len);
