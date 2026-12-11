@@ -322,14 +322,12 @@ fn setup_profiles(
 /// be suspended immediately.
 const ACTIVE_STREAM_LIMIT: usize = 1;
 
-#[fuchsia::main(logging_tags = ["bt-a2dp"])]
+#[fuchsia::main(logging_tags = ["bt-a2dp"], tracing = true)]
 async fn main() -> Result<(), Error> {
     let config = A2dpConfiguration::load_default()?;
     let init_delay_ms = config.initiator_delay.into_millis();
 
     let initiator_delay = (init_delay_ms != 0).then_some(config.initiator_delay);
-
-    fuchsia_trace_provider::trace_provider_create_with_fdio();
 
     let controller_pool = Arc::new(ControllerPool::new());
 
