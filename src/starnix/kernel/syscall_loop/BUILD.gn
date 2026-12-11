@@ -43,31 +43,13 @@ static_library("restricted_trampoline") {
   deps = [ "//src/starnix/lib/asm_utils" ]
 }
 
-static_library("module_changes_breakpoint") {
-  if (current_cpu == "arm64") {
-    sources = [ "src/breakpoint_arm64.S" ]
-  } else if (current_cpu == "riscv64") {
-    sources = [ "src/breakpoint_riscv64.S" ]
-  } else if (current_cpu == "x64") {
-    sources = [ "src/breakpoint_x64.S" ]
-  }
-  deps = [ "//src/starnix/lib/asm_utils" ]
-  visibility = [
-    ":*",
-    "//src/starnix/kernel/core:*",
-  ]
-}
-
 rustc_library("starnix_syscall_loop") {
   sources = [
     "src/lib.rs",
     "src/table.rs",
   ]
   edition = "2024"
-  link_deps = [
-    ":module_changes_breakpoint",
-    ":restricted_trampoline",
-  ]
+  link_deps = [ ":restricted_trampoline" ]
   lint_config = "//src/starnix/build:kernel_library_config"
   proc_macro_deps = [ "//third_party/rust_crates:paste" ]
   visibility = [
@@ -100,10 +82,7 @@ rustc_test("starnix_syscall_loop_test") {
     "src/table.rs",
   ]
   edition = "2024"
-  link_deps = [
-    ":module_changes_breakpoint",
-    ":restricted_trampoline",
-  ]
+  link_deps = [ ":restricted_trampoline" ]
   proc_macro_deps = [ "//third_party/rust_crates:paste" ]
   deps = [
     "//sdk/rust/zx",

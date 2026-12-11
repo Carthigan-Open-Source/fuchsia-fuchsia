@@ -2084,7 +2084,6 @@ pub fn sys_vhangup(current_task: &CurrentTask) -> Result<(), Errno> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mm::syscalls::sys_munmap;
     use crate::task::{RoleOverrides, SchedulerManager};
     use crate::testing::{
         AutoReleasableTask, map_memory, spawn_kernel_and_run,
@@ -2130,7 +2129,10 @@ mod tests {
                     .to_string(),
             );
 
-            sys_munmap(&current_task, mapped_address, *PAGE_SIZE as usize)
+            current_task
+                .mm()
+                .unwrap()
+                .unmap(mapped_address, *PAGE_SIZE as usize)
                 .expect("failed to unmap memory");
             assert_eq!(
                 error!(EFAULT),

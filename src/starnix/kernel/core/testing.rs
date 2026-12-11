@@ -9,7 +9,7 @@ use crate::execution::{
 };
 use crate::fs::fuchsia::RemoteFs;
 use crate::fs::tmpfs::TmpFs;
-use crate::mm::syscalls::{do_mmap, sys_mremap};
+use crate::mm::syscalls::do_mmap;
 use crate::mm::{MemoryAccessor, MemoryAccessorExt, MemoryManager, PAGE_SIZE};
 use crate::security;
 use crate::task::container_namespace::ContainerNamespace;
@@ -406,14 +406,14 @@ where
 
 /// Maps `length` at `address` with `PROT_READ | PROT_WRITE`, `MAP_ANONYMOUS | MAP_PRIVATE`.
 ///
-/// Returns the address returned by `sys_mmap`.
+/// Returns the address returned by `do_mmap`.
 pub fn map_memory(current_task: &CurrentTask, address: UserAddress, length: u64) -> UserAddress {
     map_memory_with_flags(current_task, address, length, MAP_ANONYMOUS | MAP_PRIVATE)
 }
 
 /// Maps `length` at `address` with `PROT_READ | PROT_WRITE` and the specified flags.
 ///
-/// Returns the address returned by `sys_mmap`.
+/// Returns the address returned by `do_mmap`.
 pub fn map_memory_with_flags(
     current_task: &CurrentTask,
     address: UserAddress,
@@ -430,19 +430,6 @@ pub fn map_memory_with_flags(
         0,
     )
     .expect("Could not map memory")
-}
-
-/// Convenience wrapper around [`sys_mremap`] which extracts the returned [`UserAddress`] from
-/// the generic [`SyscallResult`].
-pub fn remap_memory(
-    current_task: &CurrentTask,
-    old_addr: UserAddress,
-    old_length: u64,
-    new_length: u64,
-    flags: u32,
-    new_addr: UserAddress,
-) -> Result<UserAddress, Errno> {
-    sys_mremap(current_task, old_addr, old_length as usize, new_length as usize, flags, new_addr)
 }
 
 /// Fills one page in the `current_task`'s address space starting at `addr` with the ASCII character

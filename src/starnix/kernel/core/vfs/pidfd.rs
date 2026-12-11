@@ -31,7 +31,7 @@ pub struct PidFdFileObject {
 
 impl PidFdFileObject {
     /// Process identifier ([`Pid`]) tracked by this [`PidFdFileObject`].
-    pub(crate) fn pid(&self) -> &Pid {
+    pub fn pid(&self) -> &Pid {
         &self.pid
     }
 

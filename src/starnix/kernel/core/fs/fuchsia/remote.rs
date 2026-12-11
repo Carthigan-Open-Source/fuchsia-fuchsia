@@ -6365,8 +6365,8 @@ mod test {
 
     #[::fuchsia::test]
     async fn test_msync_propagates_to_fxfs() {
-        use crate::mm::MemoryAccessor;
-        use crate::mm::syscalls::{sys_mmap, sys_msync};
+        use crate::mm::syscalls::do_mmap;
+        use crate::mm::{MemoryAccessor, MsyncFlags};
         use crate::vfs::FdFlags;
         use starnix_uapi::user_address::UserAddress;
         use starnix_uapi::{MAP_SHARED, MS_SYNC, PROT_READ, PROT_WRITE};
@@ -6419,7 +6419,7 @@ mod test {
 
             // Do mmap
             let len = *PAGE_SIZE as usize * 4;
-            let mmap_addr = sys_mmap(
+            let mmap_addr = do_mmap(
                 current_task,
                 UserAddress::default(),
                 len,
@@ -6442,7 +6442,11 @@ mod test {
             let commits_before_msync = commit_count.load(Ordering::SeqCst);
 
             // invoke msync()
-            sys_msync(current_task, mmap_addr, len, MS_SYNC).expect("msync");
+            current_task
+                .mm()
+                .expect("mm")
+                .msync(current_task, mmap_addr, len, MsyncFlags::from_bits_retain(MS_SYNC))
+                .expect("msync");
 
             // Verify msync results
             let final_commits = commit_count.load(Ordering::SeqCst);
