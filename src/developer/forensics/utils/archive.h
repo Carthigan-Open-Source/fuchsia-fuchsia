@@ -8,6 +8,7 @@
 #include <fidl/fuchsia.mem/cpp/fidl.h>
 
 #include <map>
+#include <set>
 #include <string>
 
 #include "src/lib/fsl/vmo/sized_vmo.h"
@@ -19,10 +20,11 @@ struct ArchiveFileStats {
   size_t compressed_bytes;
 };
 
-// Bundles a map of filenames to string content into a single ZIP archive with DEFLATE compression.
-// Also returns a map of the same filenames to size stats.
+// Bundles filenames and contents into a ZIP archive using DEFLATE by default.
+// Entries in `uncompressed_files` use ZIP STORE mode instead.
 bool Archive(const std::map<std::string, std::string>& files, fsl::SizedVmo* archive,
-             std::map<std::string, ArchiveFileStats>* file_to_size_stats = nullptr);
+             std::map<std::string, ArchiveFileStats>* file_to_size_stats = nullptr,
+             const std::set<std::string>& uncompressed_files = {});
 
 // Unpack a ZIP archive into a map of filenames to string content.
 bool Unpack(const fuchsia_mem::Buffer& archive, std::map<std::string, std::string>* files);

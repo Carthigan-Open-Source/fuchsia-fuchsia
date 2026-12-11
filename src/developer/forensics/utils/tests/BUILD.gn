@@ -22,10 +22,12 @@ cc_test_executable("archive_unittest_exe") {
     "//src/developer/forensics/testing:gpretty_printers",
     "//src/developer/forensics/testing:gtest_with_syslog_main",
     "//src/developer/forensics/utils:archive",
+    "//src/lib/files",
     "//src/lib/fsl",
     "//src/lib/fxl",
     "//third_party/googletest:gmock",
     "//third_party/googletest:gtest",
+    "//third_party/zlib:minizip",
   ]
 }
 
