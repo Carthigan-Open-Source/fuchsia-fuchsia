@@ -33,7 +33,7 @@ void WriteCheckpoint(FsckWorker &fsck, BlockBuffer<Checkpoint> &checkpoint, bloc
 // It creates the file |name| in the root directory, unmounts f2fs, and returns the inode number
 // of the file.
 nid_t CreateFileAndUnmount(F2fsTestEnv &env, std::string_view name) {
-  OpenVnode<File> file = env.CreateFile(env.root(), name);
+  TestFile file = env.root().CreateFile(name);
   const nid_t ino = file ? file->GetKey() : 0;
   file.Close();
   env.Unmount();
@@ -324,7 +324,7 @@ TEST(FsckTest, OrphanNodes) {
   F2fsTestEnv env;
 
   // Preconditioning
-  OpenVnode<File> file = env.CreateFile(env.root(), "test");
+  TestFile file = env.root().CreateFile("test");
   ASSERT_TRUE(file);
 
   char buf[kBlockSize] = {
@@ -334,7 +334,7 @@ TEST(FsckTest, OrphanNodes) {
   file->Writeback(true, true);
   env.fs().SyncFs(false);
 
-  FileTester::DeleteChild(&env.root(), "test", false);
+  FileTester::DeleteChild(env.root().get(), "test", false);
   env.fs().SyncFs(false);
 
   file.Close();
@@ -359,15 +359,15 @@ TEST(FsckTest, InvalidNatEntry) {
 
   // Preconditioning
   // Find data blkaddr.
-  zx::result addrs_or = env.root().FindAddresses(0, 1);
+  zx::result addrs_or = env.root()->FindAddresses(0, 1);
   ASSERT_TRUE(addrs_or.is_ok());
   const block_t data_blkaddr = addrs_or->front();
 
   // To allocate new node segment, the number of files must be bigger than
   // kDefaultBlocksPerSegment.
-  std::vector<OpenVnode<File>> files;
+  std::vector<TestFile> files;
   for (uint32_t i = 0; i < kDefaultBlocksPerSegment; ++i) {
-    files.push_back(env.CreateFile(env.root(), "test" + std::to_string(i)));
+    files.push_back(env.root().CreateFile("test" + std::to_string(i)));
     ASSERT_TRUE(files.back());
   }
   files.clear();
@@ -421,7 +421,7 @@ TEST(FsckTest, InvalidSsaEntry) {
   F2fsTestEnv env;
 
   // Preconditioning
-  OpenVnode<File> file = env.CreateFile(env.root(), "test");
+  TestFile file = env.root().CreateFile("test");
   ASSERT_TRUE(file);
   // To allocate new data segment, kBufferSize must be bigger than f2fs segment size.
   constexpr uint32_t kBufferSize = kBlockSize * (kDefaultBlocksPerSegment + 1);
@@ -464,10 +464,10 @@ TEST(FsckTest, InvalidSsaEntry) {
 TEST(FsckTest, WrongInodeHardlinkCount) {
   F2fsTestEnv env;
 
-  OpenVnode<File> file = env.CreateFile(env.root(), "file");
+  TestFile file = env.root().CreateFile("file");
   ASSERT_TRUE(file);
-  ASSERT_EQ(env.root().Link("link", fbl::RefPtr<File>(file.get())), ZX_OK);
-  ASSERT_EQ(env.root().Link("link2", fbl::RefPtr<File>(file.get())), ZX_OK);
+  ASSERT_EQ(env.root()->Link("link", fbl::RefPtr<File>(file.get())), ZX_OK);
+  ASSERT_EQ(env.root()->Link("link2", fbl::RefPtr<File>(file.get())), ZX_OK);
 
   // Save the inode number for fsck to retrieve it.
   const nid_t ino = file->GetKey();
@@ -567,7 +567,7 @@ TEST(FsckTest, InconsistentInodeFooter) {
   F2fsTestEnv env;
 
   // Create a directory.
-  OpenVnode<Dir> dir = env.CreateDir(env.root(), "test");
+  TestDir dir = env.root().CreateDir("test");
   ASSERT_TRUE(dir);
 
   // Save the inode number for fsck to retrieve it.
@@ -721,7 +721,7 @@ TEST(FsckTest, WrongDataExistFlag) {
   F2fsTestEnv env;
 
   // Write string in inode and verify
-  OpenVnode<File> file = env.CreateFile(env.root(), "file");
+  TestFile file = env.root().CreateFile("file");
   ASSERT_TRUE(file);
   file->SetFlag(InodeInfoFlag::kInlineData);
 

@@ -130,7 +130,7 @@ TEST_F(NodeManagerTest, NatCache) {
   std::vector<uint32_t> inos;
 
   // Fill NAT cache
-  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "NATCache_", kMaxNodeCnt);
+  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "NATCache_", kMaxNodeCnt);
   ASSERT_EQ(vnodes.size(), kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
@@ -195,7 +195,7 @@ TEST_F(NodeManagerTest, NatCache) {
   // Fill NAT cache with journal size -2
   // Root inode NAT(nid=4) is duplicated in cache and journal, so we need to keep two empty NAT
   // entries
-  FileTester::CreateChildren(&fs(), vnodes, journal_inos, root(), "NATJournal_",
+  FileTester::CreateChildren(&fs(), vnodes, journal_inos, *root(), "NATJournal_",
                              kNatJournalEntries - kMaxNodeCnt - 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries - 2);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries - 2);
@@ -205,7 +205,7 @@ TEST_F(NodeManagerTest, NatCache) {
   ASSERT_EQ(NatsInCursum(*sum), static_cast<int>(kNatJournalEntries - 1));
 
   // Fill NAT cache over journal size
-  FileTester::CreateChildren(&fs(), vnodes, journal_inos, root(), "NATJournalFlush_", 2);
+  FileTester::CreateChildren(&fs(), vnodes, journal_inos, *root(), "NATJournalFlush_", 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries);
 
@@ -259,7 +259,7 @@ TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
 
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "CacheNatRace_", 1);
+  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "CacheNatRace_", 1);
   ASSERT_EQ(inos.size(), 1u);
   const nid_t ino = inos[0];
 
@@ -325,7 +325,7 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
   // (blk_addr != kNullAddr) while still kNullAddr in the on-disk NAT block.
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(&fs(), vnodes, inos, root(), "BuildFreeNids_", kMaxNodeCnt);
+  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "BuildFreeNids_", kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
   // Drain all currently cached free NIDs and rewind the scan cursor so the next AllocNid() call
@@ -1289,7 +1289,7 @@ TEST_F(NodeManagerTest, GetDataBlockAddressesCrossMultiPage) TA_NO_THREAD_SAFETY
 TEST_F(NodeManagerTest, DnodeBidxConsistency) {
   // To test |StartBidxOfNode|, kTargetOffset must be bigger than kAddrsPerInode, which is 923.
   constexpr pgoff_t kTargetOffset = 30000U;
-  OpenVnode<File> vn = env_.CreateFile(root(), "test");
+  TestFile vn = root().CreateFile("test");
   ASSERT_TRUE(vn);
 
   auto path_or = vn->GetNodePath(kTargetOffset);

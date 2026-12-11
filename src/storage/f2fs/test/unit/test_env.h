@@ -54,6 +54,26 @@ class OpenVnode {
   fbl::RefPtr<T> vnode_;
 };
 
+// An open file.
+class TestFile : public OpenVnode<File> {
+ public:
+  using OpenVnode<File>::OpenVnode;
+};
+
+// An open directory.
+class TestDir : public OpenVnode<Dir> {
+ public:
+  using OpenVnode<Dir>::OpenVnode;
+
+  // They create |name| in the directory.
+  TestFile CreateFile(std::string_view name) const;
+  TestDir CreateDir(std::string_view name) const;
+  // They open |name| in the directory. It should exist as a file for OpenFile(), and as a
+  // directory for OpenDir().
+  TestFile OpenFile(std::string_view name) const;
+  TestDir OpenDir(std::string_view name) const;
+};
+
 struct TestEnvOptions {
   // It sets |option| of |mount_options| to |value|.
   TestEnvOptions &SetMountOption(MountOption option, size_t value) {
@@ -83,7 +103,7 @@ class F2fsTestEnv {
 
   // They are available while f2fs is mounted.
   F2fs &fs();
-  Dir &root();
+  const TestDir &root();
 
   void Mount();
   // It writes a checkpoint, and unmounts f2fs.
@@ -110,13 +130,6 @@ class F2fsTestEnv {
   bool is_mounted() const { return static_cast<bool>(fs_); }
   MountOptions &mount_options() { return options_.mount_options; }
 
-  OpenVnode<File> CreateFile(Dir &parent, std::string_view name);
-  OpenVnode<Dir> CreateDir(Dir &parent, std::string_view name);
-  // They open |name| in |parent|. It should exist as a file for OpenFile(), and as a directory
-  // for OpenDir().
-  OpenVnode<File> OpenFile(Dir &parent, std::string_view name);
-  OpenVnode<Dir> OpenDir(Dir &parent, std::string_view name);
-
  private:
   void Format();
 
@@ -124,7 +137,7 @@ class F2fsTestEnv {
   async::Loop loop_{&kAsyncLoopConfigAttachToCurrentThread};
   std::unique_ptr<BcacheMapper> bc_;
   std::unique_ptr<F2fs> fs_;
-  fbl::RefPtr<Dir> root_;
+  TestDir root_;
 };
 
 // A fixture for the tests that follow the sequence of F2fsTestEnv. A test starts with f2fs
@@ -134,7 +147,7 @@ class F2fsTest : public testing::Test {
   explicit F2fsTest(TestEnvOptions options = {}) : env_(std::move(options)) {}
 
   F2fs &fs() { return env_.fs(); }
-  Dir &root() { return env_.root(); }
+  const TestDir &root() { return env_.root(); }
 
   F2fsTestEnv env_;
 };
@@ -145,7 +158,7 @@ class F2fsFileTest : public F2fsTest {
   static constexpr std::string_view kFileName = "file";
 
   explicit F2fsFileTest(TestEnvOptions options = {})
-      : F2fsTest(std::move(options)), file_(env_.CreateFile(root(), kFileName)) {}
+      : F2fsTest(std::move(options)), file_(root().CreateFile(kFileName)) {}
 
   File &file() { return *file_; }
 
@@ -161,7 +174,7 @@ class F2fsFileTest : public F2fsTest {
     return pages->front();
   }
 
-  OpenVnode<File> file_;
+  TestFile file_;
 };
 
 }  // namespace f2fs

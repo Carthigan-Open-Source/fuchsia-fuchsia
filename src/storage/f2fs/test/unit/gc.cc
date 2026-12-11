@@ -44,7 +44,7 @@ std::vector<fbl::RefPtr<File>> MakeGcTriggerCondition(F2fsTestEnv &env,
       break;
     }
     std::string file_name = std::to_string(count++);
-    zx::result test_file = env.root().Create(file_name, fs::CreationType::kFile);
+    zx::result test_file = env.root()->Create(file_name, fs::CreationType::kFile);
     EXPECT_TRUE(test_file.is_ok()) << test_file.status_string();
     auto file_vn = fbl::RefPtr<File>::Downcast(*std::move(test_file));
     std::array<char, Page::Size()> buf;
@@ -73,7 +73,7 @@ std::vector<fbl::RefPtr<File>> MakeGcTriggerCondition(F2fsTestEnv &env,
 
 TEST_F(GcTest, SsrWithoutGc) {
   fs().GetSuperblockInfo().ClearOpt(MountOption::kForceLfs);
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
   std::array<uint8_t, kBlockSize> buf;
   size_t num_blocks = 0;
@@ -123,7 +123,7 @@ TEST_F(GcTest, SsrWithoutGc) {
 
 TEST_F(GcTest, TruncateAndLargeFsync) {
   fs().GetSuperblockInfo().ClearOpt(MountOption::kForceLfs);
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
   std::array<uint8_t, kBlockSize> buf;
   size_t num_blocks = 0;
@@ -201,7 +201,7 @@ TEST_F(GcTest, CheckpointDiskReadFailOnGcPreFree) TA_NO_THREAD_SAFETY_ANALYSIS {
 
 TEST_F(GcTest, PageColdData) TA_NO_THREAD_SAFETY_ANALYSIS {
   fs().GetSegmentManager().DisableFgGc();
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test_file");
+  TestFile test_file = root().CreateFile("test_file");
   ASSERT_TRUE(test_file);
 
   char buf[Page::Size()] = {
@@ -256,7 +256,7 @@ TEST_F(GcTest, OrphanFileGc) {
   DirtySeglistInfo *dirty_info = &fs().GetSegmentManager().GetDirtySegmentInfo();
   FreeSegmapInfo *free_info = &fs().GetSegmentManager().GetFreeSegmentInfo();
 
-  zx::result vn = root().Create("test", fs::CreationType::kFile);
+  zx::result vn = root()->Create("test", fs::CreationType::kFile);
   ASSERT_TRUE(vn.is_ok()) << vn.status_string();
   auto file = fbl::RefPtr<File>::Downcast(*std::move(vn));
 
@@ -280,10 +280,10 @@ TEST_F(GcTest, OrphanFileGc) {
   ASSERT_TRUE(free_info->free_segmap.GetOne(target_segno));
 
   // Unlink |file| while keeping open
-  FileTester::DeleteChild(&root(), "test", false);
+  FileTester::DeleteChild(root().get(), "test", false);
 
   fbl::RefPtr<fs::Vnode> deleted;
-  ASSERT_EQ(root().Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
 
   // Do gc
   ASSERT_EQ(GcTester::DoGarbageCollect(fs().GetSegmentManager(), target_segno, GcType::kFgGc),
@@ -291,7 +291,7 @@ TEST_F(GcTest, OrphanFileGc) {
 
   // It should be able to keep blocks even after gc.
   ASSERT_EQ(file->GetBlockCount(), 1U);
-  ASSERT_EQ(root().Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
 
   // Check victim seg is clean
   ASSERT_FALSE(dirty_info->dirty_segmap[static_cast<int>(DirtyType::kDirty)].GetOne(target_segno));
@@ -306,14 +306,14 @@ TEST_F(GcTest, OrphanFileGc) {
   ASSERT_EQ(file->Close(), ZX_OK);
   file = nullptr;
 
-  ASSERT_EQ(root().Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(root()->Lookup("test", &deleted), ZX_ERR_NOT_FOUND);
 }
 
 TEST_F(GcTest, ReadVmoDuringGc) {
   DirtySeglistInfo *dirty_info = &fs().GetSegmentManager().GetDirtySegmentInfo();
   FreeSegmapInfo *free_info = &fs().GetSegmentManager().GetFreeSegmentInfo();
 
-  zx::result vn = root().Create("test", fs::CreationType::kFile);
+  zx::result vn = root()->Create("test", fs::CreationType::kFile);
   ASSERT_TRUE(vn.is_ok()) << vn.status_string();
   auto file = fbl::RefPtr<File>::Downcast(*std::move(vn));
 
@@ -349,7 +349,7 @@ TEST_F(GcTest, ReadVmoDuringGc) {
   ASSERT_FALSE(dirty_info->dirty_segmap[static_cast<int>(DirtyType::kDirty)].GetOne(target_segno));
 
   fbl::RefPtr<fs::Vnode> vnode;
-  FileTester::Lookup(&root(), "test", &vnode);
+  FileTester::Lookup(root().get(), "test", &vnode);
   file = fbl::RefPtr<File>::Downcast(std::move(vnode));
   // Check data after gc
   uint8_t read[kBlockSize] = {
@@ -454,7 +454,7 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromDataSegments) {
   // It should be able to create new files on free blocks that gc acquires.
   for (uint32_t i = 0; i < to_secure; ++i) {
     std::string file_name = "_" + std::to_string(i);
-    zx::result test_file = root().Create(file_name, fs::CreationType::kFile);
+    zx::result test_file = root()->Create(file_name, fs::CreationType::kFile);
     ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
     test_file->Close();
   }
@@ -465,7 +465,7 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   std::vector<fbl::RefPtr<VnodeF2fs>> deleted;
   while (true) {
     std::string file_name = "_" + std::to_string(num_files);
-    zx::result test_file = root().Create(file_name, fs::CreationType::kFile);
+    zx::result test_file = root()->Create(file_name, fs::CreationType::kFile);
     if (test_file.is_error()) {
       break;
     }
@@ -479,7 +479,7 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   DirtySeglistInfo &dirty_info = fs().GetSegmentManager().GetDirtySegmentInfo();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)], 0);
   // Make dirty node segments
-  FileTester::DeleteChildren(deleted, root(), deleted.size());
+  FileTester::DeleteChildren(deleted, *root(), deleted.size());
   deleted.clear();
   fs().SyncFs();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)],
@@ -489,7 +489,7 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   for (uint32_t i = 0; i < num_files; ++i) {
     if (i % 2) {
       std::string file_name = "_" + std::to_string(i);
-      zx::result test_file = root().Create(file_name, fs::CreationType::kFile);
+      zx::result test_file = root()->Create(file_name, fs::CreationType::kFile);
       ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
       test_file->Close();
     }
@@ -507,7 +507,7 @@ TEST_P(GcTestWithLargeSec, GcConsistency) {
 
   for (auto &file : files) {
     fbl::RefPtr<fs::Vnode> vn;
-    FileTester::Lookup(&root(), file->GetNameView(), &vn);
+    FileTester::Lookup(root().get(), file->GetNameView(), &vn);
     ASSERT_EQ(vn, file);
     char buf[kBlockSize] = {
         0,
@@ -530,7 +530,7 @@ class GcTestWithSsrAndLfs : public F2fsTest, public testing::WithParamInterface<
 };
 
 TEST_P(GcTestWithSsrAndLfs, TruncateAndLargeFsync) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
   std::array<uint8_t, kBlockSize> buf;
   size_t num_blocks = 0;
@@ -567,7 +567,7 @@ TEST_P(GcTestWithSsrAndLfs, TruncateAndLargeFsync) {
 }
 
 TEST_P(GcTestWithSsrAndLfs, FillAndRemount) {
-  zx::result test_dir = root().Create("test", fs::CreationType::kDirectory);
+  zx::result test_dir = root()->Create("test", fs::CreationType::kDirectory);
   ASSERT_TRUE(test_dir.is_ok()) << test_dir.status_string();
   size_t file_no = 0;
   const std::string prefix(kMaxNameLen - 10, '.');
@@ -603,7 +603,7 @@ TEST_P(GcTestWithSsrAndLfs, FillAndRemount) {
   size_t num_holes = 0;
   {
     fbl::RefPtr<fs::Vnode> vnode;
-    FileTester::Lookup(&root(), "test", &vnode);
+    FileTester::Lookup(root().get(), "test", &vnode);
     auto dir = fbl::RefPtr<Dir>::Downcast(std::move(vnode));
     for (size_t i = 1;; i += 2) {
       if (dir->Unlink(std::string(prefix + std::to_string(i)), false) != ZX_OK) {
@@ -626,7 +626,7 @@ TEST_P(GcTestWithSsrAndLfs, FillAndRemount) {
       0,
   };
   fbl::RefPtr<fs::Vnode> vnode, dir;
-  FileTester::Lookup(&root(), "test", &dir);
+  FileTester::Lookup(root().get(), "test", &dir);
   FileTester::Lookup(fbl::RefPtr<VnodeF2fs>::Downcast(dir).get(), std::string(prefix + "0"),
                      &vnode);
   size_t num_blocks = 0;

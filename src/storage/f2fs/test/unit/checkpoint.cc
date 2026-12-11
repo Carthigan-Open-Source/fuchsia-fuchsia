@@ -111,7 +111,7 @@ class CheckpointTest : public F2fsTest {
   }
 
   void CreateDirs(int dir_cnt, uint64_t version) {
-    Dir *root_dir = &root();
+    Dir *root_dir = root().get();
 
     for (int i = 0; i < dir_cnt; ++i) {
       std::string filename = "dir_" + std::to_string(version) + "_" + std::to_string(i);
@@ -122,7 +122,7 @@ class CheckpointTest : public F2fsTest {
   }
 
   void CreateFiles(int file_cnt, uint64_t version) {
-    Dir *root_dir = &root();
+    Dir *root_dir = root().get();
 
     for (int i = 0; i < file_cnt; ++i) {
       std::string filename = "file_" + std::to_string(version) + "_" + std::to_string(i);
@@ -848,7 +848,7 @@ TEST(CheckpointUnmountTest, UmountFlag) {
 }
 
 TEST_F(CheckpointTest, CpError) {
-  zx::result test_file = root().Create("test", fs::CreationType::kFile);
+  zx::result test_file = root()->Create("test", fs::CreationType::kFile);
   ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
   fbl::RefPtr<f2fs::File> vnode = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file));
   char wbuf[] = "Checkpoint error test";
@@ -877,17 +877,17 @@ TEST_F(CheckpointTest, CpError) {
 
   // All operations causing dirty pages are not allowed.
   ASSERT_EQ(vnode->Truncate(0), ZX_ERR_BAD_STATE);
-  ASSERT_EQ(root().Unlink("test", false), ZX_ERR_BAD_STATE);
-  test_file = root().Create("test2", fs::CreationType::kFile);
+  ASSERT_EQ(root()->Unlink("test", false), ZX_ERR_BAD_STATE);
+  test_file = root()->Create("test2", fs::CreationType::kFile);
   ASSERT_EQ(test_file.status_value(), ZX_ERR_BAD_STATE) << test_file.status_string();
-  ASSERT_EQ(root().Rename(fbl::RefPtr<Dir>(&root()), "test", "test1", false, false),
+  ASSERT_EQ(root()->Rename(fbl::RefPtr<Dir>(root().get()), "test", "test1", false, false),
             ZX_ERR_BAD_STATE);
-  ASSERT_EQ(root().Link("test", vnode), ZX_ERR_BAD_STATE);
+  ASSERT_EQ(root()->Link("test", vnode), ZX_ERR_BAD_STATE);
 
   // Read operations should succeed.
   FileTester::ReadFromFile(vnode.get(), rbuf, sizeof(wbuf), 0);
   fbl::RefPtr<fs::Vnode> vn;
-  ASSERT_EQ(root().Lookup("test", &vn), ZX_OK);
+  ASSERT_EQ(root()->Lookup("test", &vn), ZX_OK);
   ASSERT_EQ(strcmp(wbuf, rbuf), 0);
   DeviceTester::SetHook(&fs(), nullptr);
 

@@ -23,7 +23,7 @@ class MultiThreadsWithLFS : public F2fsTest, public testing::WithParamInterface<
 };
 
 TEST_P(MultiThreadsWithLFS, Truncate) {
-  zx::result test_file = root().Create("test2", fs::CreationType::kFile);
+  zx::result test_file = root()->Create("test2", fs::CreationType::kFile);
   ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
   {
     fbl::RefPtr<f2fs::File> vn = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file));
@@ -51,9 +51,9 @@ TEST_P(MultiThreadsWithLFS, Truncate) {
 }
 
 TEST_P(MultiThreadsWithLFS, Write) {
-  zx::result test_file1 = root().Create("test1", fs::CreationType::kFile);
+  zx::result test_file1 = root()->Create("test1", fs::CreationType::kFile);
   ASSERT_TRUE(test_file1.is_ok()) << test_file1.status_string();
-  zx::result test_file2 = root().Create("test2", fs::CreationType::kFile);
+  zx::result test_file2 = root()->Create("test2", fs::CreationType::kFile);
   ASSERT_TRUE(test_file2.is_ok()) << test_file2.status_string();
   fbl::RefPtr<f2fs::File> vn1 = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file1));
   fbl::RefPtr<f2fs::File> vn2 = fbl::RefPtr<f2fs::File>::Downcast(*std::move(test_file2));
@@ -94,7 +94,7 @@ const std::array<bool, 2> kAllocParams = {false, true};
 INSTANTIATE_TEST_SUITE_P(/*no prefix*/, MultiThreadsWithLFS, ::testing::ValuesIn(kAllocParams));
 
 TEST_F(MultiThreads, Create) {
-  zx::result child = root().Create("dir", fs::CreationType::kDirectory);
+  zx::result child = root()->Create("dir", fs::CreationType::kDirectory);
   ASSERT_TRUE(child.is_ok()) << child.status_string();
   {
     fbl::RefPtr<Dir> child_dir = fbl::RefPtr<Dir>::Downcast(*std::move(child));
@@ -133,7 +133,7 @@ TEST_F(MultiThreads, Create) {
 
 TEST_F(MultiThreads, Unlink) {
   std::string dir_name("dir");
-  zx::result child = root().Create(dir_name, fs::CreationType::kDirectory);
+  zx::result child = root()->Create(dir_name, fs::CreationType::kDirectory);
   ASSERT_TRUE(child.is_ok()) << child.status_string();
   {
     fbl::RefPtr<Dir> child_dir = fbl::RefPtr<Dir>::Downcast(*std::move(child));
@@ -164,7 +164,7 @@ TEST_F(MultiThreads, Unlink) {
     }
 
     // If |child_dir| is empty, it should be successful.
-    FileTester::DeleteChild(&root(), dir_name);
+    FileTester::DeleteChild(root().get(), dir_name);
     ASSERT_EQ(child_dir->Close(), ZX_OK);
   }
 }

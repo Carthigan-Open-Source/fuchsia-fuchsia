@@ -172,7 +172,7 @@ TEST_P(FsyncBlocksTest, WritesBlocksWithoutCheckpoint) {
   F2fsTestEnv env(RollForwardOptions(kSectorCount100MiB));
 
   // 1. Create file and write data pages
-  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_file");
+  TestFile file = env.root().CreateFile("fsync_file");
   ASSERT_TRUE(file);
   AppendBlocks(*file, GetParam().data_page_count);
 
@@ -213,14 +213,14 @@ TEST(FsyncRecoveryTest, FsyncCheckpoint) {
   F2fsTestEnv env(RollForwardOptions());
 
   // 1. Fsync directory
-  OpenVnode<Dir> dir = env.CreateDir(env.root(), "fsync_dir");
+  TestDir dir = env.root().CreateDir("fsync_dir");
   ASSERT_TRUE(dir);
   // fsync should trigger checkpoint
   ASSERT_EQ(CheckpointsByFsync(env.fs(), *dir), 1U);
   dir.Close();
 
   // 2. Fsync Nlink > 1
-  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_file_nlink");
+  TestFile file = env.root().CreateFile("fsync_file_nlink");
   ASSERT_TRUE(file);
   file->IncrementLink();
   // fsync should trigger checkpoint
@@ -230,7 +230,7 @@ TEST(FsyncRecoveryTest, FsyncCheckpoint) {
   file.Close();
 
   // 3. Fsync vnode with kNeedCp flag
-  file = env.CreateFile(env.root(), "fsync_file_need_cp");
+  file = env.root().CreateFile("fsync_file_need_cp");
   ASSERT_TRUE(file);
   file->SetFlag(InodeInfoFlag::kNeedCp);
   // fsync should trigger checkpoint
@@ -238,7 +238,7 @@ TEST(FsyncRecoveryTest, FsyncCheckpoint) {
   file.Close();
 
   // 4. Not enough SpaceForRollForward
-  file = env.CreateFile(env.root(), "fsync_file_space_for_roll_forward");
+  file = env.root().CreateFile("fsync_file_space_for_roll_forward");
   ASSERT_TRUE(file);
   block_t temp_user_block_count = env.fs().GetSuperblockInfo().GetTotalBlockCount();
   env.fs().GetSuperblockInfo().SetTotalBlockCount(0);
@@ -248,9 +248,9 @@ TEST(FsyncRecoveryTest, FsyncCheckpoint) {
   file.Close();
 
   // 5. NeedToSyncDir()
-  dir = env.CreateDir(env.root(), "parent_dir");
+  dir = env.root().CreateDir("parent_dir");
   ASSERT_TRUE(dir);
-  file = env.CreateFile(*dir, "fsync_file");
+  file = dir.CreateFile("fsync_file");
   ASSERT_TRUE(file);
   // fsync should trigger checkpoint
   ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
@@ -263,7 +263,7 @@ TEST(FsyncRecoveryTest, FsyncCheckpoint) {
   ASSERT_EQ(env.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
   env.Mount();
 
-  file = env.CreateFile(env.root(), "fsync_file_disable_roll_forward");
+  file = env.root().CreateFile("fsync_file_disable_roll_forward");
   ASSERT_TRUE(file);
   // fsync should trigger checkpoint
   ASSERT_EQ(CheckpointsByFsync(env.fs(), *file), 1U);
@@ -275,7 +275,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryIndirectDnode) {
   // 1. Create file and write data pages to use indirect dnode.
   const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
   constexpr std::string_view kFileName = "recovery_indirect_dnode_file";
-  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  TestFile file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(file);
   AppendBlocks(*file, data_page_count);
 
@@ -293,7 +293,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryIndirectDnode) {
   ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver + 1);
 
   // 5. Check fsynced file
-  file = env.OpenFile(env.root(), kFileName);
+  file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(file);
   CheckBlocks(*file, data_page_count);
 }
@@ -308,7 +308,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryMultipleFiles) {
   constexpr uint32_t kSignature2 = 0x222222;
 
   // 1. Create file 1
-  OpenVnode<File> file_1 = env.CreateFile(env.root(), kFileName1);
+  TestFile file_1 = env.root().CreateFile(kFileName1);
   ASSERT_TRUE(file_1);
   AppendBlocks(*file_1, data_page_count, kSignature1);
 
@@ -318,7 +318,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryMultipleFiles) {
   ASSERT_EQ(CheckpointsByFsync(env.fs(), *file_1), 0U);
 
   // 3. Create file 2
-  OpenVnode<File> file_2 = env.CreateFile(env.root(), kFileName2);
+  TestFile file_2 = env.root().CreateFile(kFileName2);
   ASSERT_TRUE(file_2);
   AppendBlocks(*file_2, data_page_count, kSignature2);
 
@@ -336,12 +336,12 @@ TEST(FsyncRecoveryTest, FsyncRecoveryMultipleFiles) {
   ASSERT_EQ(CheckpointVer(env.fs()), checkpoint_ver + 1);
 
   // 7. Check fsynced file 1
-  file_1 = env.OpenFile(env.root(), kFileName1);
+  file_1 = env.root().OpenFile(kFileName1);
   ASSERT_TRUE(file_1);
   CheckBlocks(*file_1, data_page_count, kSignature1);
 
   // 8. Check fsynced file 2
-  file_2 = env.OpenFile(env.root(), kFileName2);
+  file_2 = env.root().OpenFile(kFileName2);
   ASSERT_TRUE(file_2);
   CheckBlocks(*file_2, data_page_count, kSignature2);
 }
@@ -359,7 +359,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) {
   // 1. recover inline_data
   // Inline file creation
   constexpr std::string_view kFileName = "inline";
-  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  TestFile file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(file);
   file->SetFlag(InodeInfoFlag::kInlineData);
   FileTester::CheckInlineFile(file.get());
@@ -389,7 +389,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) {
   env.PowerCut();
   env.Mount();
 
-  file = env.OpenFile(env.root(), kFileName);
+  file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(file);
   FileTester::CheckInlineFile(file.get());
 
@@ -406,7 +406,7 @@ TEST(FsyncRecoveryTest, FsyncRecoveryInlineData) {
   env.PowerCut();
   env.Mount();
 
-  file = env.OpenFile(env.root(), kFileName);
+  file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(file);
   FileTester::CheckNonInlineFile(file.get());
 
@@ -420,7 +420,7 @@ TEST(FsyncRecoveryTest, RecoveryWithoutFsync) {
 
   // 1. Create file and write a data page.
   constexpr std::string_view kFileName = "recovery_without_fsync_file";
-  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  TestFile file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(file);
   AppendBlocks(*file, 1);
   file.Close();
@@ -433,7 +433,7 @@ TEST(FsyncRecoveryTest, RecoveryWithoutFsync) {
 
   // 4. File not found.
   fbl::RefPtr<fs::Vnode> vnode;
-  ASSERT_EQ(env.root().Lookup(kFileName, &vnode), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(env.root()->Lookup(kFileName, &vnode), ZX_ERR_NOT_FOUND);
 }
 
 TEST(FsyncRecoveryTest, RenameFileWithStrictFsync) {
@@ -445,12 +445,12 @@ TEST(FsyncRecoveryTest, RenameFileWithStrictFsync) {
   constexpr pgoff_t kDataPageCount = 4;
 
   // 1. Create "a"
-  OpenVnode<Dir> dir = env.CreateDir(env.root(), "a");
+  TestDir dir = env.root().CreateDir("a");
   ASSERT_TRUE(dir);
   ASSERT_EQ(dir->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  OpenVnode<File> first_foo = env.CreateFile(*dir, "foo");
+  TestFile first_foo = dir.CreateFile("foo");
   ASSERT_TRUE(first_foo);
   AppendBlocks(*first_foo, kDataPageCount, kFirstSignature);
   ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
@@ -459,7 +459,7 @@ TEST(FsyncRecoveryTest, RenameFileWithStrictFsync) {
   Rename(*dir, "foo", *dir, "bar");
 
   // 4. Create "a/foo"
-  OpenVnode<File> second_foo = env.CreateFile(*dir, "foo");
+  TestFile second_foo = dir.CreateFile("foo");
   ASSERT_TRUE(second_foo);
   AppendBlocks(*second_foo, kDataPageCount, kSecondSignature);
 
@@ -475,16 +475,16 @@ TEST(FsyncRecoveryTest, RenameFileWithStrictFsync) {
 
   // 7. Remount
   env.Mount();
-  dir = env.OpenDir(env.root(), "a");
+  dir = env.root().OpenDir("a");
   ASSERT_TRUE(dir);
 
   // 8. Check "a/bar"
-  first_foo = env.OpenFile(*dir, "bar");
+  first_foo = dir.OpenFile("bar");
   ASSERT_TRUE(first_foo);
   CheckBlocks(*first_foo, kDataPageCount, kFirstSignature);
 
   // 9. Check "a/foo"
-  second_foo = env.OpenFile(*dir, "foo");
+  second_foo = dir.OpenFile("foo");
   ASSERT_TRUE(second_foo);
   CheckBlocks(*second_foo, kDataPageCount, kSecondSignature);
 }
@@ -497,16 +497,16 @@ TEST(FsyncRecoveryTest, RenameFileToOtherDirWithStrictFsync) {
   constexpr pgoff_t kDataPageCount = 4;
 
   // 1. Create "a" and "b"
-  OpenVnode<Dir> dir_a = env.CreateDir(env.root(), "a");
+  TestDir dir_a = env.root().CreateDir("a");
   ASSERT_TRUE(dir_a);
   ASSERT_EQ(dir_a->SyncFile(false), ZX_OK);
 
-  OpenVnode<Dir> dir_b = env.CreateDir(env.root(), "b");
+  TestDir dir_b = env.root().CreateDir("b");
   ASSERT_TRUE(dir_b);
   ASSERT_EQ(dir_b->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  OpenVnode<File> first_foo = env.CreateFile(*dir_a, "foo");
+  TestFile first_foo = dir_a.CreateFile("foo");
   ASSERT_TRUE(first_foo);
   AppendBlocks(*first_foo, kDataPageCount, kFirstSignature);
   ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
@@ -515,7 +515,7 @@ TEST(FsyncRecoveryTest, RenameFileToOtherDirWithStrictFsync) {
   Rename(*dir_a, "foo", *dir_b, "bar");
 
   // 4. Create "a/foo"
-  OpenVnode<File> second_foo = env.CreateFile(*dir_a, "foo");
+  TestFile second_foo = dir_a.CreateFile("foo");
   ASSERT_TRUE(second_foo);
   AppendBlocks(*second_foo, kDataPageCount, kSecondSignature);
 
@@ -532,18 +532,18 @@ TEST(FsyncRecoveryTest, RenameFileToOtherDirWithStrictFsync) {
 
   // 7. Remount
   env.Mount();
-  dir_a = env.OpenDir(env.root(), "a");
+  dir_a = env.root().OpenDir("a");
   ASSERT_TRUE(dir_a);
-  dir_b = env.OpenDir(env.root(), "b");
+  dir_b = env.root().OpenDir("b");
   ASSERT_TRUE(dir_b);
 
   // 8. Check "b/bar"
-  first_foo = env.OpenFile(*dir_b, "bar");
+  first_foo = dir_b.OpenFile("bar");
   ASSERT_TRUE(first_foo);
   CheckBlocks(*first_foo, kDataPageCount, kFirstSignature);
 
   // 9. Check "a/foo"
-  second_foo = env.OpenFile(*dir_a, "foo");
+  second_foo = dir_a.OpenFile("foo");
   ASSERT_TRUE(second_foo);
   CheckBlocks(*second_foo, kDataPageCount, kSecondSignature);
 }
@@ -552,23 +552,23 @@ TEST(FsyncRecoveryTest, RenameDirectoryWithStrictFsync) {
   F2fsTestEnv env(RollForwardOptions());
 
   // 1. Create "a"
-  OpenVnode<Dir> dir = env.CreateDir(env.root(), "a");
+  TestDir dir = env.root().CreateDir("a");
   ASSERT_TRUE(dir);
   ASSERT_EQ(dir->SyncFile(false), ZX_OK);
 
   // 2. Create "a/foo"
-  OpenVnode<Dir> first_foo = env.CreateDir(*dir, "foo");
+  TestDir first_foo = dir.CreateDir("foo");
   ASSERT_TRUE(first_foo);
-  env.CreateFile(*first_foo, "bar_verification_file").Close();
+  first_foo.CreateFile("bar_verification_file").Close();
   ASSERT_EQ(first_foo->SyncFile(false), ZX_OK);
 
   // 3. Rename "a/foo" to "a/bar"
   Rename(*dir, "foo", *dir, "bar");
 
   // 4. Create "a/foo"
-  OpenVnode<Dir> second_foo = env.CreateDir(*dir, "foo");
+  TestDir second_foo = dir.CreateDir("foo");
   ASSERT_TRUE(second_foo);
-  env.CreateFile(*second_foo, "foo_verification_file").Close();
+  second_foo.CreateFile("foo_verification_file").Close();
 
   // 5. Fsync "a/foo"
   // Checkpoint should be performed instead of fsync in STRICT mode
@@ -582,18 +582,18 @@ TEST(FsyncRecoveryTest, RenameDirectoryWithStrictFsync) {
 
   // 7. Remount
   env.Mount();
-  dir = env.OpenDir(env.root(), "a");
+  dir = env.root().OpenDir("a");
   ASSERT_TRUE(dir);
 
   // 8. Find "a/bar"
-  first_foo = env.OpenDir(*dir, "bar");
+  first_foo = dir.OpenDir("bar");
   ASSERT_TRUE(first_foo);
-  ASSERT_TRUE(env.OpenFile(*first_foo, "bar_verification_file"));
+  ASSERT_TRUE(first_foo.OpenFile("bar_verification_file"));
 
   // 9. Find "a/foo"
-  second_foo = env.OpenDir(*dir, "foo");
+  second_foo = dir.OpenDir("foo");
   ASSERT_TRUE(second_foo);
-  ASSERT_TRUE(env.OpenFile(*second_foo, "foo_verification_file"));
+  ASSERT_TRUE(second_foo.OpenFile("foo_verification_file"));
 }
 
 TEST(FsyncRecoveryTest, AtomicFsync) {
@@ -603,11 +603,11 @@ TEST(FsyncRecoveryTest, AtomicFsync) {
   const pgoff_t data_page_count = kAddrsPerInode + kAddrsPerBlock * 2 + 1;
   constexpr std::string_view kValidFileName = "valid_fsync_file";
   constexpr std::string_view kInvalidFileName = "invalid_fsync_file";
-  OpenVnode<File> valid_file = env.CreateFile(env.root(), kValidFileName);
+  TestFile valid_file = env.root().CreateFile(kValidFileName);
   ASSERT_TRUE(valid_file);
   AppendBlocks(*valid_file, data_page_count);
 
-  OpenVnode<File> invalid_file = env.CreateFile(env.root(), kInvalidFileName);
+  TestFile invalid_file = env.root().CreateFile(kInvalidFileName);
   ASSERT_TRUE(invalid_file);
   AppendBlocks(*invalid_file, data_page_count);
 
@@ -642,13 +642,13 @@ TEST(FsyncRecoveryTest, AtomicFsync) {
 
   // 6. Check fsynced file
   // Valid File can be successfully recovered
-  valid_file = env.OpenFile(env.root(), kValidFileName);
+  valid_file = env.root().OpenFile(kValidFileName);
   ASSERT_TRUE(valid_file);
   CheckBlocks(*valid_file, data_page_count);
 
   // Currupted invalid file cannot be recovered
   fbl::RefPtr<fs::Vnode> vnode;
-  ASSERT_EQ(env.root().Lookup(kInvalidFileName, &vnode), ZX_ERR_NOT_FOUND);
+  ASSERT_EQ(env.root()->Lookup(kInvalidFileName, &vnode), ZX_ERR_NOT_FOUND);
 }
 
 TEST(FsyncRecoveryTest, Fdatasync) {
@@ -656,7 +656,7 @@ TEST(FsyncRecoveryTest, Fdatasync) {
 
   // 1. Create file
   const pgoff_t data_page_count = kAddrsPerInode + 1;
-  OpenVnode<File> file = env.CreateFile(env.root(), "fsync_dnode_file");
+  TestFile file = env.root().CreateFile("fsync_dnode_file");
   ASSERT_TRUE(file);
   AppendBlocks(*file, data_page_count);
   const ino_t ino = file->Ino();
@@ -700,7 +700,7 @@ TEST(FsyncRecoveryTest, DoubleIndirectFsyncRecovery) {
   // 1. Create file and write a block in the double-indirect subtree.
   // The double-indirect subtree (Level 3) starts at block index 2,075,607.
   constexpr std::string_view kFileName = "fsync_large_file";
-  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  TestFile file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(file);
 
   // Sync the filesystem to checkpoint the newly created file and parent directory.
@@ -728,7 +728,7 @@ TEST(FsyncRecoveryTest, DoubleIndirectFsyncRecovery) {
   env.Mount();
 
   // 5. Open the recovered file and verify the signature data at the double-indirect offset.
-  file = env.OpenFile(env.root(), kFileName);
+  file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(file);
 
   std::vector<uint8_t> r_buf(kBlockSize, 0);
@@ -745,7 +745,7 @@ TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
 
   // 1. Create file and write 2 blocks.
   constexpr std::string_view kFileName = "corrupt_file";
-  OpenVnode<File> file = env.CreateFile(env.root(), kFileName);
+  TestFile file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(file);
 
   char buf0[kBlockSize];
@@ -777,7 +777,7 @@ TEST(RollForwardRecoveryTest, CorruptBlockAddressDuringRecovery) {
   env.Mount();
 
   // 6. Verify that valid block 1 was recovered successfully despite block 0 being corrupted.
-  file = env.OpenFile(env.root(), kFileName);
+  file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(file);
 
   char read_buf[kBlockSize];
@@ -796,7 +796,7 @@ TEST_P(LoopedNodeChainTest, SkipRecovery) {
   std::vector<block_t> node_blkaddrs;
   for (size_t i = 0; i < GetParam(); ++i) {
     names.push_back("file" + std::to_string(i));
-    OpenVnode<File> file = env.CreateFile(env.root(), names.back());
+    TestFile file = env.root().CreateFile(names.back());
     ASSERT_TRUE(file);
 
     char buf[kBlockSize];
@@ -826,7 +826,7 @@ TEST_P(LoopedNodeChainTest, SkipRecovery) {
 
   for (const auto &name : names) {
     fbl::RefPtr<fs::Vnode> vnode;
-    ASSERT_EQ(env.root().Lookup(name, &vnode), ZX_ERR_NOT_FOUND);
+    ASSERT_EQ(env.root()->Lookup(name, &vnode), ZX_ERR_NOT_FOUND);
   }
 }
 

@@ -26,7 +26,7 @@ class SegmentManagerTest : public F2fsTest {
   void MakeDirtySegments(size_t invalidate_ratio, int num_files) {
     fs().GetSegmentManager().DisableFgGc();
     for (int file_no = 0; file_no < num_files; ++file_no) {
-      zx::result test_file = root().Create(std::to_string(file_num++), fs::CreationType::kFile);
+      zx::result test_file = root()->Create(std::to_string(file_num++), fs::CreationType::kFile);
       ASSERT_TRUE(test_file.is_ok()) << test_file.status_string();
       auto vnode = fbl::RefPtr<File>::Downcast(*std::move(test_file));
       std::array<char, kBlockSize> buf;
@@ -376,13 +376,13 @@ TEST_F(SegmentManagerTest, DirtySegments) TA_NO_THREAD_SAFETY_ANALYSIS {
 
 TEST_F(SegmentManagerTest, SsrData) TA_NO_THREAD_SAFETY_ANALYSIS {
   fs().GetSuperblockInfo().ClearOpt(MountOption::kForceLfs);
-  zx::result vnode_or = root().Create("hot_data_A", fs::CreationType::kDirectory);
+  zx::result vnode_or = root()->Create("hot_data_A", fs::CreationType::kDirectory);
   ASSERT_TRUE(vnode_or.is_ok());
   auto dir = fbl::RefPtr<Dir>::Downcast(*std::move(vnode_or));
   std::vector<fbl::RefPtr<Dir>> dirs;
   dirs.push_back(std::move(dir));
 
-  vnode_or = root().Create("hot_data_B", fs::CreationType::kDirectory);
+  vnode_or = root()->Create("hot_data_B", fs::CreationType::kDirectory);
   ASSERT_TRUE(vnode_or.is_ok());
   dir = fbl::RefPtr<Dir>::Downcast(*std::move(vnode_or));
   dirs.push_back(std::move(dir));
@@ -436,7 +436,7 @@ TEST_F(SegmentManagerTest, SsrData) TA_NO_THREAD_SAFETY_ANALYSIS {
 
   // It should be able to allocate new blocks from dirty hot data segments for warm data (e.g.,
   // |file|) without gc and checkpoint.
-  vnode_or = root().Create("warm_data", fs::CreationType::kFile);
+  vnode_or = root()->Create("warm_data", fs::CreationType::kFile);
   ASSERT_TRUE(vnode_or.is_ok());
   auto file = fbl::RefPtr<File>::Downcast(*std::move(vnode_or));
   uint8_t buf[Page::Size()];
@@ -459,7 +459,7 @@ TEST_F(SegmentManagerTest, SsrNode) TA_NO_THREAD_SAFETY_ANALYSIS {
   std::vector<fbl::RefPtr<VnodeF2fs>> deleted;
   // Write warm nodes
   while (fs().GetSuperblockInfo().Utilization() < 30) {
-    zx::result warm_node_or = root().Create(std::to_string(i), fs::CreationType::kFile);
+    zx::result warm_node_or = root()->Create(std::to_string(i), fs::CreationType::kFile);
     ASSERT_TRUE(warm_node_or.is_ok());
     warm_node_or->Close();
     if (i++ % 2) {
@@ -474,7 +474,7 @@ TEST_F(SegmentManagerTest, SsrNode) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyColdNode)], 0);
 
   // Make dirty warm node segments
-  FileTester::DeleteChildren(deleted, root(), deleted.size());
+  FileTester::DeleteChildren(deleted, *root(), deleted.size());
   deleted.clear();
 
   fs().SyncFs();
@@ -489,10 +489,10 @@ TEST_F(SegmentManagerTest, SsrNode) TA_NO_THREAD_SAFETY_ANALYSIS {
   // checkpoint.
   size_t prev_ver = fs().GetSuperblockInfo().GetCheckpointVer(true);
   for (size_t i = 0; i < kDefaultBlocksPerSegment * 2; ++i) {
-    zx::result warm_node_or = root().Create(std::to_string(i) + "W", fs::CreationType::kFile);
+    zx::result warm_node_or = root()->Create(std::to_string(i) + "W", fs::CreationType::kFile);
     ASSERT_TRUE(warm_node_or.is_ok());
     warm_node_or->Close();
-    zx::result hot_node_or = root().Create(std::to_string(i) + "H", fs::CreationType::kDirectory);
+    zx::result hot_node_or = root()->Create(std::to_string(i) + "H", fs::CreationType::kDirectory);
     ASSERT_TRUE(hot_node_or.is_ok());
     hot_node_or->Close();
   }

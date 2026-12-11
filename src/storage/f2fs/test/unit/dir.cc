@@ -37,13 +37,13 @@ TEST(DentryHashTest, BytesFollowingName) {
 TEST_F(DirectoryTest, NameInReusedSlot) {
   // "c." takes the slot that "ab." had, so '.' follows the name in the slot. fsck in TearDown()
   // checks the hash code of the entry.
-  FileTester::CreateChild(&root(), S_IFREG, "ab.");
-  FileTester::DeleteChild(&root(), "ab.", false);
-  FileTester::CreateChild(&root(), S_IFREG, "c.");
+  FileTester::CreateChild(root().get(), S_IFREG, "ab.");
+  FileTester::DeleteChild(root().get(), "ab.", false);
+  FileTester::CreateChild(root().get(), S_IFREG, "c.");
 }
 
 TEST_F(DirectoryTest, DentryReuse) {
-  OpenVnode<Dir> test_dir = env_.CreateDir(root(), "test");
+  TestDir test_dir = root().CreateDir("test");
   ASSERT_TRUE(test_dir);
 
   std::unordered_set<std::string> child_set = {"a", "b", "c", "d", "e"};
@@ -110,7 +110,7 @@ TEST_F(DirectoryTest, DentryReuse) {
 }
 
 TEST_F(DirectoryTest, DentryBucket) {
-  OpenVnode<Dir> test_dir = env_.CreateDir(root(), "test");
+  TestDir test_dir = root().CreateDir("test");
   ASSERT_TRUE(test_dir);
 
   // fill level-0 dentry blocks, since it has only one bucket
@@ -173,7 +173,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   srand(seed);
   std::cout << "Random seed for DirTest.MultiSlotDentry: " << seed << std::endl;
 
-  OpenVnode<Dir> test_dir = env_.CreateDir(root(), "test");
+  TestDir test_dir = root().CreateDir("test");
   ASSERT_TRUE(test_dir);
 
   // fill first dentry page
@@ -241,7 +241,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
 }
 
 TEST_F(DirectoryTest, SetDentryLevel1DoWriteAndRead) {
-  OpenVnode<Dir> test_dir = env_.CreateDir(root(), "test");
+  TestDir test_dir = root().CreateDir("test");
   ASSERT_TRUE(test_dir);
   test_dir->SetDirLevel(1);
   ASSERT_EQ(test_dir->GetDirLevel(), 1);
@@ -310,7 +310,7 @@ class DentryTest : public testing::TestWithParam<bool> {
   // the directory until the last file takes the last slot of the inline directory or the first
   // dentry block. Otherwise, it creates a file. Every file name fits in a slot.
   void CreateImage(bool fill_slots, DirImage *out) {
-    OpenVnode<Dir> dir = env_.CreateDir(env_.root(), kTestDirName);
+    TestDir dir = env_.root().CreateDir(kTestDirName);
     ASSERT_TRUE(dir);
     out->dir_ino = dir->GetKey();
 
@@ -320,7 +320,7 @@ class DentryTest : public testing::TestWithParam<bool> {
     for (size_t i = 0; i < nchildren; ++i) {
       char name[kDentrySlotLen + 1];
       std::snprintf(name, sizeof(name), "child%03zu", i);
-      OpenVnode<File> child = env_.CreateFile(*dir, name);
+      TestFile child = dir.CreateFile(name);
       ASSERT_TRUE(child);
       out->child_ino = child->GetKey();
       out->child_name = name;
@@ -366,7 +366,7 @@ class DentryTest : public testing::TestWithParam<bool> {
   void LookupAndReaddir(const DirImage &image, zx_status_t *lookup_status,
                         zx_status_t *readdir_status) {
     env_.Mount();
-    OpenVnode<Dir> dir = env_.OpenDir(env_.root(), kTestDirName);
+    TestDir dir = env_.root().OpenDir(kTestDirName);
     ASSERT_TRUE(dir);
 
     fbl::RefPtr<fs::Vnode> child;
@@ -386,7 +386,7 @@ class DentryTest : public testing::TestWithParam<bool> {
   void UnlinkWithNameLength(const DirImage &image, uint16_t name_len, zx_status_t *unlink_status,
                             bool *in_cache) {
     env_.Mount();
-    OpenVnode<Dir> dir = env_.OpenDir(env_.root(), kTestDirName);
+    TestDir dir = env_.root().OpenDir(kTestDirName);
     ASSERT_TRUE(dir);
 
     fbl::RefPtr<fs::Vnode> child;

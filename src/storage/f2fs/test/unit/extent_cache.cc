@@ -22,7 +22,7 @@ TEST(ExtentCacheMountFlagTest, MountFlag) {
   F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kReadExtentCache, 0));
   ASSERT_TRUE(env.fs().IsValid());
 
-  OpenVnode<File> test_file = env.CreateFile(env.root(), "test");
+  TestFile test_file = env.root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   ASSERT_EQ(test_file->ExtentCacheAvailable(), false);
@@ -106,7 +106,7 @@ TEST_F(ExtentCacheTest, Remount) {
   env_.DisableFsck();
   file_.Close();
   env_.Remount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
 
   // Check if extent information is preserved
@@ -318,7 +318,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   // Remount without roll-forward recovery
   ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 1), ZX_OK);
   env_.Mount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
   curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver, curr_checkpoint_ver);
@@ -339,7 +339,7 @@ TEST_F(ExtentCacheTest, RecoveryConsistency) {
   // Remount with roll-forward recovery
   ASSERT_EQ(env_.mount_options().SetValue(MountOption::kDisableRollForward, 0), ZX_OK);
   env_.Mount();
-  file_ = env_.OpenFile(root(), kFileName);
+  file_ = root().OpenFile(kFileName);
   ASSERT_TRUE(file_);
   curr_checkpoint_ver = fs().GetSuperblockInfo().GetCheckpoint().checkpoint_ver;
   ASSERT_EQ(pre_checkpoint_ver + 1, curr_checkpoint_ver);

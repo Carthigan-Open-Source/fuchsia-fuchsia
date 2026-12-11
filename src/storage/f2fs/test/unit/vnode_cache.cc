@@ -18,7 +18,7 @@ class VnodeCacheTest : public F2fsTest {
  protected:
   VnodeCacheTest()
       : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)),
-        dir_(env_.CreateDir(root(), "dir")) {}
+        dir_(root().CreateDir("dir")) {}
 
   Dir &dir() { return *dir_; }
 
@@ -42,7 +42,7 @@ class VnodeCacheTest : public F2fsTest {
     return dirty_vnode_count;
   }
 
-  OpenVnode<Dir> dir_;
+  TestDir dir_;
 };
 
 TEST_F(VnodeCacheTest, Basic) {

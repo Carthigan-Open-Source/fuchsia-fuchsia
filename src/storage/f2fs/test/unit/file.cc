@@ -21,7 +21,7 @@ using FileTest = F2fsTest;
 TEST_F(FileTest, BlkAddrLevel) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   char buf[kBlockSize];
@@ -77,7 +77,7 @@ TEST_F(FileTest, BlkAddrLevel) {
 TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   char buf[kBlockSize];
@@ -142,7 +142,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
   // Also, for allocated blkaddr, check if corresponding bit is cleared in valid bitmap of segment
   test_file.Close();
 
-  root().Unlink("test", false);
+  root()->Unlink("test", false);
   fs().SyncFs(false);
 
   MapTester::CheckNidsFree(&fs(), nid_set);
@@ -152,7 +152,7 @@ TEST_F(FileTest, NidAndBlkaddrAllocFree) {
 TEST_F(FileTest, FileReadExceedFileSize) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   uint32_t data_size = kBlockSize * 7 / 4;
@@ -185,7 +185,7 @@ TEST_F(FileTest, FileReadExceedFileSize) {
 TEST_F(FileTest, Truncate) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   constexpr uint32_t data_size = Page::Size() * 2;
@@ -253,7 +253,7 @@ TEST_F(FileTest, WritebackWhileTruncate) {
 
   constexpr size_t written_blocks = 1024;
 
-  OpenVnode<File> file = env_.CreateFile(root(), "test");
+  TestFile file = root().CreateFile("test");
   ASSERT_TRUE(file);
   char w_buf[Page::Size()] = {
       0,
@@ -268,7 +268,7 @@ TEST_F(FileTest, WritebackWhileTruncate) {
   // Schedule writeback tasks for 1024 files
   for (size_t i = 0; i < written_blocks; ++i) {
     std::string name = "test" + std::to_string(i);
-    OpenVnode<File> file = env_.CreateFile(root(), name);
+    TestFile file = root().CreateFile(name);
     ASSERT_TRUE(file);
 
     size_t offset = 0;
@@ -292,7 +292,7 @@ TEST_F(FileTest, WritebackWhileTruncate) {
 TEST_F(FileTest, MixedSizeWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::array<size_t, 5> num_pages = {1, 2, 4, 8, 16};
@@ -347,7 +347,7 @@ TEST_F(FileTest, MixedSizeWrite) {
 TEST_F(FileTest, LargeChunkReadWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   constexpr size_t kNumPage = 256;
@@ -374,7 +374,7 @@ TEST_F(FileTest, LargeChunkReadWrite) {
 TEST_F(FileTest, MixedSizeWriteUnaligned) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::array<size_t, 5> num_pages = {1, 2, 4, 8, 16};
@@ -452,7 +452,7 @@ TEST_F(FileTest, MixedSizeWriteUnaligned) {
 TEST_F(FileTest, OutOfSpace) {
   std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
   SuperblockInfo &superblock_info = fs().GetSuperblockInfo();
-  OpenVnode<File> file = env_.CreateFile(root(), "test");
+  TestFile file = root().CreateFile("test");
   ASSERT_TRUE(file);
   size_t num_blocks = 0;
   uint8_t buf[Page::Size()] = {1};
@@ -491,7 +491,7 @@ TEST_F(FileTest, OutOfSpace) {
     size_t inodes_before = superblock_info.GetValidInodeCount();
     size_t nodes_before = superblock_info.GetValidNodeCount();
     size_t nids_before = fs().GetNodeManager().GetFreeNidCount();
-    zx::result child_or = root().Create(std::to_string(--num_blocks), fs::CreationType::kFile);
+    zx::result child_or = root()->Create(std::to_string(--num_blocks), fs::CreationType::kFile);
     size_t inodes_after = superblock_info.GetValidInodeCount();
     size_t nodes_after = superblock_info.GetValidNodeCount();
     size_t nids_after = fs().GetNodeManager().GetFreeNidCount();
@@ -508,7 +508,7 @@ TEST_F(FileTest, OutOfSpace) {
     ASSERT_EQ(nids_before, nids_after);
     ASSERT_EQ(child_or.error_value(), ZX_ERR_NO_SPACE);
 
-    zx::result dir_or = root().Create(std::to_string(--num_blocks), fs::CreationType::kDirectory);
+    zx::result dir_or = root()->Create(std::to_string(--num_blocks), fs::CreationType::kDirectory);
     inodes_after = superblock_info.GetValidInodeCount();
     nodes_after = superblock_info.GetValidNodeCount();
     nids_after = fs().GetNodeManager().GetFreeNidCount();
@@ -516,11 +516,11 @@ TEST_F(FileTest, OutOfSpace) {
     break;
   }
   file.Close();
-  FileTester::DeleteChildren(vnodes, root(), vnodes.size());
+  FileTester::DeleteChildren(vnodes, *root(), vnodes.size());
 }
 
 TEST_F(FileTest, BasicXattrSetGet) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::string name = "testname";
@@ -560,7 +560,7 @@ TEST_F(FileTest, BasicXattrSetGet) {
   test_file.Close();
   env_.Remount();
 
-  test_file = env_.OpenFile(root(), "test");
+  test_file = root().OpenFile("test");
   ASSERT_TRUE(test_file);
 
   buf.fill(0);
@@ -582,7 +582,7 @@ TEST_F(FileTest, BasicXattrSetGet) {
 }
 
 TEST_F(FileTest, XattrFill) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   // Set xattr until no remaining space
@@ -647,7 +647,7 @@ TEST_F(FileTest, XattrFill) {
 }
 
 TEST_F(FileTest, XattrException) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   // Error for empty name
@@ -690,7 +690,7 @@ TEST_F(FileTest, XattrException) {
 }
 
 TEST_F(FileTest, XattrFlagException) {
-  OpenVnode<File> test_file = env_.CreateFile(root(), "test");
+  TestFile test_file = root().CreateFile("test");
   ASSERT_TRUE(test_file);
 
   std::string name = "test";

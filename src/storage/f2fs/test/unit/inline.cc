@@ -24,7 +24,7 @@ TEST(InlineDirTest, InlineDirCreation) {
 
   // Inline dir creation
   constexpr std::string_view kInlineDirName = "inline";
-  OpenVnode<Dir> inline_dir = env.CreateDir(env.root(), kInlineDirName);
+  TestDir inline_dir = env.root().CreateDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
   FileTester::CheckInlineDir(inline_dir.get());
   inline_dir.Close();
@@ -35,12 +35,12 @@ TEST(InlineDirTest, InlineDirCreation) {
   env.Mount();
 
   // Check if existing inline dir is still inline regardless of mount option
-  inline_dir = env.OpenDir(env.root(), kInlineDirName);
+  inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
   FileTester::CheckInlineDir(inline_dir.get());
 
   // However, newly created dir should be non-inline
-  OpenVnode<Dir> non_inline_dir = env.CreateDir(env.root(), "noninline");
+  TestDir non_inline_dir = env.root().CreateDir("noninline");
   ASSERT_TRUE(non_inline_dir);
   FileTester::CheckNonInlineDir(non_inline_dir.get());
 }
@@ -51,7 +51,7 @@ TEST(InlineDirTest, InlineDirConvert) {
 
   // Inline dir creation
   constexpr std::string_view kInlineDirName = "inline";
-  OpenVnode<Dir> inline_dir = env.CreateDir(env.root(), kInlineDirName);
+  TestDir inline_dir = env.root().CreateDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
 
   unsigned int child_count = 0;
@@ -73,7 +73,7 @@ TEST(InlineDirTest, InlineDirConvert) {
   env.Mount();
 
   // Check if existing inline dir is still inline regardless of mount option
-  inline_dir = env.OpenDir(env.root(), kInlineDirName);
+  inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
   FileTester::CheckInlineDir(inline_dir.get());
 
@@ -90,7 +90,7 @@ TEST(InlineDirTest, InlineDentryOps) {
 
   // Inline dir creation
   constexpr std::string_view kInlineDirName = "inline";
-  OpenVnode<Dir> inline_dir = env.CreateDir(env.root(), kInlineDirName);
+  TestDir inline_dir = env.root().CreateDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
 
   std::unordered_set<std::string> child_set = {"a", "b", "c", "d", "e"};
@@ -143,7 +143,7 @@ TEST(InlineDirTest, InlineDentryOps) {
   // Check dentry after remount
   env.Remount();
 
-  inline_dir = env.OpenDir(env.root(), kInlineDirName);
+  inline_dir = env.root().OpenDir(kInlineDirName);
   ASSERT_TRUE(inline_dir);
   FileTester::CheckNonInlineDir(inline_dir.get());
   FileTester::CheckChildrenFromReaddir(inline_dir.get(), child_set);
@@ -154,11 +154,11 @@ TEST(InlineDirTest, NestedInlineDirectories) {
   // This test evaluates such case.
   F2fsTestEnv env;
 
-  OpenVnode<Dir> parent_dir = env.CreateDir(env.root(), "alpha");
+  TestDir parent_dir = env.root().CreateDir("alpha");
   ASSERT_TRUE(parent_dir);
-  OpenVnode<Dir> child_dir = env.CreateDir(*parent_dir, "bravo");
+  TestDir child_dir = parent_dir.CreateDir("bravo");
   ASSERT_TRUE(child_dir);
-  OpenVnode<File> child_file = env.CreateFile(*child_dir, "charlie");
+  TestFile child_file = child_dir.CreateFile("charlie");
   ASSERT_TRUE(child_file);
 
   char data[] = "Hello, world!";
@@ -170,23 +170,23 @@ TEST(InlineDirTest, InlineDirPino) {
   F2fsTestEnv env(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 1));
 
   // Inline dir creation
-  OpenVnode<Dir> a_dir = env.CreateDir(env.root(), "a");
+  TestDir a_dir = env.root().CreateDir("a");
   ASSERT_TRUE(a_dir);
-  ASSERT_EQ(a_dir->GetParentNid(), env.root().Ino());
+  ASSERT_EQ(a_dir->GetParentNid(), env.root()->Ino());
 
-  OpenVnode<Dir> b_dir = env.CreateDir(env.root(), "b");
+  TestDir b_dir = env.root().CreateDir("b");
   ASSERT_TRUE(b_dir);
-  ASSERT_EQ(b_dir->GetParentNid(), env.root().Ino());
+  ASSERT_EQ(b_dir->GetParentNid(), env.root()->Ino());
 
-  OpenVnode<Dir> c_dir = env.CreateDir(*a_dir, "c");
+  TestDir c_dir = a_dir.CreateDir("c");
   ASSERT_TRUE(c_dir);
   ASSERT_EQ(c_dir->GetParentNid(), a_dir->Ino());
 
-  OpenVnode<File> d1_file = env.CreateFile(*a_dir, "d");
+  TestFile d1_file = a_dir.CreateFile("d");
   ASSERT_TRUE(d1_file);
   ASSERT_EQ(d1_file->GetParentNid(), a_dir->Ino());
 
-  OpenVnode<File> d2_file = env.CreateFile(*b_dir, "d");
+  TestFile d2_file = b_dir.CreateFile("d");
   ASSERT_TRUE(d2_file);
   ASSERT_EQ(d2_file->GetParentNid(), b_dir->Ino());
 
@@ -206,11 +206,11 @@ TEST(InlineDirTest, InlineDirPino) {
 
   env.Remount();
 
-  b_dir = env.OpenDir(env.root(), "b");
+  b_dir = env.root().OpenDir("b");
   ASSERT_TRUE(b_dir);
-  c_dir = env.OpenDir(*b_dir, "c");
+  c_dir = b_dir.OpenDir("c");
   ASSERT_TRUE(c_dir);
-  d1_file = env.OpenFile(*b_dir, "d");
+  d1_file = b_dir.OpenFile("d");
   ASSERT_TRUE(d1_file);
 
   // Check i_pino of renamed directory
@@ -225,7 +225,7 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
 
   // Inline file creation
   constexpr std::string_view kInlineFileName = "inline";
-  OpenVnode<File> inline_file = env.CreateFile(env.root(), kInlineFileName);
+  TestFile inline_file = env.root().CreateFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
 
   inline_file->SetFlag(InodeInfoFlag::kInlineData);
@@ -276,7 +276,7 @@ TEST(InlineDataTest, InlineRegFileTruncate) {
   // Remount and verify
   env.Remount();
 
-  inline_file = env.OpenFile(env.root(), kInlineFileName);
+  inline_file = env.root().OpenFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
   FileTester::CheckNonInlineFile(inline_file.get());
   ASSERT_EQ(inline_file->GetSize(), target_size);
@@ -290,7 +290,7 @@ TEST(InlineDataTest, DataExistFlag) {
 
   // Inline file creation, then check if kDataExist flag is unset
   constexpr std::string_view kInlineFileName = "inline";
-  OpenVnode<File> inline_file = env.CreateFile(env.root(), kInlineFileName);
+  TestFile inline_file = env.root().CreateFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
 
   inline_file->SetFlag(InodeInfoFlag::kInlineData);
@@ -327,7 +327,7 @@ TEST(InlineDataTest, DataExistFlag) {
   // Remount and check if KDataExist flag is still set
   env.Remount();
 
-  inline_file = env.OpenFile(env.root(), kInlineFileName);
+  inline_file = env.root().OpenFile(kInlineFileName);
   ASSERT_TRUE(inline_file);
   FileTester::CheckInlineFile(inline_file.get());
   FileTester::CheckDataExistFlagSet(inline_file.get());
@@ -339,7 +339,7 @@ TEST(InlineXattrTest, InlineXattr) {
 
   // Inline xattr file creation
   constexpr std::string_view kFileName = "inline";
-  OpenVnode<File> test_file = env.CreateFile(env.root(), kFileName);
+  TestFile test_file = env.root().CreateFile(kFileName);
   ASSERT_TRUE(test_file);
 
   FileTester::CheckInlineXattr(test_file.get());
@@ -395,7 +395,7 @@ TEST(InlineXattrTest, InlineXattr) {
 
   env.Remount();
 
-  test_file = env.OpenFile(env.root(), kFileName);
+  test_file = env.root().OpenFile(kFileName);
   ASSERT_TRUE(test_file);
   FileTester::CheckInlineXattr(test_file.get());
 

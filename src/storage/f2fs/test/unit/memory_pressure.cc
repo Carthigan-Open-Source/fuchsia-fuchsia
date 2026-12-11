@@ -31,7 +31,7 @@ class MemoryPressureTest : public F2fsTest {
 
   // mode: S_IFREG, S_IFDIR
   zx::result<fbl::RefPtr<fs::Vnode>> Create(std::string name, umode_t mode) {
-    return root().CreateWithMode(name, mode);
+    return root()->CreateWithMode(name, mode);
   }
 
   void SetMemoryPressure(MemoryPressure level) { fs().SetMemoryPressure(level); }
@@ -99,7 +99,7 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   std::thread fsync_thread = std::thread([&]() {
     for (size_t i = 0; i < kNTry; ++i) {
       // Delete dentries to make its child do checkpoint for fsync()
-      FileTester::DeleteChild(&root(), "dir_" + std::to_string(i), true);
+      FileTester::DeleteChild(root().get(), "dir_" + std::to_string(i), true);
       // Test sync. checkpoint
       ASSERT_EQ(file->SyncFile(false), ZX_OK);
     }
@@ -111,7 +111,7 @@ TEST_F(MemoryPressureTest, AsyncCheckpoint) {
   ASSERT_EQ(file->GetBlockCount(), kNTry + 2U);
   for (size_t i = 0; i < kNTry; ++i) {
     fbl::RefPtr<fs::Vnode> vn;
-    ASSERT_EQ(root().Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
+    ASSERT_EQ(root()->Lookup("dir_" + std::to_string(i), &vn), ZX_ERR_NOT_FOUND);
   }
 
   file->Close();

@@ -50,9 +50,9 @@ F2fs &F2fsTestEnv::fs() {
   return *fs_;
 }
 
-Dir &F2fsTestEnv::root() {
+const TestDir &F2fsTestEnv::root() {
   ZX_ASSERT(root_);
-  return *root_;
+  return root_;
 }
 
 BcacheMapper &F2fsTestEnv::device() {
@@ -73,13 +73,12 @@ void F2fsTestEnv::Mount() {
   fbl::RefPtr<VnodeF2fs> root;
   FileTester::CreateRoot(fs_.get(), &root);
   ASSERT_TRUE(root);
-  root_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
+  root_ = TestDir(fbl::RefPtr<Dir>::Downcast(std::move(root)));
 }
 
 void F2fsTestEnv::Unmount() {
   ASSERT_TRUE(is_mounted());
-  ASSERT_EQ(root_->Close(), ZX_OK);
-  root_.reset();
+  root_.Close();
   FileTester::Unmount(std::move(fs_), &bc_);
 }
 
@@ -90,8 +89,7 @@ void F2fsTestEnv::Remount() {
 
 void F2fsTestEnv::PowerCut() {
   ASSERT_TRUE(is_mounted());
-  ASSERT_EQ(root_->Close(), ZX_OK);
-  root_.reset();
+  root_.Close();
   FileTester::SuddenPowerOff(std::move(fs_), &bc_);
 }
 
@@ -110,30 +108,34 @@ void F2fsTestEnv::PutDevice(std::unique_ptr<BcacheMapper> device) {
   bc_ = std::move(device);
 }
 
-OpenVnode<File> F2fsTestEnv::CreateFile(Dir &parent, std::string_view name) {
-  zx::result vnode = parent.Create(name, fs::CreationType::kFile);
+TestFile TestDir::CreateFile(std::string_view name) const {
+  ZX_ASSERT(get());
+  zx::result vnode = get()->Create(name, fs::CreationType::kFile);
   EXPECT_TRUE(vnode.is_ok()) << vnode.status_string();
   if (vnode.is_error()) {
     return {};
   }
-  return OpenVnode<File>(fbl::RefPtr<File>::Downcast(*std::move(vnode)));
+  return TestFile(fbl::RefPtr<File>::Downcast(*std::move(vnode)));
 }
 
-OpenVnode<Dir> F2fsTestEnv::CreateDir(Dir &parent, std::string_view name) {
-  zx::result vnode = parent.Create(name, fs::CreationType::kDirectory);
+TestDir TestDir::CreateDir(std::string_view name) const {
+  ZX_ASSERT(get());
+  zx::result vnode = get()->Create(name, fs::CreationType::kDirectory);
   EXPECT_TRUE(vnode.is_ok()) << vnode.status_string();
   if (vnode.is_error()) {
     return {};
   }
-  return OpenVnode<Dir>(fbl::RefPtr<Dir>::Downcast(*std::move(vnode)));
+  return TestDir(fbl::RefPtr<Dir>::Downcast(*std::move(vnode)));
 }
 
-OpenVnode<File> F2fsTestEnv::OpenFile(Dir &parent, std::string_view name) {
-  return OpenVnode<File>(fbl::RefPtr<File>::Downcast(OpenChild(parent, name, false)));
+TestFile TestDir::OpenFile(std::string_view name) const {
+  ZX_ASSERT(get());
+  return TestFile(fbl::RefPtr<File>::Downcast(OpenChild(*get(), name, false)));
 }
 
-OpenVnode<Dir> F2fsTestEnv::OpenDir(Dir &parent, std::string_view name) {
-  return OpenVnode<Dir>(fbl::RefPtr<Dir>::Downcast(OpenChild(parent, name, true)));
+TestDir TestDir::OpenDir(std::string_view name) const {
+  ZX_ASSERT(get());
+  return TestDir(fbl::RefPtr<Dir>::Downcast(OpenChild(*get(), name, true)));
 }
 
 }  // namespace f2fs

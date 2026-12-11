@@ -98,7 +98,7 @@ TEST_F(MmapTest, GetVmoZeroSize) {
 TEST_F(MmapTest, GetVmoOnDirectory) {
   zx::vmo vmo;
   {
-    OpenVnode<Dir> test_dir = env_.CreateDir(root(), "dir");
+    TestDir test_dir = root().CreateDir("dir");
     ASSERT_TRUE(test_dir);
     ASSERT_EQ(
         test_dir->GetVmo(
