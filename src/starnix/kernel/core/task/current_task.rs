@@ -237,13 +237,6 @@ impl CurrentCreds {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpenCreationMode {
-    None,
-    Create { must_create: bool },
-    Tmpfile,
-}
-
 impl Releasable for CurrentTask {
     type Context<'a> = ();
 
@@ -1013,8 +1006,8 @@ impl CurrentTask {
     /// the symlink traversal limit has not been reached).
     ///
     /// If the final path component (after following any symlinks, if enabled) does not exist,
-    /// and `creation_mode` is `OpenCreationMode::Create`, a new node is created at the location
-    /// of the final path component.
+    /// and `flags` contains `OpenFlags::CREAT`, a new node is created at the location of the
+    /// final path component.
     ///
     /// Returns the resolved node together with its [`CreationStatus`] (`CreationStatus::Created`
     /// carries any mount write guard acquired during creation so callers can keep the mount
@@ -1026,20 +1019,18 @@ impl CurrentTask {
         path: &FsStr,
         mode: FileMode,
         flags: OpenFlags,
-        creation_mode: OpenCreationMode,
     ) -> Result<(NamespaceNode, CreationStatus), Errno> {
         context.update_for_path(path);
         let mut parent_content = context.with(SymlinkMode::Follow, context.directory_mode);
         let (parent, basename) = self.lookup_parent(&mut parent_content, dir, path)?;
         context.remaining_follows = parent_content.remaining_follows;
 
-        let is_create = matches!(creation_mode, OpenCreationMode::Create { .. });
-        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
+        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
 
         // Lookup the child, without following a symlink or expecting it to be a directory.
         let mut child_context = context.with(SymlinkMode::NoFollow, DirectoryMode::AllowAny);
 
-        let child = if is_create
+        let child = if flags.contains(OpenFlags::CREAT)
             && context.directory_mode != DirectoryMode::MustBeDirectory
             && !DirEntry::is_reserved_name(basename)
         {
@@ -1103,14 +1094,9 @@ impl CurrentTask {
                     }
 
                     match name.resolve_symlink(self, context)? {
-                        ResolvedSymlink::Path(dir, path) => self.resolve_open_path(
-                            context,
-                            &dir,
-                            path.as_ref(),
-                            mode,
-                            flags,
-                            creation_mode,
-                        ),
+                        ResolvedSymlink::Path(dir, path) => {
+                            self.resolve_open_path(context, &dir, path.as_ref(), mode, flags)
+                        }
                         ResolvedSymlink::Node(target) => {
                             confirm_fs_syscall_trace_if(|| {
                                 target.entry.node.fs().is_storage_backed()
@@ -1130,7 +1116,7 @@ impl CurrentTask {
             }
             Err(e)
                 if e == errno!(ENOENT)
-                    && is_create
+                    && flags.contains(OpenFlags::CREAT)
                     && context.directory_mode == DirectoryMode::MustBeDirectory =>
             {
                 // A path that must be a directory is not created. Other children that did not
@@ -1190,19 +1176,14 @@ impl CurrentTask {
             flags &= ALLOWED_FLAGS;
         }
 
-        let creation_mode =
-            match (flags.contains(OpenFlags::CREAT), flags.contains(OpenFlags::TMPFILE)) {
-                (true, true) => return error!(EINVAL),
-                (false, true) if !flags.can_write() => return error!(EINVAL),
-                (false, true) => OpenCreationMode::Tmpfile,
-                (true, false) => {
-                    OpenCreationMode::Create { must_create: flags.contains(OpenFlags::EXCL) }
-                }
-                (false, false) => OpenCreationMode::None,
-            };
+        if flags.contains(OpenFlags::TMPFILE)
+            && (flags.contains(OpenFlags::CREAT) || !flags.can_write())
+        {
+            return error!(EINVAL);
+        }
 
         let nofollow = flags.contains(OpenFlags::NOFOLLOW);
-        let must_create = matches!(creation_mode, OpenCreationMode::Create { must_create: true });
+        let must_create = flags.contains(OpenFlags::CREAT) && flags.contains(OpenFlags::EXCL);
 
         let symlink_mode =
             if nofollow || must_create { SymlinkMode::NoFollow } else { SymlinkMode::Follow };
@@ -1229,10 +1210,9 @@ impl CurrentTask {
             resolve_base,
         };
         let (name, creation_status) =
-            match self.resolve_open_path(&mut context, &dir, path, mode, flags, creation_mode) {
-                Ok((name, CreationStatus::Existed))
-                    if creation_mode == OpenCreationMode::Tmpfile =>
-                {
+            match self.resolve_open_path(&mut context, &dir, path, mode, flags) {
+                Ok((name, status)) if flags.contains(OpenFlags::TMPFILE) => {
+                    debug_assert!(matches!(status, CreationStatus::Existed));
                     if !name.entry.node.is_dir() {
                         return error!(ENOTDIR);
                     }
@@ -1277,7 +1257,7 @@ impl CurrentTask {
 
                 if mode.is_dir() {
                     if flags.can_write()
-                        || matches!(creation_mode, OpenCreationMode::Create { .. })
+                        || flags.contains(OpenFlags::CREAT)
                         || flags.contains(OpenFlags::TRUNC)
                     {
                         return error!(EISDIR);
