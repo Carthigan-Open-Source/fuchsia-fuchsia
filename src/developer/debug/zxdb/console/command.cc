@@ -10,8 +10,10 @@
 
 #include "src/developer/debug/shared/message_loop.h"
 #include "src/developer/debug/zxdb/client/analytics_event.h"
+#include "src/developer/debug/zxdb/client/session.h"
 #include "src/developer/debug/zxdb/common/err.h"
 #include "src/developer/debug/zxdb/console/console.h"
+#include "src/developer/debug/zxdb/console/console_context.h"
 #include "src/developer/debug/zxdb/console/nouns.h"
 #include "src/developer/debug/zxdb/console/verbs.h"
 #include "src/lib/fxl/strings/string_printf.h"
@@ -19,6 +21,24 @@
 namespace zxdb {
 
 namespace {
+
+// Returns true for the verbs that change thread execution state. These verbs cannot work on a dump.
+bool VerbChangesThreadState(Verb verb) {
+  switch (verb) {
+    case Verb::kContinue:
+    case Verb::kFinish:
+    case Verb::kNext:
+    case Verb::kNexti:
+    case Verb::kStep:
+    case Verb::kStepi:
+    case Verb::kSteps:
+    case Verb::kUntil:
+      return true;
+    default:
+      return false;
+  }
+}
+
 const SwitchRecord* GetSwitchRecordFrom(int switch_id,
                                         const std::vector<SwitchRecord>& valid_switches) {
   for (const auto& valid_switch : valid_switches) {
@@ -169,6 +189,18 @@ void DispatchCommand(const Command& cmd, fxl::RefPtr<CommandContext> cmd_context
     cmd_context->ReportError(
         Err(ErrType::kInput, "Invalid verb \"" + VerbToString(cmd.verb()) + "\"."));
     return;
+  }
+
+  // The threads of a dump cannot run. The verbs that run threads only send a Resume request, and
+  // the client drops its error, so these verbs would print nothing. Refuse them here.
+  if (VerbChangesThreadState(cmd.verb())) {
+    ConsoleContext* console_context = cmd_context->GetConsoleContext();
+    if (console_context && console_context->session()->is_dump()) {
+      cmd_context->ReportError(Err(ErrType::kNoConnection,
+                                   "\"" + VerbToString(cmd.verb()) +
+                                       "\" is not supported on a dump: the threads cannot run."));
+      return;
+    }
   }
 
   found->second.exec(cmd, cmd_context);

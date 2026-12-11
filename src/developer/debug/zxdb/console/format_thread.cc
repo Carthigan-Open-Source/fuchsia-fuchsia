@@ -23,18 +23,23 @@ namespace zxdb {
 
 namespace {
 
-// We want to display full information for some exceptions like page faults, but debugger exceptions
-// like single step and debug breakpoint exceptions don't need thhe full treatment to reduce noise
-// when stepping.
+// We want to display full information for some exceptions like page faults and hardcoded software
+// breakpoints (e.g. `--gtest_break_on_failure`, backtrace requests, or crash traps in dumps), but
+// debugger-initiated exceptions like single step and debugger-set breakpoints don't need the full
+// treatment to reduce noise when stepping.
 bool ShouldDisplayFullExceptionInfo(const StopInfo& info) {
-  if (info.exception_type == debug_ipc::ExceptionType::kNone ||
-      info.exception_type == debug_ipc::ExceptionType::kHardwareBreakpoint ||
-      info.exception_type == debug_ipc::ExceptionType::kSoftwareBreakpoint ||
-      info.exception_type == debug_ipc::ExceptionType::kWatchpoint ||
-      info.exception_type == debug_ipc::ExceptionType::kSingleStep ||
-      info.exception_type == debug_ipc::ExceptionType::kSynthetic)
-    return false;
-  return true;
+  switch (info.exception_type) {
+    case debug_ipc::ExceptionType::kNone:
+    case debug_ipc::ExceptionType::kHardwareBreakpoint:
+    case debug_ipc::ExceptionType::kWatchpoint:
+    case debug_ipc::ExceptionType::kSingleStep:
+    case debug_ipc::ExceptionType::kSynthetic:
+      return false;
+    case debug_ipc::ExceptionType::kSoftwareBreakpoint:
+      return info.hit_breakpoints.empty() && info.exception_record.valid;
+    default:
+      return true;
+  }
 }
 
 OutputBuffer DescribeHitBreakpoints(ConsoleContext* context,

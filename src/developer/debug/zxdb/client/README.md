@@ -233,6 +233,9 @@ Callers and implementations must preserve these invariants:
   (non-`PF_W`) `PT_LOAD` segments are filled from the module binaries in
   `BuildIDIndex` (rebuilt on `OnDownloadsStopped`), while writable (`PF_W`)
   segments stay invalid.
+- `DispatchCommand` refuses the verbs that resume threads (`continue`, `finish`,
+  `next`, `nexti`, `step`, `stepi`, `steps`, `until`) when `Session::is_dump()`
+  is true (both zxdump and minidump sessions).
 - `RunVerbQuit` quits without a detach confirmation prompt when
   `Session::is_dump()` is true (both zxdump and minidump sessions).
 - `Process` bounds `stdout_` and `stderr_` capture buffers to
