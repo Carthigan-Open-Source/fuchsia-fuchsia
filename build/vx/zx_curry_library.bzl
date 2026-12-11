@@ -2,8 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Bazel macros for generating VX Zircon ABI and vDSO crates via zither's `zxgen_curry` backend."""
+"""Bazel macros for generating VX Zircon ABI crates and Lean 4 ABI output via zither's `zxgen_curry` backend."""
 
+load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/vx:vx_rust_library.bzl", "vx_rust_library")
 
 visibility([
@@ -69,7 +70,7 @@ def _zxgen_curry_gen_impl(ctx):
     out_types = ctx.actions.declare_file(out_dir + "/vx_types_gen.rs")
     out_sys = ctx.actions.declare_file(out_dir + "/vx_sys_gen.rs")
     out_vdso = ctx.actions.declare_file(out_dir + "/vx_vdso_gen.rs")
-    out_abi = ctx.actions.declare_file(out_dir + "/zx_abi.json")
+    out_lean = ctx.actions.declare_file(out_dir + "/zx.lean")
     out_manifest = ctx.actions.declare_file(out_dir + "/outputs.json")
 
     args = ctx.actions.args()
@@ -87,16 +88,16 @@ def _zxgen_curry_gen_impl(ctx):
         executable = ctx.executable._tool,
         arguments = [args],
         inputs = [ctx.file.zx_ir],
-        outputs = [out_types, out_sys, out_vdso, out_abi, out_manifest],
+        outputs = [out_types, out_sys, out_vdso, out_lean, out_manifest],
     )
 
     return [
-        DefaultInfo(files = depset([out_types, out_sys, out_vdso, out_abi])),
+        DefaultInfo(files = depset([out_types, out_sys, out_vdso, out_lean])),
         OutputGroupInfo(
             types = depset([out_types]),
             sys = depset([out_sys]),
             vdso = depset([out_vdso]),
-            abi = depset([out_abi]),
+            lean = depset([out_lean]),
         ),
     ]
 
@@ -119,6 +120,35 @@ _zxgen_curry_gen = rule(
             default = Label("//zircon/tools/zither"),
         ),
     },
+)
+
+def _zx_curry_lean_impl(name, visibility):
+    gen_name = name + "_gen"
+
+    _zxgen_curry_gen(
+        name = gen_name,
+        zx_ir = Label("//zircon/vdso:zx"),
+        syscalls = VX_SYSCALLS,
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = ["//visibility:private"],
+    )
+
+    native.filegroup(
+        name = name,
+        srcs = [":" + gen_name],
+        output_group = "lean",
+        target_compatible_with = HOST_OS_CONSTRAINTS,
+        visibility = visibility,
+    )
+
+zx_curry_lean = macro(
+    doc = """Generates `zx.lean` from `//zircon/vdso:zx` and `VX_SYSCALLS` via zither's `zxgen_curry` backend.
+
+    Used by `//sdk/vx/tcb/zircon/types:zx_golden_test` to keep the checked-in
+    `//sdk/vx/tcb/zircon/types:Zx.lean` TCB file synchronized with `//zircon/vdso:zx`.
+    """,
+    implementation = _zx_curry_lean_impl,
+    attrs = {},
 )
 
 def _zx_curry_types_library_impl(name, visibility, zx_ir, crate_name, tags):
