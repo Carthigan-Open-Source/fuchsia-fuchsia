@@ -2,6 +2,18 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/components:fx_component.bzl", "fx_component_manifest", "fx_test_component")
+load("//build/bazel/rules/icu:icu_fuchsia_component.bzl", "icu_fuchsia_component")
+load("//build/bazel/rules/icu:icu_fuchsia_package.bzl", "icu_fuchsia_package")
+load("//build/bazel/rules/icu:icu_rustc_binary.bzl", "icu_rustc_binary")
+load("//build/bazel/rules/icu:icu_rustc_library.bzl", "icu_rustc_library")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/packages:fx_packaged_binary.bzl", "fx_packaged_binary")
+load("//build/bazel/rules/packages:resources.bzl", "resource")
+load("//build/bazel/rules/rust:rustc_binary.bzl", "rustc_binary")
+load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+
 package(default_applicable_licenses = ["//:license"])
 
 exports_files(
@@ -11,4 +23,368 @@ exports_files(
         "meta/setui_service_base.core_shard.cml",
     ],
     visibility = ["//bundles/assembly:__subpackages__"],
+)
+
+icu_rustc_library(
+    name = "lib",
+    srcs = [
+        "src/agent.rs",
+        "src/agent/earcons.rs",
+        "src/agent/earcons/agent.rs",
+        "src/agent/earcons/bluetooth_handler.rs",
+        "src/agent/earcons/sound_ids.rs",
+        "src/agent/earcons/utils.rs",
+        "src/agent/earcons/volume_change_handler.rs",
+        "src/agent/inspect.rs",
+        "src/agent/inspect/external_apis.rs",
+        "src/agent/inspect/setting_proxy.rs",
+        "src/agent/inspect/setting_values.rs",
+        "src/agent/inspect/usage_counts.rs",
+        "src/base.rs",
+        "src/clock.rs",
+        "src/ingress.rs",
+        "src/ingress/fidl.rs",
+        "src/lib.rs",
+        "src/migration.rs",
+        "src/storage_migrations.rs",
+        "src/storage_migrations/v1653667208_light_migration.rs",
+        "src/storage_migrations/v1653667210_light_migration_teardown.rs",
+        "src/tests.rs",
+        "src/tests/display_tests.rs",
+        "src/tests/environment_tests.rs",
+        "src/tests/service_configuration_tests.rs",
+    ],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_name = "settings",
+    edition = "2024",
+    icu_deps = ["//src/settings/intl:settings_intl"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    proc_macro_deps = [
+        "//third_party/rust_crates/vendor:async-trait",
+    ],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_rust",
+        "//sdk/fidl/fuchsia.media:fuchsia.media_rust",
+        "//sdk/fidl/fuchsia.media.sessions2:fuchsia.media.sessions2_rust",
+        "//sdk/fidl/fuchsia.media.sounds:fuchsia.media.sounds_rust",
+        "//sdk/fidl/fuchsia.settings:fuchsia.settings_rust",
+        "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
+        "//sdk/rust/zx",
+        "//src/lib/diagnostics/inspect/derive",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fidl/rust/fidl",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/lib/trace/rust:trace",
+        "//src/settings/accessibility:settings_accessibility",
+        "//src/settings/audio:settings_audio",
+        "//src/settings/camera_watcher_agent:settings_camera_watcher_agent",
+        "//src/settings/common:settings_common",
+        "//src/settings/display:settings_display",
+        "//src/settings/do_not_disturb:settings_do_not_disturb",
+        "//src/settings/factory_reset:settings_factory_reset",
+        "//src/settings/input:settings_input",
+        "//src/settings/inspect_utils:settings_inspect_utils",
+        "//src/settings/keyboard:settings_keyboard",
+        "//src/settings/light:settings_light",
+        "//src/settings/media_buttons:settings_media_buttons",
+        "//src/settings/media_buttons_agent:settings_media_buttons_agent",
+        "//src/settings/night_mode:settings_night_mode",
+        "//src/settings/privacy:settings_privacy",
+        "//src/settings/setup:settings_setup",
+        "//src/settings/storage:settings_storage",
+        "//src/settings/storage_fidl:fuchsia.settings.storage_rust",
+        "//src/sys/pkg/fidl/fuchsia.update.verify:fuchsia.update.verify_rust",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:bitflags",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+        "//third_party/rust_crates/vendor:thiserror",
+    ],
+)
+
+# The bare binary only runs inside its custom-manifest component;
+# the test runs through the :setui_service_tests fx_test.
+rustc_test(
+    name = "settings_lib_test",
+    build_flags = [
+        "//build/config/lto:no-lto",
+        "//build/config/rust/lints:deny_unused_results",
+    ],
+    crate = ":lib",
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.ui.brightness:fuchsia.ui.brightness_rust",
+        "//sdk/fidl/fuchsia.ui.types:fuchsia.ui.types_rust",
+        "//src/lib/diagnostics/testing/diagnostics-assertions/rust:diagnostics-assertions",
+        "//src/lib/fuchsia",
+        "//src/settings/test_common:settings_test_common",
+        "//third_party/rust_crates/vendor:assert_matches",
+        "//third_party/rust_crates/vendor:tempfile",
+    ],
+)
+
+fx_packaged_binary(
+    name = "settings_lib_test_packaged_bin",
+    testonly = True,
+    binary = ":settings_lib_test",
+    binary_name = "settings_lib_test",
+)
+
+fx_component_manifest(
+    name = "setui_service_tests_manifest",
+    testonly = True,
+    component_name = "settings_lib_test",
+    includes = [
+        "//sdk/lib/syslog:client.shard",
+        "//src/sys/test_runners:tmp_storage.shard.cml",
+        "//src/sys/test_runners/rust:default.shard.cml",
+    ],
+    manifest = "meta/settings_lib_test.cml",
+)
+
+fx_test_component(
+    name = "setui_service_tests_component",
+    compiled_manifest = ":setui_service_tests_manifest",
+    deps = [":settings_lib_test_packaged_bin"],
+)
+
+resource(
+    name = "tests_config",
+    srcs = [
+        "src/tests/testdata/agent_configuration.json",
+        "src/tests/testdata/bluetooth-connected.wav",
+        "src/tests/testdata/bluetooth-disconnected.wav",
+        "src/tests/testdata/display_configuration.json",
+        "src/tests/testdata/interface_configuration.json",
+        "src/tests/testdata/service_flags.json",
+        "src/tests/testdata/volume-changed.wav",
+        "src/tests/testdata/volume-max.wav",
+    ],
+    outputs = ["setui_service_tests_config_data/{{source_file_part}}"],
+)
+
+fx_package(
+    name = "setui_service_tests-package",
+    package_name = "setui_service_tests",
+    resources = [
+        ":tests_config",
+        "//src/intl:icudtl",
+    ],
+    test_components = [":setui_service_tests_component"],
+)
+
+fx_test(
+    name = "setui_service_tests",
+    max_log_severity = "ERROR",
+    package = ":setui_service_tests-package",
+)
+
+icu_rustc_binary(
+    name = "bin",
+    srcs = ["src/main.rs"],
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    edition = "2024",
+    icu_deps = [":lib"],
+    lint_config = "//build/config/rust/lints:clippy_warn_all",
+    output_name = "setui_service",
+    deps = [
+        "//sdk/fidl/fuchsia.stash:fuchsia.stash_rust",
+        "//src/lib/diagnostics/inspect/runtime/rust",
+        "//src/lib/diagnostics/inspect/rust",
+        "//src/lib/fuchsia",
+        "//src/lib/fuchsia-async",
+        "//src/lib/fuchsia-component",
+        "//src/lib/fuchsia-fs",
+        "//src/settings/audio:settings_audio",
+        "//src/settings/common:settings_common",
+        "//src/settings/display:settings_display",
+        "//src/settings/input:settings_input",
+        "//src/settings/light:settings_light",
+        "//src/settings/storage:settings_storage",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:futures",
+        "//third_party/rust_crates/vendor:log",
+    ],
+)
+
+icu_fuchsia_component(
+    name = "setui_service_v2",
+    component_name = "setui_service",
+    icu_deps = [":bin"],
+    includes = [
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/setui_service.cml",
+    visibility = [
+        "//sdk/ctf/tests/fidl/fuchsia.intl/testing/realm-factory:__pkg__",
+        "//sdk/ctf/tests/fidl/fuchsia.settings/testing/realm-factory:__pkg__",
+        "//src/settings/service/integration_tests:__subpackages__",
+    ],
+)
+
+icu_fuchsia_component(
+    name = "setui_service_with_camera",
+    component_name = "setui_service_with_camera",
+    icu_deps = [":bin"],
+    includes = [
+        "meta/setui_service.cml",
+        "//sdk/lib/inspect:client.shard",
+        "//sdk/lib/syslog:client.shard",
+        "//sdk/lib/trace:use.shard",
+    ],
+    manifest = "meta/setui_service_with_camera.cml",
+    visibility = [
+        "//src/settings/service/integration_tests/input_tests:__pkg__",
+    ],
+)
+
+icu_fuchsia_package(
+    name = "setui_service",
+    icu_components = [
+        ":setui_service_v2",
+        ":setui_service_with_camera",
+    ],
+    icu_resources = [
+        "//src/lib/icu:icudtl",
+    ],
+    # bazel2gn's icu_fuchsia_package converter omits implicit same-package ":*" visibility.
+    visibility = [
+        "//bundles/assembly:__subpackages__",
+        "//src/settings/service:__pkg__",
+    ],
+)
+
+rustc_binary(
+    name = "setui-config-test",
+    testonly = True,
+    srcs = ["src/setui_config_test.rs"],
+    binary_name = "setui_config_test",
+    build_flags = ["//build/config/rust/lints:deny_unused_results"],
+    crate_root = "src/setui_config_test.rs",
+    edition = "2024",
+    visibility = [
+        "//src/settings/config:__pkg__",
+        "//vendor/google:__subpackages__",
+    ],
+    deps = [
+        ":lib",
+        "//third_party/rust_crates/vendor:anyhow",
+        "//third_party/rust_crates/vendor:argh",
+        "//third_party/rust_crates/vendor:log",
+        "//third_party/rust_crates/vendor:serde",
+        "//third_party/rust_crates/vendor:serde_json",
+    ],
+)
+
+fx_packaged_binary(
+    name = "setui_config_test_packaged_bin",
+    testonly = True,
+    binary = ":setui-config-test",
+    binary_name = "setui_config_test",
+)
+
+resource(
+    name = "sample-setui-config-test-resources",
+    srcs = [
+        "src/tests/testdata/agent_configuration.json",
+        "src/tests/testdata/display_configuration.json",
+        "src/tests/testdata/input_device_configuration.json",
+        "src/tests/testdata/interface_configuration.json",
+        "src/tests/testdata/light_hardware_configuration.json",
+        "src/tests/testdata/service_flags.json",
+    ],
+    outputs = ["data/{{source_file_part}}"],
+)
+
+fx_component_manifest(
+    name = "sample-setui-config-test-all-args_manifest",
+    testonly = True,
+    component_name = "sample-setui-config-test-all-args",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sample_setui_config_test_all_args.cml",
+)
+
+fx_test_component(
+    name = "sample-setui-config-test-all-args",
+    compiled_manifest = ":sample-setui-config-test-all-args_manifest",
+    deps = [":setui_config_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "sample-setui-config-test-multiple-args_manifest",
+    testonly = True,
+    component_name = "sample-setui-config-test-multiple-args",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sample_setui_config_test_multiple_args.cml",
+)
+
+fx_test_component(
+    name = "sample-setui-config-test-multiple-args",
+    compiled_manifest = ":sample-setui-config-test-multiple-args_manifest",
+    deps = [":setui_config_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "sample-setui-config-test-no-args_manifest",
+    testonly = True,
+    component_name = "sample-setui-config-test-no-args",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sample_setui_config_test_no_args.cml",
+)
+
+fx_test_component(
+    name = "sample-setui-config-test-no-args",
+    compiled_manifest = ":sample-setui-config-test-no-args_manifest",
+    deps = [":setui_config_test_packaged_bin"],
+)
+
+fx_component_manifest(
+    name = "sample-setui-config-test-short-args_manifest",
+    testonly = True,
+    component_name = "sample-setui-config-test-short-args",
+    includes = [
+        "//sdk/lib/sys/testing:elf_test_runner.shard.cml",
+        "//sdk/lib/syslog:client.shard",
+    ],
+    manifest = "meta/sample_setui_config_test_short_args.cml",
+)
+
+fx_test_component(
+    name = "sample-setui-config-test-short-args",
+    compiled_manifest = ":sample-setui-config-test-short-args_manifest",
+    deps = [":setui_config_test_packaged_bin"],
+)
+
+fx_package(
+    name = "sample-setui-config-test-package",
+    package_name = "sample-setui-config-test",
+    resources = [":sample-setui-config-test-resources"],
+    test_components = [
+        ":sample-setui-config-test-all-args",
+        ":sample-setui-config-test-multiple-args",
+        ":sample-setui-config-test-no-args",
+        ":sample-setui-config-test-short-args",
+    ],
+)
+
+fx_test(
+    name = "sample-setui-config-test",
+    package = ":sample-setui-config-test-package",
 )

@@ -39,6 +39,7 @@ cml_shard(
     visibility = [
         "//src/connectivity/bluetooth/tools/bt-snoop:__pkg__",
         "//src/media/audio/services/device_registry:__pkg__",
+        "//src/settings/service:__pkg__",
         "//src/ui/examples/screen_recording:__pkg__",
         "//src/ui/examples/simplest-app-flatland:__pkg__",
         "//src/ui/lib/input_pipeline:__pkg__",
