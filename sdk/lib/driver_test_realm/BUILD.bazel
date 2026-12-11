@@ -338,4 +338,5 @@ fx_component_manifest(
 expect_includes(
     name = "client_includes",
     includes = ["meta/client.shard.cml"],
+    visibility = ["//src/devices/tests/devfs:__pkg__"],
 )

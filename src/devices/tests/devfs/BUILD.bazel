@@ -1,0 +1,65 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/packages:fx_package.bzl", "fx_package")
+load("//build/bazel/rules/testing:fx_test.bzl", "fx_test")
+load(
+    "//build/bazel/rules/testing:fx_unittest_component.bzl",
+    "fx_unittest_component",
+)
+load(
+    "//sdk/lib/driver_test_realm:driver_test_realm_deps.bzl",
+    "DRIVER_TEST_REALM_COMPONENTS",
+    "DRIVER_TEST_REALM_RESOURCES",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_test_binary(
+    name = "devfs-bin",
+    srcs = [
+        "fdio-tests.cc",
+        "fidl-tests.cc",
+    ],
+    aspect_hints = [
+        "//sdk/lib/driver_test_realm:client_includes",
+        "//sdk/lib/driver_test_realm/simple:client_includes",
+    ],
+    # Uses Fuchsia-only Zircon and FIDL APIs.
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
+        "//sdk/fidl/fuchsia.io:fuchsia.io_cpp_testing",
+        "//sdk/lib/fdio",
+        "//src/lib/fxl/test:gtest_main",
+        "//src/lib/testing/predicates",
+        "//zircon/system/ulib/fbl",
+        "//zircon/system/ulib/zx",
+    ],
+)
+
+fx_unittest_component(
+    name = "devfs-test-component",
+    binary = ":devfs-bin",
+    component_name = "devfs-test",
+)
+
+fx_package(
+    name = "devfs-test.package",
+    package_name = "devfs-test",
+    components = DRIVER_TEST_REALM_COMPONENTS + [
+        "//sdk/lib/driver_test_realm/simple:simple_component",
+        "//src/devices/misc/drivers/test-parent",
+    ],
+    resources = DRIVER_TEST_REALM_RESOURCES,
+    test_components = [":devfs-test-component"],
+)
+
+# TODO(https://fxbug.dev/330117908): Fix the ERROR logs when running on GCE
+fx_test(
+    name = "devfs-test",
+    max_log_severity = "ERROR",
+    package = ":devfs-test.package",
+)
