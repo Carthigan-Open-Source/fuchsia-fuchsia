@@ -34,6 +34,8 @@ from testusb import (
     USBTestIoctlBackend,
 )
 from testusb.ioctl import (
+    USB_ENDPOINT_XFER_BULK,
+    USB_ENDPOINT_XFER_INT,
     USBDEVFS_BULK,
     USBDEVFS_CONTROL,
     UsbdevfsBulktransfer,
@@ -60,9 +62,9 @@ USB_ZERO_FUNCTION_DRIVER_URL: str = (
     "fuchsia-pkg://fuchsia.com/usb-zero-function#meta/usb-zero-function.cm"
 )
 
-# 27 supported test IDs. Isochronous tests (15, 16, 22, 23, 26) are excluded
-# because zero function only exposes bulk/control endpoints. Loopback
-# tests (32-35) are tested separately.
+# 27 kernel Source/Sink test IDs. Isochronous tests (15, 16, 22, 23) are
+# excluded because zero function does not expose isochronous endpoints;
+# kernel interrupt IN (26) and loopback tests (32-40) are tested separately.
 ALL_SUPPORTED_TEST_IDS: tuple[int, ...] = (
     0,
     1,
@@ -153,7 +155,7 @@ class EndpointInfo:
 
 
 class LoopbackDevice:
-    """Userspace wrapper around USBTestIoctlBackend for control and bulk I/O."""
+    """Userspace wrapper around USBTestIoctlBackend for control, bulk, and interrupt I/O."""
 
     def __init__(
         self,
@@ -161,10 +163,36 @@ class LoopbackDevice:
         ep_out: int,
         ep_in: int,
         mps: int,
+        ep_intr_out: int | None = None,
+        ep_intr_in: int | None = None,
+        intr_mps: int | None = None,
     ) -> None:
         self._backend = backend
         self.ep_out = EndpointInfo(ep_out, mps)
         self.ep_in = EndpointInfo(ep_in, mps)
+        resolved_intr_mps = intr_mps if intr_mps is not None else 512
+        self.ep_intr_out: EndpointInfo | None = (
+            EndpointInfo(ep_intr_out, resolved_intr_mps)
+            if ep_intr_out is not None
+            else None
+        )
+        self.ep_intr_in: EndpointInfo | None = (
+            EndpointInfo(ep_intr_in, resolved_intr_mps)
+            if ep_intr_in is not None
+            else None
+        )
+
+    def require_interrupt_endpoints(self) -> tuple[EndpointInfo, EndpointInfo]:
+        """Return (ep_intr_out, ep_intr_in), asserting both were discovered."""
+        asserts.assert_is_not_none(
+            self.ep_intr_out, "Interrupt OUT endpoint not found"
+        )
+        asserts.assert_is_not_none(
+            self.ep_intr_in, "Interrupt IN endpoint not found"
+        )
+        assert self.ep_intr_out is not None
+        assert self.ep_intr_in is not None
+        return self.ep_intr_out, self.ep_intr_in
 
     def control(
         self,
@@ -206,62 +234,88 @@ class LoopbackDevice:
             )
         return res
 
-    def bulk(
+    def _transfer(
         self,
         ep_addr: int,
         data_or_length: bytes | int,
-        timeout: int = 5000,
+        timeout: int,
+        label: str,
     ) -> bytes:
         assert self._backend._fd is not None
         if isinstance(data_or_length, int):
             in_buf = ctypes.create_string_buffer(data_or_length)
-            bulk_in = UsbdevfsBulktransfer(
+            xfer_in = UsbdevfsBulktransfer(
                 ep=ep_addr,
                 len=data_or_length,
                 timeout=timeout,
                 data=ctypes.addressof(in_buf),
             )
             res = _get_libc().ioctl(
-                self._backend._fd, USBDEVFS_BULK, ctypes.byref(bulk_in)
+                self._backend._fd, USBDEVFS_BULK, ctypes.byref(xfer_in)
             )
             if res < 0:
                 err = ctypes.get_errno()
                 raise OSError(
                     err,
-                    f"USBDEVFS_BULK IN (ep={ep_addr:#x}, len={data_or_length}) "
-                    f"failed: errno {err} ({os.strerror(err)})",
+                    f"USBDEVFS_BULK ({label}) IN (ep={ep_addr:#x}, "
+                    f"len={data_or_length}) failed: errno {err} "
+                    f"({os.strerror(err)})",
                 )
             return in_buf.raw[:res]
         out_bytes = bytes(data_or_length)
         out_buf = ctypes.create_string_buffer(out_bytes, len(out_bytes))
-        bulk_out = UsbdevfsBulktransfer(
+        xfer_out = UsbdevfsBulktransfer(
             ep=ep_addr,
             len=len(out_bytes),
             timeout=timeout,
             data=ctypes.addressof(out_buf),
         )
         res = _get_libc().ioctl(
-            self._backend._fd, USBDEVFS_BULK, ctypes.byref(bulk_out)
+            self._backend._fd, USBDEVFS_BULK, ctypes.byref(xfer_out)
         )
         if res < 0:
             err = ctypes.get_errno()
             raise OSError(
                 err,
-                f"USBDEVFS_BULK OUT (ep={ep_addr:#x}, len={len(out_bytes)}) "
-                f"failed: errno {err} ({os.strerror(err)})",
+                f"USBDEVFS_BULK ({label}) OUT (ep={ep_addr:#x}, "
+                f"len={len(out_bytes)}) failed: errno {err} "
+                f"({os.strerror(err)})",
             )
         asserts.assert_equal(
             res,
             len(out_bytes),
-            f"Short bulk OUT write: expected {len(out_bytes)}, sent {res}",
+            f"Short {label} OUT write: expected {len(out_bytes)}, sent {res}",
         )
         return b""
+
+    def bulk(
+        self,
+        ep_addr: int,
+        data_or_length: bytes | int,
+        timeout: int = 5000,
+    ) -> bytes:
+        """Execute a synchronous bulk OUT or IN transfer via USBDEVFS_BULK."""
+        return self._transfer(
+            ep_addr, data_or_length, timeout=timeout, label="bulk"
+        )
+
+    def interrupt(
+        self,
+        ep_addr: int,
+        data_or_length: bytes | int,
+        timeout: int = 5000,
+    ) -> bytes:
+        """Execute a synchronous interrupt OUT or IN transfer via USBDEVFS_BULK."""
+        return self._transfer(
+            ep_addr, data_or_length, timeout=timeout, label="interrupt"
+        )
 
     def configure_scatter_gather(
         self,
         out_regions: collections.abc.Sequence[tuple[int, int]],
         in_regions: collections.abc.Sequence[tuple[int, int]],
         in_short_zlp: bool = False,
+        interrupt: bool = False,
     ) -> None:
         """Configure scatter-gather buffer regions via vendor control 0x5D."""
         payload = bytearray(
@@ -275,17 +329,17 @@ class LoopbackDevice:
             bm_request_type=0x40,
             b_request=0x5D,
             w_value=1 if in_short_zlp else 0,
-            w_index=0,
+            w_index=1 if interrupt else 0,
             data=bytes(payload),
         )
 
-    def reset_scatter_gather(self) -> None:
+    def reset_scatter_gather(self, interrupt: bool = False) -> None:
         """Reset scatter-gather configuration via 0-length vendor control 0x5D."""
         self.control(
             bm_request_type=0x40,
             b_request=0x5D,
             w_value=0,
-            w_index=0,
+            w_index=1 if interrupt else 0,
             data=b"",
         )
 
@@ -580,25 +634,53 @@ class ZeroFunctionBaseTest(fuchsia_base_test.FuchsiaBaseTest):
         self,
     ) -> collections.abc.Iterator[LoopbackDevice]:
         """Open the Zero Function device in Configuration 2 (Loopback) mode."""
+        with self._open_device(config_val=2, config_name="Loopback") as dev:
+            yield dev
+
+    @contextlib.contextmanager
+    def open_sourcesink_device(
+        self,
+    ) -> collections.abc.Iterator[LoopbackDevice]:
+        """Open the Zero Function device in Configuration 1 (Source/Sink) mode."""
+        with self._open_device(config_val=1, config_name="Source/Sink") as dev:
+            yield dev
+
+    @contextlib.contextmanager
+    def _open_device(
+        self,
+        config_val: int,
+        config_name: str,
+    ) -> collections.abc.Iterator[LoopbackDevice]:
+        """Select `config_val` and claim its interface for userspace I/O."""
         dev_node = self.require_dev_node()
         with USBTestIoctlBackend(device_path=dev_node) as backend:
             assert isinstance(backend, USBTestIoctlBackend)
             asserts.assert_true(
-                backend.set_configuration(2),
-                "Failed to set Configuration 2 (Loopback)",
+                backend.set_configuration(config_val),
+                f"Failed to set Configuration {config_val} ({config_name})",
             )
-            ep_out, ep_in, claim_ifnum = backend._find_endpoints(config_val=2)
+            ep_out, ep_in, claim_ifnum = backend._find_endpoints(
+                config_val=config_val
+            )
             asserts.assert_is_not_none(ep_out, "Bulk OUT endpoint not found")
             asserts.assert_is_not_none(ep_in, "Bulk IN endpoint not found")
             assert ep_out is not None and ep_in is not None
+            ep_intr_out, ep_intr_in, _ = backend._find_endpoints(
+                config_val=config_val, xfer_type=USB_ENDPOINT_XFER_INT
+            )
             if claim_ifnum is None:
                 claim_ifnum = backend.ifnum
-            mps = getattr(backend, "_maxpacket", None) or (
-                512
-                if backend.speed_name == "high"
-                else (1024 if backend.speed_name.startswith("super") else 64)
+            mps = backend._default_maxpacket(USB_ENDPOINT_XFER_BULK)
+            intr_mps = backend._default_maxpacket(USB_ENDPOINT_XFER_INT)
+            dev = LoopbackDevice(
+                backend,
+                ep_out,
+                ep_in,
+                mps,
+                ep_intr_out=ep_intr_out,
+                ep_intr_in=ep_intr_in,
+                intr_mps=intr_mps,
             )
-            dev = LoopbackDevice(backend, ep_out, ep_in, mps)
             with backend.claimed_interface(claim_ifnum):
                 yield dev
 

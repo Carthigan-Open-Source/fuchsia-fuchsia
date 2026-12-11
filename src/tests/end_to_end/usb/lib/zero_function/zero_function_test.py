@@ -4,6 +4,9 @@
 
 """Host unit tests for the zero_function test harness library."""
 
+import contextlib
+import ctypes
+import errno
 import time
 import unittest
 from typing import Any
@@ -11,8 +14,8 @@ from unittest import mock
 
 import fuchsia_base_test
 from honeydew.transports.ffx import errors as ffx_errors
-from mobly import records
-from testusb import TestResult, TestStatus
+from mobly import records, signals
+from testusb import TestResult, TestStatus, USBTestIoctlBackend, ioctl
 from zero_function import (
     ALL_SUPPORTED_TEST_IDS,
     KNOWN_TEST_DEVICES,
@@ -579,6 +582,270 @@ class ZeroFunctionBaseTestLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.mock_set_usb_config.reset_mock()
         await test_instance.teardown_class()
         self.mock_set_usb_config.assert_called_once_with(dut, "cdc,adb,vsock")
+
+
+class LoopbackDeviceInterruptTest(unittest.TestCase):
+    """Tests LoopbackDevice interrupt endpoints, transfers, and scatter-gather."""
+
+    def test_interrupt_transfer_and_scatter_gather_windex(self) -> None:
+        mock_backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        mock_backend._fd = 42
+        dev = zf_mod.LoopbackDevice(
+            mock_backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=1024,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        ep_intr_out, ep_intr_in = dev.require_interrupt_endpoints()
+        self.assertEqual(ep_intr_out.bEndpointAddress, 0x02)
+        self.assertEqual(ep_intr_out.wMaxPacketSize, 512)
+        self.assertEqual(ep_intr_in.bEndpointAddress, 0x82)
+        self.assertEqual(ep_intr_in.wMaxPacketSize, 512)
+
+        with mock.patch.object(
+            dev, "_transfer", autospec=True, return_value=b"ping"
+        ) as mock_transfer:
+            self.assertEqual(dev.interrupt(0x82, 4, timeout=1234), b"ping")
+            mock_transfer.assert_called_once_with(
+                0x82, 4, timeout=1234, label="interrupt"
+            )
+
+        with mock.patch.object(
+            dev, "control", autospec=True, return_value=0
+        ) as mock_ctrl:
+            # Default scatter-gather targets bulk (w_index = 0).
+            dev.configure_scatter_gather(
+                out_regions=((0, 256),),
+                in_regions=((512, 256),),
+            )
+            mock_ctrl.assert_called_once()
+            self.assertEqual(mock_ctrl.call_args.kwargs["b_request"], 0x5D)
+            self.assertEqual(mock_ctrl.call_args.kwargs["w_value"], 0)
+            self.assertEqual(mock_ctrl.call_args.kwargs["w_index"], 0)
+
+            mock_ctrl.reset_mock()
+            dev.reset_scatter_gather()
+            mock_ctrl.assert_called_once_with(
+                bm_request_type=0x40,
+                b_request=0x5D,
+                w_value=0,
+                w_index=0,
+                data=b"",
+            )
+
+            # interrupt=True targets interrupt endpoints (w_index = 1).
+            mock_ctrl.reset_mock()
+            dev.configure_scatter_gather(
+                out_regions=((0, 256),),
+                in_regions=((512, 256),),
+                in_short_zlp=True,
+                interrupt=True,
+            )
+            mock_ctrl.assert_called_once()
+            self.assertEqual(mock_ctrl.call_args.kwargs["b_request"], 0x5D)
+            self.assertEqual(mock_ctrl.call_args.kwargs["w_value"], 1)
+            self.assertEqual(mock_ctrl.call_args.kwargs["w_index"], 1)
+
+            mock_ctrl.reset_mock()
+            dev.reset_scatter_gather(interrupt=True)
+            mock_ctrl.assert_called_once_with(
+                bm_request_type=0x40,
+                b_request=0x5D,
+                w_value=0,
+                w_index=1,
+                data=b"",
+            )
+
+    @mock.patch.object(ctypes, "get_errno", autospec=True)
+    @mock.patch.object(zf_mod, "_get_libc", autospec=True)
+    def test_interrupt_error_and_short_write_report_interrupt_label(
+        self,
+        mock_get_libc: mock.MagicMock,
+        mock_get_errno: mock.MagicMock,
+    ) -> None:
+        mock_backend = mock.MagicMock(spec=USBTestIoctlBackend)
+        mock_backend._fd = 42
+        dev = zf_mod.LoopbackDevice(
+            mock_backend,
+            ep_out=0x01,
+            ep_in=0x81,
+            mps=1024,
+            ep_intr_out=0x02,
+            ep_intr_in=0x82,
+            intr_mps=512,
+        )
+        mock_cdll = mock.MagicMock()
+        mock_get_libc.return_value = mock_cdll
+        mock_get_errno.return_value = errno.ETIMEDOUT
+
+        mock_cdll.ioctl.return_value = -1
+        with self.assertRaisesRegex(OSError, r"interrupt.*IN"):
+            dev.interrupt(0x82, 64)
+        with self.assertRaisesRegex(OSError, r"interrupt.*OUT"):
+            dev.interrupt(0x02, b"abcd")
+
+        mock_cdll.ioctl.return_value = 2
+        with self.assertRaisesRegex(
+            signals.TestFailure, r"Short interrupt OUT write"
+        ):
+            dev.interrupt(0x02, b"abcd")
+
+    @mock.patch.object(USBTestIoctlBackend, "claimed_interface", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "_find_endpoints", autospec=True)
+    @mock.patch.object(
+        USBTestIoctlBackend,
+        "set_configuration",
+        autospec=True,
+        return_value=True,
+    )
+    @mock.patch.object(USBTestIoctlBackend, "close", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "open", autospec=True)
+    def test_open_loopback_device_bulk_only_fallback_and_non_512_intr_mps(
+        self,
+        _mock_open: mock.MagicMock,
+        _mock_close: mock.MagicMock,
+        _mock_set_config: mock.MagicMock,
+        mock_find: mock.MagicMock,
+        mock_claimed: mock.MagicMock,
+    ) -> None:
+        configs = mock.MagicMock()
+        test_instance = ZeroFunctionBaseTest(configs)
+        test_instance.dev_node = "/dev/bus/usb/001/002"
+        mock_claimed.return_value = contextlib.nullcontext()
+
+        # Bulk-only fallback: no interrupt endpoints discovered.
+        def find_bulk_only(
+            _self: USBTestIoctlBackend,
+            config_val: int | None = None,
+            xfer_type: int = 2,
+        ) -> tuple[int | None, int | None, int | None]:
+            if xfer_type == ioctl.USB_ENDPOINT_XFER_INT:
+                return (None, None, None)
+            return (0x01, 0x81, 0)
+
+        mock_find.side_effect = find_bulk_only
+        with test_instance.open_loopback_device() as dev:
+            self.assertEqual(dev.ep_out.bEndpointAddress, 0x01)
+            self.assertEqual(dev.ep_in.bEndpointAddress, 0x81)
+            self.assertIsNone(dev.ep_intr_out)
+            self.assertIsNone(dev.ep_intr_in)
+            with self.assertRaises(signals.TestFailure):
+                dev.require_interrupt_endpoints()
+
+        # Non-512 interrupt max packet size (e.g. Full-Speed 64-byte interrupt).
+        def find_with_64b_intr(
+            backend_self: USBTestIoctlBackend,
+            config_val: int | None = None,
+            xfer_type: int = 2,
+        ) -> tuple[int, int, int]:
+            if xfer_type == ioctl.USB_ENDPOINT_XFER_INT:
+                backend_self._intr_maxpacket = 64
+                return (0x02, 0x82, 0)
+            backend_self._maxpacket = 512
+            return (0x01, 0x81, 0)
+
+        mock_find.side_effect = find_with_64b_intr
+        with test_instance.open_loopback_device() as dev:
+            self.assertEqual(dev.ep_out.wMaxPacketSize, 512)
+            ep_intr_out, ep_intr_in = dev.require_interrupt_endpoints()
+            self.assertEqual(ep_intr_out.wMaxPacketSize, 64)
+            self.assertEqual(ep_intr_in.wMaxPacketSize, 64)
+
+    @mock.patch.object(USBTestIoctlBackend, "claimed_interface", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "_find_endpoints", autospec=True)
+    @mock.patch.object(
+        USBTestIoctlBackend,
+        "set_configuration",
+        autospec=True,
+        return_value=True,
+    )
+    @mock.patch.object(USBTestIoctlBackend, "close", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "open", autospec=True)
+    def test_open_loopback_device_populates_interrupt_endpoints(
+        self,
+        _mock_open: mock.MagicMock,
+        _mock_close: mock.MagicMock,
+        _mock_set_config: mock.MagicMock,
+        mock_find: mock.MagicMock,
+        mock_claimed: mock.MagicMock,
+    ) -> None:
+        configs = mock.MagicMock()
+        test_instance = ZeroFunctionBaseTest(configs)
+        test_instance.dev_node = "/dev/bus/usb/001/002"
+
+        def find_eps(
+            _self: USBTestIoctlBackend,
+            config_val: int | None = None,
+            xfer_type: int = 2,
+        ) -> tuple[int, int, int]:
+            if xfer_type == ioctl.USB_ENDPOINT_XFER_INT:
+                return (0x02, 0x82, 0)
+            return (0x01, 0x81, 0)
+
+        mock_find.side_effect = find_eps
+        mock_claimed.return_value = contextlib.nullcontext()
+        with test_instance.open_loopback_device() as dev:
+            self.assertEqual(dev.ep_out.bEndpointAddress, 0x01)
+            self.assertEqual(dev.ep_in.bEndpointAddress, 0x81)
+            assert dev.ep_intr_out is not None
+            assert dev.ep_intr_in is not None
+            self.assertEqual(dev.ep_intr_out.bEndpointAddress, 0x02)
+            self.assertEqual(dev.ep_intr_in.bEndpointAddress, 0x82)
+            self.assertEqual(dev.ep_intr_out.wMaxPacketSize, 512)
+
+    @mock.patch.object(USBTestIoctlBackend, "claimed_interface", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "_find_endpoints", autospec=True)
+    @mock.patch.object(
+        USBTestIoctlBackend,
+        "set_configuration",
+        autospec=True,
+        return_value=True,
+    )
+    @mock.patch.object(USBTestIoctlBackend, "close", autospec=True)
+    @mock.patch.object(USBTestIoctlBackend, "open", autospec=True)
+    def test_open_sourcesink_device_uses_configuration_1(
+        self,
+        _mock_open: mock.MagicMock,
+        _mock_close: mock.MagicMock,
+        mock_set_config: mock.MagicMock,
+        mock_find: mock.MagicMock,
+        mock_claimed: mock.MagicMock,
+    ) -> None:
+        configs = mock.MagicMock()
+        test_instance = ZeroFunctionBaseTest(configs)
+        test_instance.dev_node = "/dev/bus/usb/001/002"
+
+        def find_eps(
+            _self: USBTestIoctlBackend,
+            config_val: int | None = None,
+            xfer_type: int = 2,
+        ) -> tuple[int, int, int]:
+            if xfer_type == ioctl.USB_ENDPOINT_XFER_INT:
+                return (0x03, 0x83, 0)
+            return (0x01, 0x81, 0)
+
+        mock_find.side_effect = find_eps
+        mock_claimed.return_value = contextlib.nullcontext()
+        with test_instance.open_sourcesink_device() as dev:
+            mock_set_config.assert_called_once_with(mock.ANY, 1)
+            self.assertSequenceEqual(
+                tuple(call.kwargs for call in mock_find.call_args_list),
+                (
+                    {"config_val": 1},
+                    {
+                        "config_val": 1,
+                        "xfer_type": ioctl.USB_ENDPOINT_XFER_INT,
+                    },
+                ),
+            )
+            self.assertEqual(dev.ep_out.bEndpointAddress, 0x01)
+            assert dev.ep_intr_out is not None
+            assert dev.ep_intr_in is not None
+            self.assertEqual(dev.ep_intr_out.bEndpointAddress, 0x03)
+            self.assertEqual(dev.ep_intr_in.bEndpointAddress, 0x83)
 
 
 if __name__ == "__main__":

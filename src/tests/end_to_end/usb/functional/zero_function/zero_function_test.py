@@ -4,7 +4,8 @@
 
 """Mobly E2E functional test suite for USB Zero Function (usb-zero-function).
 
-Verifies functional correctness of USB test cases (0..31) in Source/Sink mode.
+Verifies functional correctness of USB test cases across control, bulk, and
+interrupt endpoints in Source/Sink and Loopback modes.
 """
 
 import errno
@@ -15,7 +16,12 @@ from typing import Callable
 
 import zero_function
 from mobly import asserts, test_runner
-from testusb import TestParams, USBTestIoctlBackend, UsbTestModeSelector
+from testusb import (
+    TestParams,
+    TestStatus,
+    USBTestIoctlBackend,
+    UsbTestModeSelector,
+)
 from testusb.ioctl import reset_usb_device
 
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -628,6 +634,148 @@ class ZeroFunctionTest(zero_function.ZeroFunctionBaseTest):
             "Expected USBDEVFS_RESET to interrupt at least one in-flight bulk "
             "transfer across all iterations",
         )
+
+    def test_loopback_interrupt_roundtrip(self) -> None:
+        """Verifies userspace interrupt loopback round-trips (Tests 37-40)."""
+        dev_node = self.require_dev_node()
+        _LOGGER.info(
+            "Executing Userspace Interrupt Loopback Round-trips on %s...",
+            dev_node,
+        )
+        expected_ids = (37, 38, 39, 40)
+        results = self.execute_testusb(
+            dev_node=dev_node,
+            test_ids=expected_ids,
+            mode="loopback",
+            iterations=5,
+        )
+        if any(
+            r.status in (TestStatus.FAIL, TestStatus.ERROR) for r in results
+        ):
+            self.assert_testusb_success(
+                results, "Userspace Interrupt Loopback Round-trips failed"
+            )
+        skipped = [r for r in results if r.status == TestStatus.SKIP]
+        if skipped:
+            details = "\n".join(
+                f"Test {r.test_id} ({r.test_name}): SKIP - "
+                f"{r.error_message or 'Unknown reason'}"
+                for r in skipped
+            )
+            asserts.fail(
+                f"Interrupt loopback tests unexpectedly skipped:\n{details}"
+            )
+        self.assert_testusb_success(
+            results, "Userspace Interrupt Loopback Round-trips failed"
+        )
+        asserts.assert_equal(
+            tuple(r.test_id for r in results),
+            expected_ids,
+            "Unexpected interrupt loopback test result IDs",
+        )
+
+    def test_interrupt_source_sink(self) -> None:
+        """Verifies Interrupt OUT sink and zero-filled Interrupt IN source data.
+
+        The kernel usbtest interrupt tests (25 and 26) skip when usbtest binds
+        the device with generic_info, so this exercises the Configuration 1
+        interrupt pipe from userspace and checks the IN bytes.
+        """
+        _LOGGER.info("Executing Interrupt Source/Sink on target...")
+        with self.open_sourcesink_device() as dev:
+            ep_out, ep_in = dev.require_interrupt_endpoints()
+            mps = ep_in.wMaxPacketSize
+
+            # The sink accepts short, full, and multi-packet transfers.
+            for idx, length in enumerate((1, mps - 1, mps, 2 * mps + 1)):
+                tx_data = bytes(((idx * 31 + j) & 0xFF) for j in range(length))
+                dev.interrupt(ep_out.bEndpointAddress, tx_data)
+
+            # The source streams zero-filled max-packet-size packets. Reads
+            # are whole packets so a full packet never overflows the buffer.
+            for packets in (1, 2, 8):
+                length = packets * mps
+                rx_data = dev.interrupt(
+                    ep_in.bEndpointAddress, length, timeout=5000
+                )
+                asserts.assert_equal(
+                    len(rx_data),
+                    length,
+                    f"Short Interrupt IN read: expected {length} bytes",
+                )
+                asserts.assert_equal(
+                    rx_data,
+                    bytes(length),
+                    "Interrupt IN source data is not zero-filled",
+                )
+
+    def test_loopback_interrupt_scatter_gather(self) -> None:
+        """Verifies multi-region scatter-gather and IN ZLP on interrupt endpoints."""
+        _LOGGER.info("Executing Loopback Interrupt Scatter/Gather on target...")
+        with self.open_loopback_device() as dev:
+            ep_out, ep_in = dev.require_interrupt_endpoints()
+            mps = ep_out.wMaxPacketSize
+            half = max(1, mps // 2)
+            quarter = max(1, mps // 4)
+
+            out_regions = (
+                (0, half),
+                (4096, mps - half),
+                (8192, quarter),
+                (12288, mps - quarter),
+            )
+            in_regions = (
+                (16384, quarter),
+                (20480, half),
+                (24576, mps - quarter - half),
+                (28672, mps),
+            )
+            transfer_lengths = (2 * mps, mps + quarter - 1, half, 1)
+
+            dev.configure_scatter_gather(
+                out_regions,
+                in_regions,
+                in_short_zlp=True,
+                interrupt=True,
+            )
+            completed_ok = False
+            try:
+                for batch in range(2):
+                    for idx, length in enumerate(transfer_lengths):
+                        seed = (batch * 37 + idx * 13) & 0xFF
+                        tx_data = bytes(
+                            ((seed + j * 7) & 0xFF) for j in range(length)
+                        )
+                        dev.interrupt(ep_out.bEndpointAddress, tx_data)
+                        rx_data = dev.interrupt(
+                            ep_in.bEndpointAddress, 3 * mps, timeout=5000
+                        )
+                        asserts.assert_equal(
+                            len(rx_data),
+                            length,
+                            "Interrupt SG length mismatch "
+                            f"(batch={batch}, idx={idx}, length={length}): "
+                            f"got {len(rx_data)} bytes",
+                        )
+                        asserts.assert_equal(
+                            rx_data,
+                            tx_data,
+                            "Interrupt SG data mismatch "
+                            f"(batch={batch}, idx={idx}, length={length})",
+                        )
+                completed_ok = True
+            finally:
+                try:
+                    dev.reset_scatter_gather(interrupt=True)
+                except OSError as err:
+                    if not completed_ok:
+                        _LOGGER.warning(
+                            "Failed to reset interrupt scatter-gather after "
+                            "test failure: %s",
+                            err,
+                        )
+                    else:
+                        raise
 
     def test_full_suite_sweep(self) -> None:
         """Sweeps all 27 supported tests in Source/Sink mode in one pass."""
