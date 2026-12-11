@@ -28,11 +28,9 @@ fx_packaged_binary(
     binary_name = "audio-codec-ctl",
 )
 
-# LINT.IfChange
 fx_package(
     name = "audio-codec-ctl",
     package_repository_name = "fuchsia.com",
     resources = [":audio_codec_ctl_packaged_bin"],
     visibility = ["//bundles/assembly:__subpackages__"],
 )
-# LINT.ThenChange(BUILD.gn)
