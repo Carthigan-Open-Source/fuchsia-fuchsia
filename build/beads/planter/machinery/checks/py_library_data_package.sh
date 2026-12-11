@@ -38,9 +38,27 @@ except ImportError:
 
 workdir = os.path.abspath(sys.argv[2])
 raw_target_dir = sys.argv[3].strip()
+target_dirs = (
+    pcl.parse_target_dirs(raw_target_dir, workdir)
+    if pcl is not None
+    else [
+        tok.strip().strip("/")
+        for tok in re.split(r"[\s,]+", raw_target_dir)
+        if tok.strip().strip("/")
+    ]
+)
+git_root, repo_prefix = (
+    pcl.resolve_git_context(workdir, target_dirs=target_dirs or None)
+    if pcl is not None
+    else (workdir, "")
+)
 change_base = (
     os.environ.get("PLANTER_RESOLVED_CHANGE_BASE", "").strip()
-    or (pcl.resolve_change_base(workdir) if pcl is not None else "")
+    or (
+        pcl.resolve_change_base(workdir, target_dirs=target_dirs or None)
+        if pcl is not None
+        else ""
+    )
     or os.environ.get("PLANTER_CHANGE_BASE", "").strip()
     or "HEAD"
 )
@@ -83,11 +101,13 @@ def _emit(findings, category, severity, file_path, line, message, remediation=""
     findings.append(entry)
 
 
-# Run a read-only git command in workdir and return stdout (or "" on failure).
+# Run a read-only git command in git_root and return stdout (or "" on failure).
 def _git(args):
+    if pcl is not None:
+        return pcl.git_output(git_root, args, default="")
     try:
         proc = subprocess.run(
-            ["git", "-C", workdir] + args,
+            ["git", "-C", git_root] + args,
             capture_output=True,
             text=True,
             check=False,
@@ -95,6 +115,12 @@ def _git(args):
         return proc.stdout if proc.returncode == 0 else ""
     except OSError:
         return ""
+
+
+def _git_ws_lines(args):
+    if pcl is not None:
+        return pcl.git_ws_lines(git_root, args, repo_prefix=repo_prefix)
+    return [l.strip() for l in _git(args).splitlines() if l.strip()]
 
 
 # Read a UTF-8 file from disk, returning "" if missing or unreadable.
@@ -112,6 +138,10 @@ def _read_file_text(path):
 def _read_git_file(rev, rel_path):
     if not rev:
         return ""
+    if pcl is not None:
+        return pcl.git_show(
+            git_root, rev, rel_path, repo_prefix=repo_prefix, default=""
+        )
     return _git(["show", f"{rev}:{rel_path}"])
 
 
@@ -130,18 +160,10 @@ def _norm_rel_path(path):
 
 # Collect package directories containing BUILD.bazel from TARGET_DIR and git diff.
 def _collect_target_pkg_dirs():
-    dirs = []
-    if raw_target_dir:
-        for tok in re.split(r"[\s,]+", raw_target_dir):
-            cleaned = tok.strip().strip("/")
-            if cleaned:
-                dirs.append(cleaned)
-    changed_out = _git(["diff", "--name-only", change_base])
-    untracked_out = _git(["ls-files", "--others", "--exclude-standard"])
-    for rel in (changed_out + "\n" + untracked_out).splitlines():
-        rel = rel.strip()
-        if not rel:
-            continue
+    dirs = list(target_dirs)
+    for rel in _git_ws_lines(["diff", "--name-only", change_base]) + _git_ws_lines(
+        ["ls-files", "--others", "--exclude-standard"]
+    ):
         if os.path.basename(rel) in ("BUILD.bazel", "BUILD.gn"):
             pdir = os.path.dirname(rel).strip("/")
             if pdir:

@@ -51,13 +51,10 @@ workdir = os.path.abspath(sys.argv[1])
 sys.path.insert(0, os.path.abspath(sys.argv[4]))
 import planter_check_lib as pcl
 target_dirs = pcl.with_overlaid_target_dirs(
-    list(
-        dict.fromkeys(
-            d.strip().strip("/")
-            for d in re.split(r"[,\s]+", f"{sys.argv[2]} {sys.argv[3]}")
-            if d.strip().strip("/")
-        )
-    )
+    pcl.parse_target_dirs(f"{sys.argv[2]} {sys.argv[3]}", workdir)
+)
+git_root, repo_prefix = pcl.resolve_git_context(
+    workdir, target_dirs=target_dirs or None
 )
 
 RULE_RE = re.compile(r"^(rustc_library|rustc_binary|rustc_proc_macro)\(\s*$", re.M)
@@ -738,17 +735,6 @@ def check_runtime_test_data_in_compile_data(text, d):
         )
 
 
-# Run a read-only git command in workdir and return stripped output lines.
-def git_lines(args):
-    try:
-        out = subprocess.check_output(
-            ["git", "-C", workdir] + args, stderr=subprocess.DEVNULL, text=True
-        )
-    except Exception:
-        return []
-    return [line.strip() for line in out.splitlines() if line.strip()]
-
-
 # Resolve the effective base revision for diffing task changes against pre-migration state.
 def resolve_change_base():
     return pcl.resolve_change_base(workdir, target_dirs=target_dirs)
@@ -821,14 +807,9 @@ _base_gn_cache = {}
 def read_base_gn(pkg, change_base):
     if pkg not in _base_gn_cache:
         rel = f"{pkg}/BUILD.gn" if pkg else "BUILD.gn"
-        try:
-            raw = subprocess.check_output(
-                ["git", "-C", workdir, "show", f"{change_base}:{rel}"],
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-        except Exception:
-            raw = ""
+        raw = pcl.git_show(
+            git_root, change_base, rel, repo_prefix=repo_prefix, default=""
+        )
         _base_gn_cache[pkg] = strip_gn_comments(raw) if raw else ""
     return _base_gn_cache[pkg]
 
@@ -968,19 +949,19 @@ def _uses_host_test_data(bazel_text):
 def _per_file_source_diff(d, change_base):
     """Maps each changed test source file under `d` to its removed/added lines and the
     first changed line number in the post-image."""
-    try:
-        diff_out = subprocess.check_output(
-            ["git", "-C", workdir, "diff", "-U0", change_base, "--", d],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except Exception:
+    d_spec = pcl.to_repo_pathspec(d, repo_prefix)
+    if d_spec is None:
+        return {}
+    diff_out = pcl.git_output(
+        git_root, ["diff", "-U0", change_base, "--", d_spec], default=""
+    )
+    if not diff_out:
         return {}
     per_file = {}
     cur_file = None
     for raw in diff_out.splitlines():
         if raw.startswith("+++ b/"):
-            cur_file = raw[6:].strip()
+            cur_file = pcl.to_workspace_path(raw[6:].strip(), repo_prefix)
             per_file.setdefault(cur_file, {"rem": [], "add": [], "line": 1})
             continue
         if not cur_file:

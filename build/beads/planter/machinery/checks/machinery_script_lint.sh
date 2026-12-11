@@ -68,7 +68,7 @@ if [[ "$EXPLICIT_INVOCATION" -eq 0 && -n "$norm_target_dir" && -n "$first_dir" \
   exit 0
 fi
 
-python3 - "$WORKDIR" "$CHANGE_BASE" "$PROJECT_DIR" "$LINT_PROJECT_DIR" "$@" <<'PYEOF'
+python3 - "$WORKDIR" "$CHANGE_BASE" "$PROJECT_DIR" "$LINT_PROJECT_DIR" "$SCRIPT_DIR" "$TARGET_DIRS" "$@" <<'PYEOF'
 import ast
 import builtins
 import glob
@@ -80,10 +80,37 @@ import symtable
 import sys
 
 workdir = os.path.abspath(sys.argv[1])
-change_base = sys.argv[2].strip() or "HEAD"
+raw_change_base = sys.argv[2].strip() or "HEAD"
 project_dir = os.path.abspath(sys.argv[3])
 lint_project_dir = sys.argv[4].strip() == "1"
-extra_args = sys.argv[5:]
+script_dir = os.path.abspath(sys.argv[5])
+raw_target_dirs = sys.argv[6]
+extra_args = sys.argv[7:]
+
+if script_dir and script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+try:
+    import planter_check_lib as pcl
+except ImportError:
+    pcl = None
+
+tdirs = (
+    pcl.parse_target_dirs(raw_target_dirs, workdir)
+    if pcl is not None and hasattr(pcl, "parse_target_dirs")
+    else []
+)
+if pcl is not None and hasattr(pcl, "resolve_git_context"):
+    git_root, repo_prefix = pcl.resolve_git_context(
+        workdir, target_dirs=tdirs or None
+    )
+else:
+    git_root, repo_prefix = workdir, ""
+if pcl is not None and hasattr(pcl, "resolve_change_base"):
+    change_base = pcl.resolve_change_base(
+        workdir, raw_change_base, target_dirs=tdirs or None
+    )
+else:
+    change_base = raw_change_base
 
 BUILTIN_NAMES = set(dir(builtins)) | {
     "__annotate__",
@@ -171,24 +198,54 @@ def collect_target_files():
 
     env_changed = os.environ.get("PLANTER_CHANGED_FILES", "").strip()
     if env_changed:
-        changed = {ln.strip() for ln in env_changed.splitlines() if ln.strip()}
+        if pcl is not None and hasattr(pcl, "normalize_workspace_paths"):
+            changed = set(
+                pcl.normalize_workspace_paths(
+                    env_changed.splitlines(),
+                    workdir,
+                    git_root=git_root,
+                    repo_prefix=repo_prefix,
+                )
+            )
+        else:
+            changed = {
+                line.strip() for line in env_changed.splitlines() if line.strip()
+            }
+    elif pcl is not None and hasattr(pcl, "git_ws_lines"):
+        changed = set(
+            pcl.git_ws_lines(
+                git_root,
+                ["diff", "--name-only", change_base],
+                repo_prefix=repo_prefix,
+            )
+        )
+        changed.update(
+            pcl.git_ws_lines(
+                git_root,
+                ["ls-files", "--others", "--exclude-standard"],
+                repo_prefix=repo_prefix,
+            )
+        )
     else:
         changed = set()
         for cmd in (
             ["diff", "--name-only", change_base],
             ["ls-files", "--others", "--exclude-standard"],
         ):
-            try:
-                out = subprocess.check_output(
-                    ["git", "-C", workdir] + cmd,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
+            proc = subprocess.run(
+                ["git", "-C", git_root] + cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                changed.update(
+                    f"{repo_prefix}/{line.strip()}"
+                    if repo_prefix
+                    else line.strip()
+                    for line in proc.stdout.splitlines()
+                    if line.strip()
                 )
-            except Exception:
-                out = ""
-            for ln in out.splitlines():
-                if ln.strip():
-                    changed.add(ln.strip())
 
     for rel in sorted(changed):
         if rel.startswith("build/beads/planter/") and rel.endswith((".sh", ".py", ".json")):

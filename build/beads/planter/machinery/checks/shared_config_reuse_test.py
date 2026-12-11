@@ -470,6 +470,46 @@ class SharedConfigReuseIftttTest(unittest.TestCase):
             findings = _run(repo, base, ["src/area"])
             self.assertEqual(_ifttt_findings(findings), [])
 
+    def test_nested_repo_alias_obscures_config(self):
+        with tempfile.TemporaryDirectory() as workdir:
+            _init_repo(workdir, {".gitignore": "/vendor/\n"})
+            sub_repo = os.path.join(workdir, "vendor", "acme")
+            os.makedirs(sub_repo)
+            sub_base = _init_repo(
+                sub_repo,
+                {
+                    "foo/BUILD.bazel": (
+                        "alias(\n"
+                        '    name = "existing_lints",\n'
+                        '    actual = "//build/config/rust/lints:clippy_warn_all",\n'
+                        ")\n"
+                    ),
+                },
+            )
+            _write_file(
+                sub_repo,
+                "foo/BUILD.bazel",
+                (
+                    "alias(\n"
+                    '    name = "existing_lints",\n'
+                    '    actual = "//build/config/rust/lints:clippy_warn_all",\n'
+                    ")\n"
+                    "alias(\n"
+                    '    name = "new_lints",\n'
+                    '    actual = "//build/config/rust/lints:clippy_warn_all",\n'
+                    ")\n"
+                ),
+            )
+            findings = _run(workdir, sub_base, ["vendor/acme/foo"])
+            alias_hits = [
+                f for f in findings if f["category"] == "alias_obscures_config"
+            ]
+            self.assertEqual(len(alias_hits), 1, findings)
+            self.assertEqual(
+                alias_hits[0]["file"], "vendor/acme/foo/BUILD.bazel"
+            )
+            self.assertIn("new_lints", alias_hits[0]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
