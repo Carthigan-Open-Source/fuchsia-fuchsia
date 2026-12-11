@@ -4,14 +4,21 @@
 
 #include "clock.h"
 
+#include <fidl/fuchsia.driver.framework/cpp/fidl.h>
 #include <fidl/fuchsia.driver.metadata/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.clock/cpp/fidl.h>
 #include <fidl/fuchsia.hardware.clockimpl/cpp/fidl.h>
 #include <lib/async-default/include/lib/async/default.h>
+#include <lib/async_patterns/testing/cpp/dispatcher_bound.h>
 #include <lib/ddk/metadata.h>
 #include <lib/driver/metadata/cpp/metadata_server.h>
+#include <lib/driver/resource-vote/cpp/conformance.h>
 #include <lib/driver/testing/cpp/driver_test.h>
+#include <lib/fit/defer.h>
+#include <lib/fpromise/single_threaded_executor.h>
+#include <lib/inspect/cpp/reader.h>
 #include <lib/stdcompat/span.h>
+#include <lib/zx/event.h>
 
 #include <array>
 #include <format>
@@ -270,6 +277,185 @@ class ClockTestConfig {
   using EnvironmentType = Environment;
 };
 
+class ClockConformanceAdapter : public fdf_resource_vote::ConformanceAdapter {
+ public:
+  class ConnectionImpl : public Connection {
+   public:
+    ConnectionImpl(ClockConformanceAdapter* adapter, std::string child_name,
+                   fidl::WireSyncClient<fuchsia_hardware_clock::Clock> client)
+        : adapter_(adapter), child_name_(std::move(child_name)), client_(std::move(client)) {}
+
+    ~ConnectionImpl() override {
+      client_ = {};
+      if (has_live_vote_) {
+        adapter_->WaitForNoLiveVote(child_name_);
+      } else {
+        adapter_->FlushDriverDispatcher();
+      }
+    }
+
+    zx::result<> Enable() override {
+      auto res = client_->Enable();
+      if (!res.ok()) {
+        return zx::error(res.status());
+      }
+      if (res->is_error()) {
+        return zx::error(res->error_value());
+      }
+      has_live_vote_ = true;
+      return zx::ok();
+    }
+    zx::result<> Disable() override {
+      auto res = client_->Disable();
+      if (!res.ok()) {
+        return zx::error(res.status());
+      }
+      if (res->is_error()) {
+        return zx::error(res->error_value());
+      }
+      has_live_vote_ = false;
+      return zx::ok();
+    }
+
+   private:
+    ClockConformanceAdapter* adapter_;
+    std::string child_name_;
+    fidl::WireSyncClient<fuchsia_hardware_clock::Clock> client_;
+    bool has_live_vote_ = false;
+  };
+
+  ClockConformanceAdapter() {
+    driver_test_.RunInEnvironmentTypeContext([&](Environment& environment) mutable {
+      environment.InitGeneric(
+          {ClockNode{{.clock_id = 1, .node_id = 1}}, ClockNode{{.clock_id = 1, .node_id = 2}}});
+    });
+    ZX_ASSERT(driver_test_.StartDriver().is_ok());
+
+    driver_test_.RunInDriverContext([this](ClockDriver& driver) {
+      fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(1);
+      ZX_ASSERT(votes != nullptr);
+      votes->SetLogSinkForTesting(
+          [this](fdf_resource_vote::LogSeverity severity, const std::string& message) {
+            if (severity == fdf_resource_vote::LogSeverity::kWarning &&
+                message.find("orphan") != std::string::npos) {
+              orphan_warning_logs_++;
+            }
+          });
+    });
+  }
+
+  ~ClockConformanceAdapter() override { ZX_ASSERT(driver_test_.StopDriver().is_ok()); }
+
+  std::unique_ptr<Connection> Connect(const std::string& node_key) override {
+    std::string child_name = node_key == "node-1" ? "clock-1-0" : "clock-1-1";
+    zx::result client_end =
+        driver_test_.Connect<fuchsia_hardware_clock::Service::Clock>(child_name);
+    ZX_ASSERT(client_end.is_ok());
+    return std::make_unique<ConnectionImpl>(this, std::move(child_name),
+                                            fidl::WireSyncClient(std::move(client_end.value())));
+  }
+
+  void EmitNodeStarted(const std::string& node_key) override {
+    std::string child_name = node_key == "node-1" ? "clock-1-0" : "clock-1-1";
+    driver_test_.RunInDriverContext([&](ClockDriver& driver) {
+      driver.start_tracker().ForceTrigger(child_name, zx::clock::get_monotonic());
+    });
+  }
+
+  bool GetHardwareState() override {
+    bool enabled = false;
+    driver_test_.RunInEnvironmentTypeContext([&](Environment& environment) mutable {
+      auto clocks = environment.clock_impl().clocks();
+      if (clocks.size() > 1) {
+        enabled = clocks[1].enabled.value_or(false);
+      }
+    });
+    return enabled;
+  }
+
+  std::string GetInspectEntryKind(const std::string& node_key) override {
+    std::string target_key = node_key == "node-1" ? "clock-1-0" : "clock-1-1";
+    std::string kind_str;
+    driver_test_.RunInDriverContext([&](ClockDriver& driver) {
+      fpromise::result<inspect::Hierarchy> hierarchy =
+          fpromise::run_single_threaded(inspect::ReadFromInspector(driver.inspector()));
+      ZX_ASSERT(hierarchy.is_ok());
+      const inspect::Hierarchy* entries_node =
+          hierarchy.value().GetByPath({"clock_votes", "1:0x1", "entries"});
+      if (entries_node == nullptr) {
+        return;
+      }
+      for (const inspect::Hierarchy& entry : entries_node->children()) {
+        const auto* key_prop = entry.node().get_property<inspect::StringPropertyValue>("key");
+        const auto* kind_prop = entry.node().get_property<inspect::StringPropertyValue>("kind");
+        if (key_prop != nullptr && kind_prop != nullptr && key_prop->value() == target_key) {
+          kind_str = kind_prop->value();
+        }
+      }
+    });
+    return kind_str;
+  }
+
+  uint32_t GetAndResetHardwareTransitions() override {
+    uint32_t count = 0;
+    driver_test_.RunInEnvironmentTypeContext([&](Environment& environment) mutable {
+      auto clocks = environment.clock_impl().clocks();
+      if (clocks.size() > 1) {
+        auto& clock = clocks[1];
+        count = clock.enable_calls + clock.disable_calls - last_hardware_transitions_;
+        last_hardware_transitions_ = clock.enable_calls + clock.disable_calls;
+      }
+    });
+    return count;
+  }
+
+  uint32_t GetAndResetOrphanWarningLogs() override {
+    uint32_t count = 0;
+    driver_test_.RunInDriverContext([this, &count](ClockDriver&) {
+      count = orphan_warning_logs_;
+      orphan_warning_logs_ = 0;
+    });
+    return count;
+  }
+
+  void WaitForNoLiveVote(const std::string& child_name) {
+    for (int i = 0; i < 1000; ++i) {
+      bool has_live = false;
+      driver_test_.RunInDriverContext([&](ClockDriver& driver) {
+        fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(1);
+        for (const auto& entry : votes->entries()) {
+          if (entry.key == child_name && entry.kind == fdf_resource_vote::EntryKind::kLive) {
+            has_live = true;
+            break;
+          }
+        }
+      });
+      if (!has_live) {
+        return;
+      }
+      zx::nanosleep(zx::deadline_after(zx::msec(1)));
+    }
+  }
+
+  void FlushDriverDispatcher() {
+    driver_test_.RunInDriverContext([](ClockDriver&) {});
+  }
+
+ private:
+  // Only accessed on the driver dispatcher. Declared before `driver_test_` so it outlives the
+  // background driver dispatcher torn down by `~BackgroundDriverTest()`.
+  uint32_t orphan_warning_logs_ = 0;
+  uint32_t last_hardware_transitions_ = 0;
+  fdf_testing::BackgroundDriverTest<ClockTestConfig> driver_test_;
+};
+
+}  // namespace
+
+namespace fdf_resource_vote {
+INSTANTIATE_TYPED_TEST_SUITE_P(ClockDriver, ResourceVoteConformanceTest, ClockConformanceAdapter);
+}  // namespace fdf_resource_vote
+
+namespace {
 class ClockTest : public ::testing::Test {
  public:
   void TearDown() override { ASSERT_OK(driver_test_.StopDriver()); }
@@ -754,6 +940,136 @@ TEST_F(ClockTest, BootHoldClaimsClockReportedEnabled) {
   // Clock 5 was found disabled: no claim, no hold.
   EXPECT_EQ(GetClock(5).enable_calls, 0u);
   EXPECT_TRUE(GetVoteEntries(5).empty());
+}
+
+class ImmediateStartNodeServer final : public fidl::WireServer<fuchsia_driver_framework::Node> {
+ public:
+  fidl::ClientEnd<fuchsia_driver_framework::Node> BindNewClient() {
+    auto [client, server] = fidl::Endpoints<fuchsia_driver_framework::Node>::Create();
+    node_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(), std::move(server),
+                              this, fidl::kIgnoreBindingClosure);
+    return std::move(client);
+  }
+
+  size_t wait_for_driver_calls() const { return wait_for_driver_calls_; }
+
+  void AddChild(AddChildRequestView request, AddChildCompleter::Sync& completer) override {
+    auto controller = std::make_unique<ImmediateNodeController>(wait_for_driver_calls_);
+    ImmediateNodeController* controller_ptr = controller.get();
+    controllers_.push_back(std::move(controller));
+    controller_bindings_.AddBinding(fdf::Dispatcher::GetCurrent()->async_dispatcher(),
+                                    std::move(request->controller), controller_ptr,
+                                    fidl::kIgnoreBindingClosure);
+    completer.ReplySuccess();
+  }
+  void ProvideResource(ProvideResourceRequestView request,
+                       ProvideResourceCompleter::Sync& completer) override {
+    completer.ReplySuccess();
+  }
+  void handle_unknown_method(fidl::UnknownMethodMetadata<fuchsia_driver_framework::Node> metadata,
+                             fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+ private:
+  class ImmediateNodeController final
+      : public fidl::WireServer<fuchsia_driver_framework::NodeController> {
+   public:
+    explicit ImmediateNodeController(size_t& wait_for_driver_calls)
+        : wait_for_driver_calls_(wait_for_driver_calls) {}
+
+    void Remove(RemoveCompleter::Sync& completer) override {}
+    void RequestBind(RequestBindRequestView request,
+                     RequestBindCompleter::Sync& completer) override {
+      completer.ReplySuccess();
+    }
+    void WaitForDriver(WaitForDriverCompleter::Sync& completer) override {
+      ++wait_for_driver_calls_;
+      zx::event token;
+      ZX_ASSERT(zx::event::create(0, &token) == ZX_OK);
+      completer.ReplySuccess(
+          fuchsia_driver_framework::wire::DriverResult::WithDriverStartedNodeToken(
+              std::move(token)));
+    }
+    void handle_unknown_method(
+        fidl::UnknownMethodMetadata<fuchsia_driver_framework::NodeController> metadata,
+        fidl::UnknownMethodCompleter::Sync& completer) override {}
+
+   private:
+    size_t& wait_for_driver_calls_;
+  };
+
+  size_t wait_for_driver_calls_ = 0;
+  // Destroy bindings before `controllers_` so no handler references a destroyed controller.
+  std::vector<std::unique_ptr<ImmediateNodeController>> controllers_;
+  fidl::ServerBindingGroup<fuchsia_driver_framework::Node> node_bindings_;
+  fidl::ServerBindingGroup<fuchsia_driver_framework::NodeController> controller_bindings_;
+};
+
+TEST(ClockTestNoReArm, CloseDoesNotReArmOrReleaseOrphanWhenWaitForDriverRepliesImmediately) {
+  fdf_testing::BackgroundDriverTest<ClockTestConfig> driver_test;
+  fdf::UnownedSynchronizedDispatcher node_dispatcher =
+      driver_test.runtime().StartBackgroundDispatcher();
+  async_patterns::TestDispatcherBound<ImmediateStartNodeServer> node_server(
+      node_dispatcher->async_dispatcher(), std::in_place);
+
+  driver_test.RunInEnvironmentTypeContext(
+      [](Environment& environment) { environment.InitGeneric({ClockNode{{.clock_id = 1}}}); });
+  ASSERT_OK(driver_test.StartDriverWithCustomStartArgs(
+      [&node_server](fuchsia_driver_framework::DriverStartArgs& start_args) {
+        start_args.node(node_server.SyncCall(&ImmediateStartNodeServer::BindNewClient));
+      }));
+  auto stop_driver = fit::defer([&driver_test] {
+    EXPECT_OK(driver_test.StopDriver());
+    driver_test.ShutdownAndDestroyDriver();
+  });
+
+  // Wait for the initial `AddNode` `WaitForDriver` call to arrive and its reply to be processed.
+  while (node_server.SyncCall(&ImmediateStartNodeServer::wait_for_driver_calls) < 1u) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+  driver_test.RunInDriverContext([](ClockDriver&) {});
+
+  {
+    zx::result client_end = driver_test.Connect<fuchsia_hardware_clock::Service::Clock>("clock-1");
+    ASSERT_OK(client_end);
+    fidl::WireSyncClient clock(std::move(client_end.value()));
+    ASSERT_TRUE(CallOk(clock->Enable()));
+  }
+
+  // Wait until closing the consumer connection has been observed and orphaned the vote.
+  while (!driver_test.RunInDriverContext<bool>([](ClockDriver& driver) {
+    fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(1);
+    ZX_ASSERT(votes != nullptr);
+    return votes->orphaned_total() >= 1u;
+  })) {
+    zx::nanosleep(zx::deadline_after(zx::msec(1)));
+  }
+
+  // Flush two full node-server <-> driver-dispatcher round trips so that if `OnConnectionClosed`
+  // had re-armed `NodeStartTracker`, `WaitForDriver` would have been received, replied to
+  // immediately, and released the orphan.
+  for (int i = 0; i < 2; ++i) {
+    node_server.SyncCall(&ImmediateStartNodeServer::wait_for_driver_calls);
+    driver_test.RunInDriverContext([](ClockDriver&) {});
+  }
+
+  EXPECT_EQ(node_server.SyncCall(&ImmediateStartNodeServer::wait_for_driver_calls), 1u);
+
+  FakeClockImpl::FakeClock clock1;
+  driver_test.RunInEnvironmentTypeContext(
+      [&clock1](Environment& environment) { clock1 = environment.clock_impl().clocks()[1]; });
+  EXPECT_EQ(clock1.enable_calls, 1u);
+  EXPECT_EQ(clock1.disable_calls, 0u);
+  EXPECT_TRUE(clock1.enabled.value_or(false));
+
+  std::vector entries = driver_test.RunInDriverContext<std::vector<fdf_resource_vote::Entry<bool>>>(
+      [](ClockDriver& driver) {
+        fdf_resource_vote::BoolVoteSet* votes = driver.GetVotesForTesting(1);
+        ZX_ASSERT(votes != nullptr);
+        return votes->entries();
+      });
+  ASSERT_EQ(entries.size(), 1u);
+  EXPECT_EQ(entries[0].kind, fdf_resource_vote::EntryKind::kOrphan);
+  EXPECT_EQ(entries[0].key, "clock-1");
 }
 
 }  // namespace

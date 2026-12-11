@@ -9,6 +9,7 @@
 #include <fidl/fuchsia.hardware.clockimpl/cpp/driver/fidl.h>
 #include <lib/driver/component/cpp/driver_base2.h>
 #include <lib/driver/component/cpp/driver_export2.h>
+#include <lib/driver/resource-vote/cpp/node-start-tracker.h>
 #include <lib/driver/resource-vote/cpp/vote-set.h>
 #include <lib/power/state_recorder/cpp/inspect_buffer.h>
 
@@ -45,14 +46,11 @@ class ClockDevice {
                    const fidl::ClientEnd<fuchsia_driver_framework::Node>& parent,
                    bool report_initial_conditions);
 
-  bool pending_driver() const;
   std::string_view child_name() const;
+  void ReleaseLeftovers(zx::time_monotonic arm_time);
 
  private:
   class Connection;
-
-  void WaitForDriverCompleted(
-      fidl::WireUnownedResult<fuchsia_driver_framework::NodeController::WaitForDriver>& result);
 
   // Binds a new connection whose vote is attributed to `node_key`.
   void Bind(async_dispatcher_t* dispatcher,
@@ -88,11 +86,9 @@ class ClockDevice {
   fdf_resource_vote::BoolVoteSet& votes_;
   fdf::WireClient<fuchsia_hardware_clockimpl::ClockImpl> clock_impl_;
   const uint32_t id_;
-  fidl::WireClient<fuchsia_driver_framework::NodeController> child_node_;
   std::string name_;
 
   std::string child_name_;
-  bool pending_driver_ = true;
 
   std::unordered_map<Connection*, std::unique_ptr<Connection>> connections_;
   // Destroyed before `connections_`. Destroying a binding does not run its close handler, so
@@ -114,8 +110,6 @@ class ClockDriver : public fdf::DriverBase2 {
 
   zx::result<> Start(fdf::DriverContext context) override;
 
-  void CheckIfReady();
-
   fpromise::promise<inspect::Inspector> PowerObservabilityInspectCallback();
 
   uint8_t GetDataForRate(uint64_t rate);
@@ -124,6 +118,10 @@ class ClockDriver : public fdf::DriverBase2 {
 
   // Returns the votes on `clock_id`, or nullptr if there are none. For tests.
   fdf_resource_vote::BoolVoteSet* GetVotesForTesting(uint32_t clock_id);
+
+  const inspect::Inspector& inspector() const { return component_inspector_->inspector(); }
+
+  fdf_resource_vote::NodeStartTracker& start_tracker() { return *start_tracker_; }
 
  protected:
  private:
@@ -168,6 +166,7 @@ class ClockDriver : public fdf::DriverBase2 {
 
   std::vector<std::unique_ptr<ClockDevice>> clock_devices_;
   std::optional<inspect::ComponentInspector> component_inspector_;
+  std::unique_ptr<fdf_resource_vote::NodeStartTracker> start_tracker_;
   fidl::ClientEnd<fuchsia_driver_framework::NodeController> clock_init_child_node_;
   std::unordered_map<uint64_t, uint8_t> rate_to_index_table_;
 };

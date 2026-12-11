@@ -177,7 +177,27 @@ void ClockDevice::OnConnectionClosed(Connection* connection) {
                connection->vote().node_key(), id_, zx_status_get_string(status));
     votes_.Abandon(std::move(plan));
   }
+  // Consumer votes (`kOrphanOnClose`) stay orphaned until a new connection from the node reclaims
+  // them. The node start tracker is not re-armed here: `NodeController.WaitForDriver` replies
+  // immediately while the node's driver is still running (including during `Stop()`), which would
+  // release the orphan right away and disable active hardware.
   connections_.erase(connection);
+}
+
+void ClockDevice::ReleaseLeftovers(zx::time_monotonic arm_time) {
+  fdf_resource_vote::Plan<bool> plan = votes_.PrepareNodeStarted(child_name_, arm_time);
+  if (plan.changed()) {
+    zx_status_t status = SetHardwareEnabled(plan.new_aggregate().value_or(false));
+    if (status == ZX_OK) {
+      votes_.Commit(std::move(plan));
+    } else {
+      fdf::error("Failed to release the vote from {} on clock {}: {}", child_name_, id_,
+                 zx_status_get_string(status));
+      votes_.Abandon(std::move(plan));
+    }
+  } else {
+    votes_.Commit(std::move(plan));
+  }
 }
 
 zx_status_t ClockDevice::SetHardwareEnabled(bool enabled) {
@@ -463,55 +483,26 @@ zx_status_t ClockDevice::Init(const std::shared_ptr<fdf::Namespace>& incoming,
     return node.status_value();
   }
 
-  child_node_.Bind(std::move(node.value()), fdf::Dispatcher::GetCurrent()->async_dispatcher());
-  child_node_->WaitForDriver().Then(fit::bind_member<&ClockDevice::WaitForDriverCompleted>(this));
+  parent_->start_tracker().AddNode(child_name_, std::move(node.value()));
 
   return ZX_OK;
 }
 
-bool ClockDevice::pending_driver() const { return pending_driver_; }
-
 std::string_view ClockDevice::child_name() const { return child_name_; }
 
-void ClockDevice::WaitForDriverCompleted(
-    fidl::WireUnownedResult<fuchsia_driver_framework::NodeController::WaitForDriver>& result) {
-  // Not much we can do in most of these failure cases, so just set these for all results before
-  // returning.
-  auto deferred = fit::defer([this]() {
-    pending_driver_ = false;
-    parent_->CheckIfReady();
-  });
-
-  if (!result.ok()) {
-    fdf::error("Failed call to WaitForDriver for clock {}", child_name_);
-    return;
-  }
-
-  if (result->is_error()) {
-    fdf::error("WaitForDriver returned error for clock {}", child_name_);
-    return;
-  }
-
-  switch (result->value()->Which()) {
-    case fuchsia_driver_framework::wire::DriverResult::Tag::kDriverStartedNodeToken: {
-      fdf::debug("Driver using clock {} has started.", child_name_);
-      break;
-    }
-    case fuchsia_driver_framework::wire::DriverResult::Tag::kMatchError: {
-      fdf::info("Clock {} did not match a driver/composite.", child_name_);
-      break;
-    }
-    case fuchsia_driver_framework::wire::DriverResult::Tag::kStartError: {
-      fdf::warn("Driver using clock {} failed to start.", child_name_);
-      break;
-    }
-    default: {
-      fdf::error("Clock {} unrecognized driver result type.", child_name_);
-    }
-  }
-}
-
 zx::result<> ClockDriver::Start(fdf::DriverContext context) {
+  start_tracker_ = std::make_unique<fdf_resource_vote::NodeStartTracker>(
+      dispatcher(),
+      [this](const std::string& key, zx::time_monotonic arm_time) {
+        for (auto& device : clock_devices_) {
+          if (device->child_name() == key) {
+            device->ReleaseLeftovers(arm_time);
+            break;
+          }
+        }
+      },
+      []() { fdf::info("Core clock has received all requests from children clocks."); });
+
   component_inspector_.emplace(context.CreateInspector(this));
   auto incoming = std::shared_ptr<fdf::Namespace>(context.take_incoming());
   zx::result clock_impl_client = incoming->Connect<fuchsia_hardware_clockimpl::Service::Device>();
@@ -574,22 +565,6 @@ zx::result<> ClockDriver::Start(fdf::DriverContext context) {
       fit::bind_member<&ClockDriver::PowerObservabilityInspectCallback>(this));
 
   return zx::ok();
-}
-
-void ClockDriver::CheckIfReady() {
-  bool ready = true;
-  for (auto& clock : clock_devices_) {
-    if (clock->pending_driver()) {
-      fdf::debug("clock {} not started yet.", clock->child_name());
-      ready = false;
-    }
-  }
-
-  if (ready) {
-    // All children are either successfully started completely, or failed to bind to anything.
-    // This is where we can notify the impl driver.
-    fdf::info("Core clock has received all requests from children clocks.");
-  }
 }
 
 // Generates Inspect data for power observability. This intends to match the exact format generated
