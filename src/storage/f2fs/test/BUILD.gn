@@ -149,6 +149,7 @@ test("f2fs_compatibility_test") {
   output_name = "f2fs_compatibility_test"
   sources = [
     "unit/compatibility/compatibility.cc",
+    "unit/test_env.cc",
     "unit/unit_lib.cc",
     "unit/unit_lib.h",
   ]

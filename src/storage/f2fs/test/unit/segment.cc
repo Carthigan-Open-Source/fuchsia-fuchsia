@@ -463,7 +463,9 @@ TEST_F(SegmentManagerTest, SsrNode) TA_NO_THREAD_SAFETY_ANALYSIS {
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyColdNode)], 0);
 
   // Make dirty warm node segments
-  FileTester::DeleteChildren(deleted, *root(), deleted.size());
+  for (const auto &vnode : deleted) {
+    root().DeleteFile(vnode->GetNameView());
+  }
   deleted.clear();
 
   fs().SyncFs();

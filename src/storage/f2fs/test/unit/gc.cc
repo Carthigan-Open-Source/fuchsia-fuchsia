@@ -470,7 +470,9 @@ TEST_P(GcTestWithLargeSec, SecureSpaceFromNodeSegments) {
   DirtySeglistInfo &dirty_info = fs().GetSegmentManager().GetDirtySegmentInfo();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)], 0);
   // Make dirty node segments
-  FileTester::DeleteChildren(deleted, *root(), deleted.size());
+  for (const auto &vnode : deleted) {
+    root().DeleteFile(vnode->GetNameView());
+  }
   deleted.clear();
   fs().SyncFs();
   ASSERT_EQ(dirty_info.nr_dirty[static_cast<int>(DirtyType::kDirtyWarmNode)],

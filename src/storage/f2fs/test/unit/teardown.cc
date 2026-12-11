@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/f2fs/vnode.h"
 #include "src/storage/lib/background_loop/background_loop.h"
 #include "unit_lib.h"
@@ -66,8 +67,9 @@ class AsyncTearDownVnode : public Dir {
 };
 
 TEST(Teardown, ShutdownOnNoConnections) {
-  std::unique_ptr<f2fs::BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc);
+  zx::result device = F2fsTestEnv::FormatDevice();
+  ASSERT_TRUE(device.is_ok()) << device.status_string();
+  std::unique_ptr<f2fs::BcacheMapper> bc = std::move(*device);
 
   storage::BackgroundLoop loop;
 

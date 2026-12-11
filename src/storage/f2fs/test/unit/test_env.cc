@@ -4,6 +4,8 @@
 
 #include "src/storage/f2fs/test/unit/test_env.h"
 
+#include "src/storage/lib/block_client/cpp/fake_block_device.h"
+
 namespace f2fs {
 namespace {
 
@@ -36,6 +38,13 @@ F2fsTestEnv::F2fsTestEnv(TestEnvOptions options) : options_(std::move(options)) 
   }
 }
 
+F2fsTestEnv::F2fsTestEnv(std::unique_ptr<BcacheMapper> device, TestEnvOptions options)
+    : options_(std::move(options)), bc_(std::move(device)) {
+  if (options_.mount) {
+    Mount();
+  }
+}
+
 F2fsTestEnv::~F2fsTestEnv() {
   if (is_mounted()) {
     Unmount();
@@ -60,26 +69,57 @@ BcacheMapper &F2fsTestEnv::device() {
   return *bc_;
 }
 
+zx::result<std::unique_ptr<BcacheMapper>> F2fsTestEnv::CreateDevice(const TestEnvOptions &options) {
+  auto device = std::make_unique<block_client::FakeBlockDevice>(
+      block_client::FakeBlockDevice::Config{.block_count = options.block_count,
+                                            .block_size = options.block_size,
+                                            .supports_trim = options.supports_trim});
+  return CreateBcacheMapper(std::move(device), true);
+}
+
+zx::result<std::unique_ptr<BcacheMapper>> F2fsTestEnv::FormatDevice(const TestEnvOptions &options) {
+  zx::result bc = CreateDevice(options);
+  if (bc.is_error()) {
+    return bc.take_error();
+  }
+  MkfsWorker mkfs(std::move(*bc), options.mkfs_options);
+  return mkfs.DoMkfs();
+}
+
 void F2fsTestEnv::Format() {
-  FileTester::MkfsOnFakeDevWithOptions(&bc_, options_.mkfs_options, options_.block_count,
-                                       options_.block_size, options_.supports_trim);
+  zx::result device = FormatDevice(options_);
+  ASSERT_TRUE(device.is_ok()) << device.status_string();
+  bc_ = std::move(*device);
 }
 
 void F2fsTestEnv::Mount() {
   ASSERT_FALSE(is_mounted());
   ASSERT_TRUE(bc_);
-  FileTester::MountWithOptions(loop_.dispatcher(), options_.mount_options, &bc_, &fs_);
-  ASSERT_TRUE(fs_);
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs_.get(), &root);
-  ASSERT_TRUE(root);
-  root_ = TestDir(fbl::RefPtr<Dir>::Downcast(std::move(root)));
+  // Create a vfs object for unit tests.
+  zx::result vfs = ComponentRunner::CreateRunner(loop_.dispatcher());
+  ASSERT_TRUE(vfs.is_ok()) << vfs.status_string();
+  zx::result readonly = options_.mount_options.GetValue(MountOption::kReadOnly);
+  ASSERT_TRUE(readonly.is_ok());
+  if (*readonly) {
+    vfs->SetReadonly(true);
+  }
+  zx::result fs = F2fs::Create(nullptr, std::move(bc_), options_.mount_options, (*vfs).get());
+  ASSERT_TRUE(fs.is_ok()) << fs.status_string();
+  (*fs)->SetVfsForTests(std::move(*vfs));
+  fs_ = std::move(*fs);
+
+  zx::result root = fs_->GetVnode(fs_->GetSuperblockInfo().GetRootIno());
+  ASSERT_TRUE(root.is_ok()) << root.status_string();
+  ASSERT_EQ(root->Open(nullptr), ZX_OK);
+  root_ = TestDir(fbl::RefPtr<Dir>::Downcast(*std::move(root)));
 }
 
 void F2fsTestEnv::Unmount() {
   ASSERT_TRUE(is_mounted());
   root_.Close();
-  FileTester::Unmount(std::move(fs_), &bc_);
+  fs_->Sync();
+  fs_->PutSuper();
+  ReleaseDevice();
 }
 
 void F2fsTestEnv::Remount() {
@@ -90,7 +130,28 @@ void F2fsTestEnv::Remount() {
 void F2fsTestEnv::PowerCut() {
   ASSERT_TRUE(is_mounted());
   root_.Close();
-  FileTester::SuddenPowerOff(std::move(fs_), &bc_);
+  fs_->GetVCache().ForDirtyVnodesIf([&](fbl::RefPtr<VnodeF2fs> &vnode) {
+    vnode->ResetFileCache();
+    vnode->ClearDirty();
+    return ZX_OK;
+  });
+  fs_->GetVCache().Reset();
+
+  // destroy f2fs internal modules
+  fs_->Reset();
+  ReleaseDevice();
+}
+
+void F2fsTestEnv::ReleaseDevice() {
+  // |fs_| is empty from here, so that F2fsTestEnv does not unmount it again.
+  std::unique_ptr<F2fs> fs = std::move(fs_);
+  zx::result vfs = fs->TakeVfsForTests();
+  ASSERT_TRUE(vfs.is_ok()) << vfs.status_string();
+  zx::result bc = fs->TakeBc();
+  ASSERT_TRUE(bc.is_ok()) << bc.status_string();
+  bc_ = std::move(*bc);
+  // Trigger teardown before deleting fs.
+  (*vfs).reset();
 }
 
 zx_status_t F2fsTestEnv::Fsck(const FsckOptions &options) {

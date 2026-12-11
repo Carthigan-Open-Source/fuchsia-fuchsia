@@ -368,35 +368,22 @@ class F2fsMountedBcacheMapperTest : public BcacheMapperTest {
 
   void SetUp() override {
     BcacheMapperTest::SetUp();
-    MkfsOnMultiFakeDevWithOptions(&bc_, MkfsOptions{}, block_counts_, block_sizes_, true);
-    FileTester::MountWithOptions(loop_.dispatcher(), MountOptions{}, &bc_, &fs_);
-
-    fbl::RefPtr<VnodeF2fs> root;
-    FileTester::CreateRoot(fs_.get(), &root);
-
-    root_dir_ = fbl::RefPtr<Dir>::Downcast(std::move(root));
+    std::unique_ptr<BcacheMapper> bc;
+    MkfsOnMultiFakeDevWithOptions(&bc, MkfsOptions{}, block_counts_, block_sizes_, true);
+    env_.emplace(std::move(bc));
   }
 
-  void TearDown() override {
-    ASSERT_EQ(root_dir_->Close(), ZX_OK);
-    root_dir_ = nullptr;
-    FileTester::Unmount(std::move(fs_), &bc_);
-
-    FsckWorker fsck(std::move(bc_), FsckOptions{.repair = false});
-    ASSERT_EQ(fsck.Run(), ZX_OK);
-  }
+  // |env_| unmounts f2fs and runs fsck.
+  void TearDown() override { env_.reset(); }
 
  protected:
-  std::unique_ptr<f2fs::BcacheMapper> bc_;
-  std::unique_ptr<F2fs> fs_;
-  fbl::RefPtr<Dir> root_dir_;
-  async::Loop loop_ = async::Loop(&kAsyncLoopConfigAttachToCurrentThread);
+  std::optional<F2fsTestEnv> env_;
 };
 
 TEST_P(F2fsMountedBcacheMapperTest, ReadWrite) {
   srand(testing::UnitTest::GetInstance()->random_seed());
 
-  zx::result vnode = root_dir_->Create("test", fs::CreationType::kFile);
+  zx::result vnode = env_->root()->Create("test", fs::CreationType::kFile);
   ASSERT_TRUE(vnode.is_ok()) << vnode.status_string();
   TestFile test_file(fbl::RefPtr<File>::Downcast(*std::move(vnode)));
 

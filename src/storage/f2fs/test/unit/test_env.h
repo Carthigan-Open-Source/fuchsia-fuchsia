@@ -123,7 +123,14 @@ struct TestEnvOptions {
 // created. It unmounts f2fs and runs fsck when it goes out of scope with the device.
 class F2fsTestEnv {
  public:
+  // It makes a fake device with |options|.
+  static zx::result<std::unique_ptr<BcacheMapper>> CreateDevice(const TestEnvOptions &options = {});
+  // It makes a fake device with |options|, and formats it.
+  static zx::result<std::unique_ptr<BcacheMapper>> FormatDevice(const TestEnvOptions &options = {});
+
   explicit F2fsTestEnv(TestEnvOptions options = {});
+  // It uses |device|, which should have f2fs, instead of formatting a new device.
+  explicit F2fsTestEnv(std::unique_ptr<BcacheMapper> device, TestEnvOptions options = {});
   F2fsTestEnv(const F2fsTestEnv &) = delete;
   F2fsTestEnv &operator=(const F2fsTestEnv &) = delete;
   ~F2fsTestEnv();
@@ -162,6 +169,8 @@ class F2fsTestEnv {
 
  private:
   void Format();
+  // It takes the device back from |fs_|, and destroys |fs_|.
+  void ReleaseDevice();
 
   TestEnvOptions options_;
   async::Loop loop_{&kAsyncLoopConfigAttachToCurrentThread};

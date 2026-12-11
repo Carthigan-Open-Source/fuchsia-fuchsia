@@ -21,6 +21,15 @@
 namespace f2fs {
 namespace {
 
+std::string GetRandomName(unsigned int len) {
+  const char *char_list = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  auto char_list_len = strlen(char_list);
+  auto generator = [&]() { return char_list[rand() % char_list_len]; };
+  std::string str(len, 0);
+  std::generate_n(str.begin(), len, generator);
+  return str;
+}
+
 class DirectoryTest : public F2fsTest {
  protected:
   DirectoryTest() : F2fsTest(TestEnvOptions{}.SetMountOption(MountOption::kInlineDentry, 0)) {}
@@ -182,7 +191,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   std::unordered_set<std::string> child_set;
   while (slots_filled <= kNrDentryInBlock - max_slots) {
     unsigned int namelen = rand() % kMaxNameLen + 1;
-    std::string name = FileTester::GetRandomName(namelen);
+    std::string name = GetRandomName(namelen);
 
     unsigned int slots = (namelen + kNameLen - 1) / kNameLen;
     // After creating child, at least one more slot is needed for further testing.
@@ -207,7 +216,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   unsigned int namelen = (kNrDentryInBlock - slots_filled) * kNameLen + 1;
   std::string name;
   do {
-    name = FileTester::GetRandomName(namelen);
+    name = GetRandomName(namelen);
   } while (child_set.find(name) != child_set.end());
 
   test_dir.CreateChild(S_IFDIR, name);
@@ -221,7 +230,7 @@ TEST_F(DirectoryTest, MultiSlotDentry) {
   // then dentry will be written in the first page.
   namelen = (kNrDentryInBlock - slots_filled) * kNameLen;
   do {
-    name = FileTester::GetRandomName(namelen);
+    name = GetRandomName(namelen);
   } while (child_set.find(name) != child_set.end() &&
            child_second_page.find(name) != child_second_page.end());
 

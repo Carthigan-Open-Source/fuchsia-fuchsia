@@ -375,7 +375,6 @@ class SegmentManager {
   void SetOPSegmentsCount(const block_t count) { ovp_segments_ = count; }
 
  private:
-  friend class F2fsFakeDevTestFixture;
   friend class GcTester;
 
   zx_status_t GcNodeSegment(const SummaryBlock &sum_blk, uint32_t segno, GcType gc_type)

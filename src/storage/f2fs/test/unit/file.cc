@@ -505,7 +505,9 @@ TEST_F(FileTest, OutOfSpace) {
     break;
   }
   file.Close();
-  FileTester::DeleteChildren(vnodes, *root(), vnodes.size());
+  for (const auto &vnode : vnodes) {
+    root().DeleteFile(vnode->GetNameView());
+  }
 }
 
 TEST_F(FileTest, BasicXattrSetGet) {

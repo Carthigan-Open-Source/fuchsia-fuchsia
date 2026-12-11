@@ -105,14 +105,8 @@ TEST(CpPayloadTest, ReadWrite) {
   MkfsOnLargeFakeDev(&bc);
 
   // 1. Create f2fs and root dir
-  std::unique_ptr<F2fs> fs;
-  MountOptions options{};
-  async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-  FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-  fbl::RefPtr<VnodeF2fs> root;
-  FileTester::CreateRoot(fs.get(), &root);
-  TestDir root_dir(fbl::RefPtr<Dir>::Downcast(std::move(root)));
+  F2fsTestEnv env(std::move(bc));
+  const TestDir& root_dir = env.root();
 
   TestFile test_file_vn = root_dir.CreateFile("test");
   ASSERT_TRUE(test_file_vn);
@@ -127,7 +121,7 @@ TEST(CpPayloadTest, ReadWrite) {
 
   // 3. Reopen
   test_file_vn.Close();
-  fs->SyncFs();
+  env.fs().SyncFs();
 
   test_file_vn = root_dir.OpenFile("test");
   ASSERT_TRUE(test_file_vn);
@@ -139,12 +133,10 @@ TEST(CpPayloadTest, ReadWrite) {
   // 5. Make orphan
   test_file_vn.Append(buf, kBlockSize);
   root_dir.DeleteFile("test");
-  fs->SyncFs();
+  env.fs().SyncFs();
   test_file_vn.Close();
-  root_dir.Close();
-  FileTester::SuddenPowerOff(std::move(fs), &bc);
+  env.PowerCut();
 
-  // 6. Fsck
-  ASSERT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
+  // 6. |env| runs fsck when it goes out of scope.
 }
 }  // namespace f2fs

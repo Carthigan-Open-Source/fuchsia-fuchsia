@@ -21,6 +21,18 @@ namespace {
 
 constexpr uint32_t kMaxNodeCnt = 10;
 
+// It creates |count| files in |dir|, whose names are |prefix| followed by a number from zero. It
+// adds the files to |files|, and their inode numbers to |inos|.
+void CreateFiles(const TestDir &dir, const std::string &prefix, std::vector<TestFile> &files,
+                 std::vector<uint32_t> &inos, size_t count) {
+  for (size_t i = 0; i < count; ++i) {
+    TestFile file = dir.CreateFile(prefix + std::to_string(i));
+    ASSERT_TRUE(file);
+    inos.push_back(file->Ino());
+    files.push_back(std::move(file));
+  }
+}
+
 class NodeManagerTest : public F2fsTest {
  protected:
   NodeManagerTest() : F2fsTest(TestEnvOptions{.fsck_on_exit = false}) {}
@@ -126,11 +138,11 @@ TEST_F(NodeManagerTest, NatCache) {
   ASSERT_EQ(num_dirty, 0UL);
 
   // 2. Check NAT entry is cached in dirty NAT entries list
-  std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
+  std::vector<TestFile> vnodes;
   std::vector<uint32_t> inos;
 
   // Fill NAT cache
-  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "NATCache_", kMaxNodeCnt);
+  CreateFiles(root(), "NATCache_", vnodes, inos, kMaxNodeCnt);
   ASSERT_EQ(vnodes.size(), kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
@@ -195,8 +207,7 @@ TEST_F(NodeManagerTest, NatCache) {
   // Fill NAT cache with journal size -2
   // Root inode NAT(nid=4) is duplicated in cache and journal, so we need to keep two empty NAT
   // entries
-  FileTester::CreateChildren(&fs(), vnodes, journal_inos, *root(), "NATJournal_",
-                             kNatJournalEntries - kMaxNodeCnt - 2);
+  CreateFiles(root(), "NATJournal_", vnodes, journal_inos, kNatJournalEntries - kMaxNodeCnt - 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries - 2);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries - 2);
 
@@ -205,7 +216,7 @@ TEST_F(NodeManagerTest, NatCache) {
   ASSERT_EQ(NatsInCursum(*sum), static_cast<int>(kNatJournalEntries - 1));
 
   // Fill NAT cache over journal size
-  FileTester::CreateChildren(&fs(), vnodes, journal_inos, *root(), "NATJournalFlush_", 2);
+  CreateFiles(root(), "NATJournalFlush_", vnodes, journal_inos, 2);
   ASSERT_EQ(vnodes.size(), kNatJournalEntries);
   ASSERT_EQ(inos.size() + journal_inos.size(), kNatJournalEntries);
 
@@ -247,19 +258,14 @@ TEST_F(NodeManagerTest, NatCache) {
   ASSERT_EQ(num_clean, static_cast<size_t>(0));
   ASSERT_EQ(node_manager.GetNatCount(), static_cast<uint32_t>(kNmWoutThreshold * 3));
   MapTester::SetNatCount(node_manager, 0);
-
-  for (auto &vnode_refptr : vnodes) {
-    ASSERT_EQ(vnode_refptr->Close(), ZX_OK);
-    vnode_refptr.reset();
-  }
 }
 
 TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
   NodeManager &node_manager = fs().GetNodeManager();
 
-  std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
+  std::vector<TestFile> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "CacheNatRace_", 1);
+  CreateFiles(root(), "CacheNatRace_", vnodes, inos, 1);
   ASSERT_EQ(inos.size(), 1u);
   const nid_t ino = inos[0];
 
@@ -285,11 +291,6 @@ TEST_F(NodeManagerTest, CacheNatEntryDoesNotOverwriteExistingEntry) {
 
   ASSERT_EQ(fs().SyncFs(), ZX_OK);
   EXPECT_TRUE(node_manager.IsCheckpointedNode(ino));
-
-  for (auto &vnode_refptr : vnodes) {
-    ASSERT_EQ(vnode_refptr->Close(), ZX_OK);
-    vnode_refptr.reset();
-  }
 }
 
 TEST_F(NodeManagerTest, FreeNid) {
@@ -323,9 +324,9 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
 
   // Allocate multiple inodes without checkpointing so their NAT entries are dirty in nat_cache_
   // (blk_addr != kNullAddr) while still kNullAddr in the on-disk NAT block.
-  std::vector<fbl::RefPtr<VnodeF2fs>> vnodes;
+  std::vector<TestFile> vnodes;
   std::vector<uint32_t> inos;
-  FileTester::CreateChildren(&fs(), vnodes, inos, *root(), "BuildFreeNids_", kMaxNodeCnt);
+  CreateFiles(root(), "BuildFreeNids_", vnodes, inos, kMaxNodeCnt);
   ASSERT_EQ(inos.size(), kMaxNodeCnt);
 
   // Drain all currently cached free NIDs and rewind the scan cursor so the next AllocNid() call
@@ -341,11 +342,6 @@ TEST_F(NodeManagerTest, BuildFreeNidsSkipsAllocatedNids) {
 
   std::unordered_set<nid_t> inuse_nids(inos.begin(), inos.end());
   MapTester::CheckNidsInuse(&fs(), inuse_nids);
-
-  for (auto &vnode_refptr : vnodes) {
-    ASSERT_EQ(vnode_refptr->Close(), ZX_OK);
-    vnode_refptr.reset();
-  }
 }
 
 TEST_F(NodeManagerTest, NodePage) TA_NO_THREAD_SAFETY_ANALYSIS {

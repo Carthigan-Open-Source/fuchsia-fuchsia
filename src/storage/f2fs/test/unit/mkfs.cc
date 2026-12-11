@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include "src/storage/f2fs/f2fs.h"
+#include "src/storage/f2fs/test/unit/test_env.h"
 #include "src/storage/lib/block_client/cpp/fake_block_device.h"
 #include "unit_lib.h"
 
@@ -336,27 +337,12 @@ TEST(FormatFilesystemTest, BlockSize) {
       MkfsWorker mkfs(std::move(*bc_or), mkfs_options);
       auto ret = mkfs.DoMkfs();
       ASSERT_EQ(ret.is_error(), false);
-      auto bc = std::move(*ret);
-
-      std::unique_ptr<F2fs> fs;
-      MountOptions options{};
-      async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-      FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-      fbl::RefPtr<VnodeF2fs> root;
-      FileTester::CreateRoot(fs.get(), &root);
-      fbl::RefPtr<Dir> root_dir = fbl::RefPtr<Dir>::Downcast(std::move(root));
-
-      ASSERT_EQ(uint32_t(1) << LeToCpu(fs->GetSuperblockInfo().GetSuperblock().log_sectorsize),
-                block_size);
-      ASSERT_EQ(uint32_t(1) << fs->GetSuperblockInfo().GetLogSectorsPerBlock(),
+      // |env| unmounts f2fs and runs fsck when it goes out of scope.
+      F2fsTestEnv env(std::move(*ret));
+      SuperblockInfo &superblock_info = env.fs().GetSuperblockInfo();
+      ASSERT_EQ(uint32_t(1) << LeToCpu(superblock_info.GetSuperblock().log_sectorsize), block_size);
+      ASSERT_EQ(uint32_t(1) << superblock_info.GetLogSectorsPerBlock(),
                 (uint32_t(1) << kMaxLogSectorSize) / block_size);
-
-      ASSERT_EQ(root_dir->Close(), ZX_OK);
-      root_dir.reset();
-
-      FileTester::Unmount(std::move(fs), &bc);
-      EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}, &bc), ZX_OK);
     }
   }
 }
@@ -377,18 +363,10 @@ TEST(FormatFilesystemTest, MkfsSmallVolume) {
       MkfsWorker mkfs(std::move(*bc_or), mkfs_options);
       auto ret = mkfs.DoMkfs();
       ASSERT_TRUE(ret.is_ok());
-      auto bc = std::move(*ret);
-
-      std::unique_ptr<F2fs> fs;
-      MountOptions options{};
-      async::Loop loop(&kAsyncLoopConfigAttachToCurrentThread);
-      FileTester::MountWithOptions(loop.dispatcher(), options, &bc, &fs);
-
-      const Superblock &sb = fs->GetSuperblockInfo().GetSuperblock();
+      // |env| unmounts f2fs and runs fsck when it goes out of scope.
+      F2fsTestEnv env(std::move(*ret));
+      const Superblock &sb = env.fs().GetSuperblockInfo().GetSuperblock();
       ASSERT_EQ(LeToCpu(sb.segment_count_main), static_cast<uint32_t>(segments - kMinMetaSegments));
-
-      FileTester::Unmount(std::move(fs), &bc);
-      EXPECT_EQ(Fsck(std::move(bc), FsckOptions{.repair = false}), ZX_OK);
     } else {
       ASSERT_TRUE(bc_or.is_error());
       ASSERT_EQ(bc_or.status_value(), ZX_ERR_NO_SPACE);
@@ -456,8 +434,10 @@ TEST(FormatFilesystemTest, LabelAsciiToUnicodeConversion) {
 TEST(FormatFilesystemTest, NatAreaWithStaleData) {
   // The device does not support trim, so mkfs does not discard the blocks that it does not write.
   constexpr uint64_t kBlockCount = 2097152;  // 1GB
-  std::unique_ptr<BcacheMapper> bc;
-  FileTester::MkfsOnFakeDev(&bc, kBlockCount, kDefaultSectorSize, false);
+  zx::result device =
+      F2fsTestEnv::FormatDevice({.block_count = kBlockCount, .supports_trim = false});
+  ASSERT_TRUE(device.is_ok()) << device.status_string();
+  std::unique_ptr<BcacheMapper> bc = std::move(*device);
 
   auto superblock = LoadSuperblock(*bc);
   ASSERT_TRUE(superblock.is_ok());
