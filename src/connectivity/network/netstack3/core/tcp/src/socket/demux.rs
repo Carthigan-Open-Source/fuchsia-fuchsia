@@ -922,6 +922,7 @@ where
         incoming,
         bindings_ctx.now(),
         socket_options,
+        &*bindings_ctx.settings(),
         *defunct,
     );
 
@@ -1297,12 +1298,12 @@ where
     let Some(device_mss) = Mss::from_mms(device_mms) else {
         return ListenerIncomingSegmentDisposition::FoundSocket;
     };
-    let max_receive_buffer_size = bindings_ctx.settings().receive_buffer.max();
+    let settings = bindings_ctx.settings().clone();
     let mut state = State::Listen(Closed::<Initial>::listen(
         isn,
         timestamp_offset,
         buffer_sizes.clone(),
-        max_receive_buffer_size,
+        settings.receive_buffer.max(),
         device_mss,
         Mss::default::<WireI>(),
         &socket_options,
@@ -1321,6 +1322,7 @@ where
         incoming.into(),
         bindings_ctx.now(),
         &SocketOptions::default(),
+        &settings,
         false, /* defunct */
     );
     let reply = assert_matches!(

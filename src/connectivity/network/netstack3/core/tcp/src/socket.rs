@@ -5117,6 +5117,7 @@ trait AccessBufferSize<R, S> {
         rcv_wnd_scale: Option<WindowScale>,
         new_size: usize,
     );
+    fn disable_drs(socket_options: &mut SocketOptions);
     fn get_buffer_size(buffers: BuffersRefMut<'_, R, S>) -> Option<usize>;
     fn allowed_range(settings: &TcpSettings) -> (usize, usize);
 }
@@ -5134,6 +5135,10 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for SendBufferSize {
             }
             BuffersRefMut::Sizes(BufferSizes { send, receive: _ }) => *send = new_size,
         }
+    }
+
+    fn disable_drs(socket_options: &mut SocketOptions) {
+        socket_options.send_drs_enabled = false;
     }
 
     fn allowed_range(settings: &TcpSettings) -> (usize, usize) {
@@ -5169,6 +5174,8 @@ impl<R: Buffer, S: Buffer> AccessBufferSize<R, S> for ReceiveBufferSize {
             BuffersRefMut::Sizes(BufferSizes { receive, send: _ }) => *receive = new_size,
         }
     }
+
+    fn disable_drs(_socket_options: &mut SocketOptions) {}
 
     fn allowed_range(settings: &TcpSettings) -> (usize, usize) {
         (settings.receive_buffer.min().get(), settings.receive_buffer.max().get())
@@ -5245,6 +5252,7 @@ fn set_buffer_size<
     let (min, max) = Which::allowed_range(&*bindings_ctx.settings());
     let size = size.clamp(min, max);
     core_ctx.with_socket_mut_and_converter(id, |state, converter| {
+        Which::disable_drs(&mut state.socket_options);
         let (buffers, rcv_wnd_scale) =
             get_buffers_mut_and_rcv_wnd_scale::<I, CC, BC>(state, converter);
         Which::set_buffer_size(buffers, rcv_wnd_scale, size)
@@ -6002,10 +6010,10 @@ mod tests {
     use netstack3_base::sync::DynDebugReferences;
     use netstack3_base::testutil::{
         FakeAtomicInstant, FakeCoreCtx, FakeCryptoRng, FakeDeviceId, FakeInstant, FakeNetwork,
-        FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId, FakeTxMetadata,
-        FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData, StepResult,
-        TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng, run_with_many_seeds,
-        set_logger_for_test,
+        FakeNetworkLinks, FakeNetworkSpec, FakeStrongDeviceId, FakeTimerCtx, FakeTimerId,
+        FakeTxMetadata, FakeWeakDeviceId, InstantAndData, MultipleDevicesId, PendingFrameData,
+        StepResult, TestIpExt, WithFakeFrameContext, WithFakeTimerContext, new_rng,
+        run_with_many_seeds, set_logger_for_test,
     };
     use netstack3_base::{
         ContextProvider, CounterCollection, CounterContext, EffectiveMss, IcmpIpExt,
@@ -6993,6 +7001,69 @@ mod tests {
         )>,
     >;
 
+    /// A [`FakeNetworkLinks`] implementation with a fixed one-way link latency
+    /// that preserves FIFO packet delivery order within a burst by adding a 1ns
+    /// serialization offset per packet (avoiding `FakeNetwork`'s `BinaryHeap`
+    /// tie-breaking reordering equal-timestamp frames).
+    struct FixedLatencyLinks {
+        one_way_latency: Duration,
+        next_seq_ns: core::cell::Cell<u64>,
+    }
+
+    impl
+        FakeNetworkLinks<
+            DualStackSendIpPacketMeta<FakeDeviceId>,
+            DualStackSendIpPacketMeta<FakeDeviceId>,
+            &'static str,
+        > for FixedLatencyLinks
+    {
+        fn map_link(
+            &self,
+            net: &'static str,
+            meta: DualStackSendIpPacketMeta<FakeDeviceId>,
+        ) -> Vec<(&'static str, DualStackSendIpPacketMeta<FakeDeviceId>, Option<Duration>)>
+        {
+            let seq = self.next_seq_ns.get();
+            self.next_seq_ns.set(seq + 1);
+            let latency = self.one_way_latency + Duration::from_nanos(seq);
+            let dst = if net == LOCAL { REMOTE } else { LOCAL };
+            alloc::vec![(dst, meta, Some(latency))]
+        }
+    }
+
+    type TcpLatencyTestNetwork =
+        FakeNetwork<FakeTcpNetworkSpec<FakeDeviceId>, &'static str, FixedLatencyLinks>;
+
+    fn new_test_net_with_latency<I: TcpTestIpExt>(
+        one_way_latency: Duration,
+    ) -> TcpLatencyTestNetwork {
+        FakeTcpNetworkSpec::new_network(
+            [
+                (
+                    LOCAL,
+                    TcpCtx {
+                        core_ctx: TcpCoreCtx::new::<I>(
+                            I::TEST_ADDRS.local_ip,
+                            I::TEST_ADDRS.remote_ip,
+                        ),
+                        bindings_ctx: TcpBindingsCtx::default(),
+                    },
+                ),
+                (
+                    REMOTE,
+                    TcpCtx {
+                        core_ctx: TcpCoreCtx::new::<I>(
+                            I::TEST_ADDRS.remote_ip,
+                            I::TEST_ADDRS.local_ip,
+                        ),
+                        bindings_ctx: TcpBindingsCtx::default(),
+                    },
+                ),
+            ],
+            FixedLatencyLinks { one_way_latency, next_seq_ns: core::cell::Cell::new(0) },
+        )
+    }
+
     fn new_test_net<I: TcpTestIpExt>() -> TcpTestNetwork {
         FakeTcpNetworkSpec::new_network(
             [
@@ -7017,7 +7088,7 @@ mod tests {
                     },
                 ),
             ],
-            move |net, meta: DualStackSendIpPacketMeta<_>| {
+            |net, meta: DualStackSendIpPacketMeta<_>| {
                 if net == LOCAL {
                     alloc::vec![(REMOTE, meta, None)]
                 } else {
@@ -11804,5 +11875,224 @@ mod tests {
                 None
             );
         }
+    }
+
+    fn establish_drs_connection<I: TcpTestIpExt>(
+        one_way_latency: Duration,
+        client_send_buf: Option<usize>,
+        listener_recv_buf: Option<usize>,
+    ) -> (
+        TcpLatencyTestNetwork,
+        TcpSocketId<I, FakeWeakDeviceId<FakeDeviceId>, TcpBindingsCtx<FakeDeviceId>>,
+        Arc<Mutex<Vec<u8>>>,
+        TcpSocketId<I, FakeWeakDeviceId<FakeDeviceId>, TcpBindingsCtx<FakeDeviceId>>,
+    )
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        let mut net = new_test_net_with_latency::<I>(one_way_latency);
+        let server = net.with_context(REMOTE, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let server = api.create(Default::default());
+            api.with_socket_options_mut(&server, |so| {
+                so.send_drs_enabled = true;
+            });
+            if let Some(size) = listener_recv_buf {
+                api.set_receive_buffer_size(&server, size);
+            }
+            api.bind(
+                &server,
+                SpecifiedAddr::new(I::UNSPECIFIED_ADDRESS).map(ZonedAddr::Unzoned),
+                Some(PORT_1),
+            )
+            .expect("bind server");
+            api.listen(&server, NonZeroUsize::new(1).unwrap()).expect("listen");
+            server
+        });
+
+        let client_ends = WriteBackClientBuffers::default();
+        let client = net.with_context(LOCAL, |ctx| {
+            let mut api = ctx.tcp_api::<I>();
+            let socket = api.create(ProvidedBuffers::Buffers(client_ends.clone()));
+            api.with_socket_options_mut(&socket, |so| {
+                so.send_drs_enabled = true;
+            });
+            if let Some(size) = client_send_buf {
+                api.set_send_buffer_size(&socket, size);
+            }
+            api.connect(&socket, Some(ZonedAddr::Unzoned(I::TEST_ADDRS.remote_ip)), PORT_1)
+                .expect("connect");
+            socket
+        });
+
+        net.run_until_idle();
+        let (accepted, _addr, _accepted_ends) =
+            net.with_context(REMOTE, |ctx| ctx.tcp_api::<I>().accept(&server).expect("accept"));
+        let ClientBuffers { receive: _, send: client_snd_end } =
+            client_ends.0.lock().as_ref().expect("client buffers initialized").clone();
+        (net, client, client_snd_end, accepted)
+    }
+
+    fn pump_drs_transfer<I: TcpTestIpExt>(
+        net: &mut TcpLatencyTestNetwork,
+        client: &TcpSocketId<I, FakeWeakDeviceId<FakeDeviceId>, TcpBindingsCtx<FakeDeviceId>>,
+        client_snd_end: &Mutex<Vec<u8>>,
+        accepted: &TcpSocketId<I, FakeWeakDeviceId<FakeDeviceId>, TcpBindingsCtx<FakeDeviceId>>,
+        total_bytes: usize,
+        verify_payload: bool,
+    ) where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        let mut total_enqueued = 0usize;
+        let mut total_received = 0usize;
+        while total_received < total_bytes {
+            if total_enqueued < total_bytes {
+                let (send_cap, queued_len) = net.with_context(LOCAL, |ctx| {
+                    let cap = ctx.tcp_api::<I>().send_buffer_size(client).unwrap();
+                    let len = ctx
+                        .tcp_api::<I>()
+                        .with_send_buffer(client, |buf| buf.limits().len)
+                        .unwrap();
+                    (cap, len)
+                });
+                let to_enqueue =
+                    send_cap.saturating_sub(queued_len).min(total_bytes - total_enqueued);
+                if to_enqueue > 0 {
+                    let start = total_enqueued;
+                    client_snd_end
+                        .lock()
+                        .extend((start..start + to_enqueue).map(|i| (i % 251) as u8));
+                    total_enqueued += to_enqueue;
+                    net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(client));
+                }
+            }
+
+            assert!(!net.step().is_idle(), "stalled at {total_received}/{total_bytes}");
+
+            let nread = net.with_context(REMOTE, |ctx| {
+                ctx.tcp_api::<I>()
+                    .with_receive_buffer(accepted, |buf| {
+                        buf.lock().read_with(|slices| {
+                            if verify_payload {
+                                let mut count = 0;
+                                for slice in slices {
+                                    for &byte in *slice {
+                                        assert_eq!(byte, ((total_received + count) % 251) as u8);
+                                        count += 1;
+                                    }
+                                }
+                                count
+                            } else {
+                                slices.iter().map(|s| s.len()).sum()
+                            }
+                        })
+                    })
+                    .unwrap()
+            });
+            if nread > 0 {
+                total_received += nread;
+                net.with_context(REMOTE, |ctx| ctx.tcp_api::<I>().on_receive_buffer_read(accepted));
+            }
+        }
+        net.run_until_idle();
+    }
+
+    #[ip_test(I)]
+    fn drs_grows_send_buffer<I: TcpTestIpExt>()
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        set_logger_for_test();
+        const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
+        const TOTAL_BYTES: usize = 3 * 1024 * 1024;
+        // Give the peer a large receive buffer so `snd_wnd` does not cap send
+        // DRS growth before receive-side DRS is implemented.
+        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
+
+        let (mut net, client, client_snd_end, accepted) =
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, None, Some(PEER_RCV_BUF));
+
+        let initial_snd_cap =
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+
+        pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, true);
+
+        let grown_snd_cap =
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+
+        assert!(
+            grown_snd_cap >= initial_snd_cap * 4,
+            "expected send buffer DRS growth: initial={initial_snd_cap}, grown={grown_snd_cap}"
+        );
+
+        // Verify grow-only behavior: after the burst, sending a small trickle
+        // must not shrink the send buffer.
+        client_snd_end.lock().extend(core::iter::repeat(0x42).take(1024));
+        net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().do_send(&client));
+        net.run_until_idle();
+        assert_eq!(
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap()),
+            grown_snd_cap
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum SendDrsDisableMode {
+        BeforeConnect,
+        AfterEstablished,
+    }
+
+    #[ip_test(I)]
+    #[test_case(SendDrsDisableMode::BeforeConnect; "before_connect")]
+    #[test_case(SendDrsDisableMode::AfterEstablished; "after_established")]
+    fn drs_send_disabled_by_explicit_buffer_size<I: TcpTestIpExt>(mode: SendDrsDisableMode)
+    where
+        TcpCoreCtx<FakeDeviceId, TcpBindingsCtx<FakeDeviceId>>: TcpContext<
+                I,
+                TcpBindingsCtx<FakeDeviceId>,
+                SingleStackConverter = I::SingleStackConverter,
+                DualStackConverter = I::DualStackConverter,
+            >,
+    {
+        set_logger_for_test();
+        const ONE_WAY_LATENCY: Duration = Duration::from_millis(50);
+        const EXPLICIT_BUF_SIZE: usize = 65536;
+        const PEER_RCV_BUF: usize = 2 * 1024 * 1024;
+        const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+        let client_snd_opt = match mode {
+            SendDrsDisableMode::BeforeConnect => Some(EXPLICIT_BUF_SIZE),
+            SendDrsDisableMode::AfterEstablished => None,
+        };
+
+        let (mut net, client, client_snd_end, accepted) =
+            establish_drs_connection::<I>(ONE_WAY_LATENCY, client_snd_opt, Some(PEER_RCV_BUF));
+
+        if let SendDrsDisableMode::AfterEstablished = mode {
+            net.with_context(LOCAL, |ctx| {
+                ctx.tcp_api::<I>().set_send_buffer_size(&client, EXPLICIT_BUF_SIZE);
+            });
+        }
+
+        pump_drs_transfer::<I>(&mut net, &client, &client_snd_end, &accepted, TOTAL_BYTES, false);
+
+        let final_snd_cap =
+            net.with_context(LOCAL, |ctx| ctx.tcp_api::<I>().send_buffer_size(&client).unwrap());
+        assert_eq!(final_snd_cap, EXPLICIT_BUF_SIZE, "send DRS must remain disabled");
     }
 }

@@ -490,6 +490,7 @@ mod tests {
             congestion_control,
             last_data_sent: Some(now - Duration::from_secs(1)),
             buffer: RingBuffer::new(1000),
+            drs: Default::default(),
         });
 
         let recv = Recv {
@@ -566,6 +567,7 @@ mod tests {
             congestion_control,
             last_data_sent: None,
             buffer: RingBuffer::new(1000),
+            drs: Default::default(),
         });
 
         let recv = Recv {

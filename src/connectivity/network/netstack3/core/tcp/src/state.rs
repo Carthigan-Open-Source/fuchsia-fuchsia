@@ -38,7 +38,9 @@ use crate::internal::congestion::{
     NewDataLimit,
 };
 use crate::internal::counters::TcpCountersRefs;
+use crate::internal::drs::SendDrs;
 use crate::internal::rtt::{Estimator, MeasuredSampler, Rto, SamplingStrategy};
+use crate::internal::settings::TcpSettings;
 use crate::internal::timestamp::{TimestampOptionNegotiationState, TimestampOptionState};
 
 /// Per RFC 793 (https://tools.ietf.org/html/rfc793#page-81):
@@ -209,6 +211,7 @@ impl Closed<Initial> {
             max_syn_retries,
             ip_options: _,
             user_mss,
+            send_drs_enabled: _,
         }: &SocketOptions,
     ) -> (SynSent<I, ActiveOpen>, Segment<()>) {
         let device_mss = user_mss.map_or(device_mss, |user_mss| device_mss.min(user_mss));
@@ -270,6 +273,7 @@ impl Closed<Initial> {
             max_syn_retries: _,
             ip_options: _,
             user_mss,
+            send_drs_enabled: _,
         }: &SocketOptions,
     ) -> Listen {
         let device_mss = user_mss.map_or(device_mss, |user_mss| device_mss.min(user_mss));
@@ -670,6 +674,7 @@ impl<I: Instant + 'static, ActiveOpen> SynSent<I, ActiveOpen> {
                                     wnd_scale: snd_wnd_scale,
                                     wnd_max: seg_wnd << WindowScale::default(),
                                     last_data_sent: None,
+                                    drs: SendDrs::default(),
                                 })
                                 .into(),
                                 rcv: Recv {
@@ -921,6 +926,8 @@ pub(crate) struct SendInner<I, S> {
     congestion_control: CongestionControl<I>,
     last_data_sent: Option<I>,
     buffer: S,
+    #[derivative(PartialEq = "ignore")]
+    drs: SendDrs<I>,
 }
 
 impl<I> Send<I, (), false> {
@@ -941,6 +948,7 @@ impl<I> Send<I, (), false> {
             congestion_control,
             last_data_sent,
             buffer: _,
+            drs,
         }) = self;
         Send(SendInner {
             nxt,
@@ -958,6 +966,7 @@ impl<I> Send<I, (), false> {
             congestion_control,
             last_data_sent,
             buffer,
+            drs,
         })
     }
 }
@@ -1194,8 +1203,9 @@ fn quickack_counter(rcv_limits: BufferLimits, mss: EffectiveMss) -> usize {
 }
 
 /// TCP control block variables that are responsible for receiving.
-#[derive(Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Derivative)]
+#[derivative(Debug)]
+#[cfg_attr(test, derivative(PartialEq, Eq))]
 pub(crate) struct Recv<I, R> {
     timer: Option<ReceiveTimer<I>>,
     mss: EffectiveMss,
@@ -1706,6 +1716,7 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
         rcv: RecvSegmentArgumentsProvider<'a, I, R>,
         now: I,
         socket_options: &SocketOptions,
+        settings: &TcpSettings,
     ) -> (Option<Segment<()>>, DataAcked) {
         let Self(inner) = self;
         inner.process_ack(
@@ -1721,6 +1732,7 @@ impl<I: Instant, S: SendBuffer, const FIN_QUEUED: bool> Send<I, S, FIN_QUEUED> {
             rcv,
             now,
             socket_options,
+            settings,
         )
     }
 }
@@ -1771,6 +1783,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             max_syn_retries: _,
             ip_options: _,
             user_mss: _,
+            send_drs_enabled: _,
         }: &SocketOptions,
         gso: Gso,
     ) -> Option<TxSegment<S::Payload<'_>>> {
@@ -1810,6 +1823,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             wnd_scale: _,
             wnd_max: snd_wnd_max,
             last_data_sent,
+            drs: _,
         } = self;
         let mss = congestion_control.mss();
 
@@ -2101,7 +2115,9 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             max_syn_retries: _,
             ip_options: _,
             user_mss: _,
+            send_drs_enabled,
         }: &SocketOptions,
+        settings: &TcpSettings,
     ) -> (Option<Segment<()>>, DataAcked) {
         let Self {
             nxt: snd_nxt,
@@ -2119,6 +2135,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             congestion_control,
             wnd_scale,
             last_data_sent: _,
+            drs,
         } = self;
         let seg_wnd = seg_wnd << *wnd_scale;
         match timer {
@@ -2289,6 +2306,19 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             }
         }
 
+        if !fin_queued && *send_drs_enabled {
+            if let Some(srtt) = rtt_estimator.srtt() {
+                let _resized: bool = drs.maybe_resize(
+                    now,
+                    srtt,
+                    congestion_control.inspect_cwnd().cwnd(),
+                    *snd_wnd,
+                    buffer,
+                    &settings.send_buffer,
+                );
+            }
+        }
+
         // Only generate traces for interesting things.
         if data_acked == DataAcked::Yes || is_dup_ack {
             trace_instant!("tcp::Send::process_ack",
@@ -2393,6 +2423,7 @@ impl<I: Instant, S: SendBuffer> SendInner<I, S> {
             wnd_scale: _,
             wnd_max: _,
             last_data_sent: _,
+            drs: _,
         } = self;
         let mut zero_window_probe = false;
         let mut override_sws = false;
@@ -2934,7 +2965,9 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             max_syn_retries: _,
             ip_options: _,
             user_mss: _,
+            send_drs_enabled: _,
         }: &SocketOptions,
+        settings: &TcpSettings,
         defunct: bool,
     ) -> (Option<Segment<()>>, Option<BP::PassiveOpen>, DataAcked, NewlyClosed)
     where
@@ -3310,6 +3343,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                     wnd_scale: snd_wnd_scale,
                                     wnd_max: seg_wnd << snd_wnd_scale,
                                     last_data_sent: None,
+                                    drs: SendDrs::default(),
                                 })
                                 .into(),
                                 rcv: Recv {
@@ -3353,6 +3387,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             rcv.get_mut().into(),
                             now,
                             options,
+                            settings,
                         );
                         data_acked = segment_acked_data;
                         if let Some(ack) = ack {
@@ -3372,6 +3407,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                             now,
                             options,
+                            settings,
                         );
                         data_acked = segment_acked_data;
                         if let Some(ack) = ack {
@@ -3393,6 +3429,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                             now,
                             options,
+                            settings,
                         );
                         data_acked = segment_acked_data;
                         if let Some(ack) = ack {
@@ -3422,6 +3459,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                             rcv.get_mut().into(),
                             now,
                             options,
+                            settings,
                         );
                         data_acked = segment_acked_data;
                         if let Some(ack) = ack {
@@ -3470,6 +3508,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                                 RecvSegmentArgumentsProvider::<I, R>::RecvParams(closed_rcv),
                                 now,
                                 options,
+                                settings,
                             )
                         };
                         data_acked = segment_acked_data;
@@ -3915,6 +3954,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
             max_syn_retries: _,
             ip_options: _,
             user_mss: _,
+            send_drs_enabled: _,
         }: &SocketOptions,
     ) -> NewlyClosed {
         let timed_out = match self {
@@ -4076,6 +4116,7 @@ impl<I: Instant + 'static, R: ReceiveBuffer, S: SendBuffer, ActiveOpen: Debug>
                         wnd_scale: snd_wnd_scale,
                         wnd_max: WindowSize::DEFAULT,
                         last_data_sent: None,
+                        drs: SendDrs::default(),
                     })
                     .into(),
                     rcv: Recv {
@@ -4696,6 +4737,7 @@ mod test {
                 incoming,
                 now,
                 options,
+                &TcpSettings::default(),
                 false, /* defunct */
             );
             (segment, passive_open)
@@ -4792,6 +4834,7 @@ mod test {
                 congestion_control: CongestionControl::cubic_with_mss(DEVICE_EFFECTIVE_MSS),
                 wnd_scale: WindowScale::default(),
                 last_data_sent: None,
+                drs: SendDrs::default(),
             }
         }
 
@@ -7437,6 +7480,7 @@ mod test {
                 ),
                 clock.now(),
                 socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (None, None, DataAcked::No, NewlyClosed::No)
@@ -8660,6 +8704,7 @@ mod test {
                         zero_window_ack,
                         clock.now(),
                         &socket_options,
+                        &TcpSettings::default(),
                         false,
                     ),
                     (None, None, DataAcked::No, _newly_closed)
@@ -8787,6 +8832,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (None, None, DataAcked::No, NewlyClosed::No)
@@ -8831,6 +8877,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (None, None, DataAcked::No, NewlyClosed::No)
@@ -8856,6 +8903,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (
@@ -8912,6 +8960,7 @@ mod test {
             ),
             clock.now(),
             &socket_options,
+            &TcpSettings::default(),
             false, /* defunct */
         );
         if expect_immediate {
@@ -8955,6 +9004,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (
@@ -8998,6 +9048,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (
@@ -9026,6 +9077,7 @@ mod test {
                 ),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false, /* defunct */
             ),
             (
@@ -9649,6 +9701,7 @@ mod test {
                 }),
                 clock.now(),
                 &SocketOptions::default(),
+                &TcpSettings::default(),
             ),
             (None, DataAcked::Yes)
         );
@@ -9733,6 +9786,7 @@ mod test {
                     }),
                     clock.now(),
                     &SocketOptions::default(),
+                    &TcpSettings::default(),
                 ),
                 (None, DataAcked::Yes)
             );
@@ -9757,6 +9811,7 @@ mod test {
                     }),
                     clock.now(),
                     &SocketOptions::default(),
+                    &TcpSettings::default(),
                 ),
                 (None, DataAcked::No)
             );
@@ -9782,6 +9837,7 @@ mod test {
                     }),
                     clock.now(),
                     &SocketOptions::default(),
+                    &TcpSettings::default(),
                 ),
                 (None, DataAcked::No)
             );
@@ -9915,6 +9971,7 @@ mod test {
                 }),
                 clock.now(),
                 &SocketOptions::default(),
+                &TcpSettings::default(),
             ),
             (None, DataAcked::Yes)
         );
@@ -10767,6 +10824,7 @@ mod test {
                     ack.clone(),
                     clock.now(),
                     &socket_options,
+                    &TcpSettings::default(),
                     false,
                 );
             assert_eq!(seg, None);
@@ -10867,6 +10925,7 @@ mod test {
                 ack,
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false,
             );
         assert_eq!(seg, None);
@@ -11041,6 +11100,7 @@ mod test {
                         seg,
                         clock.now(),
                         &socket_options,
+                        &TcpSettings::default(),
                         false,
                     );
 
@@ -11206,6 +11266,7 @@ mod test {
                 seg,
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false
             ),
             (None, None, DataAcked::Yes, NewlyClosed::No)
@@ -11248,6 +11309,7 @@ mod test {
                 seg,
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false
             ),
             (None, None, DataAcked::No, NewlyClosed::No)
@@ -11329,6 +11391,7 @@ mod test {
                     ack,
                     clock.now(),
                     &socket_options,
+                    &TcpSettings::default(),
                     false
                 ),
                 (None, None, DataAcked::Yes, NewlyClosed::No)
@@ -12004,6 +12067,7 @@ mod test {
                     make_sack_ack(1..sacked_end),
                     clock.now(),
                     &socket_options,
+                    &TcpSettings::default(),
                     false,
                 ),
                 (None, None, DataAcked::No, NewlyClosed::No)
@@ -12048,6 +12112,7 @@ mod test {
                 make_sack_ack(1..4),
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false,
             ),
             (None, None, DataAcked::No, NewlyClosed::No)
@@ -12101,6 +12166,7 @@ mod test {
                 cumulative_ack,
                 clock.now(),
                 &socket_options,
+                &TcpSettings::default(),
                 false,
             ),
             (None, None, DataAcked::Yes, NewlyClosed::No)

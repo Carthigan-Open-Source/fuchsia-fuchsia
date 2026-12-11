@@ -23,6 +23,7 @@ mod internal {
     pub(super) mod buffer;
     pub(super) mod congestion;
     pub(super) mod counters;
+    pub(super) mod drs;
     pub(super) mod rtt;
     pub(super) mod sack_scoreboard;
     pub(super) mod seq_ranges;
