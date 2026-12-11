@@ -47,6 +47,11 @@ LeanInfo = provider(
         "olean_roots": "Depset of directory paths (strings) to add to `LEAN_PATH`.",
         "module_roles": "Depset of `(module_name, role, olean_short_path)` triples for this target and its transitive deps.",
         "direct_olean": "Primary `.olean` `File` emitted by this target (for strict direct-import checks).",
+        "src": "Source `.lean` `File` of this target (used by `lean_binary` C-codegen aspect).",
+        "stage_rel": "Path of `src` relative to `lean -R` staging root.",
+        "dep_oleans": "Depset of transitive dependency `.olean` files (excluding this target).",
+        "dep_olean_roots": "Depset of `LEAN_PATH` root strings for transitive dependencies.",
+        "warnings_as_errors": "Whether `-DwarningAsError=true` was enabled on this target.",
     },
 )
 
@@ -378,7 +383,8 @@ def run_lean_compile(
         warnings_as_errors,
         is_module = False,
         stage_rel = None,
-        extra_outputs = []):
+        extra_outputs = [],
+        out_c = None):
     """Checks strict direct deps, compiles `src` to `out_olean`, and runs `leanchecker`.
 
     Copies `src` into a temporary staging tree so `lean`'s realpath check
@@ -406,6 +412,7 @@ def run_lean_compile(
       extra_outputs: Additional declared output `File` objects written beside
         `out_olean` (such as `.olean.server`, `.olean.private`, `.ir`, and
         `.ir.sig` for Lean `module` files).
+      out_c: Optional declared `.c` output `File` emitted via `lean -c`.
     """
     rel = stage_rel if stage_rel != None else src.short_path
     args = ctx.actions.args()
@@ -421,7 +428,10 @@ def run_lean_compile(
     args.add_joined(direct_dep_oleans, join_with = ":", omit_if_empty = False)
     if warnings_as_errors:
         args.add("-DwarningAsError=true")
+    if out_c != None:
+        args.add("-c", out_c)
 
+    all_outputs = [out_olean] + list(extra_outputs) + ([out_c] if out_c != None else [])
     ctx.actions.run_shell(
         mnemonic = "LeanCompile",
         progress_message = "Compiling Lean " + src.short_path,
@@ -429,7 +439,7 @@ def run_lean_compile(
         arguments = [args],
         inputs = depset(direct = [src] + direct_dep_oleans, transitive = [dep_oleans]),
         tools = [lean_dir],
-        outputs = [out_olean] + list(extra_outputs),
+        outputs = all_outputs,
     )
 
 def run_lean_env_audit(

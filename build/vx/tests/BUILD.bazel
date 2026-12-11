@@ -6,6 +6,8 @@
 
 load("//build/bazel/platforms:constraints.bzl", "HOST_OS_CONSTRAINTS")
 load("//build/bazel/rules/host_tests:host_test.bzl", "host_test")
+load("//build/vx:lean_binary.bzl", "lean_binary", "lean_test")
+load("//build/vx:lean_library.bzl", "lean_library")
 load("//build/vx/tests:lean_roles_test.bzl", "lean_roles_test")
 load("//build/vx/tests:lean_soundness_test.bzl", "lean_soundness_test")
 
@@ -30,4 +32,83 @@ lean_soundness_test(
     name = "lean_soundness_test",
     size = "small",
     tags = ["manual"],
+)
+
+lean_library(
+    name = "lean_binary_base",
+    testonly = True,
+    src = "LeanBinaryBase.lean",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+lean_library(
+    name = "lean_binary_helper",
+    testonly = True,
+    src = "LeanBinaryHelper.lean",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+    deps = [":lean_binary_base"],
+)
+
+genrule(
+    name = "lean_runfile_payload_gen",
+    testonly = True,
+    outs = ["lean_runfile_payload.txt"],
+    cmd = "printf 'transitive-runfile-ok' > $@",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+genrule(
+    name = "lean_leaf_tool_src_gen",
+    testonly = True,
+    srcs = ["LeanBinaryTest.lean"],
+    outs = ["LeanLeafTool.lean"],
+    cmd = "cp $< $@",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+genrule(
+    name = "lean_mid_tool_src_gen",
+    testonly = True,
+    srcs = ["LeanBinaryTest.lean"],
+    outs = ["LeanMidTool.lean"],
+    cmd = "cp $< $@",
+    tags = ["manual"],
+    target_compatible_with = HOST_OS_CONSTRAINTS,
+)
+
+lean_binary(
+    name = "lean_binary_leaf_tool",
+    testonly = True,
+    src = ":LeanLeafTool.lean",
+    data = [":lean_runfile_payload.txt"],
+    tags = ["manual"],
+    deps = [":lean_binary_helper"],
+)
+
+lean_binary(
+    name = "lean_binary_mid_tool",
+    testonly = True,
+    src = ":LeanMidTool.lean",
+    data = [":lean_binary_leaf_tool"],
+    tags = ["manual"],
+    deps = [":lean_binary_helper"],
+)
+
+lean_test(
+    name = "lean_binary_test",
+    size = "small",
+    src = "LeanBinaryTest.lean",
+    data = [":lean_binary_mid_tool"],
+    tags = ["manual"],
+    test_args = [
+        "--check-arg",
+        "ok",
+        "--check-runfile",
+        "build/vx/tests/lean_runfile_payload.txt",
+    ],
+    deps = [":lean_binary_helper"],
 )
