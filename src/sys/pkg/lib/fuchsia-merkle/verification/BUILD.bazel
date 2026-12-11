@@ -30,5 +30,4 @@ rust_lean_verification_test(
         "proof/Proof/VerifierCommon.lean",
     ],
     spec_lean = "spec/Spec.lean",
-    visibility = ["//src/sys/pkg/lib/fuchsia-merkle:__pkg__"],
 )

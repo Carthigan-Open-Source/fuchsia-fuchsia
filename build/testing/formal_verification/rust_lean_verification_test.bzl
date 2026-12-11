@@ -30,7 +30,7 @@ def rust_lean_verification_test(
         timeout_secs = 2400,
         skipped_test_exit_code = 77,
         generate_test_suite = False,
-        visibility = ["//:__subpackages__"]):
+        visibility = None):
     """Defines a formal verification host test for a pure-safe-Rust core crate.
 
     When local or prebuilt Charon, Aeneas, and Lean 4 toolchains are provided

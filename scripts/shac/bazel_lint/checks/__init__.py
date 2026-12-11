@@ -21,6 +21,7 @@ from . import (
     repository_paths,
     root_package_labels,
     target_visibility,
+    test_visibility,
     vendor_paths,
     visibility_for_public_by_default_types,
 )
@@ -46,6 +47,7 @@ __all__ = [
     "repository_paths",
     "root_package_labels",
     "target_visibility",
+    "test_visibility",
     "vendor_paths",
     "visibility_for_public_by_default_types",
 ]

@@ -603,6 +603,15 @@ _bazel_target_visibility = _make_bazel_lint_check(
     applies_to_globs = _BUILD_AND_BZL_FILES,
 )
 
+# Reports an error when discoverable Bazel test targets specify non-private
+# `visibility`.
+# TODO(https://fxbug.dev/595783778): Switch to "all" once rolled out.
+_bazel_test_visibility = _make_bazel_lint_check(
+    "bazel_test_visibility",
+    applies_to_globs = _BUILD_FILES,
+    enforcement = _ENFORCEMENT_UNCHANGED_LINES_WARNING_ONLY,
+)
+
 # Reports an error when public Fuchsia Bazel files reference private
 # //vendor/... subpaths.
 _bazel_vendor_paths = _make_bazel_lint_check(
@@ -749,6 +758,7 @@ def register_bazel_checks():
     shac.register_check(_bazel_package_default_visibility)
     shac.register_check(_bazel_repository_paths)
     shac.register_check(_bazel_target_visibility)
+    shac.register_check(_bazel_test_visibility)
     shac.register_check(_bazel_vendor_paths)
     shac.register_check(_bazel_visibility_for_public_by_default_types)
     # LINT.ThenChange(//scripts/shac/bazel_lint/checks/__init__.py:all_checks)

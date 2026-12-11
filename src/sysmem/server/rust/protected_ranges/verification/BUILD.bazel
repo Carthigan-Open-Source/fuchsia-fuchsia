@@ -31,5 +31,4 @@ rust_lean_verification_test(
     ],
     spec_lean = "spec/Spec.lean",
     timeout_secs = None,
-    visibility = ["//src/sysmem:__subpackages__"],
 )
