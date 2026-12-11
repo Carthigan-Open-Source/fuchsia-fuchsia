@@ -12,6 +12,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -2972,5 +2973,112 @@ TEST_F(OverlayFsTest, SetAndRemoveXattrUpdateCtimeNotMtime) {
       /*follow_links=*/false);
   EXPECT_THAT(lgetxattr((lower_ + "/lower_symlink").c_str(), kSymlinkAttr, nullptr, 0),
               SyscallFailsWithErrno(ENODATA));
+}
+
+TEST_F(OverlayFsTest, ReadImpliesExecAndSmapsNoExec) {
+  const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+
+  auto lower_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", lower_, "tmpfs", MS_NOEXEC));
+  auto upper_base_mount = ASSERT_RESULT_SUCCESS_AND_RETURN(
+      test_helper::ScopedMount::Mount("tmpfs", upper_base_, "tmpfs"));
+  ASSERT_NO_FATAL_FAILURE(InitUpperDirs());
+
+  std::string lower_file = lower_ + "/exec_file";
+  {
+    fbl::unique_fd rw_fd(open(lower_file.c_str(), O_CREAT | O_RDWR, 0755));
+    ASSERT_TRUE(rw_fd.is_valid()) << strerror(errno);
+    ASSERT_THAT(ftruncate(rw_fd.get(), static_cast<off_t>(page_size)), SyscallSucceeds());
+  }
+
+  // Mount `overlay_` without `MS_NOEXEC` over an `MS_NOEXEC` lowerdir, plus a second overlay
+  // mounted with `MS_NOEXEC`.
+  ASSERT_NO_FATAL_FAILURE(Mount());
+
+  std::string overlay_noexec = temp_dir_.path() + "/overlay_noexec";
+  std::string upper_noexec = upper_base_ + "/upper_noexec";
+  ASSERT_THAT(mkdir(upper_noexec.c_str(), 0700), SyscallSucceeds());
+  std::string work_noexec = upper_base_ + "/work_noexec";
+  ASSERT_THAT(mkdir(work_noexec.c_str(), 0700), SyscallSucceeds());
+  std::string noexec_options =
+      fxl::StringPrintf("lowerdir=%s,upperdir=%s,workdir=%s", lower_.c_str(), upper_noexec.c_str(),
+                        work_noexec.c_str());
+  auto overlay_noexec_mount =
+      ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMount::CreateDirAndMount(
+          "overlay", overlay_noexec, "overlay", MS_NOEXEC, noexec_options.c_str()));
+
+  auto find_smaps = [](void* addr) -> std::optional<test_helper::MemoryMappingExt> {
+    std::string smaps;
+    if (!files::ReadFileToString("/proc/self/smaps", &smaps)) {
+      return std::nullopt;
+    }
+    return test_helper::find_memory_mapping_ext(reinterpret_cast<uintptr_t>(addr), smaps);
+  };
+
+  auto with_read_implies_exec = [] {
+    int orig_pers = personality(0xffffffff);
+    EXPECT_THAT(orig_pers, SyscallSucceeds());
+    if (orig_pers != -1) {
+      EXPECT_THAT(personality(static_cast<unsigned long>(orig_pers) | READ_IMPLIES_EXEC),
+                  SyscallSucceeds());
+    }
+    return fit::defer([orig_pers] {
+      if (orig_pers != -1) {
+        EXPECT_THAT(personality(static_cast<unsigned long>(orig_pers)), SyscallSucceeds());
+      }
+    });
+  };
+
+  // 1. An exec-capable overlay over an `MS_NOEXEC` lowerdir still permits executable mappings and
+  // `READ_IMPLIES_EXEC` (`r-xs`, `me`), matching Linux overlayfs semantics.
+  {
+    fbl::unique_fd fd(open((overlay_ + "/exec_file").c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    auto exec_map = ASSERT_RESULT_SUCCESS_AND_RETURN(test_helper::ScopedMMap::MMap(
+        nullptr, page_size, PROT_READ | PROT_EXEC, MAP_SHARED, fd.get(), 0));
+    auto exec_smaps = find_smaps(exec_map.mapping());
+    ASSERT_TRUE(exec_smaps.has_value());
+    EXPECT_EQ(exec_smaps->perms, "r-xs");
+    EXPECT_TRUE(exec_smaps->ContainsFlag("me"));
+
+    auto restore_pers = with_read_implies_exec();
+    auto rie_map = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, fd.get(), 0));
+    auto rie_smaps = find_smaps(rie_map.mapping());
+    ASSERT_TRUE(rie_smaps.has_value());
+    EXPECT_EQ(rie_smaps->perms, "r-xs");
+    EXPECT_TRUE(rie_smaps->ContainsFlag("me"));
+  }
+
+  // 2. An `MS_NOEXEC` overlay rejects `PROT_EXEC` with `EPERM`, omits `me` in `/proc/self/smaps`,
+  // rejects `mprotect(PROT_READ | PROT_EXEC)` with `EACCES`, and suppresses `READ_IMPLIES_EXEC`.
+  {
+    fbl::unique_fd fd(open((overlay_noexec + "/exec_file").c_str(), O_RDONLY));
+    ASSERT_TRUE(fd.is_valid()) << strerror(errno);
+
+    for (int flags : {MAP_SHARED, MAP_PRIVATE}) {
+      SCOPED_TRACE(flags == MAP_SHARED ? "MAP_SHARED" : "MAP_PRIVATE");
+      EXPECT_THAT(test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ | PROT_EXEC, flags,
+                                                fd.get(), 0),
+                  SyscallResultIsErrno(EPERM));
+
+      auto ro_map = ASSERT_RESULT_SUCCESS_AND_RETURN(
+          test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, flags, fd.get(), 0));
+      auto ro_smaps = find_smaps(ro_map.mapping());
+      ASSERT_TRUE(ro_smaps.has_value());
+      EXPECT_FALSE(ro_smaps->ContainsFlag("me"));
+      EXPECT_THAT(mprotect(ro_map.mapping(), page_size, PROT_READ | PROT_EXEC),
+                  SyscallFailsWithErrno(EACCES));
+    }
+
+    auto restore_pers = with_read_implies_exec();
+    auto rie_map = ASSERT_RESULT_SUCCESS_AND_RETURN(
+        test_helper::ScopedMMap::MMap(nullptr, page_size, PROT_READ, MAP_SHARED, fd.get(), 0));
+    auto rie_smaps = find_smaps(rie_map.mapping());
+    ASSERT_TRUE(rie_smaps.has_value());
+    EXPECT_EQ(rie_smaps->perms, "r--s");
+    EXPECT_FALSE(rie_smaps->ContainsFlag("me"));
+  }
 }
 }  // namespace
