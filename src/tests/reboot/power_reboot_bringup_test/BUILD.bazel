@@ -1,0 +1,36 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load(
+    "//tools/emulator/emulatortest:emulator_go_test.bzl",
+    "emulator_go_test",
+    "emulator_test_product_bundle",
+)
+
+package(default_applicable_licenses = ["//:license"])
+
+emulator_test_product_bundle(
+    name = "test_product_bundle",
+    product_config_json = {
+        "platform": {
+            "build_type": "eng",
+            "development_support": {
+                "include_netsvc": True,
+            },
+            "feature_set_level": "bootstrap",
+            "storage": {
+                "filesystems": {
+                    "image_mode": "no_image",
+                },
+            },
+        },
+    },
+)
+
+emulator_go_test(
+    name = "power_reboot_bringup_test",
+    srcs = ["power_reboot_bringup_test.go"],
+    product_bundle = ":test_product_bundle",
+    deps = ["//src/tests/reboot/reboottest"],
+)

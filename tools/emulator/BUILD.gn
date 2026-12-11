@@ -86,6 +86,7 @@ if (is_host) {
     visibility = [
       "./*",
       "//bundles/buildbot/core:*",
+      "//src/bringup/bin/console-launcher/qemu-tests:*",
       "//src/connectivity/network/testing/conformance/emulator:*",
       "//src/devices/block/drivers/ufs/test/e2e:*",
       "//src/recovery/simulator:*",

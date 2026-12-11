@@ -34,6 +34,12 @@ group("tests") {
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//src/tests/..." ]
+  exclude_tests = [
+    # Bringup-only E2E tests, which run from //src/bringup/tests:emulator_tests
+    # instead.
+    "//src/tests/drivers_serial_log/...",
+    "//src/tests/reboot/power_reboot_bringup_test/...",
+  ]
 }
 
 # The FIDL subset of :bazel_tests, for //bundles/fidl:tests_no_e2e, which

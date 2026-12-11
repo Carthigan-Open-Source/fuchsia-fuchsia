@@ -21,6 +21,10 @@ bazel_test_suite("bazel_tests") {
     # not core/minimal images.
     "//src/bringup/bin/console-launcher:shell-permissions-bootfs-test",
     "//src/bringup/tests/bootfs_test:running-on-bootfs-test",
+
+    # Runs from //src/bringup/tests:emulator_tests instead, only on bringup
+    # builders.
+    "//src/bringup/bin/console-launcher/qemu-tests/...",
   ]
 }
 
